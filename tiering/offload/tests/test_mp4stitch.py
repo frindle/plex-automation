@@ -1044,6 +1044,70 @@ def test_a_plain_b_that_never_fits_is_an_all_skip_picture_in_its_slot_and_the_fr
     assert out[3][4] == 0x01 and ln < 70 and out[3][8 + ln] == 0x0c  # after its own 4-byte length
 
 
+def test_a_picture_1_to_5_bytes_short_of_its_slot_is_closed_in_its_slice():
+    # job 4044: P pictures of 22 bytes in slots of 26, a filler NAL is 6 or more: the GOP failed at QP 51 whatever was tried
+    sps, pps = _h264_sets(1)
+    si, used = st.h264_sps_info(sps), {}
+    for qpd in (25, 0, -7):
+        for idc in (0, 1, 2):  # headers ending at different bits
+            for junk in (b"\x11" * 9, b"\x11\0\0\3\1\x80"):
+                nal = _h264_b_slice(1, idc, qpd, junk)
+                for gap in range(1, 6):
+                    out = st.h264_pad(nal, gap, si, pps, used, {0})
+                    assert len(out) == len(nal) + gap and out[0] == nal[0]
+                    rb = st._unesc(out[1:])
+                    r = st.Bits(rb)
+                    r.ue()
+                    r.ue()
+                    i = r.ue()
+                    p = used[i][1] if i else pps  # the set it names, with that set's QP: the slice's own QP is what it was
+                    assert st.ps_ids(m4.AVC, [p])[2] == {i}
+                    f = st.fake_il_pps(p)
+                    h = st.slice_head(rb, False, 0, si, f)
+                    assert (f["qp"] + h["qpd"], h["kind"], h["idc"]) == (st.fake_il_pps(pps)["qp"] + qpd, 1, idc)
+                    assert rb[(h["end"] + 7) // 8:].rstrip(b"\0") == st._unesc(junk)  # the picture's data
+    assert all(q in range(52) and i for i, (q, _n) in used.items())
+    nal, before = _h264_b_slice(1, 0, 3), dict(used)
+    assert len(st.h264_pad(nal, 3, si, pps, {})) == len(nal) + 3 and st.h264_pad(nal, 1, si, pps, {}) is None  # no ids to give: zero words only
+    assert used == before
+    sps, pps = _h264_sets(0)
+    assert st.h264_pad(_h264_b_slice(0), 3, st.h264_sps_info(sps), pps, {}, {0}) is None  # CAVLC has no zero words
+
+
+def test_a_gop_whose_pictures_all_miss_their_slots_by_a_few_bytes_fits_at_once(tmp_path, monkeypatch):
+    sps, pps = _h264_sets(1)
+    b = [_h264_b_slice(1, junk=b"\x11" * (20 + i)) for i in range(5)]
+    ranks = [0, 6, 1, 2, 3, 4, 5]
+    ids = {"sps": 1, "pps": 20}
+    ours = [len(m4.sx.set_ids(m4.AVC, m4.sx.length_prefixed([x], 4), 4, ids)) for x in b]
+    lay = SimpleNamespace(cts=[r * 1000 for r in ranks], syncset={0}, sizes=[400, 300] + [x + 1 + i for i, x in enumerate(ours)], timescale=24000)
+    S = SimpleNamespace(ivs=[{"s": 0, "e": 7}], orig=lay, vt={"codec": m4.AVC}, lock=threading.Lock(), qp_seed={}, clk=0, voff=0, fr_r=24,
+                        vfr=False, work=str(tmp_path), v={"pix_fmt": "yuv420p", "w": 32, "h": 32}, orig_ps=_h264_sets(0), pid=ids, share_x=[],
+                        keep_ps=b"", gpu=True, qsv=(5, 1))
+    monkeypatch.setattr(m4, "REFINE_PASSES", 0)
+    monkeypatch.setattr(m4, "_dec_cmd", lambda S, ss, n, fps, pad, raw: raw)
+    monkeypatch.setattr(m4, "_spool", lambda dec, raw, nf, fsz, err: open(raw, "wb").write(b"x"))
+    monkeypatch.setattr(m4, "_qsvenc_cmd", lambda S, lst, es, bf, reorder, raw, fps: [lst, es])
+    monkeypatch.setattr(m4, "_gpu_aus_why", lambda *a: None)
+    idr = _nal(0x65, _ue(0) + _ue(7) + _ue(0) + "0000" + _ue(0) + "000000" + "00" + _ue(0) + _ue(1))
+
+    def run_one(enc, err):
+        with open(enc[1], "wb") as f:
+            f.write(b"".join(b"\0\0\0\1" + x for x in [sps, pps, idr, _h264_b_slice(1, junk=b"\x11" * 100)] + b))
+    monkeypatch.setattr(m4, "_run_one", run_one)
+    out, rep = m4._encode_gop(S, 0)
+    assert [len(x) for x in out] == lay.sizes and rep["passes"] == 1 and rep["skipped"] == rep["frozen"] == 0
+    first = [x for x in m4.sx.split_nals(out[0], 4) if x[0] & 0x1F == 8]
+    have = st.ps_ids(m4.AVC, first)[2]
+    assert 20 in have and 1 < len(have) < 5 and 0 not in have  # ours and the copies, none with the original's id
+    for x in out[2:]:
+        nals = list(m4.sx.split_nals(x, 4))
+        r = st.Bits(nals[0][1:])
+        r.ue()
+        r.ue()
+        assert len(nals) == 1 and r.ue() in have
+
+
 def _two_gop_state(tmp_path, gap=0):
     """a no-B stream of 6 frames a GOP at 24 fps, two GOPs (the second starts `gap` frames late), as qsvenc rebuilds them"""
     lay = SimpleNamespace(cts=[i * 1000 + (gap * 1000 if i >= 6 else 0) for i in range(12)], syncset={0, 6}, sizes=[300] + [100] * 5 + [300] + [100] * 5,
@@ -1466,7 +1530,7 @@ def test_extbrc_gop_codes_the_budget_in_one_call_and_the_budget_leaves_room_for_
     assert len(calls) == 1 and rep["passes"] == 1 and rep["extbrc"] == 1
     assert all(len(r) == 5 for r in calls[0][0]) and "extbrc=1" in calls[0][1]
     for j, r in enumerate(calls[0][0]):
-        assert int(r[4]) == SLOTS[j] - m4.FILL_MIN[m4.AVC] - 3 - (2 if j == 0 else 0)
+        assert int(r[4]) == SLOTS[j] - m4.FILL_MIN[m4.AVC] - 3 - (2 + m4.PPS_ROOM if j == 0 else 0)
 
 
 def test_extbrc_gop_in_one_call_when_every_frame_fits(tmp_path, monkeypatch):

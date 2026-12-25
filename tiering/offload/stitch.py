@@ -1971,6 +1971,10 @@ def _ue(k: int):
     return v, 2 * v.bit_length() - 1
 
 
+def _se(v: int):
+    return _ue(2 * v - 1 if v > 0 else -2 * v)
+
+
 def _splice_bits(rbsp: bytes, lo: int, hi: int, new) -> bytes:
     """rbsp with the bits [lo, hi) of its payload (before the trailing bits) replaced by new [(value, nbits)]"""
     total, n = len(rbsp) * 8, int.from_bytes(rbsp, "big")
@@ -2241,7 +2245,9 @@ def fake_il_pps(nal: bytes) -> dict:
         r.ue()
         r.ue()
         f["weighted"], f["bipred"] = r.u(1), r.u(2)
+        lo = r.i
         f["qp"] = 26 + r.se()
+        f["qp_at"] = (lo, r.i)
         r.se()
         r.se()
         f["dbk"] = r.u(1)
@@ -2255,7 +2261,7 @@ def fake_il_pps(nal: bytes) -> dict:
 def slice_head(rb: bytes, idr: bool, ref: int, sps: dict, pps: dict) -> dict:
     """bit positions in a slice's RBSP header (frame_mbs_only 1 or field_pic_flag 0 slices of a progressive-coded
     frame): {"pps": (lo, hi), "fn": (lo, hi), "ins" (where field_pic_flag goes), "poc": (lo, hi) or None, "end"},
-    "kind" 0 P, 1 B, 2 I, 3 SP, 4 SI, "idc" cabac_init_idc, "qpd" slice_qp_delta. IndexError / ValueError on a header that cannot be read."""
+    "kind" 0 P, 1 B, 2 I, 3 SP, 4 SI, "idc" cabac_init_idc, "qpd" slice_qp_delta, "qpd_at" its (lo, hi). IndexError / ValueError on a header that cannot be read."""
     r = Bits(rb)
     r.ue()
     k = r.ue() % 5
@@ -2301,7 +2307,9 @@ def slice_head(rb: bytes, idr: bool, ref: int, sps: dict, pps: dict) -> dict:
                 if op == 4:
                     r.ue()
     out["idc"] = r.ue() if pps["cabac"] and k in (0, 1, 3) else 0
+    lo = r.i
     out["qpd"] = r.se()
+    out["qpd_at"] = (lo, r.i)
     if pps["dbk"] and r.ue() != 1:
         r.se()
         r.se()
@@ -2433,6 +2441,42 @@ def _rehead(rb: bytes, h: dict, edits, cabac: int) -> bytes:
     pad = -end % 8
     head = head << pad | (1 << pad) - 1
     return head.to_bytes((end + pad) // 8, "big") + rb[d:]
+
+
+def h264_pad(nal: bytes, gap: int, sps: dict, pps: bytes, used: dict, taken=None):
+    """the one slice NAL of a CABAC picture made gap bytes longer with the picture as it is, or None where that cannot be.
+    3 bytes at a time are a cabac_zero_word (7.3.2.8) at its end. The rest comes from its header, a byte longer or shorter when
+    it names a copy of our PPS (the NAL pps) with another id and initial QP: slice_qp_delta makes up for the QP. used: the copies
+    made so far {id: (initial QP, NAL)}; one is added where none of them does and taken, the PPS ids of the stream, is given"""
+    try:
+        p, rb, prb = fake_il_pps(pps), _unesc(nal[1:]), _unesc(pps[1:])
+        if not p["cabac"] or not sps.get("frame_mbs_only", 1):
+            return None
+        h = slice_head(rb, nal[0] & 0x1F == 5, nal[0] >> 5 & 3, sps, p)
+        r = Bits(prb)
+        r.ue()
+    except (ToolError, IndexError, KeyError, ValueError):
+        return None
+
+    def edits(i, q):
+        return [(*h["pps"], [_ue(i)]), (*h["qpd_at"], [_se(p["qp"] + h["qpd"] - q)])]
+
+    def off(c):  # bits from a header a byte longer or shorter: one of the two and zero words close any gap
+        return abs(abs(sum(new[0][1] - (hi - lo) for lo, hi, new in edits(*c))) - 8)
+
+    new = []
+    if taken is not None:  # an id of every code length, the last one: fewest zero bits, so no emulation prevention byte comes in
+        free = [next((i for i in range(min(2 ** (k + 1) - 2, 255), 2 ** k - 2, -1) if i not in taken and i not in used), None) for k in range(9)]
+        new = sorted(((i, q) for i in free if i is not None for q in range(52)), key=off)
+    for c in [None] + [(i, q) for i, (q, _n) in used.items()] + new:
+        out = nal if c is None else nal[:1] + _esc(_rehead(rb, h, edits(*c), 1))
+        rest = len(nal) + gap - len(out)
+        if rest >= 0 and rest % 3 == 0:
+            if c and c[0] not in used:
+                one = _splice_bits(_splice_bits(prb, *p["qp_at"], [_se(c[1] - 26)]), 0, r.i, [_ue(c[0])])
+                used[c[0]] = (c[1], pps[:1] + _esc(one))
+            return out + b"\0\0\3" * (rest // 3)
+    return None
 
 
 def fake_il_slice(nal: bytes, sps: dict, pps: dict) -> bytes:

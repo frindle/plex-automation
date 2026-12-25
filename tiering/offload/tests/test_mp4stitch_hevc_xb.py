@@ -19,9 +19,9 @@ def _S(codec, **kw):
     return SimpleNamespace(vt={"codec": codec}, keep_ps=b"", meta=[], rpus={}, **kw)
 
 
-def test_budget_of_an_avc_picture_is_as_before():
+def test_budget_of_an_avc_picture():
     assert m4._budget(_S(m4.AVC), 1, 100, 1) == 100 - m4.FILL_MIN[m4.AVC] - 3
-    assert m4._budget(_S(m4.AVC), 0, 100, 0) == 100 - m4.FILL_MIN[m4.AVC] - 3 - 2
+    assert m4._budget(_S(m4.AVC), 0, 100, 0) == 100 - m4.FILL_MIN[m4.AVC] - 3 - 2 - m4.PPS_ROOM
 
 
 def test_budget_of_an_hevc_picture_leaves_room_for_the_donors_sei_and_rpu():

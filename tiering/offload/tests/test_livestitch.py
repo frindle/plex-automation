@@ -3248,6 +3248,7 @@ def test_pieces_count_slow_reads_and_waits_across_threads(tmp_path, monkeypatch)
     (sx.JoinRefuse("not an IDR"), "donor"),
     (sx.ToolError("Error initializing the MFX session: device failed (-17)"), "machine"),
     (sx.ToolError("Invalid data found when processing input"), "donor"),
+    (sx.ToolError("4 frames still bigger than their slots after 9 encodes: P58:22>26@51f"), "donor"),  # held an hour at one release
     (sx.ToolError("ffmpeg failed"), ""),
     (ls._NoGpu("no GPU encoder opens"), "machine"),
     (ls._GpuGaveUp("hevc_qsv", "x"), "machine"),

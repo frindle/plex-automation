@@ -52,6 +52,7 @@ ENC_DRAIN_S = 120  # an encoder still running this long after its last frame is 
 RUN_S = 900  # a decode or encode of one GOP (or one run's spool) still running after this is hung, not slow: the GPU takes
 # seconds, a niced CPU decode of MAX_GOP pictures minutes. A failed step like any other, so the rebuild goes on instead of waiting
 FILL_MIN = {AVC: 6, HEVC: 7}  # the smallest filler NAL with a 4-byte length: length, header, 0x80
+PPS_ROOM = 40  # kept free in a GOP's first sample for the copies of our PPS that close its small gaps (_close_gap): 3 of them take 28 bytes
 SPOOL_KEEP = 2 << 30  # bytes of one GOP's decoded pictures kept between encode passes (RAM, or the work folder's page cache)
 JOBS = max(1, min(4, int(os.environ.get("TIERING_MP4_JOBS", "3"))))  # runs of GOPs encoded side by side: one Quick Sync session each
 # (Plex holds up to 5 more) and one spool of up to SPOOL_KEEP each. One GOP's passes leave the engine idle while the next decodes
@@ -1244,10 +1245,11 @@ def _budget(S, j, slot, i=None):
     """qsvenc's byte budget for the picture at decode index j: what its access unit may come to for the sample to fit the slot. The sample
     is the access unit plus 1 byte a slice for the PPS id rewrite (set_ids); the first also takes the original's sets (keep_ps) and
     its own grow by 1 more. 2 bytes' slack for emulation prevention. HEVC: the donor's SEI/RPU NAL units (S.meta, S.rpus[i]) are added to
-    every sample after the encode, so they come off the budget. The caller checks the real sample either way"""
+    every sample after the encode, so they come off the budget. AVC: the first sample keeps PPS_ROOM for _close_gap's sets. The
+    caller checks the real sample either way"""
     hv = S.vt["codec"] == HEVC
     add = sum(4 + len(m) for m in (list(getattr(S, "meta", None) or []) + list((getattr(S, "rpus", None) or {}).get(i) or []))) if hv else 0
-    return max(1, slot - FILL_MIN[HEVC if hv else AVC] - 3 - add - (len(S.keep_ps) + 2 if j == 0 else 0))
+    return max(1, slot - FILL_MIN[HEVC if hv else AVC] - 3 - add - (len(S.keep_ps) + 2 + (0 if hv else PPS_ROOM) if j == 0 else 0))
 
 
 def _nal_plan(repl, rv, v, vfr, vt, cA, voff, rep):
@@ -1322,6 +1324,23 @@ def _skip_nal(ps, nals, w, h):
     if not sps or not pps:
         raise sx.ToolError("the encode has no parameter sets to skip a picture under")
     return sx.h264_skip_slice(nals[0], sx.h264_sps_info(sps), sx.fake_il_pps(pps), (w + 15) // 16 * ((h + 15) // 16))
+
+
+def _close_gap(body, slot, ps, used, taken):
+    """an AVC sample 1 to 5 bytes short of its slot, too few for a filler NAL, made slot bytes long in its slice (stitch.h264_pad,
+    which says what used and taken are; ps: our sets as sent); body as it is where that cannot be"""
+    if not 0 < slot - len(body) < FILL_MIN[AVC]:
+        return body
+    nals = list(sx.split_nals(body, 4))
+    at = [i for i, x in enumerate(nals) if x[0] & 0x1F in (1, 5)]
+    sps, pps = (next((x for x in ps if x[0] & 0x1F == t), None) for t in (7, 8))
+    if len(at) != 1 or not sps or not pps:
+        return body
+    try:
+        x = sx.h264_pad(nals[at[0]], slot - len(body), sx.h264_sps_info(sps), pps, used, taken)
+    except (sx.ToolError, IndexError, KeyError, ValueError):
+        return body
+    return sx.length_prefixed(nals[:at[0]] + [x or nals[at[0]]] + nals[at[0] + 1:], 4)
 
 
 def _gop_ss(S, g):
@@ -1495,22 +1514,36 @@ def _encode_gop(S, g, shared=None, side=JOBS):
                 pas -= 1
                 continue
             ids_j = ids or S.pid
+            used, sent, taken = {}, [], None  # AVC: the copies of our PPS that _close_gap's samples name, our sets as sent, the PPS ids no copy may have
+            if codec == AVC:
+                sent = list(sx.split_nals(sx.set_ids(codec, sx.length_prefixed(aus[0][0], 4), 4, None if same else ids_j), 4))
+                taken = None if same else sx.ps_ids(codec, [*S.orig_ps, *sent])[2]
 
             def sample(j, ps, nals):
                 body = sx.length_prefixed(nals, 4) if same else sx.set_ids(codec, sx.length_prefixed(nals, 4), 4, ids_j)
                 if j == 0 and not same:  # our sets under ids the original's never use (shared: only our PPS, at its SPS)
-                    body = (b"" if ids else S.keep_ps) + sx.set_ids(codec, sx.length_prefixed(ps, 4), 4, ids_j) + body
+                    body = (b"" if ids else S.keep_ps) + sx.set_ids(codec, sx.length_prefixed(ps, 4), 4, ids_j) + (
+                        sx.length_prefixed([x for _q, x in used.values()], 4)) + body
                 if getattr(S, "meta", None):  # what the donor cannot give: the original's last HDR10+ SEI / RPU, repeated
                     body = sx.add_meta(body, 4, S.meta)
                 if getattr(S, "rpus", None):  # the donor's own HDR10+ SEI and Dolby Vision RPU of the picture shown at this sample's time
                     body = sx.add_meta(body, 4, S.rpus[D[j]])
                 return body
 
+            def closed(j, body):  # shortcut: AVC only; HEVC needs its own way to a byte more or less, when a GOP is seen to fail on a gap
+                return _close_gap(body, slot[j], sent, used, taken if j else None) if codec == AVC else body
+
+            def settle():  # the samples' sizes once the small gaps are closed; the PPS copies that took go in the first sample
+                if codec == AVC:
+                    pay[1:] = [closed(j, pay[j]) for j in range(1, n)]
+                    pay[0] = closed(0, sample(0, *aus[0][:2]))
+                return [len(b) for b in pay]
+
             def skipped(j):  # a plain b given up: AVC codes it all-skip, a picture of its own; nothing (filler only) for HEVC, or where even that is too big
                 if codec != AVC:
                     return b""
                 try:
-                    body = sample(j, aus[j][0], [_skip_nal(aus[0][0], aus[j][1], S.v["w"], S.v["h"])])
+                    body = closed(j, sample(j, aus[j][0], [_skip_nal(aus[0][0], aus[j][1], S.v["w"], S.v["h"])]))
                 except sx.ToolError:  # more than one slice, no sets: as before the all-skip picture existed
                     return b""
                 return body if len(body) == slot[j] or len(body) <= slot[j] - FILL_MIN[codec] else b""
@@ -1527,6 +1560,7 @@ def _encode_gop(S, g, shared=None, side=JOBS):
                         tried51.add(r)
                         if sizes[j] and r not in dropped and (ty[r] not in fl or sizes[j] < fl[ty[r]]):
                             fl[ty[r]] = sizes[j]
+            sizes = settle()
             over = [j for j in range(n) if sizes[j] and sizes[j] != slot[j] and sizes[j] > slot[j] - FILL_MIN[codec]]
             if over and snap:
                 pay, sizes, qp, dropped = snap
@@ -1536,8 +1570,8 @@ def _encode_gop(S, g, shared=None, side=JOBS):
                     if ty[rank[D[j]]] == "b":
                         pay[j] = skipped(j)
                         dropped.add(rank[D[j]])
-                sizes = [len(b) for b in pay]
-                over = [j for j in over if sizes[j] and sizes[j] != slot[j] and sizes[j] > slot[j] - FILL_MIN[codec]]  # an exact fit fits
+                sizes = settle()
+                over = [j for j in range(n) if sizes[j] and sizes[j] != slot[j] and sizes[j] > slot[j] - FILL_MIN[codec]]  # an exact fit fits
             if not over:
                 nref += snap is not None
                 snap = None
