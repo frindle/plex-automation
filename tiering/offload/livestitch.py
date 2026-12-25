@@ -1613,8 +1613,7 @@ class Rescue:
                 pause = RETRY_PAUSES[min((n - 1) % per, len(RETRY_PAUSES) - 1)]
                 log.warning("live stitch of %s: no release to rebuild from yet (%s); picking again in %.0f s",
                             self.id[:8], why, pause)
-                if self._stop.wait(pause):
-                    raise _Stopped() from None
+                self._sit(pause, e)
 
     def _again(self, job, e):
         """The stretch's rebuild failed with e. It is not left there while anything is left to try

@@ -3125,6 +3125,8 @@ def _fill_middle(reader, row, stub, lib, chunk_size, digests, fpath, want, retry
         tor_told: set = set()  # chunks whose hand-over to the rebuild was logged
         tor_lead = False  # the torrent is complete: read before the Usenet copies
         late: dict = {}  # future -> chunk: torrent reads beside Usenet reads that are out (never in busy)
+        tor_reads: set = set()  # the futures in busy that read the torrent; another one of a tor_wait chunk is an older Usenet read
+        tor_right = False  # a chunk read from the torrent checked right in this fill
         right_at = _mono()  # when a Usenet read last came back right
         search: dict = {}  # the extent search started at a first wrong read: idx, fut (one at a time)
         slock = threading.Lock()
@@ -3336,7 +3338,7 @@ def _fill_middle(reader, row, stub, lib, chunk_size, digests, fpath, want, retry
                          now - t_prog, width, "" if hot else " (unwatched)")
                 t_prog, n_prog = now, len(done)
             todo = n_chunks - len(done | taken | owned | tor_wait)
-            tor_slots = max(1, width // 2) - len(taken & tor_wait)  # the rest of the width goes on
+            tor_slots = max(1, width // 2) - len(tor_reads)  # the rest of the width goes on
             while len(taken) < width:
                 first_need = next((k for k in needed if k not in done and k not in taken and k not in owned), None)
                 if first_need is None and tor_slots > 0:  # the torrent brings pieces in order: lowest first
@@ -3361,6 +3363,8 @@ def _fill_middle(reader, row, stub, lib, chunk_size, digests, fpath, want, retry
                 if "submit" not in marks:
                     marks["submit"] = _mono()
                     log.info("promote: first fetch %.1f s after the fill began", marks["submit"] - t0)
+                if idx in tor_wait:
+                    tor_reads.add(fut)
                 busy[fut] = idx
                 started[fut] = _mono()
                 taken.add(idx)
@@ -3377,6 +3381,10 @@ def _fill_middle(reader, row, stub, lib, chunk_size, digests, fpath, want, retry
                                         digests[idx], retry_s, abort, True, quick(idx))
                         busy[h] = idx
                         started[h] = now
+            def tor_beside(idx):
+                off = start + idx * chunk_size
+                late[pool.submit(_fetch_chunk, reader, torrent.path, off, min(chunk_size, end - off),
+                                 digests[idx], retry_s, abort)] = idx
             left = sorted(owned - done) if hot and torrent is not None and not tor_wrong and holding is not None and holding() else []
             if left:
                 def tor_eta(k):
@@ -3385,16 +3393,19 @@ def _fill_middle(reader, row, stub, lib, chunk_size, digests, fpath, want, retry
                 k0 = next((k for k in left if last_want is None or start + (k + 1) * chunk_size > last_want), left[0])
                 if tor_usable() and tor_eta(k0) == 0.0 and (eta := tor_eta(left[-1])) is not None \
                         and eta <= (left[-1] - k0) * chunk_size / bps:
-                    resc.give_way()  # its thread ends with the error it holds with; gave_up() hands the stretch over next turn
+                    if tor_right:
+                        resc.give_way()  # its thread ends with the error it holds with; gave_up() hands the stretch over next turn
+                    elif not late:
+                        tor_beside(k0)  # the rebuild is let go only for a torrent that gave right bytes, not on its piece list alone
             if torrent is not None and hot and not tor_wrong and not any(f.done() for f in busy):
                 # a viewer waits and Usenet is silent: the torrent is read beside it, the viewer's next chunks first.
                 # One read that hangs alone does not start it: that is a download of the whole file
                 now = _mono()
-                out = [(now - started[f], i) for f, i in busy.items() if i not in tor_wait]
+                out = [(now - started[f], i) for f, i in busy.items() if f not in tor_reads]
                 quiet = min(now - right_at, max((t for t, _ in out), default=0.0))
                 if quiet >= TORRENT_LATE_S or (tor_on and any(t >= TORRENT_LATE_S and i not in done for t, i in out)):
                     at = 0 if last_want is None else max(0, (last_want - start) // chunk_size)
-                    skip = done | owned | set(late.values()) | (taken & tor_wait)
+                    skip = done | owned | set(late.values()) | {busy[f] for f in tor_reads}
                     nxt = [k for k in dict.fromkeys([*needed, *range(at, n_chunks)]) if k not in skip][:tor_w - len(late)]
                     if nxt and not tor_on:
                         off = start + nxt[0] * chunk_size
@@ -3405,13 +3416,11 @@ def _fill_middle(reader, row, stub, lib, chunk_size, digests, fpath, want, retry
                         if near:
                             tor_start(off, f"has not come for {quiet:.0f} s and a viewer waits")
                     for idx in nxt if tor_on and not tor_wrong else ():
-                        off = start + idx * chunk_size
-                        late[pool.submit(_fetch_chunk, reader, torrent.path, off, min(chunk_size, end - off),
-                                         digests[idx], retry_s, abort)] = idx
+                        tor_beside(idx)
                     if late:
                         wait_line()  # at once: tierfs gives a silent fill file up soon after this
             tick = min(1.0, hedge_s) if hot and hedge_s else 1.0
-            if not busy:
+            if not busy and not late:
                 if resc is not None:
                     resc.idle(tick)  # only the rebuild is left
                 continue
@@ -3419,15 +3428,27 @@ def _fill_middle(reader, row, stub, lib, chunk_size, digests, fpath, want, retry
             finished, _ = _wait_futures(list(reads), timeout=tick, return_when=FIRST_COMPLETED)
             for fut in sorted(finished, key=reads.get):
                 idx, beside = reads[fut], late.pop(fut, None) is not None
+                tor = beside or fut in tor_reads  # what it read, not what idx waits for now
+                tor_reads.discard(fut)
                 busy.pop(fut, None)
                 started.pop(fut, None)
                 if idx not in busy.values():
                     suspect.pop(idx, None)
-                if not beside and idx not in tor_wait and fut.exception() is None:
-                    right_at = _mono()  # before the look at done: a hung read that comes back late still says Usenet answers
+                off, err = start + idx * chunk_size, fut.exception()
+                if err is None:  # before the look at done: a hung read that comes back late still says Usenet answers
+                    if tor:
+                        tor_right = True
+                    else:
+                        right_at = _mono()
+                elif tor and not _not_yet(err) and not tor_wrong:
+                    # read from the torrent alone: other bytes there (its verified pieces are another file's)
+                    # or its client failed. Not asked again: asking it again would loop on this chunk
+                    tor_wrong = True
+                    src.drop(torrent.path)
+                    log.warning("chunk at %d: %s from the torrent copy; it is not read again", off,
+                                type(err).__name__)
                 if idx in done:
                     continue  # the other copy brought it first
-                off = start + idx * chunk_size
                 n = min(chunk_size, end - off)
                 try:
                     data = fut.result()
@@ -3439,16 +3460,9 @@ def _fill_middle(reader, row, stub, lib, chunk_size, digests, fpath, want, retry
                         log.warning("chunk at %d: %s from one copy; waiting for the other",
                                     off, type(e).__name__)
                         continue
-                    if (beside or idx in tor_wait) and not _not_yet(e) and not tor_wrong:
-                        # read from the torrent alone: other bytes there (its verified pieces are another file's)
-                        # or its client failed. Not asked again: asking it again would loop on this chunk
-                        tor_wrong = True
-                        src.drop(torrent.path)
-                        log.warning("chunk at %d: %s from the torrent copy; it is not read again", off,
-                                    type(e).__name__)
                     if beside:
                         continue  # it never decides the chunk: its Usenet read is still out
-                    if _not_yet(e) or idx in tor_wait:  # the torrent has not got it, or cannot: a chunk no copy has
+                    if _not_yet(e) or tor:  # the torrent has not got it, or cannot: a chunk no copy has
                         e = ChunkMismatch(off)
                     if isinstance(e, ChunkMismatch):
                         if torrent is not None and tor_can_wait(idx, off, n):
@@ -3500,6 +3514,8 @@ def _fill_middle(reader, row, stub, lib, chunk_size, digests, fpath, want, retry
                         os.write(ffd, f"failed {off}\n".encode())
                     elif resc is not None and idx in resc.owned():
                         continue  # a read error of a chunk a rebuild took while it was out
+                    elif idx in tor_wait and tor_usable():
+                        continue  # an older Usenet read of a chunk handed to the torrent: that one brings it
                     raise e
                 if idx in owned or (resc is not None and (idx in resc.owned() or idx in resc.finished())):
                     continue  # a rebuild took this chunk while it was out: the rebuild writes it
@@ -3516,7 +3532,7 @@ def _fill_middle(reader, row, stub, lib, chunk_size, digests, fpath, want, retry
                 done.add(idx)
                 if resc is not None:
                     unlisted.add(idx)
-                if (beside or idx in tor_wait) and not tor_lead and torrent.eta(0, row["size"]) == 0.0:
+                if tor and not tor_lead and torrent.eta(0, row["size"]) == 0.0:
                     tor_lead = True  # every piece is in: a local read beats a Usenet miss per chunk
                     src.lead_extra()
                     log.warning("the torrent copy is complete: read first from now on")

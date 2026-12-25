@@ -3509,6 +3509,29 @@ def test_a_hold_told_to_give_way_ends_with_its_error_and_outside_a_hold_does_not
     assert got == [e] and not r.holding()
 
 
+def test_a_first_pick_that_waits_gives_way_too_and_sends_no_alert(stub, monkeypatch):
+    monkeypatch.setattr(ls, "RETRY_PAUSES", (30.0, 30.0))
+    told = []
+
+    def pick(remote=None, skip=()):
+        raise OSError("the indexer did not answer")
+    r = ls.Rescue(stub.row, stub.path, stub.fpath, KIB, 14, pick, encoder=("libx264", "veryfast"),
+                  plan=_plan, build=_build, on_error=told.append)
+    try:
+        assert r.take(4)
+        r.seen(set(range(14)) - {4})
+        until = time.monotonic() + 5
+        while not r.holding() and time.monotonic() < until:
+            time.sleep(0.01)
+        r.give_way()
+        while r.error() is None and time.monotonic() < until:
+            time.sleep(0.01)
+        r._thread.join(5)  # an alert would come after the error
+        assert isinstance(r.error(), OSError) and told == []
+    finally:
+        r.close()
+
+
 def test_close_ends_a_hold_at_once_without_an_error(stub, monkeypatch):
     monkeypatch.setattr(ls, "HOLD_PAUSES", (30.0,))
     r = _rescue(stub, [])

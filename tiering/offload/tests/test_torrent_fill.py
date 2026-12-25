@@ -796,7 +796,15 @@ def test_not_yet_beside_a_silent_provider_does_not_drop_the_torrent(silent, capl
     threading.Timer(1.5, rd.up.set).start()
     r = env.promote(rd, torrent=hook, urgent=lambda: True, want=lambda: head)
     assert r.ok and env.read_lib() == env.data
-    assert "it is not read again" not in caplog.text
+    assert "it is not read again" not in caplog.text and rd.asked(TPATH)
+
+
+def test_a_silent_chunk_far_ahead_of_the_viewer_does_not_start_the_torrent(silent, monkeypatch):
+    env, head, hook, rd = silent
+    monkeypatch.setattr(ops, "TORRENT_UNKNOWN_ETA_S", -1)  # every missing chunk is too far ahead
+    threading.Timer(1.5, rd.up.set).start()
+    r = env.promote(rd, torrent=hook, urgent=lambda: True, want=lambda: head)
+    assert r.ok and hook.have is None and rd.asked(TPATH) == []
 
 
 def test_a_held_rebuild_gives_way_to_a_torrent_that_has_the_stretch(tmp_path):
@@ -833,3 +841,119 @@ def test_a_held_rebuild_gives_way_to_a_torrent_that_has_the_stretch(tmp_path):
     r = env.promote(rd, torrent=hook, urgent=lambda: True, want=lambda: lo, rescue=fake)
     assert r.ok and r.state == "whole" and fake.gave >= 1 and fake.abandoned
     assert env.read_lib() == env.data
+
+
+class Stretch:
+    """A FakeRescue of three chunks that holds until it gives way, or until `free` is set. The torrent
+    has the stretch from its take() on."""
+
+    def __new__(cls, hook):
+        import shutil
+        from tiering.offload import livestitch as ls
+        from tiering.offload.tests.test_livestitch import FakeRescue
+
+        class Held(FakeRescue):
+            gave, free = 0, False
+
+            def take(self, idx, rest=False, more=()):
+                hook.eta_s = 0.0
+                return super().take(2, rest, more)  # the lost stretch, whichever of its chunks was found first
+
+            def owned(self):
+                return set(range(self.taken, self.taken + 3)) if self.taken is not None and not self.wrote else set()
+
+            def holding(self):
+                return self.taken is not None and not self.err and not self.free
+
+            def give_way(self):
+                self.gave += 1
+                self.err = True
+
+            def span(self):
+                lo = self.row["head_len"] + self.taken * self.cs
+                return lo, lo + 3 * self.cs
+
+            def finished(self):
+                if not self.free or not super().finished():
+                    return set()
+                return set(range(self.taken, self.taken + 3))
+
+            def abandon(self):
+                shutil.rmtree(ls.work_dir(self.stub, ID), ignore_errors=True)
+                return super().abandon()
+        return Held()
+
+
+class HungInside(World):
+    """The first Usenet read of each chunk in `hung` waits on `up`, then ends as `end` says; the
+    lost stretch answers zeros otherwise."""
+
+    def __init__(self, *a, hung=(), end="wrong", **kw):
+        super().__init__(*a, **kw)
+        self.up, self.hung, self.end = threading.Event(), set(hung), end
+
+    def read_range(self, remote_path, offset, length):
+        with self.lock:
+            hangs = remote_path != TPATH and offset in self.hung
+            self.hung.discard(offset)
+        if hangs:
+            self.up.wait(60)
+            if self.end == "error":
+                raise OSError(errno.EIO, "the provider dropped the read")
+        return super().read_range(remote_path, offset, length)
+
+
+def _stretch(tmp_path, monkeypatch, width, **kw):
+    monkeypatch.setattr(ops, "TORRENT_LATE_S", 0.2)
+    monkeypatch.setenv("TIERING_PROMOTE_STREAM_FETCHES", str(width))
+    env, hook = Env(tmp_path, size=100 * MIB), Hook(eta=10_000.0)  # a middle long enough to have chunks past the stretch
+    assert env.offload().ok
+    lo = st.get(env.db, ID)["head_len"] + 2 * CS
+    return env, lo, hook, HungInside(env.data, lo, lo + 3 * CS, hook, polls=0, hung=(lo + CS, lo + 2 * CS), **kw)
+
+
+@pytest.mark.parametrize("width", [2, 4, 6])
+def test_a_stretch_with_hung_usenet_reads_comes_whole_from_the_torrent(tmp_path, monkeypatch, width):
+    env, lo, hook, rd = _stretch(tmp_path, monkeypatch, width)
+    fake = Stretch(hook)
+    try:
+        r = env.promote(rd, torrent=hook, urgent=lambda: True, want=lambda: lo, rescue=fake)
+    finally:
+        silent_to_the_end = not rd.up.is_set()
+        rd.up.set()
+    assert r.ok and r.state == "whole" and env.read_lib() == env.data
+    assert silent_to_the_end and fake.gave >= 1 and {lo, lo + CS, lo + 2 * CS} <= set(rd.asked(TPATH))
+
+
+@pytest.mark.parametrize("end", ["wrong", "error"])
+@pytest.mark.parametrize("width", [2, 4, 6])
+def test_a_hung_usenet_read_that_ends_badly_after_the_hand_over_keeps_the_torrent(tmp_path, monkeypatch, caplog,
+                                                                                width, end):
+    env, lo, hook, rd = _stretch(tmp_path, monkeypatch, width, end=end)
+    fake = Stretch(hook)
+    orig = fake.abandon
+
+    def abandon():  # the hand-over: the torrent has nothing more for a while, the old reads end first
+        rd.n.clear()
+        rd.polls = 3
+        rd.up.set()
+        return orig()
+    fake.abandon = abandon
+    r = env.promote(rd, torrent=hook, urgent=lambda: not rd.up.is_set(), want=lambda: lo, rescue=fake)
+    assert r.ok and r.state == "whole" and env.read_lib() == env.data
+    assert "it is not read again" not in caplog.text
+
+
+def test_a_torrent_with_other_bytes_does_not_end_a_held_rebuild(tmp_path, monkeypatch, caplog):
+    env, lo, hook, rd = _stretch(tmp_path, monkeypatch, 2)
+    rd.hung, rd.bad = set(), True
+    fake = Stretch(hook)
+    orig = rd.read_range
+
+    def read_range(path, off, n):
+        fake.free = fake.free or path == TPATH  # the hold ends once the torrent was tried
+        return orig(path, off, n)
+    rd.read_range = read_range
+    r = env.promote(rd, torrent=hook, urgent=lambda: True, want=lambda: lo, rescue=fake)
+    assert r.ok and fake.gave == 0 and fake.wrote and not fake.abandoned
+    assert caplog.text.count("it is not read again") == 1
