@@ -1813,6 +1813,8 @@ def sc_l():
     while r and r["state"] != "whole" and time.time() < whole_by:
         time.sleep(15)
         r = row_of(id)
+    if not (_int(md.get("viewCount")) or _int(md.get("viewOffset"))):  # else the owner's Continue Watching keeps the title
+        plex.call("GET", "/:/unscrobble", {"key": row["rating_key"], "identifier": PROVIDER})
     if not check(scn, bool(r) and r["state"] == "whole", f"the row is whole again (state {r['state'] if r else '?'}, "
                  f"{time.time() - t0:.0f}s after the start)"):
         _end(scn, id, t0, ev0)

@@ -1001,7 +1001,7 @@ def test_load_deps_passes_path_map_and_no_stub_root(tmp_path, monkeypatch):
     pkg = runner.__package__
     ops = types.ModuleType(f"{pkg}.ops")
     ops.demote = lambda db, row, **kw: got.update(demote=kw)
-    ops.promote = lambda db, id, reader, **kw: got.update(promote=kw) or types.SimpleNamespace(ok=False)
+    ops.promote = lambda db, id, reader, **kw: got.update(promote=kw, rd=reader) or types.SimpleNamespace(ok=False)
     ops._read_restore_nzb = lambda path: b""  # the promote's article reader takes it (c73319a)
     alt = types.ModuleType(f"{pkg}.altmount")
     alt.WebDavReader = lambda: "reader"
@@ -1023,6 +1023,15 @@ def test_load_deps_passes_path_map_and_no_stub_root(tmp_path, monkeypatch):
     deps.promote("db", {"id": "x"}, True)
     assert got["demote"]["path_map"] == pm and "stub_root" not in got["demote"]
     assert got["promote"]["path_map"] == pm
+    assert not isinstance(got["rd"], runner._HeldCopy)
+    holds = tmp_path / "holds.json"  # a test row with a kept copy is read from it, below its lost stretches
+    holds.write_text('{"x": {"hold_path": "/nope"}}')
+    monkeypatch.setenv("TIERING_TEST_HOLDCOPY_FILE", str(holds))
+    deps.promote("db", {"id": "x"}, True)
+    assert isinstance(got["rd"], runner._HeldCopy)
+    monkeypatch.setattr(runner, "_test_dead", lambda id: [(0, 4)])
+    deps.promote("db", {"id": "x"}, True)
+    assert isinstance(got["rd"], runner._ZeroRanges)
 
 
 def test_load_deps_confirm_exact_judges_articles_across_both_providers(tmp_path, monkeypatch):

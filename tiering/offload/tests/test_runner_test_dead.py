@@ -216,8 +216,14 @@ def test_after_its_test_a_row_is_read_from_the_kept_copy(tmp_path, monkeypatch):
     dead.write_text("{}")
     assert rd.read_range("r", 10, 20) == data[10:30] and usenet.calls == 1  # it is over: the copy, paced
     assert waits == [20 / rd.BPS]
+    assert rd.read_range("r", 10, 20) == data[10:30] and usenet.calls == 2  # asked again (its hash was wrong): Usenet
+    rd.urgent = lambda: True
+    assert rd.read_range("r", 30, 20) == data[30:50] and usenet.calls == 2 and len(waits) == 1  # a viewer waits: no pace
+    with monkeypatch.context() as m:
+        m.setattr(R._LocalReader, "read_range", lambda self, p, off, n: data[off:off + n - 1])
+        assert rd.read_range("r", 50, 20) == data[50:70] and usenet.calls == 3  # a short read is not an answer
     copy.write_bytes(data[:50])
-    assert rd.read_range("r", 10, 20) == data[10:30] and usenet.calls == 2  # a cut copy is never used
+    assert rd.read_range("r", 0, 10) == data[:10] and usenet.calls == 4  # a cut copy is never used
     copy.unlink()
-    assert rd.read_range("r", 10, 20) == data[10:30] and usenet.calls == 3
+    assert rd.read_range("r", 0, 10) == data[:10] and usenet.calls == 5
     assert rd.size("r") == 100  # everything else goes to the real reader
