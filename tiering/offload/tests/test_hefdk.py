@@ -215,9 +215,10 @@ def test_a_decode_with_no_error_but_other_samples_after_another_history_is_not_c
 
 
 def test_no_clean_frame_within_the_cap_refuses(monkeypatch):
-    enc, orig, _c = _seam_world(monkeypatch, 110)  # 110 frames is 4.7 s past B: beyond SEAM_CAP_S
+    enc, orig, _c = _seam_world(monkeypatch, 100)  # 100 frames is 4.3 s past B: beyond SEAM_CAP_S
     k, why = st.fdk_seam(_t(), enc, orig, "d")
     assert k is None and "within 3 s of B" in why
+    assert st.fdk_seam(_t(), enc, orig, "d", 6.0) == (100, None)  # a laced track's reach (SEAM_CAP_LACED_S) is longer
     # and no encoded audio before the seam to decode against
     k, why = st.fdk_seam(_t(), [], orig, "d")
     assert k is None and "no encoded audio" in why

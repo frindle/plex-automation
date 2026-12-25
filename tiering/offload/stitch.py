@@ -5016,6 +5016,8 @@ def fdk_encode(t, src, idx, ss, dur, bps, tmpdir, af=None):
 
 
 SEAM_CAP_S = 3.0   # the encoded stretch runs at most this far past B to reach a frame the original decodes cleanly from
+# shortcut: after a seek into those seconds the sound starts only at the join; try other encode starts there if that is heard
+SEAM_CAP_LACED_S = 12.0  # only each block's first frame can be the join: 8.3 s was the longest of 40 places (job 4335)
 SEAM_PRE_S = 1.0   # the encoded audio before such a frame that a decode is given
 SEAM_WIN = 24      # original frames after it that a decode is given (about a second)
 SEAM_SHIFT = 8     # frames the second history of a candidate lies before the first
@@ -5052,20 +5054,20 @@ def pcm_agrees(a, b, fl, last=None, skip=6, tol=0.05):
     return True
 
 
-def fdk_seam(t, enc, orig, tmpdir):
+def fdk_seam(t, enc, orig, tmpdir, cap=SEAM_CAP_S):
     """(k, why): the original's frames from B on, `orig` [(seconds, data)], of which the first k must be replaced by encoded
-    frames (`enc`, [(seconds, data)] reaching back before B and SEAM_CAP_S past it) so that the rest decode clean.
+    frames (`enc`, [(seconds, data)] reaching back before B and `cap` seconds past it) so that the rest decode clean.
     fdkaac's SBR header need not be the original's; the original's frames then decode against fdkaac's envelopes until
     its next SBR header resets them (ffmpeg: env_facs_q 255 is invalid). A frame j qualifies when the original from j on
     decodes with no error and to the same samples after two other histories (the encoded frames before it, and the same
     number of them SEAM_SHIFT frames earlier): its decode no longer depends on what came before. None when no frame
-    within SEAM_CAP_S of B does."""
+    within `cap` seconds of B does."""
     core, orate = aac_core(t)
     fl = t["ch"] * 1024 * orate // core
     bad = {"errors": 0, "differs": 0}
     first, trail = "", ""
     for j, (sj, _d) in enumerate(orig):
-        if sj - orig[0][0] > SEAM_CAP_S or len(orig) - j < SEAM_WIN // 2:
+        if sj - orig[0][0] > cap or len(orig) - j < SEAM_WIN // 2:
             break
         pre = [i for i, f in enumerate(enc) if sj - SEAM_PRE_S <= f[0] < sj - 0.002]
         if len(pre) < 4 or pre[0] < SEAM_SHIFT:
@@ -5084,7 +5086,7 @@ def fdk_seam(t, enc, orig, tmpdir):
         bad["differs" if not e2 else "errors"] += 1
         first = first or str((e2 or ["other samples"])[0])[:80]
     return None, "the original's audio does not decode clean after the encoded stretch within %.0f s of B (%d frames with errors, %d with other samples; first: %s; per frame %s)" % (
-        SEAM_CAP_S, bad["errors"], bad["differs"], first, trail)
+        cap, bad["errors"], bad["differs"], first, trail)
 
 
 HEAD_MAX_FRAMES = 64  # seam A moves at most this many frames before the gap
@@ -6945,7 +6947,9 @@ def _plan(a, rep, work, beside, due):
         n, frames = t["number"], []
         for _p, e, _ts, bl in orig.clusters(B, orig.end, strict=False):
             frames += [(x[1], x[3], e) for x in bl if x[0] == n and x[1] >= hi_n]
-            if frames and frames[-1][0] > hi_n + tk(SEAM_CAP_S + 2.0):
+            laced = any(getattr(f[1], "lace", 0) for f in frames[:SEAM_WIN])
+            cap = SEAM_CAP_LACED_S if laced else SEAM_CAP_S
+            if frames and frames[-1][0] > hi_n + tk(cap + (8.0 if laced else 2.0)):  # fdk_seam wants SEAM_WIN // 2 blocks after a join
                 break
         if not frames:
             return
@@ -6953,9 +6957,9 @@ def _plan(a, rep, work, beside, due):
         if base + off - so < 0:
             raise ToolError("the encoded audio would start before the replacement does")
         with tempfile.TemporaryDirectory(dir=work) as d:
-            pk = fdk_encode(t, repl, idx, base + off + adj.get(n, 0.0) - so, secs(hi_n) - base + SEAM_CAP_S + 0.2,
+            pk = fdk_encode(t, repl, idx, base + off + adj.get(n, 0.0) - so, secs(hi_n) - base + cap + 0.2,
                             stats.get(n, [0, 0])[0] * 8 / gap_s, d, donor_af(t, idx))
-            k, why = fdk_seam(t, [(base + x[0], x[1]) for x in pk], [(secs(f[0]), f[1]) for f in frames], d)
+            k, why = fdk_seam(t, [(base + x[0], x[1]) for x in pk], [(secs(f[0]), f[1]) for f in frames], d, cap)
         if k is None:
             raise ToolError(why)
         strat[n]["notes"].append("HE-AAC: encoder-plus-decoder delay %.1f ms (%d frames off the packets, the rest off the audio)" % (
