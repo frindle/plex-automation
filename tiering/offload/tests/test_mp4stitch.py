@@ -1075,8 +1075,8 @@ def test_a_picture_1_to_5_bytes_short_of_its_slot_is_closed_in_its_slice():
     assert st.h264_pad(_h264_b_slice(0), 3, st.h264_sps_info(sps), pps, {}, {0}) is None  # CAVLC has no zero words
 
 
-def _fixed_gop(tmp_path, monkeypatch, ranks, slots, es):
-    """a GOP whose every encode gives the pictures es, shown at ranks, for slots of these sizes"""
+def _fixed_gop(tmp_path, monkeypatch, ranks, slots, es, tail=lambda q: b""):
+    """a GOP whose every encode gives the pictures es, shown at ranks, for slots of these sizes; tail(QP): more bytes of the first one"""
     sps, pps = _h264_sets(1)
     lay = SimpleNamespace(cts=[r * 1000 for r in ranks], syncset={0}, sizes=slots, timescale=24000)
     S = SimpleNamespace(ivs=[{"s": 0, "e": len(ranks)}], orig=lay, vt={"codec": m4.AVC}, lock=threading.Lock(), qp_seed={}, clk=0, voff=0, fr_r=24,
@@ -1090,8 +1090,10 @@ def _fixed_gop(tmp_path, monkeypatch, ranks, slots, es):
     idr = _nal(0x65, _ue(0) + _ue(7) + _ue(0) + "0000" + _ue(0) + "000000" + "00" + _ue(0) + _ue(1))
 
     def run_one(enc, err):
+        with open(enc[0]) as f:
+            more = tail(int(f.readline().split()[2]))
         with open(enc[1], "wb") as f:
-            f.write(b"".join(b"\0\0\0\1" + x for x in [sps, pps, idr] + es))
+            f.write(b"".join(b"\0\0\0\1" + x for x in [sps, pps, idr + more] + es))
     monkeypatch.setattr(m4, "_run_one", run_one)
     return S
 
@@ -1134,6 +1136,29 @@ def test_a_small_gap_never_costs_the_gop_its_first_picture(tmp_path, monkeypatch
     out, rep = m4._encode_gop(_fixed_gop(tmp_path, monkeypatch, [0, 3, 1, 2], slots, es), 0)
     assert [len(x) for x in out] == slots and rep["frozen"] == 0
     assert rep["skipped"] == (more == 0) or 0 < more < 20  # no room at all, room for sure; between them the copy's own length decides
+
+
+def test_a_p_that_lands_in_a_small_gap_late_still_gets_its_copy_of_our_pps(tmp_path, monkeypatch):
+    # too big for four passes, then a byte short with nothing left to try but the copy: the full first picture is raised to make room
+    far, near = (_h264_b_slice(1, junk=b"\x11" * n) for n in (100, 60))
+
+    def gop(first):
+        es, qps = [far], []
+
+        def tail(q):
+            qps.append(q)
+            es[0] = near if len(qps) >= m4.MAX_PASSES else far
+            return b"\x22" * (60 if q == qps[0] else 0)
+        return _fixed_gop(tmp_path, monkeypatch, [0, 1], [first, _in_ours(near) + 1], es, tail), qps
+    raw = []
+    monkeypatch.setattr(m4, "_close_gap", lambda body, slot, *a: raw.append((slot, len(body))) or body)
+    with contextlib.suppress(m4.sx.ToolError):
+        m4._encode_gop(gop(2000)[0], 0)
+    monkeypatch.undo()
+    first = max(n for slot, n in raw if slot == 2000) + m4.FILL_MIN[m4.AVC] + 1  # no room for a copy
+    S, qps = gop(first)
+    out, rep = m4._encode_gop(S, 0)
+    assert [len(x) for x in out] == S.orig.sizes and m4.MAX_PASSES < len(qps) < m4.HARD_PASSES
 
 
 def _two_gop_state(tmp_path, gap=0):

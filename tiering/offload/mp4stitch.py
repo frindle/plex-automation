@@ -1537,7 +1537,10 @@ def _encode_gop(S, g, shared=None, side=JOBS):
                 # longer), or a higher QP can still make some; else this one is skipped or frozen, which costs less than the GOP
                 new = 8 + max((len(x) for x in sent if x[0] & 0x1F == 8), default=0)
                 full = raw0 + sum(4 + len(x) for _q, x in used.values()) + new > slot[0] - FILL_MIN[codec]
-                return _close_gap(body, slot[j], sent, used, None if j == 0 or full and (qp[rank[D[0]]] >= 51 or pas + 1 >= MAX_PASSES) else taken)
+                # a P at QP 51 or frozen has no other way out: the first picture may still be raised for it in the passes left
+                r = rank[D[j]]
+                end = MAX_PASSES if ty[r] == "b" or qp[r] < 51 else HARD_PASSES - 1
+                return _close_gap(body, slot[j], sent, used, None if j == 0 or full and (qp[rank[D[0]]] >= 51 or pas + 1 >= end) else taken)
 
             def settle():  # the samples' sizes once the small gaps are closed; the PPS copies that took go in the first sample
                 if codec == AVC:
