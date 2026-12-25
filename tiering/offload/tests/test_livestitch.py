@@ -3515,7 +3515,8 @@ def test_a_short_retry_pause_is_no_hold(stub, monkeypatch):
     """Giving way costs every rebuilt piece: a rebuild that goes on by itself in seconds is not asked to."""
     monkeypatch.setattr(ls, "RETRY_PAUSES", (0.5, 0.5))
     r, seen = _rescue(stub, []), []
-    job = {"state": "building", "need": set(), "A": 0, "B": 1, "undo": [], "seq": 0}
+    job = {"state": "building", "need": set(), "A": 0, "B": 1, "undo": [], "seq": 0, "built": {0: (0, 1)}}
+    r._jobs.append(job)
     t = threading.Thread(target=lambda: seen.append(r._again(job, OSError(5, "one read of the replacement failed"))))
     t.start()
     while t.is_alive():
@@ -3523,6 +3524,27 @@ def test_a_short_retry_pause_is_no_hold(stub, monkeypatch):
         r.give_way()
         time.sleep(0.01)
     assert seen == [None]  # it goes on
+
+
+def test_a_retry_pause_with_nothing_rebuilt_yet_gives_way(stub, monkeypatch):
+    monkeypatch.setattr(ls, "RETRY_PAUSES", (30.0, 30.0))
+    r, e, got = _rescue(stub, []), OSError(5, "one read of the replacement failed"), []
+    job = {"state": "building", "need": set(), "A": 0, "B": 1, "undo": [], "seq": 0}
+    r._jobs.append(job)
+
+    def again():
+        try:
+            r._again(job, e)
+        except OSError as x:
+            got.append(x)
+    t = threading.Thread(target=again)
+    t.start()
+    until = time.monotonic() + 10
+    while not r.holding() and time.monotonic() < until:
+        time.sleep(0.01)
+    r.give_way()
+    t.join(10)
+    assert got == [e]
 
 
 def test_a_first_pick_that_waits_gives_way_too_and_sends_no_alert(stub, monkeypatch):

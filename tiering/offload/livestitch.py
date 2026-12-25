@@ -1639,7 +1639,9 @@ class Rescue:
             log.warning("live stitch of %s: the stretch at %d failed (%s); again in %.0f s",
                         self.id[:8], job["A"], why, RETRY_PAUSES[tries - 1],
                         exc_info=e if tries == 1 else None)  # the first try's traceback: a bug shows its line
-            if self._stop.wait(RETRY_PAUSES[tries - 1]):  # no hold: it goes on by itself, and giving way costs every rebuilt piece
+            if not any(j.get("built") or j["state"] == "applied" for j in self._jobs):
+                self._sit(RETRY_PAUSES[tries - 1], e)  # nothing is rebuilt yet: giving way costs nothing
+            elif self._stop.wait(RETRY_PAUSES[tries - 1]):  # no hold: giving way costs every rebuilt piece
                 raise _Stopped() from None
             return
         if self._src is None and not self._src_remote:

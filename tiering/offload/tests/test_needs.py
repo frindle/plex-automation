@@ -156,13 +156,15 @@ def test_a_kind_after_which_the_code_waits_for_a_person_carries_an_item(w, kind,
 
 def test_a_usenet_account_that_does_not_work_opens_one_item_and_closes_it(w):
     r = w.runner
-    r._silent_providers({1: "network"})
+    db = r._open()
+    r._silent_providers(db, {1: "network"})
     assert alerts(w) == []  # an outage of a minute needs nobody
-    r._silent_providers({1: "network"})
-    r._silent_providers({2: "quota"})
+    assert r._kv_get(db, "silent_last") == [1]  # a restart before the second night keeps the first
+    r._silent_providers(db, {1: "network"})
+    r._silent_providers(db, {2: "quota"})
     assert [(a["kind"], a["provider"], a["reason"], a["needs_you"]["key"]) for a in items(w)] == [
         ("provider_silent", 1, "network", "provider"), ("provider_silent", 2, "quota", "provider")]
-    r._silent_providers({})
+    r._silent_providers(db, {})
     assert alerts(w)[-1]["needs_you"] == {"key": "provider", "close": True, "outcome": "It cleared by itself."}
 
 

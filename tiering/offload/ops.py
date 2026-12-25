@@ -3416,7 +3416,7 @@ def _fill_middle(reader, row, stub, lib, chunk_size, digests, fpath, want, retry
                             near = off / bps - pos <= TORRENT_UNKNOWN_ETA_S  # the last want may be old: tierfs sends one only for a chunk not listed
                         if near:
                             tor_start(off, f"has not come for {quiet:.0f} s and a viewer waits")
-                    for idx in nxt if tor_usable() else ():
+                    for idx in nxt if nxt and tor_usable() else ():  # tor_usable may wait on Deluge
                         tor_beside(idx)
                     if late:
                         wait_line()  # at once: tierfs gives a silent fill file up soon after this

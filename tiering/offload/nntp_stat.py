@@ -35,7 +35,9 @@ from dataclasses import dataclass
 log = logging.getLogger("tiering.offload")
 
 BACKOFF_S = 1.0  # first retry waits this long, then double
-DOWN_S = 120.0  # one of several providers that failed is asked again after this long
+# one of several providers that failed is asked again after this long. A refused login may only be a full
+# connection table and a viewer may wait for the answer; one odd reply ("protocol") says nothing about the next.
+DOWN_S = {"network": 120.0, "auth": 20.0, "quota": 20.0}
 SOFT = ("auth", "quota")  # a provider that cannot be asked at all
 _sleep = time.sleep
 
@@ -519,17 +521,18 @@ class Checker:
     def check_ids(self, ids) -> dict:
         """STAT these message-ids; each provider is asked only for what the ones before it lack."""
         left, total, failed, new = list(ids), None, [], {}
-        for n, pool in enumerate(self.pools, 1):
-            until, err = self.down.get(pool, (0.0, None))
-            if err is not None and time.monotonic() < until:
-                failed.append(err)
+        now = time.monotonic()
+        away = {p: e for p, (until, e) in list(self.down.items()) if now < until}
+        for n, pool in sorted(enumerate(self.pools, 1), key=lambda x: x[1] in away):
+            if pool in away and total is not None:  # when no other one answers it is asked after all
+                failed.append(away[pool])
                 continue
             try:
                 r = check_ids(iter(left), pool, keep=None)
             except NntpUnavailable as e:
                 failed.append(e)
-                if len(self.pools) > 1 and e.kind != "busy":
-                    new[pool] = (time.monotonic() + DOWN_S, e)
+                if len(self.pools) > 1 and e.kind in DOWN_S:
+                    new[pool] = (time.monotonic() + DOWN_S[e.kind], e)
                     log.warning("provider %d of %d could not be asked: %s", n, len(self.pools), e.kind)
                 continue
             self.down.pop(pool, None)

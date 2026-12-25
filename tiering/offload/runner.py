@@ -1732,6 +1732,7 @@ class Runner:
                 if id not in self.night_swaps:  # a page open came before this first pass: its swap is newer
                     self.page_wait[id] = {**w, "busy": False}
                     self.night_swaps.add(id)
+        self.silent_last = set(self._kv_get(db, "silent_last", []) or [])
         self.restore_miss = {str(k): float(v) for k, v in (self._kv_get(db, "restore_miss", {}) or {}).items()}
         self.par2_miss = {str(k): list(v) for k, v in (self._kv_get(db, "par2_miss", {}) or {}).items()}
         self.damaged = {str(k): list(v) for k, v in (self._kv_get(db, "local_damaged", {}) or {}).items()}
@@ -1836,7 +1837,7 @@ class Runner:
                 log.warning("nightly check stopped at its time budget; %d rows go first tomorrow",
                             len(summary.get("unreached") or []))
             if "silent" in summary:
-                self._silent_providers(summary["silent"])
+                self._silent_providers(db, summary["silent"])
             log.info("nightly check done; whole-file remote reads in the last %d h: %s",
                      int(bgreads.WINDOW_S // 3600), self.reads.used())
             # own thread: an import that hangs must not keep weekly_running up (demotes wait on it)
@@ -1847,12 +1848,13 @@ class Runner:
         finally:
             self.weekly_running = False
 
-    def _silent_providers(self, silent):
+    def _silent_providers(self, db, silent):
         """A refused login or a used-up quota needs a person at once; no answer only on a second night."""
         for n, kind in silent.items():
             if kind in ("auth", "quota") or n in self.silent_last:
                 self._alert("provider_silent", "-", provider=n, reason=kind)
         self.silent_last = set(silent)
+        self._kv_set(db, "silent_last", sorted(silent))  # a restart between two nights must not lose the first
         if not silent:
             needs.solved(self, "provider")
 

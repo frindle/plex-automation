@@ -275,7 +275,7 @@ def test_on_trouble_is_quiet_on_a_clean_run_and_when_busy(tmp_path, monkeypatch)
         e.close()
 
 
-def test_a_dead_second_provider_is_reported_and_holds_nothing_up(tmp_path):
+def test_a_dead_second_provider_is_reported_and_holds_nothing_up(tmp_path, monkeypatch):
     """Its quota is used up and Alpha needs it: no loss, no hold on the night's demotes, but it is said, and
     Alpha does not stay first in line for ever."""
     e = Env(tmp_path, ["Alpha", "Bravo"], alts=["Alpha", "Bravo"])
@@ -298,5 +298,9 @@ def test_a_dead_second_provider_is_reported_and_holds_nothing_up(tmp_path):
         info = {}
         e.run(summary=info)
         assert info["silent"] == {} and "Files OK: 2." in e.text()
+        order = []
+        monkeypatch.setattr(pool, "silent", lambda: order.append("asked") or 1 / 0)
+        e.run(summary=info, lost_hook=lambda *a: order.append("handed on"))
+        assert order == ["handed on", "asked"] and info["finished"]
     finally:
         e.close()

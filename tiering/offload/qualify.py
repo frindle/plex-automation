@@ -493,7 +493,7 @@ def stat_sample(raw: bytes, providers, tmp_dir: str, dead: dict | None = None,
     shows in the sample; a short run of lost articles may not, and then the rebuild's read of it
     fails as any other read would. ``providers`` are ``nntp_stat.Checker``s (``check_ids``).
     ``dead`` is not used: the caller keeps one for a whole promote, and a provider that refused one
-    login (a full connection table answers like a bad password) is asked again at the next pick."""
+    login (a full connection table answers like a bad password) is asked again soon (``DOWN_S``)."""
     tmp = None
     try:  # the temp file is made in here too: a full or read-only disk is "unchecked", not an error
         os.makedirs(tmp_dir, exist_ok=True)

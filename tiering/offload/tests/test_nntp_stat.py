@@ -281,6 +281,26 @@ def test_a_provider_that_failed_is_left_alone_for_a_while(nzb, two):
     assert c(nzb)["missing"] == 0 and a.stats == 53 and not c.down
 
 
+def test_a_provider_left_alone_is_asked_after_all_when_no_other_answers(nzb, two):
+    c, a, b = two(IDS, IDS)
+    a.refuse_auth = True
+    assert c(nzb)["missing"] == 0 and c.down
+    a.refuse_auth, b.quota = False, True
+    assert c(nzb)["missing"] == 0 and a.stats == 53
+
+
+def test_one_odd_reply_does_not_put_a_provider_aside(nzb, two, monkeypatch):
+    c, a, b = two(IDS, IDS)
+    real = ns.check_ids
+
+    def odd(ids, pool, keep=100):
+        if pool is c.pools[0]:
+            raise ns.NntpUnavailable("protocol", "stat reply for another id")
+        return real(ids, pool, keep)
+    monkeypatch.setattr(ns, "check_ids", odd)
+    assert c(nzb)["missing"] == 0 and not c.down
+
+
 @pytest.mark.parametrize("how,kind", [("refuse_auth", "auth"), ("quota", "quota")])
 @pytest.mark.parametrize("dead", [0, 1])
 def test_a_dead_provider_is_named_behind_cannot_tell(nzb, two, dead, how, kind):

@@ -527,17 +527,21 @@ def run_weekly(db, *, stat_primary, stat_secondary, indexers, report_path: str,
             raise_alert(row, f"no complete STAT check in over {STALE_DAYS} days")
 
     trouble = trouble or bool(dead)
-    # a provider nobody needed tonight, or one the others stood in for, fails without a trace otherwise
-    if only is None and not (stop is not None and stop()):
-        silent = getattr(stat_primary, "silent", dict)()
-        alerts += [f"Usenet provider {n} does not answer ({kind})" for n, kind in silent.items()]
-        if summary is not None:
-            summary["silent"] = silent
     if summary is not None:
         summary.update(finished=not stopped, unreached=[r["id"] for r in unreached],
                        provider_trouble=trouble, lost=list(lost_rows), share=len(todo))
     if lost_hook is not None:
         lost_hook([x for x in lost_rows if x not in early], {"provider_trouble": trouble, "finished": not stopped})
+
+    # a provider nobody needed tonight, or one the others stood in for, fails without a trace otherwise
+    if only is None and not (stop is not None and stop()):
+        try:
+            silent = getattr(stat_primary, "silent", dict)()
+            alerts += [f"Usenet provider {n} does not answer ({kind})" for n, kind in silent.items()]
+            if summary is not None:
+                summary["silent"] = silent
+        except Exception as e:  # the night's check itself is done
+            log.warning("asking each Usenet provider failed: %s", type(e).__name__)
 
     # short backup lists are topped up last, a few rows a night: the files' own check is done and the
     # lost rows are handed on, so no search can hold either up
