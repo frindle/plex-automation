@@ -3421,10 +3421,11 @@ def test_the_time_limit_counts_from_a_failure_after_the_last_progress_not_from_t
     assert r.error() is None and calls[0] >= 4
 
 
-def _ramp_ats(stub, wish, monkeypatch, refuse_first=False, join_b=None):
+def _ramp_ats(stub, wish, monkeypatch, refuse_first=False, join_b=None, build=_build):
     """the ramp_at each plan call sees; the viewer is at wish[0] when the call is made"""
     seen = []
     monkeypatch.setattr(sx, "chunk_span", lambda S, c: S.chunks[c])
+    monkeypatch.setattr(ls, "RETRY_PAUSES", (0.01, 0.01))
 
     def plan(a, rep, work):
         seen.append((a.to, a.ramp_at))
@@ -3434,7 +3435,7 @@ def _ramp_ats(stub, wish, monkeypatch, refuse_first=False, join_b=None):
         if a.to == join_b:
             raise sx.JoinRefuse("the picture at the end of the gap is not an IDR")
         return _plan(a, rep, work)
-    r = _rescue(stub, [])
+    r = _rescue(stub, [], build=build)
     r._plan, r._want = plan, lambda: wish[0]
     try:
         assert r.take(4)
@@ -3445,12 +3446,28 @@ def _ramp_ats(stub, wish, monkeypatch, refuse_first=False, join_b=None):
     return seen
 
 
-def test_the_ramp_starts_at_the_viewer_inside_the_stretch_and_a_retry_keeps_it(stub, monkeypatch):
-    assert _ramp_ats(stub, [None], monkeypatch) == [(7 * KIB, None)]  # no viewer yet: the ramp stays at the stretch start
+def test_without_a_viewer_the_ramp_stays_at_the_stretch_start(stub, monkeypatch):
+    assert _ramp_ats(stub, [None], monkeypatch) == [(7 * KIB, None)]
 
 
-def test_a_retry_keeps_the_ramp_start_of_the_first_try(stub, monkeypatch):
-    assert _ramp_ats(stub, [6 * KIB], monkeypatch, refuse_first=True) == [(7 * KIB, 6 * KIB)] * 2  # the retry keeps the cut
+def test_a_viewer_at_the_first_byte_of_the_stretch_counts_as_inside(stub, monkeypatch):
+    assert _ramp_ats(stub, [5 * KIB], monkeypatch) == [(7 * KIB, 5 * KIB)]
+
+
+def test_a_retry_with_nothing_written_starts_the_ramp_where_the_viewer_is_now(stub, monkeypatch):
+    assert _ramp_ats(stub, [6 * KIB], monkeypatch, refuse_first=True) == [(7 * KIB, 6 * KIB), (7 * KIB, 5 * KIB + 100)]
+
+
+def test_a_retry_over_written_pieces_keeps_their_cut(stub, monkeypatch):
+    order = []
+
+    def build(S, c):
+        order.append(c)
+        if len(order) == 2:
+            raise OSError("a read of the replacement failed")
+        return _build(S, c)
+    assert _ramp_ats(stub, [6 * KIB], monkeypatch, build=build) == [(7 * KIB, 6 * KIB)] * 2
+    assert len(order) == 3  # the written piece was not built again
 
 
 def test_a_widened_stretch_does_not_inherit_the_ramp_start(stub, monkeypatch):

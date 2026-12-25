@@ -1390,6 +1390,11 @@ def test_chunk_ranges_ramp_from_starts_the_ramp_at_an_interval():
     assert st.chunk_ranges([2] * 50, 30, ramp=(4, 8), ramp_from=15) == [(0, 15), (15, 17), (17, 21), (21, 36), (36, 50)]
 
 
+def test_ramp_start_is_the_interval_that_holds_the_viewers_byte():
+    ivs = [{"end_pos": 100}, {"end_pos": 200}, {"end_pos": 300}]
+    assert [st.ramp_start(ivs, at) for at in (None, 0, 99, 100, 250, 300)] == [0, 0, 0, 1, 2, 0]
+
+
 def test_packet_ticks_are_whole_ticks():
     # E-AC3 stored at alternating 31/32 ms steps: the median of an even count is 31.5, a packet time
     # built from it would not be a tick

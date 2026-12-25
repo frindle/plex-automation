@@ -5343,6 +5343,11 @@ def chunk_ranges(durs, chunk_s, ramp=(), ramp_from=0):
     return out
 
 
+def ramp_start(ivs, at):
+    """index of the cue interval that holds byte `at` (where the viewer waits); 0 without one"""
+    return next((n for n, iv in enumerate(ivs) if at is not None and iv["end_pos"] > at), 0)
+
+
 def live_ramp(a, vt):
     # a viewer waiting inside the stretch gets the short first piece at any width
     return LIVE_RAMP_S if getattr(a, "at", None) is not None and (
@@ -7345,7 +7350,7 @@ def _plan(a, rep, work, beside, due):
         orig_vbps = ((B - A - other) if lost else stats.get(vt["number"], [0, 0])[0]) * 8 / gap_s
         if why_b:
             raise JoinRefuse(why_b)
-        ramp_i = next((n for n, iv in enumerate(ivs) if iv["end_pos"] > a.ramp_at), 0) if getattr(a, "ramp_at", None) else 0
+        ramp_i = ramp_start(ivs, getattr(a, "ramp_at", None))
         for c, (i0, i1) in enumerate(chunk_ranges([secs(iv["end_t"] - iv["t"]) for iv in ivs], CHUNK_S, ramp, ramp_i)):
             chunks.append(dict(i0=i0, i1=i1, k0=kidx[i0], k1=kidx[i1] if i1 < len(kidx) else N))
             if not long_gap:  # a long gap: build_chunk sets them, with the chunk's block of the other tracks
