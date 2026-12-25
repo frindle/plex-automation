@@ -199,3 +199,25 @@ def test_a_running_promote_whose_test_ended_mid_promote_does_not_block_demotes(t
     assert h.run._demote_block(1000.0) != "a promote is pending"
     h.run.test_marked.clear()
     assert h.run._demote_block(1000.0) == "a promote is pending"
+
+
+def test_after_its_test_a_row_is_read_from_the_kept_copy(tmp_path, monkeypatch):
+    id, data = "d" * 16, bytes(range(100))
+    copy, holds, dead = tmp_path / "x.orig", tmp_path / "holds.json", tmp_path / "dead.json"
+    copy.write_bytes(data)
+    holds.write_text(json.dumps({id: {"hold_path": str(copy)}}))
+    dead.write_text(json.dumps({id: [[0, 4]]}))
+    monkeypatch.setenv("TIERING_TEST_HOLDCOPY_FILE", str(holds))
+    monkeypatch.setenv("TIERING_TEST_DEAD_FILE", str(dead))
+    monkeypatch.setenv("TIERING_TEST_HOLD_FILE", str(tmp_path / "none.json"))
+    usenet, waits = Inner(data), []
+    rd = R._HeldCopy(usenet, {"id": id, "size": 100}, sleep=waits.append)
+    assert rd.read_range("r", 10, 20) == data[10:30] and usenet.calls == 1  # the test runs: Usenet
+    dead.write_text("{}")
+    assert rd.read_range("r", 10, 20) == data[10:30] and usenet.calls == 1  # it is over: the copy, paced
+    assert waits == [20 / rd.BPS]
+    copy.write_bytes(data[:50])
+    assert rd.read_range("r", 10, 20) == data[10:30] and usenet.calls == 2  # a cut copy is never used
+    copy.unlink()
+    assert rd.read_range("r", 10, 20) == data[10:30] and usenet.calls == 3
+    assert rd.size("r") == 100  # everything else goes to the real reader

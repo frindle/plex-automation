@@ -767,6 +767,33 @@ class _LocalReader:
             return f.read(n)
 
 
+class _HeldCopy:
+    """A test row's reader. While its test runs (a test-hold, test-dead or test-unreadable entry) it reads Usenet,
+    which is what the test is about; after that the local copy the setup kept, so that a played test file is not
+    downloaded whole. The promote still checks every chunk's hash, and a wrong one is settled from Usenet."""
+    BPS = 12e6  # paced, one read at a time: the copy is on the library file's own disk, and people watch from it
+
+    def __init__(self, inner, row, sleep=time.sleep):
+        self.inner, self.id, self.size_, self.sleep, self.mu = inner, row["id"], row.get("size"), sleep, threading.Lock()
+
+    def read_range(self, remote, off, n):
+        if not (_test_hold(self.id) or _test_dead(self.id) or _test_unreadable(self.id)):
+            try:
+                with open(os.environ.get("TIERING_TEST_HOLDCOPY_FILE") or TEST_HOLDCOPY_FILE) as f:
+                    path = json.load(f)[self.id]["hold_path"]
+                if os.path.getsize(path) == self.size_:
+                    with self.mu:
+                        b = _LocalReader().read_range(path, off, n)
+                        self.sleep(len(b) / self.BPS)
+                    return b
+            except (OSError, ValueError, KeyError, TypeError):
+                pass  # no usable copy: Usenet
+        return self.inner.read_range(remote, off, n)
+
+    def __getattr__(self, k):
+        return getattr(self.inner, k)
+
+
 class _ZeroRanges:
     """A reader that answers zeros inside `spans`, as AltMount does for articles that are gone.
     Everything else goes to the real reader."""
@@ -1024,7 +1051,8 @@ def load_deps(cfg: Config, short_lived: bool = False) -> Deps:
         arts = _Articles(reader, {row.get("remote_path"): row.get("nzb_path"),
                                   row.get("twin_remote_path"): row.get("twin_nzb_path")},
                          int(row.get("size") or 0), ops._read_restore_nzb)
-        rd = _ZeroRanges(arts, dead) if dead else arts
+        rd = _HeldCopy(arts, row) if _test_holdcopy(row["id"]) else arts
+        rd = _ZeroRanges(rd, dead) if dead else rd  # `dead` stays for this promote, also when the entry goes meanwhile
         if (rh := _repair_hook(db, row, arts, dead, apply)) is not None:
             kw["repair"] = rh
         try:

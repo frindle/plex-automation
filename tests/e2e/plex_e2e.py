@@ -312,6 +312,23 @@ def _whole_wait(gave_up):
     return min(w, 120) if gave_up else w
 
 
+def _test_over(*ids):
+    """What the viewers do is over: drop the rows' test-dead and test-hold entries, so that the runner reads the rest
+    from the kept local copy (runner._HeldCopy), not from Usenet. A promote under way keeps its lost stretch."""
+    for p in (os.environ.get("TIERING_TEST_DEAD_FILE") or "/state/test-dead.json",
+              os.environ.get("TIERING_TEST_HOLD_FILE") or "/state/test-hold.json"):
+        try:
+            with open(p) as f:
+                cur = json.load(f)
+            left = {k: v for k, v in cur.items() if k not in ids}
+            if left != cur:
+                with open(p + ".tmp", "w") as f:
+                    json.dump(left, f)
+                os.replace(p + ".tmp", p)
+        except (OSError, ValueError, AttributeError):
+            pass
+
+
 def _int(v, d=0):
     try:
         return int(v)
@@ -1790,6 +1807,7 @@ def sc_l():
     else:
         check(scn, al.get("live_rebuild_started", 0) >= 1, f"the live_rebuild_started alert was raised (alerts: {al or 'none'})")
     check(scn, not al.get("live_rebuild_failed"), "no live_rebuild_failed alert")
+    _test_over(id)
     whole_by = time.time() + _whole_wait(al.get("live_rebuild_failed"))
     r = row_of(id)
     while r and r["state"] != "whole" and time.time() < whole_by:
@@ -1906,6 +1924,7 @@ def sc_ld():
     al = alert_kinds_since(t0, id)
     check(scn, al.get("live_rebuild_started", 0) >= 1, f"the live_rebuild_started alert was raised (alerts: {al or 'none'})")
     check(scn, not al.get("live_rebuild_failed"), "no live_rebuild_failed alert")
+    _test_over(id)
     whole_by = time.time() + _whole_wait(al.get("live_rebuild_failed") or n != size)
     r = row_of(id)
     while r and r["state"] != "whole" and time.time() < whole_by:
@@ -2243,6 +2262,7 @@ def sc_lt():
                 except OSError:
                     pass
     al = alerts_since(t0)
+    _test_over(*rows)
     whole_by = time.time() + _int(os.environ.get("E2E_L_WHOLE_S"), 2400)
     for id in rows:
         mine = [str(j.get("kind") or j.get("type") or "") for j in al if str(j.get("id") or "")[:8] == id[:8]]
