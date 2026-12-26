@@ -6325,7 +6325,7 @@ def lost_blocker(path, A, B):
         return "layout: %s" % type(e).__name__
     try:
         sc = m.scale
-        otr = sorted(m.tracks.values(), key=lambda t: t["number"])
+        otr = list(m.tracks.values())
         vt = next((t for t in otr if t["type"] == 1), None)
         if vt is None:
             return "no video track"
@@ -6985,7 +6985,7 @@ def _plan(a, rep, work, beside, due):
     sc = orig.scale
     tk = lambda s: round(s * NS / sc)  # noqa: E731
     secs = lambda t: t * sc / NS  # noqa: E731
-    otr = sorted(orig.tracks.values(), key=lambda t: t["number"])
+    otr = list(orig.tracks.values())  # in file order, as ffprobe and ffmpeg count them
     vt = next((t for t in otr if t["type"] == 1), None)
     if vt is None or vt["codec"] not in ("V_MPEG4/ISO/AVC", "V_MPEGH/ISO/HEVC", "V_AV1", "V_MPEG2", "V_VP9"):
         raise Unsupported("video codec %s" % (vt or {}).get("codec"))
@@ -7140,7 +7140,7 @@ def _plan(a, rep, work, beside, due):
             i, note = pick_stream(rstreams, "subtitle", t["lang"], used[17], text_only=t["codec"] in TEXT_SUBS)
             rsel[t["number"]] = (i, note)
             used[17].add(i)
-    rtr = sorted(rm.tracks.values(), key=lambda t: t["number"]) if rm else []
+    rtr = list(rm.tracks.values()) if rm else []  # in file order too: the picked indexes are ffprobe's
     strat = {t["number"]: {"track": t["number"], "type": okind.get(t["type"], t["type"]), "codec": t["codec"],
                            "lang": t["lang"], "strategy": "none", "loses": [], "notes": []} for t in otr}
     copy_pk = {}
@@ -8660,9 +8660,10 @@ def build_chunk(S, c):
                     lambda i, v2: bool(interval_blob(ivs[i]["t"], vtn, v2, S.aux_by[i], ivs[i]["end_pos"] - ivs[i]["pos"])[0]),
                     deadline=getattr(S, "refill_deadline", None), last=time.monotonic() - t_base)
                 if live:  # the fullest interval sets it: one over its room is encoded alone again
-                    S.carry = max(1.0, min([LIVE0_STEP] + [
-                        rate[i] / float(base) * LIVE0_TARGET * r_ / max(sum(len(d_) for _t, _k, d_ in vpk[i]), 1)
-                        for i, r_ in zip(range(a, b), rooms) if r_ > 0]))
+                    ends = [rate[i] / float(base) * LIVE0_TARGET * r_ / max(sum(len(d_) for _t, _k, d_ in vpk[i]), 1)
+                            for i, r_ in zip(range(a, b), rooms) if r_ >= ROOM_MIN]  # less gets floor_v's picture, as in chunk_rate
+                    if ends:
+                        S.carry = max(1.0, min(ends + [LIVE0_STEP]))
     parts, per = [], []
     for i in range(i0, i1):
         iv = ivs[i]

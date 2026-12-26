@@ -3979,6 +3979,18 @@ def test_a_carried_rate_that_overflows_an_interval_is_lowered_for_the_next_piece
     assert [x["retries"] for x in per] == [0, 0, 0]
 
 
+@pytest.mark.parametrize("small,carried", [((1,), True), ((0, 1, 2), False)])
+def test_intervals_with_no_room_for_a_picture_do_not_set_the_carried_rate(tmp_path, monkeypatch, small, carried):
+    # one of them must not pull the rate down for the others; all of them say nothing about the next piece
+    real = st.room_bytes
+    monkeypatch.setattr(st, "room_bytes", lambda ivs, i, *a: (0, st.ROOM_MIN - 500) if i in small else real(ivs, i, *a))
+    starts, fill = [], st.refill
+    monkeypatch.setattr(st, "refill", lambda a, b, bps, *r, **k: (starts.append(bps), fill(a, b, bps, *r, **k))[1])
+    _fill_chunk(tmp_path, monkeypatch, "hevc_qsv", lambda ne, k: 100 if k in small else 2000,
+                extra={"refill_deadline": -1e9}, builds=2)
+    assert len(starts) == 2 and (starts[1] > 1.5 * starts[0]) == carried and (starts[1] == starts[0]) != carried
+
+
 def test_only_a_live_piece_starts_at_a_carried_rate(tmp_path, monkeypatch):
     first = _fill_chunk(tmp_path, monkeypatch, "hevc_qsv", lambda ne, k: 3900)[0]
     assert _fill_chunk(tmp_path, monkeypatch, "hevc_qsv", lambda ne, k: 3900, extra={"carry": 1.8}, builds=2)[0] == first * 2
