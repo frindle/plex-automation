@@ -400,6 +400,9 @@ def run_weekly(db, *, stat_primary, stat_secondary, indexers, report_path: str,
                 if tor:  # its backups are its only STAT: a night they could not be asked is no check, as for a Usenet row
                     if unch:
                         write(r, last_check_ts=row.get("last_check_ts"))
+                        r["no_answer"] = True
+                        if not dead:  # not a provider's own trouble: released below, as a Usenet row is
+                            r["refused"].update(lb for lb, _ in providers)
                         last_ok = row.get("last_stat_ok_ts")
                         if last_ok is None or now - float(last_ok) > STALE_DAYS * 86400:
                             raise_alert(row, f"no complete STAT check in over {STALE_DAYS} days")

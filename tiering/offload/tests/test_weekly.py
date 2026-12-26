@@ -1,5 +1,6 @@
 import calendar
 import os
+import types
 
 import pytest
 
@@ -337,6 +338,34 @@ def test_a_torrent_only_row_whose_backup_died_gets_a_new_one_in_the_archive_fold
     env.no_topup()
     env.run(archive_dir=str(env.tmp / "arch"))
     assert row["nzb_path2"] and "restore_TypeError" not in env.text()
+
+
+def test_a_torrent_only_row_that_never_gets_an_answer_leaves_the_front_of_the_queue(env, monkeypatch):
+    row = torrent_only(env)
+    env.no_topup()
+    real = weekly.stat_status
+    monkeypatch.setattr(weekly, "stat_status", lambda p, *a: "unchecked" if p == row["nzb_path2"] else real(p, *a))
+    for _ in range(weekly.UNANSWERED_NIGHTS):
+        assert row.get("last_check_ts") is None
+        env.run()
+    assert row["last_check_ts"] == DAY15
+    assert row["last_stat_ok_ts"] is None  # released, not confirmed
+
+
+def test_a_torrent_only_row_with_a_live_backup_counts_as_confirmed(env):
+    row = torrent_only(env)
+    env.no_topup()
+    env.run()
+    assert row["last_stat_ok_ts"] == DAY15
+
+
+def test_the_nightly_run_gets_the_archive_folder(monkeypatch, tmp_path):
+    from tiering.offload import wiring
+    seen, c = {}, types.SimpleNamespace(archive=str(tmp_path), stat_primary=None, stat_secondary=None, indexers=[], report="", reader=None)
+    monkeypatch.setattr(wiring, "clients", lambda e: c)
+    monkeypatch.setattr(weekly, "run_weekly", lambda db, **kw: seen.update(kw))
+    wiring.weekly_from_env({})(None)
+    assert seen["archive_dir"] == str(tmp_path)
 
 
 def test_a_torrent_only_row_whose_backups_could_not_be_asked_is_not_checked(env):
