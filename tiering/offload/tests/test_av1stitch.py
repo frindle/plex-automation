@@ -576,6 +576,7 @@ def test_an_av1_original_no_encoder_here_matches_gets_a_stretch_under_a_header_o
     sequence of their own, and the original's header is in force again from the key frame at B"""
     monkeypatch.setattr(st, "av1_seq_edits", lambda *a: {})
     monkeypatch.setattr(st, "_AV1_FIT", {})  # the patched answer stays out of the other tests' cache, theirs out of this one
+    monkeypatch.setattr(st, "donor_tags", lambda *a: {})  # the recorded encode is from before the untagged donor's tags were filled in
     if "librav1e" not in subprocess.run(["ffmpeg", "-hide_banner", "-encoders"], capture_output=True, text=True).stdout:
         pytest.skip("no librav1e")
     orig, donor, out = str(tmp_path / "rav1e.mkv"), str(tmp_path / "donor.mkv"), str(tmp_path / "out")
