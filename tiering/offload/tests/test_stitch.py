@@ -1,5 +1,6 @@
 """stitch.py proof tool: EBML primitives, Void padding, a synthetic segment, cluster writing, NAL
 helpers and the envelope alignment. Pure Python, no ffmpeg."""
+import inspect
 import os
 import random
 import struct
@@ -14,6 +15,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "..", "..", ".."))
 
 import pytest  # noqa: E402
+from tiering.offload import avistitch, mp4stitch  # noqa: E402
 from tiering.offload import stitch as st  # noqa: E402
 
 
@@ -3488,6 +3490,43 @@ def test_add_meta_replaces_the_encoders_mastering_display_with_the_originals():
     assert got == [st.sei_nal([(5, b"x" * 16)], b"\x4e\x01"), ours, sl]
 
 
+def test_add_meta_leaves_no_light_level_of_the_donors_when_the_original_has_only_a_mastering_display():
+    ours = st.static_sei(dict(master="G(1,2)B(3,4)R(5,6)WP(7,8)L(9,1)", cll=None))
+    enc = st.sei_nal([(137, bytes(24)), (144, b"\x00\x09\x00\x09")], b"\x4e\x01")
+    sl = b"\x26\x01\xaf"
+    assert list(st.split_nals(st.add_meta(st.length_prefixed([enc, sl], 4), 4, [ours]), 4)) == [ours, sl]
+
+
+def test_a_profile_8_original_takes_an_hdr10_or_profile_7_donor_but_never_an_sdr_hlg_or_profile_5_one():
+    ovs = dict(_dv(8), color_transfer="smpte2084", color_primaries="bt2020")
+    ok = {"color_transfer": "smpte2084", "color_primaries": "bt2020", "width": 3840, "height": 2160, "pix_fmt": "yuv420p10le"}
+    for rv in (ok, {**ok, **_dv(7, 6)}, {**ok, **_dv(8)}):  # HDR10 only, a disc remux, another profile 8
+        assert st.donor_fit("o.mkv", "r.mkv", 100.0, 0.0, (3840, 2160), ovs, rv, {}) == {}
+    for rv, why in (({**ok, "color_transfer": "bt709"}, "not HDR"), ({**ok, "color_transfer": "arib-std-b67"}, "another kind of HDR"),
+                    ({**ok, **_dv(5, 0)}, "profile 5 only"), ({**ok, **_dv(8, 4), "color_transfer": "arib-std-b67"}, "another kind of HDR")):
+        with pytest.raises(st.Refuse, match=why):
+            st.donor_fit("o.mkv", "r.mkv", 100.0, 0.0, (3840, 2160), ovs, rv, {})
+
+
+def test_a_profile_8_stretch_keeps_its_own_rpu_for_a_profile_7_or_hdr10_donor_and_each_picture_has_one():
+    vt, v, want = _stretch()
+    for rv in (_dv(7, 6), {**_dv(8), "side_data_list": []}):
+        meta, per = st.donor_meta(vt, v, rv, _donor(hp=False), want, [_RPU(99)])
+        assert meta == [_RPU(99)] and per is None  # the donor's profile 7 RPU maps an EL this picture has not
+    au = st.length_prefixed([bytes([1 << 1, 1, 7])], 4)
+    assert sum(st._is_rpu(x) for x in st.split_nals(st.add_meta(au, 4, meta), 4)) == 1
+
+
+def test_donor_rpus_follow_display_time_when_the_donor_stores_pictures_in_decode_order():
+    vt, v, want = _stretch()
+    d = _donor(hp=False, n=0)
+    order = [0, 3, 1, 2, 6, 4, 5, 9, 7, 8, 10]  # B pictures: block order is decode order, times are display times
+    blocks = [(1, i * 0.04, True, st.length_prefixed([bytes([1 << 1, 1, i]), _RPU(i)], 4), 0) for i in order]
+    d.clusters = lambda a, b, strict=False: [(0, 0, 0, blocks)]
+    meta, per = st.donor_meta(vt, v, _dv(8), d, want, [_RPU(99)])
+    assert per == {k: [_RPU(k)] for k in want}
+
+
 @pytest.mark.parametrize("lat_plus1, want", [(5, 3), (1, 0)])
 def test_qsv_own_fit_takes_b_pictures_when_their_wait_fits_the_originals_latency(monkeypatch, lat_plus1, want):
     # hevc_qsv's SPS says latency unbounded (0); -bf 3 waits 3 pictures: fits an x265 limit of 6, not one of 0
@@ -3898,7 +3937,7 @@ def test_active_area_uses_the_crop_lines_read_before_the_decoder_failed_past_the
     _fake_ffmpeg(monkeypatch, 0, b"", CROP)
     assert st.active_area("in.mkv", 0, 20, 1916, 1080) == (1904, 1072, 6, 4)
     _fake_ffmpeg(monkeypatch, 0, b"", b"")
-    assert st.active_area("in.mkv", 0, 20, 1916, 1080) == (1916, 1080, 0, 0)
+    assert st.active_area("in.mkv", 0, 20, 1916, 1080) is None  # nothing read: more frames may still show an area
 
 
 def test_grey_frames_keeps_the_whole_frames_in_the_window_when_the_decoder_fails_past_it(monkeypatch):
@@ -4188,3 +4227,57 @@ def test_a_failed_fine_read_keeps_the_1khz_answer(monkeypatch):
         raise st.ToolError("ffmpeg failed: boom")
     monkeypatch.setattr(st, "pcm", broken)
     assert st.fine_offset("o", "r", [1.0] * 3000, 10.0, 1.25) == 1.25
+
+
+def _gpu_reads(monkeypatch):
+    monkeypatch.setenv("TIERING_QSV", "1")
+    monkeypatch.setenv("TIERING_QSV_DEVICE", "/dev/dri/renderD129")
+    monkeypatch.delenv("TIERING_HWDEC", raising=False)
+    cmds = []
+    monkeypatch.setattr(st, "run", lambda c, **k: cmds.append(c) or subprocess.CompletedProcess(c, 0, b"", b""))
+    return cmds
+
+
+def test_4k_grey_frames_are_shrunk_on_the_gpu_before_the_download_and_read_as_before_when_that_gives_none(monkeypatch):
+    cmds = _gpu_reads(monkeypatch)
+    st.grey_frames("in.mkv", 0, 3, big=True)
+    gpu, again = cmds
+    assert gpu[gpu.index("-hwaccel_output_format") + 1] == "vaapi"
+    vf = gpu[gpu.index("-vf") + 1]
+    assert vf.startswith("scale_vaapi=w=trunc(iw/16)*2:h=trunc(ih/16)*2,hwdownload,format=nv12|p010le,scale=32:18:flags=area")
+    assert "-hwaccel_output_format" not in again and again[again.index("-vf") + 1].startswith("scale=32:18")
+    cmds.clear()
+    st.grey_frames("in.mkv", 0, 3)  # not 4K
+    st.grey_frames("in.mkv", 0, 3, "crop=3840:1600:0:280", big=True)  # a crop does not run on GPU frames
+    st.grey_frames("in.mkv", 0, 3, size=(96, 80), big=True)  # full-size pictures
+    assert len(cmds) == 3 and not any("scale_vaapi" in c[c.index("-vf") + 1] for c in cmds)
+    monkeypatch.setenv("TIERING_HWDEC", "0")
+    cmds.clear()
+    st.grey_frames("in.mkv", 0, 3, big=True)
+    assert len(cmds) == 1 and "scale_vaapi" not in cmds[0][cmds[0].index("-vf") + 1]
+
+
+SRT = ("1\n00:00:01,000 --> 00:00:03,000\nbefore\n\n2\n00:01:38,500 --> 00:01:41,000\nbegun before the gap\nsecond row\n\n"
+       "3\n00:01:45,250 --> 00:01:47,000\n<i>inside</i> gap\n\n4\n00:03:00,000 --> 00:03:02,000\nafter\n")
+LINE = "1\\n00:00:06,750 --> 00:00:08,500\\n<i>inside</i> gap\\n\\n"
+
+
+def test_a_plan_wires_the_short_gpu_reads():
+    plan = inspect.getsource(st._plan)
+    assert "video_align(src, repl, cA - 0.5, off, big=vt[\"w\"] > GPU_SHRINK_W)" in plan
+    fit = inspect.getsource(st.donor_fit)
+    assert fit.count("big=osz[0] > GPU_SHRINK_W") == 1 and fit.count("big=rsz[0] > GPU_SHRINK_W") == 1
+    for mod in (mp4stitch, avistitch):
+        assert 'video_align(src, repl, cA - 0.5, off, big=vt["w"] > sx.GPU_SHRINK_W)' in inspect.getsource(mod)
+
+
+def test_the_video_encoders_settings_of_every_plan_path_carry_the_donors_tags():
+    import ast
+    import inspect
+    tree = ast.parse(inspect.getsource(st))
+    sites = [n for n in ast.walk(tree) if isinstance(n, ast.Call) and getattr(n.func, "id", "") == "dict"
+             and {"enc", "trc", "hdr"} <= {k.arg for k in n.keywords}]
+    assert len(sites) >= 2  # v and v2 of the plan
+    for n in sites:
+        d = [k.value for k in n.keywords if k.arg == "donor"]
+        assert d and getattr(d[0].func, "id", "") == "donor_tags"

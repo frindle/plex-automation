@@ -1540,23 +1540,26 @@ def side_by_side(*fs):
 def active_area(path, start, dur, w, h, keys=True, vi=0):
     """(w, h, x, y) of the picture inside its black bars, from cropdetect over the keyframes (every frame
     with keys=False) in [start, start+dur): the largest area any of them shows (a dark scene alone looks
-    barred). The whole frame when cropdetect says nothing."""
+    barred). None when cropdetect says nothing: more frames could still show an area."""
     # -max_error_rate 1: the decoder reads on past the window, and when that runs into a lost stretch the stub reads
     # as zeros (an MP4's index hands each zeroed sample to it, an error each) ffmpeg failed the call on its error
     # rate, keyframes alone being few (smoke 1900). The frames in the window are what count
     # a non-zero exit is accepted when crop lines were read: VA-API fails the packet straddling the zeroed stretch (EIO), fatal in ffmpeg 7
     r = run(["ffmpeg", "-nostdin", "-v", "info", "-nostats", "-max_error_rate", "1"] + (["-skip_frame", "nokey"] if keys else []) +
-            hw_dec() + ["-ss", "%.3f" % max(0.0, start), "-t", "%.3f" % dur, "-i", path, "-map", "0:v:%d" % vi, "-an", "-sn", "-dn",
-             "-vf", "cropdetect=limit=0.094:round=2:skip=0:reset=0", "-f", "null", "-"], check=False)
+            hw_dec() + ["-ss", "%.3f" % max(0.0, start), "-t", "%.3f" % dur, "-i", path,
+             "-map", "0:v:%d" % vi, "-an", "-sn", "-dn", "-vf", "cropdetect=limit=0.094:round=2:skip=0:reset=0",
+             "-f", "null", "-"], check=False)
     m = re.findall(rb"crop=(\d+):(\d+):(\d+):(\d+)", r.stderr)
     if r.returncode:
         if not m:
             raise ToolError("ffmpeg failed: " + err_text(r.stderr))
         log.info("cropdetect: ffmpeg exited %d after %d crop lines: %s", r.returncode, len(m), err_text(r.stderr))
     if not m:
-        return (w, h, 0, 0)
+        return None
     cw, ch, cx, cy = (int(x) for x in m[-1])
-    if not cw or not ch or cw > w or ch > h:
+    if not cw or not ch:
+        return None
+    if cw > w or ch > h:
         return (w, h, 0, 0)
     return (cw, ch, cx - cx % 2, cy - cy % 2)
 
@@ -1697,12 +1700,15 @@ def donor_fit(src, repl, cA, voff, osz, ovs, rv, rep, vo=0, vr=0):
     laps, began = rep.setdefault("plan_laps", {}), time.monotonic()  # it runs beside other steps: lap() sees only its rest
     t0 = max(0.0, cA - 0.5 - DONOR_AREA_S)
     span = cA - 0.5 - t0
-    areas = lambda keys: side_by_side(lambda: active_area(src, t0, span, *osz, keys=keys, vi=vo),  # noqa: E731
-                                      lambda: active_area(repl, t0 + voff, span, *rsz, keys=keys, vi=vr))
-    oa, ra = areas(True)
-    if cut_to(oa, _sar(ovs), ra, _sar(rv)) != ra:
-        # two encodes' keyframes are different frames, and a dark one looks barred: read every frame of both
-        oa, ra = areas(False)
+    oa, ra = side_by_side(lambda: active_area(src, t0, span, *osz, vi=vo), lambda: active_area(repl, t0 + voff, span, *rsz, vi=vr))
+    whole = lambda a, sz: a is not None and a[:2] == tuple(sz)  # noqa: E731
+    fill = lambda a, sz: a or (*sz, 0, 0)  # noqa: E731
+    # two encodes' keyframes are different frames, and a dark one looks barred: every frame of a file whose keyframes
+    # show less than its whole frame (more frames can only grow an area, never one that is whole)
+    if cut_to(fill(oa, osz), _sar(ovs), fill(ra, rsz), _sar(rv)) != fill(ra, rsz):
+        oa, ra = side_by_side(lambda: oa if whole(oa, osz) else active_area(src, t0, span, *osz, keys=False, vi=vo),
+                              lambda: ra if whole(ra, rsz) else active_area(repl, t0 + voff, span, *rsz, keys=False, vi=vr))
+    oa, ra = fill(oa, osz), fill(ra, rsz)
     ra0, ra = ra, cut_to(oa, _sar(ovs), ra, _sar(rv))
     laps["fit_area"] = round(time.monotonic() - began, 1)
     # the proof compares the two active pictures; a tonemap runs on a small copy, enough for 32x18 grey
@@ -1710,8 +1716,8 @@ def donor_fit(src, repl, cA, voff, osz, ovs, rv, rep, vo=0, vr=0):
 
     def proof(oa, ra):
         rvf = ",".join(x for x in (crop(ra, rsz), tone and "scale=64:36:flags=area," + tone) if x)
-        return framing_cost(*side_by_side(lambda: grey_frames(src, cA - 3.5, 3.0, crop(oa, osz), vo),
-                                          lambda: grey_frames(repl, cA - 3.5 + voff - 0.2, 3.4, rvf, vr)), voff)
+        return framing_cost(*side_by_side(lambda: grey_frames(src, cA - 3.5, 3.0, crop(oa, osz), vo, big=osz[0] > GPU_SHRINK_W),
+                                          lambda: grey_frames(repl, cA - 3.5 + voff - 0.2, 3.4, rvf, vr, big=rsz[0] > GPU_SHRINK_W)), voff)
     cost, boxed = proof(oa, ra), False
     if ra != ra0 and (cost is None or cost > DONOR_FRAME_MAX):
         # less picture than ours (ours IMAX, theirs scope): when it is the middle of ours it goes inside ours
@@ -3743,20 +3749,25 @@ def pcm(path, start, dur, track=0, rate=1000):
 
 
 GREY_W, GREY_H = 32, 18
+GPU_SHRINK_W = 2560  # frames wider than this (4K) are shrunk on the GPU in grey_frames: below it the GPU's set-up costs more than it saves
 
 
-def grey_frames(path, start, dur, vf="", vi=0, keys=False, size=None):
+def grey_frames(path, start, dur, vf="", vi=0, keys=False, size=None, big=False):
     """[(pts_s, 32x18 grey bytes)] of the first video track for frames in [start, start+dur), after the filters `vf`
     (a crop of its bars, say). Times count from the file's start time, as a plain -ss and the decodes do.
     keys: only the keyframes are decoded (a wide range for a few pictures: no hardware decode, nothing to speed up)
-    size: (w, h) of the grey pictures instead of 32x18"""
+    size: (w, h) of the grey pictures instead of 32x18
+    big: the frames are wider than GPU_SHRINK_W: with GPU decode and no crop in `vf` (it cannot run on GPU frames) they are
+    shrunk to an eighth on the GPU before the download, so the CPU sees 1/64 of the pixels"""
     gw, gh = size or (GREY_W, GREY_H)
+    gpu = big and not (keys or size or "crop" in vf) and bool(hw_dec())
     # -max_error_rate 1: a window that ends at a stretch the stub reads as zeros is still read (see active_area)
     # a non-zero exit is accepted when whole frames in the window were read (the decoder fails past it, see active_area)
     r = run(["ffmpeg", "-nostdin", "-v", "info", "-nostats", "-max_error_rate", "1", "-copyts", "-start_at_zero"] +
-            (["-skip_frame", "nokey"] if keys else hw_dec()) +
+            (["-skip_frame", "nokey"] if keys else hw_dec()) + (["-hwaccel_output_format", "vaapi"] if gpu else []) +
             ["-ss", "%.3f" % max(0.0, start), "-t", "%.3f" % dur, "-i", path, "-map", "0:v:%d" % vi, "-an", "-sn", "-dn", "-fps_mode", "passthrough",
-             "-vf", (vf + "," if vf else "") + "scale=%d:%d:flags=area,format=gray,showinfo" % (gw, gh),
+             "-vf", ("scale_vaapi=w=trunc(iw/16)*2:h=trunc(ih/16)*2,hwdownload,format=nv12|p010le," if gpu else "") + (vf + "," if vf else "") +
+             "scale=%d:%d:flags=area,format=gray,showinfo" % (gw, gh),
              "-f", "rawvideo", "-"], check=False)
     pts = [float(m) for m in re.findall(rb"pts_time:\s*(-?[0-9.]+)", r.stderr)]
     n = gw * gh
@@ -3765,6 +3776,8 @@ def grey_frames(path, start, dur, vf="", vi=0, keys=False, size=None):
         b = r.stdout[i * n:(i + 1) * n]
         if len(b) == n and start <= t < start + dur:
             out.append((t, b))
+    if gpu and not out:  # a stream the GPU does not decode cannot feed the GPU chain: read as before
+        return grey_frames(path, start, dur, vf, vi, keys, size)
     if r.returncode:
         if not out:
             raise ToolError("ffmpeg failed: " + err_text(r.stderr))
@@ -3812,10 +3825,11 @@ def _power(cmd):
     return sum(x * x for x in a) / 32768.0 ** 2, len(a)
 
 
-def donor_gain_db(src, oi, repl, ri, cA, cB, off, af=None, dur=None, notes=None, pre=0.5, post=0.5):
+def donor_gain_db(src, oi, repl, ri, cA, cB, off, af=None, dur=None, notes=None, pre=0.5, post=0.5, af_o=None):
     """dB to add to donor audio stream ri (after the filter `af`) so that it plays as loud as original stream oi: the powers of
     both, mono at 8 kHz, in the windows just before cA and after cB (donor time = original time + off). 0.0 when a track is
-    silent, nothing could be measured, the difference is under 1 dB, or a decode failed (said in `notes`); within +-12 dB"""
+    silent, nothing could be measured, the difference is under 1 dB, or a decode failed (said in `notes`); within +-12 dB.
+    af_o is the filter for the original's read"""
     po = pd = n_o = n_d = 0.0
     try:
         for lo, hi in ((cA - pre - LEVEL_WIN_S, cA - pre), (cB + post, cB + post + LEVEL_WIN_S)):
@@ -3828,7 +3842,7 @@ def donor_gain_db(src, oi, repl, ri, cA, cB, off, af=None, dur=None, notes=None,
                 return ["ffmpeg", "-nostdin", "-v", "error", "-ss", "%.3f" % t0, "-t", "%.3f" % (hi - lo), "-i", path,
                         "-map", "0:a:%d" % i, "-vn", "-sn"] + (["-af", f] if f else []) + [
                         "-ac", "1", "-ar", "8000", "-f", "s16le", "-"]
-            (p1, k1), (p2, k2) = _power(cmd(src, oi, lo)), _power(cmd(repl, ri, lo + off, af))
+            (p1, k1), (p2, k2) = _power(cmd(src, oi, lo, af_o)), _power(cmd(repl, ri, lo + off, af))
             po, n_o, pd, n_d = po + p1 * k1, n_o + k1, pd + p2 * k2, n_d + k2
     except ToolError as e:
         if notes is not None:
@@ -3846,12 +3860,15 @@ def donor_gain_db(src, oi, repl, ri, cA, cB, off, af=None, dur=None, notes=None,
 _AC_LAYOUT = {1: "mono", 2: "stereo", 6: "5.1", 8: "7.1"}  # the layouts ffmpeg's -ac 1/2/6/8 write
 
 
-def donor_level(src, oi, repl, ri, och, dch, cA, cB, off, dur=None, notes=None, pre=0.5, post=0.5, int_enc=False):
+def donor_level(src, oi, repl, ri, och, dch, cA, cB, off, dur=None, notes=None, pre=0.5, post=0.5, int_enc=False, oc=0):
     """(the -af for donor stream ri's encodes or None, what was measured for the report): the upmix, then the gain measured on
     it; took_s: the measuring reads sit before the first rebuilt piece of a live rebuild. int_enc: the encoder takes integer
-    samples (DTS, FLAC, MP2, PCM)"""
+    samples (DTS, FLAC, MP2, PCM). oc: the original's channels, when more than the encode writes (och)"""
     t0 = time.monotonic()
     pan = donor_filter(och, dch, 0)
+    # the original's 7.1 is measured through the 8-channel mono mix, whose integer scaling differs from the 6-channel one the
+    # encode's sound gets: fold it to the encode's layout first, in float, so that both sides are measured alike
+    fold = "aformat=sample_fmts=fltp:channel_layouts=%s" % _AC_LAYOUT[och] if oc > och and och in _AC_LAYOUT else None
     # an encode with fewer channels than the donor (7.1 -> a DTS/E-AC-3 core's 5.1, 5.1 -> stereo) downmixes it quieter (lab
     # 2979 dtsx: -2.3 dB): measure it through the layout the encode's -ac gives
     # the sample format matters: swresample scales an integer downmix to stay under full scale and leaves a float one alone, so
@@ -3860,7 +3877,7 @@ def donor_level(src, oi, repl, ri, och, dch, cA, cB, off, dur=None, notes=None, 
     # the encode, 7.7 dB quieter (lab open: 5.1 -> stereo PCM, A-law, ADPCM)
     down = "aformat=sample_fmts=%s:channel_layouts=%s" % ("s32" if int_enc else "fltp", _AC_LAYOUT[och]) \
         if dch > och and och in _AC_LAYOUT else None
-    g = donor_gain_db(src, oi, repl, ri, cA, cB, off, pan or down, dur, notes, pre, post)
+    g = donor_gain_db(src, oi, repl, ri, cA, cB, off, pan or down, dur, notes, pre, post, fold)
     # the encode runs that downmix first, so it is what was measured whatever its own graph does (the framed MP2 graph downmixes
     # in float; the MP3, Opus and HE-AAC encodes keep the integers of a FLAC or PCM donor) and the limiter sees the
     # downmixed sound: the scaled sum cannot clip
@@ -3869,10 +3886,10 @@ def donor_level(src, oi, repl, ri, och, dch, cA, cB, off, dur=None, notes=None, 
                 "took_s": round(time.monotonic() - t0, 2)}
 
 
-def video_align(po, pr, t_end, off, wlen=3.0, search=0.3):
-    """video offset just before original time t_end, refined from the audio offset `off`"""
-    o, r = side_by_side(lambda: grey_frames(po, t_end - wlen, wlen),
-                        lambda: grey_frames(pr, t_end - wlen + off - search - 0.1, wlen + 2 * search + 0.2))
+def video_align(po, pr, t_end, off, wlen=3.0, search=0.3, big=False):
+    """video offset just before original time t_end, refined from the audio offset `off`; big: 4K frames (see grey_frames)"""
+    o, r = side_by_side(lambda: grey_frames(po, t_end - wlen, wlen, big=big),
+                        lambda: grey_frames(pr, t_end - wlen + off - search - 0.1, wlen + 2 * search + 0.2, big=big))
     return frame_shift(o, r, off, search)
 
 
@@ -4801,6 +4818,12 @@ def frame_copy(pre, donor, toff, lo, hi, codec, tk, secs, post=None, rate=None):
                 raise ToolError("the donor's frames end before the gap does")
     if not out:
         raise ToolError("the donor has no frame that decodes alone in the gap")
+    if codec == "A_EAC3" and (og := eac3_traits(pre[-1][2])) and any((tr := eac3_traits(x)) and tr[1] != og[1] for _g, x, _du in out):
+        from . import mp4audio  # imports this module
+        fixed = [eac3_set_dialnorm(x, og[1]) for _g, x, _du in out]
+        # all or none (a run of two levels is worse than one step); Atmos (unknown whether its protection covers the header) keeps today's copy
+        if None not in fixed and not mp4audio.eac3_joc(out[0][1]):
+            out = [(g, x, du) for (g, _x, du), x in zip(out, fixed)]
     if err > max(d / 2, 0.001) + secs(1) + 1e-6:  # a stamp rounds by up to a tick
         raise ToolError("the donor's frames sit %.1f ms from the grid, over half a frame (%.1f ms)" % (err * 1000, d * 500))
     return out, err, d
@@ -4947,11 +4970,11 @@ BLOCK_OPTS = {"A_MPEG/L3": ["-reservoir", "0"]}
 
 def enc_rate(t) -> int:
     """the sample rate an encode of audio track t runs at: an AAC track's core (its SBR doubles it on the way out),
-    a DTS track's 48 kHz core at most (the extensions above it are not made)"""
+    a DTS track's core (the extensions above it are not made): the rate itself up to 48 kHz, half of 88.2 and 96 kHz, a quarter above"""
     rate = int(t.get("rate") or 0)
     if canon(t["codec"]) == "A_AAC":
         return aac_core(t)[0] or rate
-    return min(rate, 48000) if t["codec"] == "A_DTS" else rate
+    return rate // 4 if t["codec"] == "A_DTS" and rate > 96000 else rate // 2 if t["codec"] == "A_DTS" and rate > 48000 else rate
 
 
 FLOAT_ENC = ("ac3", "eac3", "aac", "libopus", "libmp3lame", "libvorbis", "wmav1", "wmav2", "pcm_f32le", "pcm_f64le")  # take float samples
@@ -4966,6 +4989,73 @@ def enc_ch(t) -> int:
     """the channels an encode makes: AC-3, E-AC-3 and DTS cores take 5.1 at most (a 7.1 original gets its 5.1 in the
     independent substream; the encoders write no dependent substream or extension)"""
     return min(t["ch"], 6) if t["codec"] in ("A_AC3", "A_EAC3", "A_DTS") else t["ch"]
+
+
+def eac3_traits(data):
+    """(bit/s, dialnorm in dB) of the independent E-AC-3 frame (bsid 11 to 16) the packet `data` opens with, or None: a receiver
+    plays a frame of another dialnorm at another loudness (the decoder in ffmpeg ignores it), and a frame of another size is no
+    continuation. An AC-3 core (bsid 10 or less, as on a Blu-ray 7.1) has other fields: None, the encode keeps its old options"""
+    f = audunits.split("A_EAC3", data, getattr(data, "lace", 0))[0] if data[:2] == b"\x0b\x77" else b""
+    if len(f) < 7 or not 11 <= f[5] >> 3 <= 16 or f[2] >> 6 or f[4] >> 6 == 3:
+        return None
+    return int(len(f) * 8 * (48000, 44100, 32000)[f[4] >> 6] / (256 * (1, 2, 3, 6)[f[4] >> 4 & 3])), -(f[5] << 2 & 28 | f[6] >> 6 or 31)
+
+
+def eac3_opts(data):
+    """ffmpeg's options that make E-AC-3 frames of the size and dialnorm of the independent frame of packet `data`"""
+    tr = eac3_traits(data)
+    return ["-b:a", str(tr[0]), "-dialnorm", str(tr[1])] if tr else []
+
+
+def eac3_own(n, nxt, pre):
+    """eac3_opts of track n's own frames: its first packet from the cluster after the gap (nxt, or None), else, when that
+    cluster holds none of the track, its last before it (pre() lists the packets there)"""
+    p = next((x[3] for x in nxt[3] if x[0] == n), None) if nxt else None
+    return eac3_opts(p) if p is not None else eac3_opts((pre()[-1:] or [(0, 0, b"")])[0][2])
+
+
+def _crc16_ac3(b):
+    c = 0
+    for x in b:
+        c ^= x << 8
+        for _ in range(8):
+            c = ((c << 1) ^ 0x8005 if c & 0x8000 else c << 1) & 0xFFFF
+    return c
+
+
+@functools.lru_cache(maxsize=64)
+def _dn_crc(n, x5, x6):
+    """what changes in the closing CRC of an n-byte E-AC-3 frame when bytes 5 and 6 change by x5, x6 (the CRC is linear)"""
+    d = bytearray(n - 4)
+    d[3], d[4] = x5, x6
+    return _crc16_ac3(d)
+
+
+def eac3_set_dialnorm(data, dn):
+    """the E-AC-3 packet `data` with the dialnorm of each of its frames set to dn dB, or None when it cannot be told that the
+    result is right: a laced block, a dual mono frame (a second dialnorm), or frames that do not tile the packet"""
+    if getattr(data, "lace", 0):
+        return None
+    out = []
+    for f in audunits.split("A_EAC3", data):
+        if len(f) < 9 or f[:2] != b"\x0b\x77" or audunits._eac3_size(f, 0) != len(f) or not 11 <= f[5] >> 3 <= 16 or not f[4] >> 1 & 7:
+            return None
+        b = bytearray(f)
+        b[5], b[6] = b[5] & 0xF8 | -dn >> 2, b[6] & 0x3F | (-dn & 3) << 6
+        b[-2:] = (int.from_bytes(f[-2:], "big") ^ _dn_crc(len(f), b[5] ^ f[5], b[6] ^ f[6])).to_bytes(2, "big")
+        out.append(bytes(b))
+    return b"".join(out)
+
+
+def aud_rate_opts(t, own, opts, bps):
+    """the options that set the rate of the encode of audio track t (opts: its CodecPrivate options, bps: the original's mean rate):
+    the original's own (E-AC-3: eac3_own) or, without them, the rate nearest bps"""
+    cmd = list(own)
+    if t["codec"] not in LOSSLESS and "-q:a" not in opts and "-b:a" not in opts and not own:
+        if fixed_kbps(t):
+            bps = min(fixed_kbps(t), key=lambda k: abs(k * 1000 - bps)) * 1000
+        cmd += ["-b:a", str(int(bps))]
+    return cmd + opts
 
 
 def aux_step_ms(t) -> int:
@@ -6860,7 +6950,7 @@ def _plan(a, rep, work, beside, due):
     # ---- align
     off = find.result() if find else find_offset(src, repl, cA, cB, tail, rep)
     lap("audio_offset")
-    voff, vmargin = video_align(src, repl, cA - 0.5, off)
+    voff, vmargin = video_align(src, repl, cA - 0.5, off, big=vt["w"] > GPU_SHRINK_W)
     lap("video_align")
     rep["video_align"] = {"offset_s": None if voff is None else round(voff, 4), "margin": round(vmargin, 3),
                           "audio_minus_video_ms": None if voff is None else round((off - voff) * 1000, 1)}
@@ -7158,10 +7248,12 @@ def _plan(a, rep, work, beside, due):
             except (IndexError, ValueError):
                 dch = 0
             level[n], info = donor_level(src, oaud.index(n), repl, idx, enc_ch(t), dch, cA, cB, off + adj.get(n, 0.0),
-                                         secs(orig.duration) if orig.duration else None, notes, int_enc=int_enc(t))
+                                         secs(orig.duration) if orig.duration else None, notes, int_enc=int_enc(t), oc=t["ch"])
             if info:
                 strat[n]["level"] = info
         return level[n]
+
+    own_of = {}  # track -> eac3_own, read once
 
     def aux_cmd(t, idx, ss, dur):
         """ffmpeg's command, less its output, that encodes `dur` seconds of replacement stream idx from `ss`
@@ -7180,11 +7272,10 @@ def _plan(a, rep, work, beside, due):
             cmd += m
             if af:
                 cmd += ["-af", af]
-            if t["codec"] not in LOSSLESS and "-q:a" not in opts and "-b:a" not in opts:
-                if fixed_kbps(t):
-                    bps = min(fixed_kbps(t), key=lambda k: abs(k * 1000 - bps)) * 1000
-                cmd += ["-b:a", str(int(bps))]
-            cmd += opts + (BLOCK_OPTS.get(t["codec"], []) if long_gap else [])
+            # E-AC-3: the size and dialnorm of the original's own frames (the average over both substreams of a 7.1 track is no size)
+            if t["codec"] == "A_EAC3" and t["number"] not in own_of:
+                own_of[t["number"]] = eac3_own(t["number"], nxt, lambda: window_packets(orig, cA - 3, cA, want={t["number"]}).get(t["number"], []))
+            cmd += aud_rate_opts(t, own_of.get(t["number"], []), opts, bps) + (BLOCK_OPTS.get(t["codec"], []) if long_gap else [])
         else:
             cmd += ["-map", "0:s:%d" % idx, "-vn", "-an", "-c:s", TEXT_SUBS[t["codec"]]]
         return cmd
@@ -8101,7 +8192,8 @@ def add_meta(data: bytes, n: int, meta, hevc: bool = True, strip: bool = False) 
     sei, rpu = [m for m in meta if typ(m) != 62], [m for m in meta if typ(m) == 62]
     nals = [y for x in split_nals(data, n) if (y := drop_a53(x, hevc) if strip else x) is not None]
     # the encoder writes the donor frame's mastering display / light level at its keyframes: ours (the original's) replace them
-    if hevc and (st := {t for m in sei for t, _p in sei_msgs(m, True)} & {137, 144}):
+    if hevc and any(t in (137, 144) for m in sei for t, _p in sei_msgs(m, True)):
+        st = {137, 144}  # ours has one kind only when the original has no other: the donor's must not take its place
         nals = [x if not (ms := sei_msgs(x, True)) or not any(t in st for t, _p in ms) else
                 sei_nal(keep, x[:2]) if (keep := [(t, p) for t, p in ms if t not in st]) else None for x in nals]
         nals = [x for x in nals if x is not None]
