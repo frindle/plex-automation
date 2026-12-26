@@ -61,6 +61,7 @@ class Cfg:
     label: str = "tiering"
     min_verified: int = 4
     max_candidates: int = 3
+    offload: bool = False  # a torrent may be the only exact copy of an offloaded movie
 
 
 def load_cfg(path=None) -> Cfg | None:
@@ -188,8 +189,9 @@ class Result:
     title: str
     size: int
     link: str
-    seeders: int
+    seeders: int | None  # None: the indexer gave no count, which is not 0
     indexer: str
+    info_hash: str = ""
 
 
 _search_lock = threading.Lock()
@@ -238,13 +240,13 @@ def search(cfg, query, *, get=None) -> list:
         attrs = {a.get("name"): a.get("value") for a in it if a.tag.endswith("}attr")}
         try:
             size = int(it.findtext("size") or attrs.get("size") or 0)
-            seeders = int(attrs.get("seeders") or 0)
+            seeders = int(attrs["seeders"]) if attrs.get("seeders") else None
         except ValueError:
             continue
         link = it.findtext("link")
         if link:
             out.append(Result(it.findtext("title") or "", size, link, seeders,
-                              it.findtext("jackettindexer") or ""))
+                              it.findtext("jackettindexer") or "", (attrs.get("infohash") or "").lower()))
     return out
 
 
@@ -299,7 +301,7 @@ def _candidates(cfg, row, search_fn):
         q = _title_year(name)
         hi = min(size * 1.5, cap)
         exact = [r for r in (search_fn(cfg, q) if q else []) if size <= r.size <= hi]
-    return sorted(exact, key=lambda r: (_norm(r.title) != _norm(name), -r.seeders))
+    return sorted(exact, key=lambda r: (_norm(r.title) != _norm(name), -(r.seeders or 0)))
 
 
 def find_twin(cfg, row, read_local, have, *, search=None, fetch=None):
@@ -771,6 +773,56 @@ def scan(db, cfg, ids=None, limit=10, now=None, **kw) -> dict:
         # run. When it answered for none (it is down), nothing is stored and the next run asks again.
         for i in unasked:
             mark_no_twin(db, i)
+    return out
+
+
+SEEDERS_MIN = 10  # fewer than this and the movie is brought back whole
+SEEDERS_DAY_S = 86400.0
+SEEDERS_ALERT_S = 3 * 86400.0
+
+
+def check_seeders(db, cfg, now=None, *, get=None) -> dict:
+    """The daily seeder count of rows whose only exact copy is a torrent (no NZB, a /torrent/ remote
+    path). A row is asked about once its last answer is a day old, oldest try first, a day's worth
+    spread over the hourly runs. Only the same torrent counts (its info hash, or without one the
+    same title, indexer and size). No answer (search failed, torrent not listed, no count) keeps the
+    last one and asks again later; 3 days without any raise one alert. Under SEEDERS_MIN: a
+    weekly_flag event, one row at a time. Nothing is removed. Returns {row id: seeders}."""
+    if cfg.offload is not True:
+        return {}
+    now = time.time() if now is None else now
+    rows = [r for r in st.list_files(db, "offloaded")
+            if not r.get("nzb_path") and (r.get("remote_path") or "").startswith("/torrent/") and twin_of(db, r["id"])]
+    seen = {r["id"]: st.kv_get(db, f"torrent:seeders:{r['id']}") or {"since": now} for r in rows}
+    busy = any(not r.get("nzb_path") and (r.get("remote_path") or "").startswith("/torrent/")
+               for r in st.list_files(db, "promoting")) or any(d.get("flagged_ts") for d in seen.values())
+    due = sorted((r for r in rows if now - seen[r["id"]].get("ok_ts", 0) >= SEEDERS_DAY_S),
+                 key=lambda r: seen[r["id"]].get("tried_ts", 0))
+    out = {}
+    for r in due[:-(-len(rows) // 24)]:
+        d, twin = seen[r["id"]], twin_of(db, r["id"])
+        d["tried_ts"] = now
+        try:
+            hits = [x for x in search(cfg, twin.get("title") or r["release_name"], get=get)
+                    if (x.info_hash == twin["info_hash"].lower() if x.info_hash else
+                        (x.title, x.indexer, x.size) == (twin.get("title"), twin.get("indexer"), twin.get("total")))]
+        except OSError as e:
+            log.info("torrent seeders %s: search failed (%s)", r["id"], e)
+            break  # the indexer is down: the next run asks again
+        known = [x.seeders for x in hits if x.seeders is not None]
+        if not known:
+            continue
+        d.update(seeders=max(known), ok_ts=now, alerted=False)
+        out[r["id"]] = d["seeders"]
+        if d["seeders"] < SEEDERS_MIN and not busy:
+            st.log_event(db, r["id"], "weekly_flag", {"reasons": ["torrent seeders"]})
+            d["flagged_ts"], busy = now, True
+    for r in rows:
+        d = seen[r["id"]]
+        if now - (d.get("ok_ts") or d["since"]) >= SEEDERS_ALERT_S and not d.get("alerted"):
+            st.log_event(db, r["id"], "torrent_seeders_unknown", {"days": SEEDERS_ALERT_S // 86400})
+            d["alerted"] = True
+        st.kv_set(db, f"torrent:seeders:{r['id']}", d)
     return out
 
 
