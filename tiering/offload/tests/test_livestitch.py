@@ -1722,29 +1722,6 @@ def test_when_the_pick_finds_no_other_release_the_one_that_failed_is_asked_again
     assert ls.applied(stub.path, ID) == [(5 * KIB, 7 * KIB)]
 
 
-def test_a_release_whose_picture_the_guard_doubted_serves_when_no_other_release_is_left(stub, monkeypatch):
-    monkeypatch.setattr(ls, "RETRY_PAUSES", (0.01, 0.01))
-    monkeypatch.setattr(ls, "HOLD_PAUSES", (0.01,))
-    picks, told, warn = [], [], []
-
-    def pick(remote=None, skip=()):
-        picks.append(list(skip))
-        if skip:
-            raise ls.RescueError("every release left to rebuild from already failed")
-        return BytesReader(os.urandom(SIZE)), "/r/only.mkv"
-
-    def build(S, c):
-        warn.append(S.guard_warn)
-        if not S.guard_warn:  # the guard says no; with no other release it only says so in the log
-            raise sx.PictureWrong("the rebuilt picture differs from the donor's by 0.90")
-        return _build(S, c)
-    r = ls.Rescue(stub.row, stub.path, stub.fpath, KIB, 14, pick, encoder=("libx264", "veryfast"),
-                  plan=_plan, build=build, on_error=told.append)
-    _run(r)
-    assert r.error() is None and not told and picks == [[], ["/r/only.mkv"], []] and warn[0] is False and warn[-1] is True
-    assert ls.applied(stub.path, ID) == [(5 * KIB, 7 * KIB)]
-
-
 # ---- a release that is gone: the probe, and one stretch for the rest of the file
 
 @pytest.mark.parametrize("right,wrong,gone", [(0, 3, True), (1, 3, True), (2, 4, True), (0, 2, False),
@@ -3342,7 +3319,7 @@ def test_a_failed_gpu_device_is_not_tried_three_times_with_the_same_command(stub
         raise sx.ToolError("Error: device failed (-17)")
     r = _rescue(stub, [], build=build)
     with pytest.raises(ls._GpuGaveUp):
-        r._build_piece(SimpleNamespace(), 0, "hevc_qsv")
+        r._build_piece(None, 0, "hevc_qsv")
     assert calls == [0]
 
 
@@ -3361,11 +3338,11 @@ def test_an_encode_that_failed_while_a_read_of_the_release_came_back_cut_is_not_
     r._serve = SimpleNamespace(pieces=SimpleNamespace(lock=threading.Lock(), bad=bad))
     cut = True
     with pytest.raises(sx.ToolError) as ei:
-        r._build_piece(SimpleNamespace(), 0, "hevc_qsv")
+        r._build_piece(None, 0, "hevc_qsv")
     assert not isinstance(ei.value, ls._GpuGaveUp) and ls._blame(ei.value) == ""  # _again: retried, then the next release
     cut = False  # the cut read was before this piece's tries: the GPU's fault as before
     with pytest.raises(ls._GpuGaveUp):
-        r._build_piece(SimpleNamespace(), 0, "hevc_qsv")
+        r._build_piece(None, 0, "hevc_qsv")
 
 
 def test_a_donor_that_hands_bad_data_goes_to_the_next_release_without_a_retry_on_it(stub, monkeypatch):

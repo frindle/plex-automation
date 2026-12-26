@@ -480,6 +480,18 @@ def test_frames_given_diff_uv_delta_decode_to_the_same_picture(av1_ffmpeg, tmp_p
     assert len(fh) >= 3 * FPS and all(f["diff_uv_delta"][1] == 0 for f in fh)
 
 
+def test_a_rebuilt_picture_that_is_not_the_donors_fails_the_proof(av1_ffmpeg, tmp_path, monkeypatch):
+    enc, donor_kind, args, by = CASES["10-bit"]
+    orig, donor, out = str(tmp_path / "orig.mkv"), str(tmp_path / "donor.mkv"), str(tmp_path / "out")
+    _ff(*SRC, *enc, "-c:a", "ac3", "-b:a", "96k", orig)
+    _ff(*SRC, *DONORS[donor_kind], "-c:a", "ac3", "-b:a", "128k", donor)
+    grey = st.grey_frames  # the stitched file read four pictures late: the picture of another moment
+    monkeypatch.setattr(st, "grey_frames", lambda path, start, *a, **k: grey(path, start + 4 / FPS * path.endswith("stitched.mkv"), *a, **k))
+    code = st.main(["--orig", orig, "--repl", donor, "--t0", str(T0), "--len", str(LEN), "--out", out, *args])
+    rep = json.load(open(out + "/report.json"))
+    assert code == 4 and "pictures away" in rep["result"], rep
+
+
 @pytest.mark.parametrize("case", list(CASES))
 def test_a_dead_stretch_of_an_av1_file_is_rebuilt_from_another_release(av1_ffmpeg, tmp_path, monkeypatch, case):
     enc, donor_kind, args, by = CASES[case]
@@ -577,6 +589,7 @@ def test_an_av1_original_no_encoder_here_matches_gets_a_stretch_under_a_header_o
     monkeypatch.setattr(st, "av1_seq_edits", lambda *a: {})
     monkeypatch.setattr(st, "_AV1_FIT", {})  # the patched answer stays out of the other tests' cache, theirs out of this one
     monkeypatch.setattr(st, "donor_tags", lambda *a: {})  # the recorded encode is from before the untagged donor's tags were filled in
+    monkeypatch.setattr(st, "check_picture", lambda *a: None)  # which also left it a matrix conversion the donor's pictures do not have
     if "librav1e" not in subprocess.run(["ffmpeg", "-hide_banner", "-encoders"], capture_output=True, text=True).stdout:
         pytest.skip("no librav1e")
     orig, donor, out = str(tmp_path / "rav1e.mkv"), str(tmp_path / "donor.mkv"), str(tmp_path / "out")

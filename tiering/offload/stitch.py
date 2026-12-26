@@ -3749,19 +3749,19 @@ def pcm(path, start, dur, track=0, rate=1000):
 GREY_W, GREY_H = 32, 18
 
 
-def grey_frames(path, start, dur, vf="", vi=0, keys=False, size=None, timeout=None):
+def grey_frames(path, start, dur, vf="", vi=0, keys=False, size=None, dec=None):
     """[(pts_s, 32x18 grey bytes)] of the first video track for frames in [start, start+dur), after the filters `vf`
     (a crop of its bars, say). Times count from the file's start time, as a plain -ss and the decodes do.
     keys: only the keyframes are decoded (a wide range for a few pictures: no hardware decode, nothing to speed up)
-    size: (w, h) of the grey pictures instead of 32x18"""
+    size: (w, h) of the grey pictures instead of 32x18; dec: the input options instead of hw_dec()"""
     gw, gh = size or (GREY_W, GREY_H)
     # -max_error_rate 1: a window that ends at a stretch the stub reads as zeros is still read (see active_area)
     # a non-zero exit is accepted when whole frames in the window were read (the decoder fails past it, see active_area)
     r = run(["ffmpeg", "-nostdin", "-v", "info", "-nostats", "-max_error_rate", "1", "-copyts", "-start_at_zero"] +
-            (["-skip_frame", "nokey"] if keys else hw_dec()) +
+            (["-skip_frame", "nokey"] if keys else hw_dec() if dec is None else dec) +
             ["-ss", "%.3f" % max(0.0, start), "-t", "%.3f" % dur, "-i", path, "-map", "0:v:%d" % vi, "-an", "-sn", "-dn", "-fps_mode", "passthrough",
              "-vf", (vf + "," if vf else "") + "scale=%d:%d:flags=area,format=gray,showinfo" % (gw, gh),
-             "-f", "rawvideo", "-"], check=False, timeout=timeout)
+             "-f", "rawvideo", "-"], check=False)
     pts = [float(m) for m in re.findall(rb"pts_time:\s*(-?[0-9.]+)", r.stderr)]
     n = gw * gh
     out = []
@@ -4033,9 +4033,10 @@ def pic_flat(o_frames):
 
 
 # picture_guard: our rebuilt picture against the donor's own, at a few moments of the stretch
-GUARD_FRAMES, GUARD_SHIFT, GUARD_SIZE = 5, 3, (64, 36)  # pictures per moment, shifts tried either side, grey size
-GUARD_MAX = PIC_MATCH_MAX  # per frame, the framing proof's score: a re-encode of the donor's picture stays far under it
-GUARD_BUDGET_S = 1.0       # live: most a check adds to a piece; one not done in it counts as passed
+GUARD_FRAMES, GUARD_SIZE = 5, (64, 36)  # pictures per moment, grey size
+# per frame, the framing proof's score at the best shift of -1..1. Correct encodes scored 0.044 and less on the lab GPU (16 kbit/s
+# included) and 0.055 at most in the suite's low-bitrate AV1; a picture 10 lines too low 0.06, 20 lines 0.10 (lab, 12-25)
+GUARD_MAX = 0.06
 
 
 def guard_ks(kidx, hi):
@@ -4044,46 +4045,28 @@ def guard_ks(kidx, hi):
     return sorted({ks[0], ks[len(ks) // 2], ks[-1]}) if ks else []
 
 
-def rebuilt_start(path, k0, step):
-    """start_of for picture_guard on one encode's file, whose first picture is target frame k0: where its pictures start
-    in path (its first packets' lowest time is its first picture's: the muxer's shift for B pictures is in it)"""
-    p0 = []
-
-    def start_of(k):
-        if not p0:
-            r = run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-read_intervals", "%+#8", "-show_entries", "packet=pts_time",
-                     "-of", "csv=p=0", path])
-            p0.append(min(float(x.strip(",")) for x in r.stdout.decode("utf-8", "replace").split() if x.strip(",") not in ("", "N/A")))
-        return p0[0] + (k - k0 - 0.5) * step
-    return start_of
-
-
-def picture_guard(S, path, ks, start_of, budget=None):
-    """(why, report). why is None unless the rebuilt picture in `path` is not the donor's at target frames ks (GUARD_FRAMES
-    pictures from each; start_of(k) is where k's picture starts in path): another moment of it (a shift of 2 or more pictures,
-    GUARD_SHIFT tried, scores best), a misplaced, wrongly scaled or damaged picture (score over GUARD_MAX). Both are 64x36 grey,
-    the donor's after the encode's crop, scale and pad (the tone map on the small copy), scored as the framing proof does.
-    Flat pictures (black, a fade's end) prove nothing. A check that fails to read or runs over `budget` s is not a failure."""
+def picture_guard(S, path, ks, start_of):
+    """(why, report). why is None unless the rebuilt picture in `path` is the donor's at target frames ks (GUARD_FRAMES
+    pictures from each; start_of(k) is where k's picture starts in path). The donor's goes through the filters the encoder used
+    (crop, scale, pad, tone map), then 64x36 grey, and is scored as the framing proof does against its pictures from 1 s before
+    to 1 s after: a best shift of 2 or more pictures that clearly beats -1..1 (a still scene fits all alike), a score over
+    GUARD_MAX at the best of -1..1 (misplaced, wrongly scaled or damaged), or pictures that cannot be read fail it. Flat ones prove nothing."""
     step, v = 1 / float(S.fps), S.v
-    t_end = None if budget is None else time.monotonic() + budget
-    left = lambda: None if t_end is None else max(0.1, t_end - time.monotonic())  # noqa: E731
-    cut = lambda f: ",".join(x for x in GPU_TONE.sub("", f or "").split(",") if x)  # noqa: E731
-    tone = GPU_TONE.search("%s,%s" % (v.get("pre_vf"), v.get("post_vf")))
-    vf = ",".join(x for x in (cut(v.get("pre_vf")), "scale=%d:%d" % (v.get("fit") or (v["w"], v["h"])), cut(v.get("post_vf")),
-                              "scale=%d:%d:flags=area" % GUARD_SIZE, tone and tone.group()) if x)
+    sh = round(float(S.fps))
+    gf = gpu_frames(v)  # the donor's pictures stay on the GPU as in the encode: its tone map is not zscale's
+    vf = gpu_video_filter(v, qsv_pix_fmt(v["pix_fmt"])) + ",hwdownload,format=nv12|p010le" if gf else video_filter(v)
+    dec = qsv_device_args(True) + ["-hwaccel", "vaapi", "-hwaccel_device", "va", "-hwaccel_output_format", "vaapi"] if gf else None
     t_of = lambda k: S.v_start(k) + 0.3 * step  # noqa: E731  # the donor's time of frame k (video_cmd's -ss starts 0.3 early)
     jobs = []
     for k in ks:
-        jobs += [lambda k=k: grey_frames(path, start_of(k), (GUARD_FRAMES + 0.5) * step, size=GUARD_SIZE, timeout=left()),
-                 lambda k=k: grey_frames(S.repl, t_of(k) - (GUARD_SHIFT + 0.6) * step, (GUARD_FRAMES + 2 * GUARD_SHIFT + 1.2) * step,
-                                         vf, v.get("vidx", 0), size=GUARD_SIZE, timeout=left())]
+        jobs += [lambda k=k: grey_frames(path, start_of(k), (GUARD_FRAMES + 0.5) * step, size=GUARD_SIZE),
+                 lambda k=k: grey_frames(S.repl, t_of(k) - (sh + 0.6) * step, (GUARD_FRAMES + 2 * sh + 1.2) * step,
+                                         vf, v.get("vidx", 0), size=GUARD_SIZE, dec=dec)]
     try:
         got = side_by_side(*jobs)
     except (ToolError, ValueError) as e:  # ValueError: no time in the file
-        log.info("picture guard not run: %s", e)
-        return None, {"unchecked": str(e)[:200]}
-    if t_end is not None and time.monotonic() > t_end:
-        return None, {"unchecked": "over %.1f s" % budget}
+        return "the pictures could not be read: %s" % str(e)[:200], {}
+
     def score(a, b):  # the framing proof's score of two (dev, picture) pairs; None when it proves nothing
         if b[0] < DONOR_FLAT:
             return None
@@ -4092,36 +4075,36 @@ def picture_guard(S, path, ks, start_of, budget=None):
         return sum(abs(x - y) for x, y in zip(a[1], b[1])) / len(a[1])
     out, why = [], None
     for k, r, d in zip(ks, got[0::2], got[1::2]):
-        rn, dt, dn = [_pic_norm(b) for _t, b in r[:GUARD_FRAMES]], [t for t, _ in d], [_pic_norm(b) for _t, b in d]
+        rn, dt, dn = [_pic_norm(b) for _t, b in r], [t for t, _ in d], [_pic_norm(b) for _t, b in d]
         # the encode's first picture is the donor's first from its -ss on, the rest follow one by one: i0 is the donor's index for ours
         i0 = [bisect.bisect_left(dt, S.v_start(k + j) - 0.001) for j in range(len(rn))]
-        cost = {}
-        for s in range(-GUARD_SHIFT, GUARD_SHIFT + 1):
-            c = [score(a, dn[i + s]) for j, (a, i) in enumerate(zip(rn, i0))
-                 if 0 <= i + s < len(dn) and abs(dt[i + s] - t_of(k + j) - s * step) <= step]
-            c = [x for x in c if x is not None]
+        cost, whole = {}, {}
+        for s in range(-sh, sh + 1):
+            ok = [0 <= i + s < len(dn) and abs(dt[i + s] - t_of(k + j) - s * step) <= step for j, i in enumerate(i0)]
+            whole[s] = len(rn) >= GUARD_FRAMES and all(ok)
+            c = [x for x in (score(a, dn[i + s]) for a, i, o in zip(rn, i0, ok) if o) if x is not None]
             if len(c) >= 3:
                 cost[s] = sum(c) / len(c)
+        if not whole[0]:
+            why = why or "fewer pictures than the donor's at %d could be read" % k
+            continue
         near = [cost[s] for s in (-1, 0, 1) if s in cost]  # a picture either way is the -ss's rounding, not a wrong moment
         if not near:
             continue
         base, far = min(near), min((s for s in cost if abs(s) >= 2), key=cost.get, default=None)
         out.append({"k": k, "cost": round(base, 3), "far": far and [far, round(cost[far], 3)]})
-        if base > GUARD_MAX:
-            why = why or "the rebuilt picture differs from the donor's by %.2f (over %.2f) at picture %d" % (base, GUARD_MAX, k)
-        elif far is not None and cost[far] < 0.6 * base and base - cost[far] > 0.05:
+        if far is not None and cost[far] < 0.6 * base and base - cost[far] > 0.01:
             why = why or "the rebuilt picture at %d is the donor's %+d pictures away" % (k, far)
+        elif base > GUARD_MAX:
+            why = why or "the rebuilt picture differs from the donor's by %.3f (over %.2f) at picture %d" % (base, GUARD_MAX, k)
     return why, {"moments": out}
 
 
-def check_picture(S, path, ks, start_of, budget=None):
-    """picture_guard's verdict as a refusal (PictureWrong): this release does not work. Not while S.guard_warn is set (the live
-    stitch, when no other release is left: the piece is served as it was before the guard, with a log line)"""
-    why, rep = picture_guard(S, path, ks, start_of, budget)
+def check_picture(S, path, ks, start_of):
+    """picture_guard's verdict as a refusal (PictureWrong): the proof of this rebuild fails"""
+    why, rep = picture_guard(S, path, ks, start_of)
     S.rep.setdefault("picture", []).append(rep)
-    if why and getattr(S, "guard_warn", False):
-        log.warning("picture guard: %s; served as it is", why)
-    elif why:
+    if why:
         raise PictureWrong(why)
 
 
@@ -8479,8 +8462,6 @@ def build_chunk(S, c):
                 try:
                     S.timed(video_cmd(S.v, S.repl, S.v_start(k0), (k1 - k0) / float(S.fps) + 1.0, bps_, maxr_, maxr_,
                                       sorted([S.kidx[i] - k0 for i in range(a, b)] + xs), out, frames=k1 - k0))
-                    check_picture(S, out, guard_ks([S.kidx[i] for i in range(a, b)], k1), rebuilt_start(out, k0, 1 / float(S.fps)),
-                                  GUARD_BUDGET_S if getattr(S, "refill_deadline", None) is not None else None)
                     allv = vpackets(S, out, S.target[k0:k1])
                 finally:  # a failed encode's part of a file too: the work dir's free space is what the rebuild runs on
                     _rm_quiet(out)
