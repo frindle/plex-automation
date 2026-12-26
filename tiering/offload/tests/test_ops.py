@@ -746,3 +746,22 @@ def test_the_unknown_rule_ends_a_run_when_a_read_fails():
     digests = [b"d"] * 20  # every readable chunk reads wrong
     run = ops._dead_run(R(), ["p"], 5, 20, set(), 0, 80, 4, digests, seen)
     assert seen[3] == "unknown" and 3 not in run and {4, 6} <= run
+
+
+def test_a_run_search_that_still_grows_goes_on_past_its_time_and_one_that_stands_does_not(monkeypatch):
+    now, sizes = [0.0], []
+    monkeypatch.setattr(ops, "_mono", lambda: now[0])
+
+    class R:
+        def __init__(self, dead):
+            self.dead = dead
+
+        def read_range(self, path, off, n):
+            if off // 4 not in self.dead:
+                raise OSError("no answer")
+            return b"\0" * n
+    for dead in (range(5, 400), range(5, 6)):  # a long dead stretch, and one whose neighbours tell nothing
+        now[0] = 0.0
+        sizes.append(len(ops._dead_run(R(dead), ["p"], 5, 400, set(), 0, 1600, 4, [b"d"] * 400, {},
+                                       tick=lambda: now.__setitem__(0, now[0] + ops.RUN_S * 0.6))))
+    assert sizes == [394, 0]

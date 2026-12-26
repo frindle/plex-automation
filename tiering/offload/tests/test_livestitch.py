@@ -643,6 +643,9 @@ def test_the_chunks_before_a_are_fetched_first_in_order(stub):
     try:
         assert r.take(4)
         assert r.needed() == [0, 1, 2, 3, 6, 7, 8, 9, 10, 11]  # before A ascending, then from B up
+        with r._cv:
+            r._near = lambda j: {2, 3}
+        assert r.needed() == [2, 3, 6, 7, 8, 9, 10, 11, 1, 0]  # the far look-back last
     finally:
         r.close()
 
@@ -657,11 +660,15 @@ def test_a_retry_drops_the_early_fit_and_only_one_runs_at_a_time(stub, monkeypat
         t = time.monotonic() + 10
         while not starts and time.monotonic() < t:
             time.sleep(0.02)
-        r._early()
-        r._early()
-        assert len(starts) == 1  # the running one blocks any other
         with r._cv:
             j = r._jobs[0]
+            r._jobs.append({**j, "state": "wait"})  # a second waiting stretch
+            r._jobs[1].pop("fit_pre")
+        r._early()
+        time.sleep(0.1)
+        assert len(starts) == 1  # the running one blocks any other
+        with r._cv:
+            del r._jobs[1]
             assert j.get("fit_pre") is not None
         r._again_state(j)
         assert "fit_pre" not in j
