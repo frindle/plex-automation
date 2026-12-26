@@ -794,7 +794,12 @@ def test_wrong_bytes_beside_a_silent_provider_drop_the_torrent_only(silent, capl
 def test_not_yet_beside_a_silent_provider_does_not_drop_the_torrent(silent, caplog):
     env, head, hook, rd = silent
     rd.polls = 3
-    threading.Timer(1.5, rd.up.set).start()
+
+    def up_once_reread():  # not after a fixed time: on a busy server the torrent was not asked yet by then
+        while len(rd.asked(TPATH)) == len(set(rd.asked(TPATH))) and not rd.up.wait(0.02):
+            pass
+        rd.up.set()
+    threading.Thread(target=up_once_reread, daemon=True).start()
     r = env.promote(rd, torrent=hook, urgent=lambda: True, want=lambda: head)
     assert r.ok and env.read_lib() == env.data
     assert "it is not read again" not in caplog.text and rd.asked(TPATH)
