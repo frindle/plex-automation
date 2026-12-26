@@ -628,6 +628,7 @@ class Rescue:
         self._cv = threading.Condition()
         self._wlock = threading.Lock()  # held for every write to the stub, the fill file, the record
         self._local: frozenset = frozenset()
+        self._synced: frozenset = frozenset()  # the local chunks whose bytes are on disk (a patch waits for these)
         self._fin: set = set()
         self._held: set = set()  # chunks this rescue holds in the fill file (under _wlock)
         self._cue_pos = None  # sorted video cue positions, for listable()
@@ -642,6 +643,9 @@ class Rescue:
         self._tried: list = []  # the releases (remote paths) given up on for this file
         self.failures: list = []  # why each try failed, for the alert when none is left
         self._cues = None
+        self.sync_wait_s = 0.0  # seconds the fill loop was blocked on a sync (ops adds to it)
+        self._ahead: dict = {}  # A -> the stretch the search of a lost run gave a start for, before it was taken (fit_ahead)
+        self._warmed: set = set()  # the A of each stretch whose minute before was read ahead (_read_ahead)
         self._scale = 1e9
         self.report: list = []
         old = load_state(stub, self.id)
@@ -709,13 +713,20 @@ class Rescue:
                     return False
             if not group and sum(j["state"] != "applied" for j in self._jobs) >= MAX_JOBS:  # done ones take no slot
                 return False
-            _carry_fit(new, group)
+            _carry_fit(new, group + list(self._ahead.values()))
             self._jobs = [j for j in self._jobs if not _among(j, group)] + [new]
             tell, self._told = not self._told and self._on_take is not None, True
             if len(new["dead"]) > 1:
                 log.info("live stitch of %s: a stretch of %.0f s for %d chunks", self.id[:8],
                          new["t"][1] - new["t"][0], len(new["dead"]))
+            s = self._scale / 1e9  # the minute of the original before A: lost_model reads it (stitch.py)
+            ahead = next((p for t, p in self._cues if t * s >= new["t"][0] - 60 and p < new["A"]), None)
+            ahead = None if new["A"] in self._warmed else ahead
+            self._warmed.add(new["A"])
             self._cv.notify_all()
+        if ahead is not None:
+            threading.Thread(target=self._read_ahead, args=(ahead, new["A"]), name=f"stitch-ahead-{self.id[:8]}",
+                             daemon=True).start()
         try:  # no reader may get a chunk of the stretch from now on, listed already or not
             with self._wlock:
                 self._hold(new["chunks"])
@@ -727,6 +738,38 @@ class Rescue:
             threading.Thread(target=self._tell, name=f"stitch-told-{self.id[:8]}", daemon=True).start()
         self._start()
         return True
+
+    def _read_ahead(self, lo, hi) -> None:
+        """[lo, hi) of the stub is read once and dropped: the plan's model of the lost stretch then finds the
+        original's minute before it in the page cache, not on a busy disk. Read only; a hole not local yet reads
+        as zeros here and is replaced by the fill's own write."""
+        try:
+            with open(self.stub, "rb") as f:
+                f.seek(lo)
+                while lo < hi and not self._stop.is_set():
+                    n = len(f.read(min(SERVE_PIECE, hi - lo)))
+                    if not n:
+                        return
+                    lo += n
+        except OSError as e:  # the plan reads it itself
+            log.debug("read-ahead of %s: %s", self.id[:8], type(e).__name__)
+
+    def fit_ahead(self, k) -> None:
+        """The search of a lost run found chunk k to be its lowest, with a chunk that read right below it: the
+        stretch starts at A, though B is not known yet. Its donor fit does not depend on B, so _early starts it
+        once the chunks before A are local. Nothing is taken, held, listed or recorded; take() adopts the fit
+        for a stretch with the same A (_carry_fit), any other A is fitted afresh. Called from the search's thread."""
+        try:
+            self._vcues()
+            with self._cv:
+                if self._err is not None or self._stop.is_set():
+                    return
+                j = self._range({k})
+                self._ahead.setdefault(j["A"], j)
+                self._cv.notify_all()
+            self._start()  # the worker picks the release and runs the fit; it takes no stretch by itself
+        except Exception as e:  # noqa: BLE001  # the stretch is fitted when it is taken, as without this
+            log.debug("fit ahead of %s: %s", self.id[:8], _why(e, 120))
 
     def _tell(self):
         try:
@@ -829,9 +872,11 @@ class Rescue:
         lo = next((p for t, p in reversed(self._cues or ()) if t * s <= job["t"][0] - FIT_BEFORE_S), 0)
         return self._middle_chunks(lo, job["A"]) - job["interior"]
 
-    def seen(self, done) -> None:
+    def seen(self, done, synced=None) -> None:
+        """`done`: the chunks local now (in the page cache at least); `synced`: those a sync made durable"""
         with self._cv:
             self._local = frozenset(done)
+            self._synced = self._local if synced is None else frozenset(synced)
             self._cv.notify_all()
 
     def finished(self) -> set:
@@ -1144,12 +1189,16 @@ class Rescue:
         the rest: the plan takes its answer when the same arguments come out (stitch.early_fit)."""
         with self._cv:
             serve = self._serve
-            if serve is None or any(j.get("fit_pre") is not None and not j["fit_pre"].done() for j in self._jobs):
+            if serve is None or any(j.get("fit_pre") is not None and not j["fit_pre"].done()
+                                    for j in self._jobs + list(self._ahead.values())):
                 return  # one early fit at a time
             cand = [j for j in self._jobs if j["state"] == "wait" and "fit_pre" not in j and j["need"] - self._local
                     and not self._near(j) - self._local]
             w = self._want() if self._want else None
             j = next((j for j in cand if w is not None and j["A"] <= w < j["B"]), cand[0] if cand else None)
+            if j is None:  # a start the search found, no stretch taken at it yet
+                j = next((x for a, x in self._ahead.items() if "fit_pre" not in x and not any(y["A"] == a for y in self._jobs)
+                          and not self._near(x) - self._local), None)
             jobs = [j] if j else []
             for j in jobs:
                 j["fit_pre"] = Future()
@@ -1159,7 +1208,9 @@ class Rescue:
             try:
                 if not self._stop.is_set():
                     t0 = time.monotonic()
+                    log.info("early donor fit of %s starts at %d", self.id[:8], A)
                     res = sx.early_fit(self.stub, url, cA, A)
+                    log.info("early donor fit of %s ends after %.1f s", self.id[:8], time.monotonic() - t0)
                     if res and isinstance(res[1], sx.Refuse) and (self._cut_since(t0) or self._cut_since(t0, "holed")):
                         res = None  # refused over a cut read: the plan fits afresh
             except Exception as e:  # noqa: BLE001  # the plan then fits it itself
@@ -1188,8 +1239,9 @@ class Rescue:
                         continue
                     if not job.get("need_logged"):  # the wait for `need` is one of the live rebuild's unknowns
                         job["need_logged"] = True
-                        log.info("live stitch of %s: stretch ready: need %d chunks, %d missing when taken, %.1f s after taken",
-                                 self.id[:8], job.get("need0", -1), job.get("need_missing0", -1), time.monotonic() - job.get("born", time.monotonic()))
+                        log.info("live stitch of %s: stretch ready: need %d chunks, %d missing when taken, %.1f s after taken (the fill waited %.1f s on syncs so far)",
+                                 self.id[:8], job.get("need0", -1), job.get("need_missing0", -1), time.monotonic() - job.get("born", time.monotonic()),
+                                 self.sync_wait_s)
                     if job["state"] == "wait":
                         job["state"] = "planning"  # take() widens it no more
                 self._t0 = time.monotonic()
@@ -1397,18 +1449,23 @@ class Rescue:
                             gop[k] += v
                 if pos < job["A"] or pos + len(blob) > job["B"]:
                     raise RescueError("a rebuilt piece falls outside its stretch")
+                t_l = time.monotonic()
                 with self._writing():
+                    t_k = time.monotonic()
                     _pwrite_all(fd, blob, pos)
+                    t_s = time.monotonic()
                     os.fdatasync(fd)
+                    t_y = time.monotonic()
                     written.append((pos, pos + len(blob)))
                     built[c] = (pos, len(blob))
                     job.pop("held_since", None)  # progress: GIVE_UP_S counts from the next failure
                     job["holds"] = 0
                     t_w = time.monotonic()
                     self._list(job, written)  # the bytes are on disk: now the chunks they complete
-                log.info("live stitch of %s: piece %d: build %.1f s (encodes %.1f s), write+list %.1f s (list %.1f s), %.1f s, %d bytes",
+                log.info("live stitch of %s: piece %d: build %.1f s (encodes %.1f s), write+list %.1f s (lock %.1f s, pwrite %.1f s, fdatasync %.1f s, list %.1f s), %.1f s, %d bytes",
                          self.id[:8], c, t_b - t_p, (getattr(S, "clock", None) or {}).get("enc_wall", 0.0) - enc0,
-                         time.monotonic() - t_b, time.monotonic() - t_w, time.monotonic() - t_p, len(blob))
+                         time.monotonic() - t_b, t_k - t_l, t_s - t_k, t_y - t_s, time.monotonic() - t_w,
+                         time.monotonic() - t_p, len(blob))
                 index += _index(S, blob, pos)
             # 4. what changes outside the stretch: the picture at B, the cues
             index.sort()
@@ -1617,7 +1674,7 @@ class Rescue:
         return out
 
     def _wait_local(self, job, chunks):
-        """wait until these chunks (outside the stretch) are local"""
+        """wait until these chunks (outside the stretch) are local and synced: a crash after the patch would refetch them over it"""
         with self._cv:
             chunks = set(chunks) - job["interior"]
             job["need"] |= chunks
@@ -1626,14 +1683,14 @@ class Rescue:
                 if any(k in x["interior"] for x in self._jobs if x is not job and x["state"] != "applied"
                        for k in chunks):
                     raise RescueError("a byte to patch lies in a stretch still to rebuild")
-                if not chunks - self._local:
+                if not chunks - self._synced:
                     return
                 if self._stop.is_set():
                     raise _Stopped()
                 now = time.monotonic()
                 if now - t_w >= 30 and (t_log is None or now - t_log >= 60):
                     t_log = now
-                    miss = sorted(chunks - self._local)
+                    miss = sorted(chunks - self._synced)
                     log.info("live stitch of %s: waiting %.0f s for %d chunks to be local before the patches: %s%s",
                              self.id[:8], now - t_w, len(miss), miss[:20], " ..." if len(miss) > 20 else "")
                 self._cv.wait(1.0)

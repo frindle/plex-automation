@@ -55,6 +55,8 @@ class FakeRescue:
         self.late, self.abandon_ok = late, abandon_ok
         self.taken, self.wrote, self.closed, self.abandoned = None, False, False, False
         self.done: set = set()
+        self.synced: set = set()
+        self.unsynced = threading.Event()  # seen() was told of a chunk no sync covers yet
 
     def __call__(self, row, stub, fpath, cs, n, want):
         self.row, self.stub, self.cs = row, stub, cs
@@ -75,8 +77,11 @@ class FakeRescue:
     def needed(self):
         return [self.taken + 1] if self.straddle and self.taken is not None and not self.wrote else []
 
-    def seen(self, done):
+    def seen(self, done, synced=None):
         self.done = set(done)
+        self.synced = set(self.done if synced is None else synced)
+        if self.done - self.synced:
+            self.unsynced.set()
 
     def pending(self):
         return self.taken is not None and not self.wrote and not self.err
@@ -269,6 +274,74 @@ def test_a_rebuild_that_fails_after_its_last_chunk_was_listed_fails_the_file_as_
     assert r.reason == ops.REASON_CHUNK_MISMATCH
     lines = _fill(env).split("\n")[:-1]
     assert lines[-1] == f"failed {row['head_len']}" and str(row["head_len"]) not in lines[:-1]  # the rebuilt chunk is not listed
+
+
+def _fill_chunks(env):
+    return {int(x) for x in _fill(env).split("\n") if x.isdigit()}
+
+
+def _sync_gate(monkeypatch, wait):
+    """The fill's sync thread calls `wait()` before the real fdatasync; the rebuild's own calls pass."""
+    real = os.fdatasync
+
+    def gated(fd):
+        if threading.current_thread().name.startswith("promote-sync"):
+            wait()
+        return real(fd)
+    monkeypatch.setattr(ops.os, "fdatasync", gated)
+
+
+def test_a_chunk_is_seen_by_the_rebuild_before_its_sync_and_listed_only_after(env, monkeypatch):
+    reader, row = _dead_reader(env)
+    fake = FakeRescue()
+    at = {}
+
+    def wait():
+        assert fake.unsynced.wait(10), "the rebuild was not told of a chunk before its sync"
+        at.update(listed=_fill_chunks(env), local=set(fake.done), synced=set(fake.synced))
+    _sync_gate(monkeypatch, wait)
+    r = env.promote(reader, urgent=lambda: True, rescue=fake)
+    assert r.ok and r.state == "whole", r
+    pend = {row["head_len"] + k * 4 * MIB for k in at["local"] - at["synced"]}
+    assert pend and not pend & at["listed"]  # local to the rebuild, in no fill line while the sync is out
+
+
+def test_a_failed_sync_lists_no_chunk_and_stalls_the_promote_as_a_write_error(env, monkeypatch):
+    reader, row = _dead_reader(env)
+
+    def boom():
+        raise OSError(5, "I/O error")
+    _sync_gate(monkeypatch, boom)
+    r = env.promote(reader, urgent=lambda: True, rescue=FakeRescue())
+    assert not r.ok and r.state == "promoting"
+    assert "promote_write_error" in [e["kind"] for e in st.events(env.db, ID)]
+    assert _fill_chunks(env) <= {row["head_len"]}  # only the seam chunk, listed before any sync
+
+
+def test_the_rebuild_giving_up_waits_for_the_sync_before_it_rewrites_the_fill_file(env, monkeypatch):
+    row = st.get(env.db, ID)
+    fake = FakeRescue(err=True)
+    n = {"out": 0}
+    lock = threading.Lock()
+    real = os.fdatasync
+
+    def slow(fd):
+        if threading.current_thread().name.startswith("promote-sync"):
+            with lock:
+                n["out"] += 1
+            time.sleep(0.2)
+            real(fd)
+            with lock:
+                n["out"] -= 1
+            return
+        return real(fd)
+    monkeypatch.setattr(ops.os, "fdatasync", slow)
+    left = []
+    real_abandon = fake.abandon
+    fake.abandon = lambda: left.append(n["out"]) or real_abandon()
+    dead = row["head_len"] + 4 * MIB
+    r = env.promote(FakeReader(env.data, corrupt_at=dead + 10), urgent=lambda: True, rescue=fake)
+    assert not r.ok and fake.abandoned and left == [0]
 
 
 def test_nobody_watching_fails_as_before(env):
@@ -531,6 +604,43 @@ def test_rebuild_writes_the_stretch_lists_it_and_keeps_the_patched_byte(stub):
     assert sorted(int(x) for x in lines if x.isdigit()) == [KIB + 4 * KIB, KIB + 5 * KIB]  # chunks 4 and 5
     assert _net(stub.fpath)[1] == set()  # nothing is held at the end
     assert picks == [None]
+
+
+def test_a_taken_stretch_has_the_minute_before_its_start_read_ahead_once(stub, monkeypatch):
+    got = []
+    monkeypatch.setattr(ls.Rescue, "_read_ahead", lambda self, lo, hi: got.append((lo, hi)))
+    r = _rescue(stub, [])
+    try:
+        assert r.take(4) and r.take(6)  # one stretch, widened: the same A
+        t = time.monotonic() + 5
+        while not got and time.monotonic() < t:
+            time.sleep(0.02)
+        time.sleep(0.2)
+    finally:
+        r.close()
+    assert got == [(KIB, 5 * KIB)]  # from the first cue in that minute to A
+
+
+def test_a_failing_or_slow_read_ahead_neither_delays_nor_fails_the_stretch_and_close_ends_it(stub, monkeypatch):
+    ended = threading.Event()
+
+    def slow(self, lo, hi):
+        self._stop.wait(30)  # as a read on a busy disk: nothing waits for it
+        ended.set()
+    with monkeypatch.context() as m:
+        m.setattr(ls.Rescue, "_read_ahead", slow)
+        r = _rescue(stub, [])
+        t0 = time.monotonic()
+        try:
+            assert r.take(4)
+            assert time.monotonic() - t0 < 5 and r.error() is None
+        finally:
+            r.close()
+        assert ended.wait(5)
+    r = _rescue(stub, [])
+    r.stub = stub.path + ".gone"
+    r._read_ahead(KIB, 5 * KIB)  # unreadable: logged, not raised
+    r.close()
 
 
 def test_the_release_is_picked_before_the_chunks_around_the_stretch_are_local(stub):
@@ -1995,9 +2105,9 @@ class RunReader:
             raise ConnectionError("articles missing")
         return bytes(n) if k in self.dead else self.data[off:off + n]
 
-    def run(self, idx, skip=(), seen=None):
+    def run(self, idx, skip=(), seen=None, lower=None):
         return ops._dead_run(self, ["/r/a"], idx, self.n, set(skip), 0, self.n * KIB, KIB, self.digests,
-                             {} if seen is None else seen)
+                             {} if seen is None else seen, lower=lower)
 
 
 def test_run_steps_double_until_an_end_is_found_then_spread_between():
@@ -2082,6 +2192,69 @@ def test_a_run_past_run_max_is_followed_to_its_end(n, dead, idx):
 
 def test_a_local_chunk_past_run_max_still_ends_the_run():
     assert RunReader(1500, range(0, 1400)).run(0, skip=(601,)) == set(range(1, 601))
+
+
+def test_the_lower_side_of_a_run_is_reported_once_and_only_after_a_chunk_that_read_right():
+    told = []
+    assert RunReader(40, range(10, 20)).run(15, lower=told.append) == set(range(10, 20)) - {15}
+    assert told == [10]  # the lowest dead chunk, once
+    told.clear()
+    RunReader(40, range(10, 20), down={9}).run(15, lower=told.append)  # an unknown read below: the start may lie lower
+    assert told == []
+    RunReader(40, range(0, 20)).run(15, lower=told.append)  # the file's edge ends it: no chunk read right
+    assert told == []
+
+
+def test_a_failing_report_of_the_lower_side_does_not_stop_the_run_search():
+    def boom(k):
+        raise RuntimeError("no")
+    assert RunReader(40, range(10, 20)).run(15, lower=boom) == set(range(10, 20)) - {15}
+
+
+def test_the_search_hands_over_a_and_the_fit_starts_before_the_stretch_is_taken(stub, monkeypatch):
+    gate, starts = threading.Event(), []
+    monkeypatch.setattr(sx, "early_fit", lambda src, url, cA, A: starts.append(A) or gate.wait(10))
+    r = _rescue(stub, [])
+    try:
+        r.fit_ahead(4)  # nothing is taken: no job, nothing held
+        with r._cv:
+            assert r._jobs == []
+        r.seen({0, 1, 2, 3})
+        _early_started(r, starts)
+        assert starts == [5 * KIB]
+        with r._cv:
+            fit = r._ahead[5 * KIB]["fit_pre"]
+        assert r.take(4)  # the same A: the stretch adopts the fit, no second one
+        with r._cv:
+            assert r._jobs[0]["fit_pre"] is fit
+        r._early()
+        time.sleep(0.1)
+        assert starts == [5 * KIB]
+    finally:
+        gate.set()
+        r.close()
+
+
+def test_a_stretch_taken_at_another_a_than_the_one_handed_over_is_fitted_afresh(stub, monkeypatch):
+    gate, starts = threading.Event(), []
+    monkeypatch.setattr(sx, "early_fit", lambda src, url, cA, A: starts.append(A) or gate.wait(10))
+    r = _rescue(stub, [])
+    try:
+        r.fit_ahead(4)
+        r.seen({0, 1, 2, 3})
+        _early_started(r, starts)
+        assert r.take(8)
+        with r._cv:
+            assert r._jobs[0]["A"] == 9 * KIB and "fit_pre" not in r._jobs[0]
+        gate.set()
+        r.seen(set(range(8)))  # the chunks before the new A: its own fit starts
+        t = time.monotonic() + 10
+        while starts != [5 * KIB, 9 * KIB] and time.monotonic() < t:
+            time.sleep(0.02)
+        assert starts == [5 * KIB, 9 * KIB]
+    finally:
+        gate.set()
+        r.close()
 
 
 def test_the_run_search_ticks_in_rounds_that_finish_at_once():
@@ -2727,6 +2900,8 @@ def test_the_rebuild_logs_plan_laps_the_need_wait_and_each_piece(stub, caplog):
                and "pre: source " in m and " subs " in m and "align quick conf 0.93 reads o0.8/d1.1" in m for m in msgs)
     assert any("stretch ready: need" in m and "missing when taken" in m for m in msgs)
     assert any("piece 0: build" in m and "bytes" in m for m in msgs)
+    assert any("piece 0:" in m and "lock " in m and "pwrite " in m and "fdatasync " in m for m in msgs)
+    assert any("stretch ready" in m and "waited" in m and "on syncs" in m for m in msgs)
 
 
 # ---- the early pick (warm): at the second wrong read of a watched chunk, before any stretch
@@ -3018,7 +3193,7 @@ def test_with_cpu_encodes_off_a_gpu_failure_does_not_fall_back_to_the_cpu(monkey
     r.__dict__.update(
         _stop=threading.Event(), _cv=threading.Condition(), _local=set(), _want=None, _enc=None, _err=None,
         _thread=None, id="abcdefgh", _on_error=errs.append, _first_source=lambda: None, failures=[], _bad_enc=set(),
-        _on_hold=None, _src=None, _src_remote=None, _serve=None, stub="x",
+        _on_hold=None, _src=None, _src_remote=None, _serve=None, stub="x", sync_wait_s=0.0,
         _jobs=[{"state": "wait", "need": set(), "A": 0, "B": 1, "undo": [], "seq": 0}])
 
     def one(job):
@@ -3405,6 +3580,21 @@ def test_wait_local_logs_the_missing_chunks_after_30_s(stub, caplog, monkeypatch
         r._wait_local(job, {3, 4})
     lines = [x.getMessage() for x in caplog.records if "to be local before the patches" in x.getMessage()]
     assert len(lines) == 2 and "[3, 4]" in lines[0] and "waiting 40 s" in lines[0] and "waiting 100 s" in lines[1]
+
+
+def test_a_patch_waits_for_the_sync_of_its_chunk_not_only_for_its_bytes(stub):
+    r = _rescue(stub, [])
+    job = {"interior": set(), "need": set()}
+    r._jobs = [job]
+    r.seen({3, 4}, {3})  # 4 is in the page cache, not on disk
+    out = []
+    th = threading.Thread(target=lambda: (r._wait_local(job, {3, 4}), out.append(1)))
+    th.start()
+    time.sleep(0.3)
+    assert not out
+    r.seen({3, 4}, {3, 4})
+    th.join(5)
+    assert out
 
 
 @pytest.mark.parametrize("fail", [False, True])

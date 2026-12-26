@@ -107,6 +107,7 @@ LOST_RELINK_NOTES = ("lost: re-download pending", "lost: re-download requested")
 LOST_PREFIX = "lost:"  # redownload.LOST_PREFIX: a row whose arr file record was deleted
 UNOBTAINABLE_REASONS = (REASON_CHUNK_MISMATCH, REASON_SHORT_REMOTE, REASON_UNREADABLE)
 WANT_SPAN = 64 * MIB  # a want inside the next 64 MiB does not move the fill cursor
+SYNC_GROUP_MAX = 16  # chunks written and not yet synced while a rescue exists; then the fill waits for the sync
 STITCH_WAIT_LINE_S = 2.0  # a `wait` fill line this often while a live stitch rebuilds
 OUTAGE_ALERT_S = 30.0  # a read a viewer waits for that has failed this long is told, once per outage (_fill_middle)
 DEFAULT_RETRY_S = 600.0
@@ -2863,7 +2864,8 @@ def _probe_gone(reader, paths, picks, start, end, chunk_size, digests, tick=None
     return gone
 
 
-def _search(reader, paths, idx, n_chunks, skip, start, end, chunk_size, digests, seen, busy=(), abort=None, tick=None) -> tuple:
+def _search(reader, paths, idx, n_chunks, skip, start, end, chunk_size, digests, seen, busy=(), abort=None, tick=None,
+            lower=None) -> tuple:
     """(gone, run) of a gone chunk idx: _probe_gone and _dead_run read at the same time, not one after
     the other. The probe's verdict comes from its own picks only (a run read never feeds its counts);
     each keeps its own verdicts, merged into `seen` after. `busy`: chunks being fetched, left out of the
@@ -2884,7 +2886,7 @@ def _search(reader, paths, idx, n_chunks, skip, start, end, chunk_size, digests,
     pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="promote-search")
     try:
         fut = pool.submit(_dead_run, reader, paths, idx, n_chunks, skip, start, end, chunk_size, digests, run_seen,
-                          check)
+                          check, lower)
         gone = _probe_gone(reader, paths, _probe_picks(idx, n_chunks, skip | set(busy)), start, end, chunk_size,
                            digests, tick_here, probe_seen)
         if gone:
@@ -2915,7 +2917,7 @@ def _run_steps(lo, hi, n=PROBE_FETCHES, cap=None) -> list:
     return sorted({lo + (top - lo) * j // (m + 1) for j in range(1, m + 1)} | ({cap} if hi is None else set()))
 
 
-def _dead_run(reader, paths, idx, n_chunks, skip, start, end, chunk_size, digests, seen, tick=None) -> set:
+def _dead_run(reader, paths, idx, n_chunks, skip, start, end, chunk_size, digests, seen, tick=None, lower=None) -> set:
     """The chunks next to gone chunk idx, each way, that read wrong from every copy too, so a lost
     stretch of a release that is still there is taken in one go. Taken chunk by chunk, each wanted
     the chunk after it (the rebuild's look-ahead), lost as well (12-21 f3: 27 chunks found over 70 s
@@ -2926,7 +2928,9 @@ def _dead_run(reader, paths, idx, n_chunks, skip, start, end, chunk_size, digest
     old fill-driven widening's final A and B). `seen`: verdicts
     read already (the probe's), and the new ones go in. RUN_S caps it: what is known by then is taken, unless
     the last round finished and still moved an end: then a round in flight may take up to PROBE_S * PROBE_BLIND_X
-    (a second search for the rest read the same ladder again and took 20 s more)."""
+    (a second search for the rest read the same ladder again and took 20 s more). `lower(c)` is told once, as
+    soon as the lower side is closed by a chunk that read right: c is the lowest chunk of the run, so the
+    stretch's start is known before its end is (the rescue's early donor fit)."""
     def verdict(c):
         return "end" if not 0 <= c < n_chunks or c in skip else seen.get(c)
 
@@ -2937,6 +2941,18 @@ def _dead_run(reader, paths, idx, n_chunks, skip, start, end, chunk_size, digest
             k += 1
         ends[d], lim[d] = [0, 1 if k == 1 else None], k  # [farthest wrong, nearest not], in chunks from idx; lim: a known end
     cap = {1: RUN_MAX, -1: RUN_MAX}  # how far each side is looked for now: doubled while its last read is wrong
+    told = False
+
+    def tell_lower():
+        nonlocal told
+        e = ends[-1]
+        if lower is not None and not told and e[1] is not None and e[1] - e[0] == 1 and seen.get(idx - e[1]) == "right":
+            told = True  # not on an unknown or local neighbour: the start may lie further down
+            try:
+                lower(idx - e[0])
+            except Exception as err:  # noqa: BLE001  # a hint: the search goes on without it
+                log.debug("run search: lower side not passed on: %s", type(err).__name__)
+    tell_lower()
     pool = ThreadPoolExecutor(max_workers=4 * PROBE_FETCHES, thread_name_prefix="promote-run")
     until = _mono() + RUN_S
     hard, grew = _mono() + PROBE_S * PROBE_BLIND_X, False
@@ -2986,6 +3002,7 @@ def _dead_run(reader, paths, idx, n_chunks, skip, start, end, chunk_size, digest
                 if near:
                     e[1] = near
             grew = not out and sum(e[0] for e in ends.values()) > far
+            tell_lower()
     finally:
         pool.shutdown(wait=False, cancel_futures=True)
     run = {c for d, (lo, _hi) in ends.items() for j in range(1, lo + 1) if seen.get(c := idx + d * j) != "unknown"}
@@ -3108,7 +3125,7 @@ def _fill_middle(reader, row, stub, lib, chunk_size, digests, fpath, want, retry
     n_chunks = len(digests)
     done = _read_fill(fpath, start, chunk_size, n_chunks)
     _drop_failed_lines(fpath)
-    fd = ffd = pool = resc = sx = None
+    fd = ffd = pool = resc = sx = syx = None
     t0 = _mono()
     marks: dict = {}  # "submit", "wrong": when the first fetch went out and the first read came back wrong
     abort = threading.Event()
@@ -3144,11 +3161,13 @@ def _fill_middle(reader, row, stub, lib, chunk_size, digests, fpath, want, retry
             if gone_known and urgent is not None and urgent() and getattr(resc, "warm", None) is not None:
                 resc.warm()  # the pick (a minute or more) runs while the fill reaches the gone stretch
             sx = ThreadPoolExecutor(max_workers=1, thread_name_prefix="promote-search")
+            syx = ThreadPoolExecutor(max_workers=1, thread_name_prefix="promote-sync")
 
         def gave_up(err, final=False):
             """The rebuild gave up. While the torrent copy is counted on, it brings the stretch (resc is
             None after); otherwise the file fails as without a rebuild."""
             nonlocal resc, ffd, owned
+            settle()  # the fill file is rewritten below: every chunk in done is durable first
             if not final and torrent is not None and not tor_wrong:
                 tor_start(start)
                 if tor_usable():
@@ -3181,6 +3200,10 @@ def _fill_middle(reader, row, stub, lib, chunk_size, digests, fpath, want, retry
         owned: set = set()
         parked: set = set()  # in done, but unwritten: the repair writes them (not local for a torrent or a rescue)
         unlisted: set = set()  # verified and written, not in the fill file yet (a rescue is watching)
+        # While a rescue exists, a chunk is synced in groups, not one by one: the rescue reads the page cache
+        # at once (seen), the fill file lists a chunk only after the sync that covers it (flush)
+        dirty: set = set()  # written, in no sync yet
+        flight: list = []  # [(future, chunks)]: the one fdatasync under way
         last_wait = 0.0
         gone = torrent_row(row)  # the release is gone (_probe_gone said so once): a stretch for all the rest
         absent_at: dict = {}  # chunk -> when the copy first said "no such file" for it, since a chunk last read right (_rest_gone)
@@ -3311,6 +3334,7 @@ def _fill_middle(reader, row, stub, lib, chunk_size, digests, fpath, want, retry
             ask.erred, ask.alive, ask.srv = erred, alive, srv
             return ask
         listable = getattr(resc, "listable", None)
+        lower = getattr(resc, "fit_ahead", None)
         holding = getattr(resc, "holding", None)
 
         def wait_line():  # players keep waiting while a chunk is re-read, probed or a stretch rebuilt
@@ -3326,7 +3350,7 @@ def _fill_middle(reader, row, stub, lib, chunk_size, digests, fpath, want, retry
                 skip = set(done) | r.owned()
                 search.update(idx=idx, t=_mono(), fut=sx.submit(
                     _search, reader, [p for p in src.order() if not _is_torrent(p)], idx, n_chunks, skip, start,
-                    end, chunk_size, digests, seen, set(busy.values()), abort))
+                    end, chunk_size, digests, seen, set(busy.values()), abort, None, lower))
 
         def take_search(idx):
             """(gone, run) of the search for chunk idx (or a gone release's, or whose run holds it), waited for; else None"""
@@ -3340,6 +3364,9 @@ def _fill_middle(reader, row, stub, lib, chunk_size, digests, fpath, want, retry
             while not fut.done() and _mono() < until:
                 _wait_futures([fut], timeout=min(1.0, max(0.1, until - _mono())))
                 wait_line()
+                if resc is not None:  # the rescue's early fit starts when the chunks before its A are here
+                    sync_poll()
+                    resc.seen(done - parked, done - parked - unsynced())
             if not fut.done():
                 return None
             if fut.exception() is not None:
@@ -3357,14 +3384,37 @@ def _fill_middle(reader, row, stub, lib, chunk_size, digests, fpath, want, retry
                 search.clear()
             return gone_, run_ | {other} if other != idx else run_
 
+        def sync_poll(wait=False):
+            """Ends the sync that is done (or, with `wait`, the one under way) and starts one for `dirty`."""
+            if flight and (wait or flight[0][0].done()):
+                fut, _ = flight.pop()
+                t_w = _mono()
+                try:
+                    fut.result()
+                except OSError as e:  # nothing it covered is listed: this raises before the next flush
+                    raise LocalWriteError(e) from e
+                finally:
+                    resc.sync_wait_s = getattr(resc, "sync_wait_s", 0.0) + _mono() - t_w  # the loop's seconds blocked on a sync (logged at "stretch ready")
+            if not flight and dirty:
+                flight.append((syx.submit(os.fdatasync, fd), set(dirty)))
+                dirty.clear()
+
+        def unsynced() -> set:
+            return dirty | (flight[0][1] if flight else set())
+
+        def settle():
+            while flight or dirty:
+                sync_poll(wait=True)
+
         def flush():
             # A chunk goes into the fill file once the chunks through the next video cue are verified:
             # a stretch that starts at a cue inside it takes it first, so no reader has its bytes
             # of a stretch that is rebuilt later. The rebuild lists the chunks it owns.
+            held = unsynced()
             for k in sorted(unlisted):
                 if k in owned:
                     unlisted.discard(k)
-                elif listable is None or listable(k, done):
+                elif k not in held and (listable is None or listable(k, done)):
                     try:
                         os.write(ffd, f"{start + k * chunk_size}\n".encode())
                     except OSError as e:
@@ -3379,7 +3429,8 @@ def _fill_middle(reader, row, stub, lib, chunk_size, digests, fpath, want, retry
             if resc is not None:
                 owned = resc.owned()  # before finished(): a chunk listed in between is in both
                 done |= resc.finished()
-                resc.seen(done - parked)
+                sync_poll()
+                resc.seen(done - parked, done - parked - unsynced())
                 needed = resc.needed()
                 if parked & set(needed):  # a rescue waits for a chunk only the repair writes, after this fill
                     raise ChunkMismatch(start + min(parked & set(needed)) * chunk_size)
@@ -3500,6 +3551,8 @@ def _fill_middle(reader, row, stub, lib, chunk_size, digests, fpath, want, retry
                     if late:
                         wait_line()  # at once: tierfs gives a silent fill file up soon after this
             tick = min(1.0, hedge_s) if hot and hedge_s else 1.0
+            if flight:
+                tick = min(tick, 0.2)  # the sync's end is told to the rebuild and the fill file on the next turn
             if not busy and not late:
                 if resc is not None:
                     resc.idle(tick)  # only the rebuild is left
@@ -3562,7 +3615,7 @@ def _fill_middle(reader, row, stub, lib, chunk_size, digests, fpath, want, retry
                                 found = found or _search(
                                     reader, [p for p in src.order() if not _is_torrent(p)], idx, n_chunks,
                                     done | resc.owned(), start, end, chunk_size, digests, seen,
-                                    set(busy.values()), abort, wait_line)
+                                    set(busy.values()), abort, wait_line, lower)
                                 gone = found[0]
                                 if gone is None:  # every read came back unknown: the next gone chunk asks again
                                     probe_after = 0.0
@@ -3572,9 +3625,9 @@ def _fill_middle(reader, row, stub, lib, chunk_size, digests, fpath, want, retry
                             if not gone and idx not in resc.owned():  # the lost run around it, in one stretch
                                 run = found[1] if found else set() if absent else _dead_run(
                                     reader, [p for p in src.order() if not _is_torrent(p)], idx, n_chunks,
-                                    done | resc.owned(), start, end, chunk_size, digests, seen, wait_line)
+                                    done | resc.owned(), start, end, chunk_size, digests, seen, wait_line, lower)
                             if gone:
-                                resc.seen(done - parked)  # the rest is every chunk that is not local now
+                                resc.seen(done - parked, done - parked - unsynced())  # the rest is every chunk that is not local now
                             if resc.take(idx, rest=gone, more=run):
                                 # no copy has it: the live stitch rebuilds the stretch around it
                                 log.warning("chunk at %d is gone from every copy; rebuilding its stretch", off)
@@ -3606,19 +3659,24 @@ def _fill_middle(reader, row, stub, lib, chunk_size, digests, fpath, want, retry
                     w_ = 0
                     while w_ < n:
                         w_ += os.pwrite(fd, view[w_:], off + w_)
-                    os.fdatasync(fd)
                     if resc is None:
+                        os.fdatasync(fd)
                         os.write(ffd, f"{off}\n".encode())
                 except OSError as e:  # the local stub or fill file, not the reader
                     raise LocalWriteError(e) from e
                 done.add(idx)
                 if resc is not None:
                     unlisted.add(idx)
+                    dirty.add(idx)
+                    sync_poll()
+                    while len(unsynced()) >= SYNC_GROUP_MAX:
+                        sync_poll(wait=True)
                 if tor and not tor_lead and torrent.eta(0, row["size"]) == 0.0:
                     tor_lead = True  # every piece is in: a local read beats a Usenet miss per chunk
                     src.lead_extra()
                     log.warning("the torrent copy is complete: read first from now on")
         if resc is not None:
+            settle()
             flush()
             if (err := resc.error()) is not None:
                 gave_up(err, final=True)  # after its last chunk was listed: the patch at B or the cues failed
@@ -3634,6 +3692,8 @@ def _fill_middle(reader, row, stub, lib, chunk_size, digests, fpath, want, retry
             sx.shutdown(wait=False, cancel_futures=True)
         if resc is not None:
             resc.close()
+        if syx is not None:
+            syx.shutdown(wait=True)  # a sync under way ends before its fd closes
         for x in (fd, ffd):
             if x is not None:
                 os.close(x)

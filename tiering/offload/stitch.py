@@ -7160,7 +7160,12 @@ def _plan(a, rep, work, beside, due):
     # ---- align
     off = find.result() if find else find_offset(src, repl, cA, cB, tail, rep)
     lap("audio_offset")
-    voff, vmargin = video_align(src, repl, cA - 0.5, off, big=vt["w"] > GPU_SHRINK_W)
+    # the packet hashes need only `off`: they run beside video_align (ffmpeg, by path; each layout handle has one reader)
+    (voff, vmargin), *hs = side_by_side(
+        lambda: video_align(src, repl, cA - 0.5, off, big=vt["w"] > GPU_SHRINK_W),
+        *([lambda: window_packets(orig, cA - HASH_WINDOW_S, cA, hashed=True),
+           lambda: window_packets(rm, cA - HASH_WINDOW_S + off - 3, cA + off + 3, hashed=True)] if rm else []))
+    ohash, rhash = hs or ({}, {})
     lap("video_align")
     rep["video_align"] = {"offset_s": None if voff is None else round(voff, 4), "margin": round(vmargin, 3),
                           "audio_minus_video_ms": None if voff is None else round((off - voff) * 1000, 1)}
@@ -7202,8 +7207,6 @@ def _plan(a, rep, work, beside, due):
     strat = {t["number"]: {"track": t["number"], "type": okind.get(t["type"], t["type"]), "codec": t["codec"],
                            "lang": t["lang"], "strategy": "none", "loses": [], "notes": []} for t in otr}
     copy_pk = {}
-    ohash, rhash = side_by_side(lambda: window_packets(orig, cA - HASH_WINDOW_S, cA, hashed=True),
-                                lambda: window_packets(rm, cA - HASH_WINDOW_S + off - 3, cA + off + 3, hashed=True)) if rm else ({}, {})
     lap("hashes")
     rmap, toffs, rframes = {}, {}, {}
     raud = [x for x in rstreams if x.get("codec_type") == "audio"]

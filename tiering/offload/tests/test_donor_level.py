@@ -4,6 +4,7 @@ import os
 import struct
 import subprocess
 import sys
+import threading
 from types import SimpleNamespace
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -292,3 +293,42 @@ def test_a_matroska_plan_tells_donor_level_the_originals_channels(monkeypatch, t
     with sx.ThreadPoolExecutor(1) as ex, pytest.raises(Seen):
         sx._plan(a, {}, str(tmp_path), ex.submit, [])
     assert (seen["oc"], seen["int_enc"]) == (8, False)
+
+
+def test_the_plan_runs_the_packet_hashes_beside_the_video_alignment(monkeypatch, tmp_path):
+    """video_align and both windows of packet hashes are out at once (a barrier of three), and a refusal in one still ends the plan"""
+    class Seen(Exception):
+        pass
+
+    def stop(*a, **k):
+        seen.update(k)
+        raise Seen
+    seen = {}
+    gate = threading.Barrier(3)
+    fails = []
+
+    def meet(*a, **k):
+        gate.wait(5)  # BrokenBarrierError when the three are not out together
+        if fails:
+            raise sx.Refuse("no")
+        return 0.0, 1.0
+    monkeypatch.setattr(sx, "window_packets", lambda m, lo, hi, want=None, hashed=False: meet() and {})
+    vt = {"number": 1, "type": 1, "codec": "V_MPEG4/ISO/AVC", "w": 1920, "h": 1080, "private": b"", "dd": 0, "lang": "und"}
+    at = {"number": 2, "type": 2, "codec": "A_EAC3", "ch": 8, "rate": 48000, "lang": "eng", "private": b""}
+    lay = SimpleNamespace(scale=sx.NS, tracks={1: vt, 2: at}, vcues=lambda: [(0, 100), (2 * sx.NS, 900)], duration=0, end=1000, first_cluster=0,
+                          clusters=lambda *a, **k: iter([]))
+    streams = [{"codec_type": "video", "codec_name": "h264"}, {"codec_type": "audio", "codec_name": "eac3", "channels": 8, "tags": {"language": "eng"}}]
+    for k, v in dict(open_layout=lambda p: lay, live_ramp=lambda *a: None, find_offset=lambda *a: 0.0, ffprobe_json=lambda *a, **k: {"streams": streams},
+                     gap_stats=lambda *a: ({}, 0), aux_layout=lambda *a: {2: (0, 2 * sx.NS, [0])}, MkvLayout=lambda p: lay,
+                     video_align=meet, donor_fit=lambda *a: {}, _mkv_start=lambda m: 0.0, kept_subs=lambda *a: ({}, {}),
+                     ended_audio=lambda *a: set(), hdr_meta=lambda p: {}, stretch_ps=lambda m, v, *a: v, parse_cp=lambda c, p: {"nal_len": 4, "nals": []},
+                     junction_at_b=lambda *a: ([], [], None, None), mean_period=lambda *a: 0, std_fps=lambda p: sx.Fraction(24),
+                     donor_level=stop).items():
+        monkeypatch.setattr(sx, k, v)
+    a = SimpleNamespace(orig="o", repl="r", at=100, to=900, lost=False, synth_lost=False, synth_shift=None, video_encoder="h264_nvenc")
+    with sx.ThreadPoolExecutor(1) as ex, pytest.raises(Seen):
+        sx._plan(a, {}, str(tmp_path), ex.submit, [])
+    fails.append(1)
+    gate.reset()
+    with sx.ThreadPoolExecutor(1) as ex, pytest.raises(sx.Refuse):
+        sx._plan(a, {}, str(tmp_path), ex.submit, [])
