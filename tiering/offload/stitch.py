@@ -69,6 +69,7 @@ FILL_MIN = 0.95          # an interval whose picture fills less of its room than
 FILL_TARGET = 0.97       # share of its room a richer encode aims at (same lab)
 FILL_PASSES = 5          # most asking rounds of an interval run (refill; same lab)
 FILL_STEP = 2.5          # most one round raises the rate (same lab)
+LIVE_SIDE = 2              # encodes a live piece runs side by side on the GPU: 4K takes a quarter less time than one by one, three gain no more (lab 4619)
 LIVE0_MIN, LIVE0_TARGET, LIVE0_STEP = 0.8, 0.92, 1.8  # a live rebuild's round 0: deploy 71's one pass, which ran at 1.88x realtime live on a 4K row
 COPY_MIN_MATCH = 0.95    # share of the original's packets found again in the replacement
 COPY_MIN_PKTS = {1: 20, 2: 20, 17: 3}
@@ -1636,9 +1637,10 @@ def _sar(st):
         return 1.0
 
 
-def side_by_side(*fs):
-    """the results of calls that each wait for an ffmpeg or a file of their own (ours and the donor's picture): a viewer waits"""
-    with ThreadPoolExecutor(len(fs)) as ex:
+def side_by_side(*fs, most=None):
+    """the results of calls that each wait for an ffmpeg or a file of their own (ours and the donor's picture): a viewer
+    waits. most: so many at a time"""
+    with ThreadPoolExecutor(most or len(fs)) as ex:
         return [x.result() for x in [ex.submit(f) for f in fs]]
 
 
@@ -8650,7 +8652,9 @@ def build_chunk(S, c):
             if live:  # a viewer waits: start at the rate that filled the run before, so fewer intervals are encoded twice
                 bps, maxr = bps * getattr(S, "carry", 1.0), maxr * getattr(S, "carry", 1.0)
             t_base = time.monotonic()
-            vpk.update(run_encode(a, b, bps, maxr, "video_%d_%d.mkv" % (c, a)))
+            for got in side_by_side(*[functools.partial(run_encode, x, y, bps, maxr, "video_%d_%d.mkv" % (c, x))
+                                      for x, y in (halves([(a, b)]) if live else [(a, b)])]):
+                vpk.update(got)
             rate.update({i: bps for i in range(a, b)})
             if thin:
                 rooms = [room_bytes(ivs, i, S.aux_by[i], S.kidx, S.N, S.ps_est, S.pid, S.fb)[1] for i in range(a, b)]
@@ -8754,6 +8758,17 @@ def enc_intervals(S, i0, i1):
     return ({i: g[0] for i, g in zip(range(i0, i1), got)}, {i: g[1] for i, g in zip(range(i0, i1), got)})
 
 
+def halves(asks):
+    """live asks (a, b, …) to run side by side: with fewer than LIVE_SIDE of them each is cut in LIVE_SIDE parts at cue intervals"""
+    if len(asks) >= LIVE_SIDE:
+        return asks
+    out = []
+    for a, b, *more in asks:
+        cut = sorted({a + (b - a) * k // LIVE_SIDE for k in range(LIVE_SIDE + 1)})
+        out += [(x, y, *more) for x, y in zip(cut, cut[1:])]
+    return out
+
+
 def refill(a, b, bps, maxr, rooms, vpk, rate, run, fits, passes=FILL_PASSES, deadline=None, last=0.0, now=None):
     """the fill rounds of cue intervals [a, b) (encoded at bps / maxr): Quick Sync lands far under its target at a high
     rate, so each round asks every interval under FILL_MIN of its room for a richer encode (FILL_TARGET over its fill, at
@@ -8796,14 +8811,22 @@ def refill(a, b, bps, maxr, rooms, vpk, rate, run, fits, passes=FILL_PASSES, dea
                   " ".join("[%d,%d)@%.2f" % (a + g[0], a + g[1], g[2]) for g in groups) or "none")
         if not groups:
             break
-        for ga, gb, f, _l, _s in groups:
+        asks, ahead = [(g[0], g[1], g[2]) for g in groups], []
+        if deadline is not None and p_ == 0:  # a viewer waits, and this round runs whatever the time
+            asks, t_g = halves(asks), now()
+            ahead = side_by_side(*[functools.partial(run, a + x, a + y, bps * f, maxr * f) for x, y, f in asks], most=LIVE_SIDE)
+            per_iv = (now() - t_g) * min(len(asks), LIVE_SIDE) / sum(y - x for x, y, _f in asks)  # as one encode alone: a later round's are
+        for ga, gb, f in asks:
             if deadline is not None and p_ > 0 and now() + per_iv * (gb - ga) > deadline:
                 log.info("fills [%d,%d) stop at round %d: %.1f s left, an interval took %.2f s", a, b, p_, deadline - now(), per_iv)
                 stop = True
                 break
-            t_g = now()
-            got_g = run(a + ga, a + gb, bps * f, maxr * f)
-            per_iv = (now() - t_g) / max(gb - ga, 1)
+            if ahead:
+                got_g = ahead.pop(0)
+            else:
+                t_g = now()
+                got_g = run(a + ga, a + gb, bps * f, maxr * f)
+                per_iv = (now() - t_g) / max(gb - ga, 1)
             for i, v2 in got_g.items():
                 if not fits(i, v2):
                     hi[i] = min(hi.get(i, f), f)

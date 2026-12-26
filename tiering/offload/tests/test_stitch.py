@@ -1752,6 +1752,39 @@ def test_a_thin_quick_sync_run_is_encoded_again_richer_and_the_intervals_that_fi
     assert [x["rate"] for x in per] == [int(asked[1]), int(asked[2]), int(asked[1])]
 
 
+def test_side_by_side_runs_so_many_at_a_time_and_keeps_the_order():
+    import threading
+    lock, open_, top, pair = threading.Lock(), [0], [0], threading.Barrier(2)
+
+    def call(k):
+        with lock:
+            open_[0] += 1
+            top[0] = max(top[0], open_[0])
+        pair.wait(10)  # breaks when the calls run one after another
+        with lock:
+            open_[0] -= 1
+        return k
+    assert st.side_by_side(*[lambda k=k: call(k) for k in range(4)], most=2) == [0, 1, 2, 3]
+    assert top[0] == 2
+
+
+def test_halves_cuts_a_lone_ask_at_an_interval_and_leaves_enough_asks_alone():
+    assert st.halves([(3, 8, 1.5)]) == [(3, 5, 1.5), (5, 8, 1.5)]
+    assert st.halves([(3, 4)]) == [(3, 4)]  # one interval cannot be cut
+    assert st.halves([(0, 1), (2, 9)]) == [(0, 1), (2, 9)]
+
+
+def test_a_live_piece_is_encoded_as_two_halves_and_any_other_piece_in_one_go(tmp_path, monkeypatch):
+    cmds = []
+    real = st.side_by_side
+    monkeypatch.setattr(st, "side_by_side", lambda *fs, **k: cmds.append([f.args[:2] for f in fs]) or real(*fs, **k))
+    _fill_chunk(tmp_path, monkeypatch, "hevc_qsv", lambda ne, k: 3900, n=4, extra=dict(refill_deadline=0.0))
+    assert cmds[0] == [(0, 2), (2, 4)]
+    cmds.clear()
+    _fill_chunk(tmp_path, monkeypatch, "hevc_qsv", lambda ne, k: 3900, n=4)
+    assert cmds[0] == [(0, 4)]
+
+
 def test_a_busy_interval_between_two_thin_ones_keeps_its_picture_and_each_thin_one_is_filled_alone(tmp_path,
                                                                                                     monkeypatch):
     # interval 0 is a run of its own (its room is under RUN_RATIO of the others'); in the run 1..3 the thin
@@ -3931,8 +3964,9 @@ def test_live_refill_past_deadline_runs_deploy_71s_one_pass_and_no_more():
 
 
 def test_live_refill_stops_at_the_first_group_past_the_deadline_and_runs_nothing_later():
-    # round 0: groups 0, 2, 4 (3 s each); round 1 asks five groups: the first runs (9 + 3 <= 13), the second does not
-    asked = _live_refill([700, 900, 700, 900, 700], [3.0], deadline=13.0)
+    # round 0: groups 0, 2, 4 (3 s each on this clock, 9 s as two at a time: 6 s for one alone); round 1 asks five groups:
+    # the first runs (9 + 6 <= 15) and takes 5 s, the second does not
+    asked = _live_refill([700, 900, 700, 900, 700], [3.0, 3.0, 3.0, 5.0], deadline=15.0)
     assert len(asked) == 4 and asked[3][:2] == (0, 1)  # not the third group, not a round 2
 
 
@@ -3963,6 +3997,7 @@ def test_live_refill_estimates_with_the_previous_groups_wall_not_the_base_encode
 
 
 def test_a_live_piece_starts_at_the_rate_the_piece_before_ended_at(tmp_path, monkeypatch):
+    monkeypatch.setattr(st, "LIVE_SIDE", 1)  # the encodes are counted one by one
     # piece 1 fills half its room, then 90% at 1.8 times the rate; piece 2 starts there and needs one encode
     late = {"refill_deadline": -1e9}  # past: round 0 only
     asked, per = _fill_chunk(tmp_path, monkeypatch, "hevc_qsv", lambda ne, k: 2000 if ne == 1 else 3600, extra=late, builds=2)
@@ -3971,6 +4006,7 @@ def test_a_live_piece_starts_at_the_rate_the_piece_before_ended_at(tmp_path, mon
 
 
 def test_a_carried_rate_that_overflows_an_interval_is_lowered_for_the_next_piece(tmp_path, monkeypatch):
+    monkeypatch.setattr(st, "LIVE_SIDE", 1)  # the encodes are counted one by one
     # piece 2 (encode 3) is a quarter over its room at interval 1: that one is encoded alone again (4), piece 3 starts lower
     late = {"refill_deadline": -1e9}
     asked, per = _fill_chunk(tmp_path, monkeypatch, "hevc_qsv", lambda ne, k: 2000 if ne == 1 else (
