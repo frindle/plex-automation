@@ -5775,6 +5775,8 @@ def gpu_video_filter(v, pf):
             m = re.fullmatch(r"pad=(\d+):(\d+):(\d+):(\d+):black", x)
             if m:
                 x = "pad_vaapi=w=%s:h=%s:x=%s:y=%s" % m.groups()
+                if v.get("primaries") == "bt2020" or v.get("trc") in HDR_TRC:  # under bt2020 primaries the fill is 0/0/0, green (lab)
+                    x = "setparams=color_primaries=bt709,%s,setparams=color_primaries=%s" % (x, v.get("primaries") or "unknown")
             elif x in gpu:
                 x = gpu[x]
             elif not (x.startswith("crop=") or x == FREEZE):
@@ -5784,13 +5786,19 @@ def gpu_video_filter(v, pf):
     pre, post = tr(v.get("pre_vf")), tr(v.get("post_vf"))
     w, h = v.get("fit") or (v["w"], v["h"])
     # the tone map is Quick Sync's VPP, last: tonemap_vaapi refuses frames without mastering-display data (lab 2289,
-    # EINVAL); vpp_qsv tone maps them too. Pads before it stay p010 black, which maps to black. vpp_qsv leaves the
+    # EINVAL); vpp_qsv tone maps them too. vpp_qsv leaves the
     # frames tagged PQ (lab 2291): setparams gives them our tags, else the encoder writes PQ and ffmpeg converts on the CPU
     tags = "setparams=color_primaries=%s:color_trc=%s:colorspace=%s:range=%s" % tuple(
         v.get(k) if v.get(k) not in (None, "unknown") else d for k, d in
         (("primaries", "bt709"), ("trc", "bt709"), ("space", "bt709"), ("range", "tv")))
-    return ",".join(["hwupload"] + list(filter(None, tag_gap(v)[:1])) + ["setfield=mode=prog"] * (v.get("fake_il") is not None) + pre + ["fps=%s" % v["fps"], "scale_vaapi=w=%d:h=%d:format=%s" % (w, h, "p010" if tone else fmt)]
-                    + post + ["hwmap=derive_device=qsv", "format=qsv"] + (["vpp_qsv=format=%s:tonemap=1" % fmt, tags] if tone else []))
+    # pad_vaapi's fill follows the primaries tag, not the pixel format: bt2020 frames get zeros (grey bars of 69-75 after
+    # the tone map, lab). Behind the tone map and its SDR tags it fills limited-range black, so the post filters run there
+    qsv = ["hwmap=derive_device=qsv", "format=qsv"]
+    head = ["hwupload"] + list(filter(None, tag_gap(v)[:1])) + ["setfield=mode=prog"] * (v.get("fake_il") is not None) + pre + [
+        "fps=%s" % v["fps"], "scale_vaapi=w=%d:h=%d:format=%s" % (w, h, "p010" if tone else fmt)]
+    if not tone:
+        return ",".join(head + post + qsv)
+    return ",".join(head + qsv + ["vpp_qsv=format=%s:tonemap=1" % fmt, tags] + (["hwmap=derive_device=vaapi", "format=vaapi"] + post + qsv) * bool(post))
 
 
 def video_cmd(v, src, ss, dur, bps, maxrate, bufsize, keys, out, frames=None):
