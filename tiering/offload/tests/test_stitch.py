@@ -569,8 +569,63 @@ def test_pick_stream_language_and_fallback():
                {"codec_type": "audio", "codec_name": "eac3", "tags": {"language": "fre"}}]
     assert st.pick_stream(streams, "audio", "fra", set(), "eac3") == (1, "")
     idx, note = st.pick_stream(streams, "audio", "deu", set())
-    assert idx == 0 and "first" in note
+    assert idx == 0 and "no deu" in note
     assert st.pick_stream(streams, "subtitle", "eng", set())[0] is None
+
+
+def test_pick_stream_with_no_language_match_still_takes_the_main_track_of_the_right_kind():
+    # a donor whose tracks carry no language tag, a commentary first: our English main sound is never fed from it
+    def a(ch, comment=False):
+        return {"codec_type": "audio", "codec_name": "ac3", "channels": ch, "disposition": {"comment": int(comment)}}
+    streams = [{"codec_type": "video"}, a(2, True), a(6)]
+    used = set()
+    i, note = st.pick_stream(streams, "audio", "eng", used, "ac3", och=6)
+    assert i == 1 and "eng" in note
+    used.add(i)
+    assert st.pick_stream(streams, "audio", "eng", used, "ac3", och=2, ocomment=True)[0] == 0  # our commentary, theirs
+
+
+def test_pick_stream_keeps_the_donors_first_track_for_a_foreign_track_of_ours():
+    # sv here, swe in the donor: no match by spelling, the English dub must not outrank the donor's first track
+    streams = [{"codec_type": "video"}, _snd("ac3", 6, "swe"), _snd("ac3", 6, "eng")]
+    used, got = set(), []
+    for lang in ("sv", "eng"):
+        i, _ = st.pick_stream(streams, "audio", lang, used, "ac3", och=6)
+        used.add(i)
+        got.append(i)
+    assert got == [0, 1]
+
+
+def test_pick_stream_without_a_language_match_ranks_a_commentary_last_even_with_more_channels():
+    streams = [{"codec_type": "video"}, {**_snd("ac3", 6), "disposition": {"comment": 1}}, _snd("ac3", 6)]
+    assert st.pick_stream(streams, "audio", "eng", set(), "ac3", och=2)[0] == 1
+
+
+def _snd(codec, ch, lang=None):
+    return {"codec_type": "audio", "codec_name": codec, "channels": ch, "tags": {"language": lang} if lang else {}}
+
+
+@pytest.mark.parametrize("lang, donor, ours, want", [
+    # a track of ours with no language tag never lands on a foreign donor track while an English one exists
+    ("und", [_snd("truehd", 8, "eng"), _snd("ac3", 6, "fra")], [("truehd", 8, False), ("ac3", 6, False)], [0, 0]),
+    ("und", [_snd("truehd", 6, "eng"), _snd("truehd", 6, "ita")], [("ac3", 6, False), ("truehd", 6, True)], [0, 0]),
+    ("und", [_snd("ac3", 6, "eng"), _snd("truehd", 6, "ita")], [("ac3", 6, False), ("truehd", 6, True)], [0, 0]),
+    # a foreign track of ours: the donor's first track, whatever stands behind it
+    ("sv", [_snd("ac3", 2, "swe"), _snd("truehd", 8, "eng")], [("truehd", 8, True)], [0]),
+    ("sv", [{**_snd("ac3", 6, "swe"), "disposition": {"comment": 1}}, _snd("ac3", 6, "eng")], [("ac3", 6, False)], [0]),
+    ("eng", [_snd("ac3", 6, "fra"), _snd("ac3", 6)], [("ac3", 6, False)], [1]),
+    ("eng", [_snd("ac3", 2), _snd("ac3", 6), _snd("truehd", 6)], [("truehd", 6, True)], [0]),
+    # an untagged donor: ties stay with its first track, not an unused track of unknown content
+    ("eng", [_snd("truehd", 8), _snd("ac3", 2), _snd("ac3", 6)], [("truehd", 8, True), ("ac3", 6, False)], [0, 0]),
+])
+def test_pick_stream_without_a_language_match_prefers_english_and_the_first_track(lang, donor, ours, want):
+    streams = [{"codec_type": "video"}] + donor
+    used, got = set(), []
+    for codec, ch, lossless in ours:
+        i, _ = st.pick_stream(streams, "audio", lang, used, codec, och=ch, olossless=lossless)
+        used.add(i)
+        got.append(i)
+    assert got == want
 
 
 def test_pick_stream_takes_the_surround_main_track_not_an_unused_stereo_one():
