@@ -100,7 +100,7 @@ GONE_MASS = 25  # this many rows past the grace at once look like an unmounted d
 ALERT_EVENTS = ("promote_short_remote", "takeover_orphan", "substitute_hash_failed",
                 "substitute_arr_unsettled", "substitute_plex_unsettled",
                 "promote_disk_full", "promote_write_error", "promote_stub_unrepairable", "nzb_corrupt",
-                "parity_repaired", "parity_repair_failed")
+                "parity_repaired", "parity_repair_failed", "torrent_seeders_unknown")
 ONCE_KINDS = ALERT_EVENTS + ("l_missing", "l_gone", "promote_stuck", "lost_file",
                              "substitute_hash_gave_up", "orphan_l_incomplete", "lost_l_missing",
                              "l_shuffle")  # alerted once per id, ever
@@ -3279,10 +3279,13 @@ class Runner:
             db = self._open()
             try:
                 found = [id for id, title in torrent.scan(db, cfg).items() if title]
+                low = [id for id, n in torrent.check_seeders(db, cfg).items() if n < torrent.SEEDERS_MIN]
             finally:
                 db.close()
             if found:
                 log.info("torrent copies found for %s", ", ".join(found))
+            if low:
+                log.warning("few torrent seeders: %s is to be brought back whole", ", ".join(low))
         except Exception as e:  # noqa: BLE001  # the next hour asks again
             log.warning("torrent scan: %s", type(e).__name__)
 
