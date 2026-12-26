@@ -643,9 +643,9 @@ def test_one_check_per_day_and_off_by_default(tmp_path, monkeypatch):
     e = SeedEnv(tmp_path, monkeypatch)
     e.body = _feed(_item("T", "TL", 100, 30, IH))
     e.run(1e9)
-    e.run(1e9 + DAY - 60)
+    e.run(1e9 + tt.SEEDERS_EVERY_S - 60)
     assert e.calls == 1
-    e.run(1e9 + DAY + 60)
+    e.run(1e9 + tt.SEEDERS_EVERY_S + 60)
     assert e.calls == 2
     off = dataclasses.replace(e.cfg, offload=False)
     assert tt.check_seeders(e.db, off, now=1e9 + 9 * DAY, get=e.get) == {} and e.calls == 2
@@ -803,10 +803,21 @@ def test_an_outage_gives_one_alert_and_a_later_silence_gives_another(tmp_path, m
     assert len(e.events("torrent_seeders_unknown")) == 2
 
 
+def test_a_row_that_never_answers_does_not_mute_the_alert_for_the_others(tmp_path, monkeypatch):
+    e = SeedEnv(tmp_path, monkeypatch, ids=("a", "b", "c"))
+    st.kv_set(e.db, "torrent:seeders:a", {"since": 1e9 - 30 * DAY, "tried_ts": 1e9, "alerted": True})
+    for i in "bc":
+        st.kv_set(e.db, f"torrent:seeders:{i}", {"seeders": 30, "ok_ts": 1e9 - (i == "c") * 0.9 * DAY, "since": 1e9 - 30 * DAY})
+    e.body = OSError("down")
+    for h in range(0, 24 * 6, 3):
+        e.run(1e9 + h * 3600)
+    assert [x["detail"]["rows"] for x in e.events("torrent_seeders_unknown")] == [3]
+
+
 def test_a_row_is_stored_when_it_is_answered_and_a_failed_row_is_retried_within_the_day(tmp_path, monkeypatch):
-    e = SeedEnv(tmp_path, monkeypatch, ids=[f"r{i}" for i in range(48)])
+    e = SeedEnv(tmp_path, monkeypatch, ids=[f"r{i}" for i in range(200)])
     e.body = _feed(_item("T", "TL", 100, 30, IH))
-    assert len(e.run(1e9)) == 3 and sum(st.kv_get(e.db, f"torrent:seeders:r{i}").get("ok_ts", 0) > 0 for i in range(48)) == 3
+    assert len(e.run(1e9)) == 15 and sum(st.kv_get(e.db, f"torrent:seeders:r{i}").get("ok_ts", 0) > 0 for i in range(200)) == 15
     last, worst, ok = {}, 0, _feed(_item("T", "TL", 100, 30, IH))
     for n in range(24 * 12):
         now = 1e9 + 3600 + n * 3630
@@ -814,7 +825,7 @@ def test_a_row_is_stored_when_it_is_answered_and_a_failed_row_is_retried_within_
         for i in e.run(now):
             worst = max(worst, now - last.get(i, now))
             last[i] = now
-    assert worst <= DAY + 6 * 3630
+    assert worst <= DAY
 
 
 def test_each_answer_is_stored_before_the_next_search_and_a_failed_row_is_not_sent_to_the_back(tmp_path, monkeypatch):

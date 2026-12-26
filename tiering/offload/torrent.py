@@ -850,6 +850,7 @@ def scan(db, cfg, ids=None, limit=10, now=None, **kw) -> dict:
 
 SEEDERS_MIN = 10  # fewer than this and the movie is brought back whole
 SEEDERS_DAY_S = 86400.0
+SEEDERS_EVERY_S = 20 * 3600.0  # due again after 20 h: a few failed runs still leave every row an answer a day
 SEEDERS_ALERT_S = 3 * 86400.0
 
 
@@ -874,10 +875,10 @@ def check_seeders(db, cfg, now=None, *, get=None) -> dict:
     queued = set(st.kv_get(db, "flagged", [])) | {str(e["id"]) for e in st.events(
         db, after_seq=st.kv_get(db, "weekly_flag_cursor", 0)) if e["kind"] == "weekly_flag"}
     busy = any(only(r) for r in prom) or any(str(r["id"]) in queued for r in rows)
-    due = sorted((r for r in rows if now - seen[r["id"]].get("ok_ts", 0) >= SEEDERS_DAY_S),
+    due = sorted((r for r in rows if now - seen[r["id"]].get("ok_ts", 0) >= SEEDERS_EVERY_S),
                  key=lambda r: seen[r["id"]].get("tried_ts", 0))
     out = {}
-    for r in due[:-(-len(rows) // 24) + 1]:  # one spare search for a retry
+    for r in due[:-(-len(rows) // 15) + 1]:  # all of them in 15 hourly runs: room for the searches a failed run loses
         d, twin = seen[r["id"]], twin_of(db, r["id"])
         d["tried_ts"] = now - SEEDERS_DAY_S / 2  # a failed search stays ahead of the rows asked today
         try:
@@ -897,13 +898,14 @@ def check_seeders(db, cfg, now=None, *, get=None) -> dict:
     low = [(seen[r["id"]]["seeders"], r) for r in rows if seen[r["id"]].get("seeders", SEEDERS_MIN) < SEEDERS_MIN]
     if low and not busy:  # decided from the stored counts, so a row found low while another was busy is next
         st.log_event(db, min(low, key=lambda x: x[0])[1]["id"], "weekly_flag", {"reasons": ["torrent seeders"]})
-    silent = [r for r in rows if now - (seen[r["id"]].get("ok_ts") or seen[r["id"]]["since"]) >= SEEDERS_ALERT_S
-              and not seen[r["id"]].get("alerted")]
-    if silent and not any(d.get("alerted") for d in seen.values()):  # one alert for a spell, not one per row
-        st.log_event(db, silent[0]["id"], "torrent_seeders_unknown",
-                     {"days": SEEDERS_ALERT_S // 86400, "rows": len(silent)})
-    for r in silent:
-        seen[r["id"]]["alerted"] = True
+    quiet = {i: now - (d.get("ok_ts") or d["since"]) for i, d in ((r["id"], seen[r["id"]]) for r in rows)}
+    if any(t >= SEEDERS_ALERT_S and not seen[i].get("alerted") for i, t in quiet.items()):
+        # an outage silences the rows over one day: those a day behind the first belong to the same alert
+        spell = [i for i, t in quiet.items() if t >= SEEDERS_ALERT_S - SEEDERS_DAY_S]
+        st.log_event(db, max(spell, key=quiet.get), "torrent_seeders_unknown",
+                     {"days": SEEDERS_ALERT_S // 86400, "rows": len(spell)})
+        for i in spell:
+            seen[i]["alerted"] = True
     for r in rows:
         save(r)
     return out
