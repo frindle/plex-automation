@@ -745,6 +745,69 @@ class _Punched:
 INDEX_MAX = 256 << 20  # far above any real SeekHead, Info, Tracks or Cues (a cue for every frame of three tracks is about 10 MiB)
 
 
+_WALKED = {}  # (device, inode, size, mtime, Cues digest) -> the cues walk_cues found
+
+
+@contextlib.contextmanager
+def _idle_io():
+    """this thread's disk reads at idle priority, as audio_cmd runs ffmpeg, then at the default again"""
+    ion, tid = shutil.which("ionice"), str(threading.get_native_id())
+    try:
+        if ion:
+            subprocess.run([ion, "-c", "3", "-p", tid], capture_output=True, check=False)
+        yield
+    finally:
+        if ion:
+            subprocess.run([ion, "-c", "2", "-n", "4", "-p", tid], capture_output=True, check=False)
+
+
+def cues_path(path):
+    return os.path.join(os.path.dirname(path) or ".", ".cues-" + os.path.splitext(os.path.basename(path))[0])
+
+
+def _cues_sum(cues):
+    return hashlib.sha256(json.dumps(cues).encode()).hexdigest()
+
+
+def cue_hole(m):
+    """(seconds, start, last cue's time, duration) of the widest stretch the video cues skip, up to the end of the film"""
+    ct = [t * m.scale / NS for t, _ in m.vcues()]
+    dur = m.duration * m.scale / NS
+    holes = [(ct[0], 0.0)] + [(y - x, x) for x, y in zip(ct, ct[1:])] + ([(dur - ct[-1], ct[-1])] if dur > 0 else [])
+    return (*max(holes), ct[-1], dur)
+
+
+def keep_cues(stub, stop=None):
+    """None, or why not: the video cues a whole stub's index lacks are walked and kept beside it (cues_path, fsynced) before
+    its middle is punched, so the rebuild finds the clusters around a lost stretch; a hole that is still there is refused"""
+    try:
+        m = open_layout(stub)
+    except OSError as e:
+        return "video cues not kept: %s" % type(e).__name__
+    except Exception:  # noqa: BLE001  # not Matroska: nothing to keep
+        return None
+    try:
+        if not isinstance(m, MkvLayout) or m.vtrack is None or not m.vcues() or cue_hole(m)[0] <= CUE_HOLE_MAX_S:
+            return None
+        m.walk_cues(stop)
+        if (gap := cue_hole(m)[0]) > CUE_HOLE_MAX_S:
+            return f"video cues still skip {gap:.0f} s after the walk"
+        cues = [[t, p] for t, _tr, p in m.added]
+        tmp = cues_path(stub) + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump({"size": m.size, "index": m._cue_tag, "cues": cues, "sum": _cues_sum(cues)}, f)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, cues_path(stub))
+        from . import ops
+        ops._fsync_dir(os.path.dirname(stub) or ".")
+    except (Unsupported, OSError) as e:
+        return "video cues not kept: %s" % type(e).__name__
+    finally:
+        m.f.close()
+    return None
+
+
 class MkvLayout:
     """Matroska container layer: header, tracks, cues, cluster reading, cluster packing."""
 
@@ -776,6 +839,10 @@ class MkvLayout:
         self._load()
         vt = sorted(t["number"] for t in self.tracks.values() if t["type"] == 1)
         self.vtrack = vt[0] if vt else None
+        self.added = []  # cues beyond the Cues element's own (see _more_cues)
+        if self.vtrack is not None and self._cue_src is not None:
+            self._cue_tag = hashlib.sha256(self._cue_src[0]).hexdigest()
+            self._add_cues(self._more_cues())
         fill_ps(self)
 
     def first_key(self, before=None, track=None):
@@ -883,6 +950,42 @@ class MkvLayout:
             have = {p for _t, tr, p in self.cues if tr in (vt, 0)}
             self.cues = sorted(self.cues + [c for c in self._key_cues(vt) if c[2] not in have])
 
+    def _cue_key(self):
+        st = os.stat(self.path)
+        return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, self._cue_tag
+
+    def _add_cues(self, extra):
+        have = {p for _t, tr, p in self.cues if tr in (self.vtrack, 0)}
+        new = [(t, self.vtrack, p) for t, _tr, p in extra if p not in have]
+        self.added += new
+        self.cues = sorted(self.cues + new)
+        return bool(new)
+
+    def _more_cues(self):
+        """[(time, track, position)] the Cues element lacks, as kept beside the stub (keep_cues; once it is punched its
+        clusters cannot be walked); [] when there are none, they are damaged, or the file is a URL"""
+        if str(self.path).startswith(("http://", "https://")):
+            return []
+        try:
+            with open(cues_path(self.path)) as f:
+                d = json.load(f)
+            if d["size"] == self.size and d["index"] == self._cue_tag and d["sum"] == _cues_sum(d["cues"]):
+                return [(t, 0, p) for t, p in d["cues"]]
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
+        return []
+
+    def walk_cues(self, stop=None):
+        """True when the video keyframes the Cues lack were found from the cluster and block headers of this whole file
+        (a punched stub reads zeros there: nothing is found). Once per file and process; a failed walk is not kept."""
+        if self._cue_src is None or self.vtrack is None:
+            return False
+        key = self._cue_key()
+        if key not in _WALKED:
+            with _idle_io():
+                _WALKED[key] = self._key_cues(self.vtrack, stop)
+        return self._add_cues(_WALKED[key])
+
     def sound_end_s(self):
         """seconds the first sound track runs by the muxer's DURATION tag, or None (no tag, no Tags, unreadable)"""
         a = next((t for t in self.tracks.values() if t["type"] == 2), None)
@@ -907,11 +1010,13 @@ class MkvLayout:
             pass
         return None
 
-    def _key_cues(self, vt):
+    def _key_cues(self, vt, stop=None):
         """[(time, track, cluster position relative to the segment data)] of the first video keyframe of
         every cluster, from the cluster and block headers alone (no block data is read or decoded)"""
         out, pos, cl, cend, ts = [], self.first_cluster, None, None, 0
         while pos < self.end:
+            if stop is not None and stop():
+                raise Unsupported("stopped")
             h = self._read(pos, 16)
             if len(h) < 2:
                 break
@@ -3825,10 +3930,11 @@ def _power(cmd):
     return sum(x * x for x in a) / 32768.0 ** 2, len(a)
 
 
-def donor_gain_db(src, oi, repl, ri, cA, cB, off, af=None, dur=None, notes=None, pre=0.5, post=0.5):
+def donor_gain_db(src, oi, repl, ri, cA, cB, off, af=None, dur=None, notes=None, pre=0.5, post=0.5, af_o=None):
     """dB to add to donor audio stream ri (after the filter `af`) so that it plays as loud as original stream oi: the powers of
     both, mono at 8 kHz, in the windows just before cA and after cB (donor time = original time + off). 0.0 when a track is
-    silent, nothing could be measured, the difference is under 1 dB, or a decode failed (said in `notes`); within +-12 dB"""
+    silent, nothing could be measured, the difference is under 1 dB, or a decode failed (said in `notes`); within +-12 dB.
+    af_o is the filter for the original's read"""
     po = pd = n_o = n_d = 0.0
     try:
         for lo, hi in ((cA - pre - LEVEL_WIN_S, cA - pre), (cB + post, cB + post + LEVEL_WIN_S)):
@@ -3841,7 +3947,7 @@ def donor_gain_db(src, oi, repl, ri, cA, cB, off, af=None, dur=None, notes=None,
                 return ["ffmpeg", "-nostdin", "-v", "error", "-ss", "%.3f" % t0, "-t", "%.3f" % (hi - lo), "-i", path,
                         "-map", "0:a:%d" % i, "-vn", "-sn"] + (["-af", f] if f else []) + [
                         "-ac", "1", "-ar", "8000", "-f", "s16le", "-"]
-            (p1, k1), (p2, k2) = _power(cmd(src, oi, lo)), _power(cmd(repl, ri, lo + off, af))
+            (p1, k1), (p2, k2) = _power(cmd(src, oi, lo, af_o)), _power(cmd(repl, ri, lo + off, af))
             po, n_o, pd, n_d = po + p1 * k1, n_o + k1, pd + p2 * k2, n_d + k2
     except ToolError as e:
         if notes is not None:
@@ -3859,12 +3965,15 @@ def donor_gain_db(src, oi, repl, ri, cA, cB, off, af=None, dur=None, notes=None,
 _AC_LAYOUT = {1: "mono", 2: "stereo", 6: "5.1", 8: "7.1"}  # the layouts ffmpeg's -ac 1/2/6/8 write
 
 
-def donor_level(src, oi, repl, ri, och, dch, cA, cB, off, dur=None, notes=None, pre=0.5, post=0.5, int_enc=False):
+def donor_level(src, oi, repl, ri, och, dch, cA, cB, off, dur=None, notes=None, pre=0.5, post=0.5, int_enc=False, oc=0):
     """(the -af for donor stream ri's encodes or None, what was measured for the report): the upmix, then the gain measured on
     it; took_s: the measuring reads sit before the first rebuilt piece of a live rebuild. int_enc: the encoder takes integer
-    samples (DTS, FLAC, MP2, PCM)"""
+    samples (DTS, FLAC, MP2, PCM). oc: the original's channels, when more than the encode writes (och)"""
     t0 = time.monotonic()
     pan = donor_filter(och, dch, 0)
+    # the original's 7.1 is measured through the 8-channel mono mix, whose integer scaling differs from the 6-channel one the
+    # encode's sound gets: fold it to the encode's layout first, in float, so that both sides are measured alike
+    fold = "aformat=sample_fmts=fltp:channel_layouts=%s" % _AC_LAYOUT[och] if oc > och and och in _AC_LAYOUT else None
     # an encode with fewer channels than the donor (7.1 -> a DTS/E-AC-3 core's 5.1, 5.1 -> stereo) downmixes it quieter (lab
     # 2979 dtsx: -2.3 dB): measure it through the layout the encode's -ac gives
     # the sample format matters: swresample scales an integer downmix to stay under full scale and leaves a float one alone, so
@@ -3873,7 +3982,7 @@ def donor_level(src, oi, repl, ri, och, dch, cA, cB, off, dur=None, notes=None, 
     # the encode, 7.7 dB quieter (lab open: 5.1 -> stereo PCM, A-law, ADPCM)
     down = "aformat=sample_fmts=%s:channel_layouts=%s" % ("s32" if int_enc else "fltp", _AC_LAYOUT[och]) \
         if dch > och and och in _AC_LAYOUT else None
-    g = donor_gain_db(src, oi, repl, ri, cA, cB, off, pan or down, dur, notes, pre, post)
+    g = donor_gain_db(src, oi, repl, ri, cA, cB, off, pan or down, dur, notes, pre, post, fold)
     # the encode runs that downmix first, so it is what was measured whatever its own graph does (the framed MP2 graph downmixes
     # in float; the MP3, Opus and HE-AAC encodes keep the integers of a FLAC or PCM donor) and the limiter sees the
     # downmixed sound: the scaled sum cannot clip
@@ -4366,26 +4475,28 @@ def thd_out_timing(data):
 
 THD_BITS = (24, 20, 16, 14, 12, 10, 8)  # significant bits an encode tries in turn while its units are larger than the room
 THD_RATES = (48000, 96000, 192000)      # a unit is 1/1200 s at these: the grid frame_copy places units on
-THD_MAX_CH = 6                          # the widest layout ffmpeg's TrueHD encoder writes (5.1)
+THD_LAYOUT = {2: "stereo", 6: "5.1", 8: "7.1"}  # the layouts of the originals we rebuild, by channels (8: two encodes, thd8_merge); no other layout can be told apart by its count
 THD_MAJOR_UNITS = 16                    # units between the encoder's major syncs (its max_interval)
 THD_FIRST_UNITS = THD_MAJOR_UNITS       # the first join's check byte is probed from this many units: a shorter encode has no major sync before its end
 THD_PROBE_UNITS = 4800                  # a long gap's bit depth is chosen from encodes this long (4 s at 48 kHz) spread over the gap
 
 
-def thd_quant(bits, ch):
-    """the -af tail that hands the TrueHD encoder `bits` significant bits: the samples rounded to that many with one step of
+def thd_quant(bits, ch, rate):
+    """the -af tail that hands the TrueHD encoder `bits` significant bits: the rate and layout of the original's (aeval wants one
+    expression per channel, and nothing may convert after the dither), then the samples rounded to that many with one step of
     triangular dither (random() keeps its state per expression, one per channel), as s32. 24 and up: the encoder's own."""
+    f = "aformat=sample_rates=%d:channel_layouts=%s" % (rate, THD_LAYOUT[ch])
     if bits >= 24:
-        return "aformat=sample_fmts=s32p"
+        return f + ":sample_fmts=s32p"
     q = 1 << (bits - 1)
     e = "|".join("floor(val(%d)*%d+random(0)-random(0)+0.5)/%d" % (c, q, q) for c in range(ch))
-    return "aeval=%s:c=same,aformat=sample_fmts=s32p" % e
+    return "%s,aeval=%s:c=same,aformat=sample_fmts=s32p" % (f, e)
 
 
 def thd_guard(t):
-    """a ToolError when ffmpeg's TrueHD encoder cannot write track t's layout or rate on the grid frame_copy places units on"""
-    if t["ch"] > THD_MAX_CH and t["ch"] != 8:  # 7.1 is two encodes merged (thd8_merge)
-        raise ToolError("ffmpeg's TrueHD encoder writes %d channels at most, the original has %d" % (THD_MAX_CH, t["ch"]))
+    """a ToolError when track t's layout is not one the TrueHD encoder is given as it is, or its rate is off the grid frame_copy places units on"""
+    if t["ch"] not in THD_LAYOUT:
+        raise ToolError("a TrueHD original of %d channels: only 2, 6 and 8 are rebuilt" % t["ch"])
     if t.get("rate") not in THD_RATES:
         raise ToolError("a TrueHD unit is 1/1200 s only at %s Hz, not %s" % ("/".join(map(str, THD_RATES)), t.get("rate")))
 
@@ -4435,7 +4546,7 @@ def thd8_graph(idx, af, rate, bits):
     """ffmpeg's -filter_complex for 7.1: donor stream idx (after the filter af) as a 5.1(side) encode [a], and a 4.0 encode [b] with the
     back pair in channels 2-3 (silent FL, FR). The layout is set before thd_quant: nothing may convert after the dither"""
     # shortcut: inside a gap the 5.1 presentation has no back channels and the stereo one no centre, only a device that cannot decode 7.1 notices
-    pre = ",".join(x for x in (af, "aformat=sample_rates=%d:channel_layouts=7.1" % rate, thd_quant(bits, 8)) if x)
+    pre = ",".join(x for x in (af, thd_quant(bits, 8, rate)) if x)
     return "[0:a:%d]%s,asplit[x][y];[x]pan=5.1(side)|c0=c0|c1=c1|c2=c2|c3=c3|c4=c6|c5=c7[a];[y]pan=4.0|c2=c4|c3=c5[b]" % (idx, pre)
 
 
@@ -4612,7 +4723,8 @@ def aux_map(t, idx, af, thd):
         return ["-filter_complex_threads", "1", "-filter_complex", thd8_graph(idx, af, rate, bits), "-map", "[a]", "-map", "[b]", "-vn", "-sn",
                 "-c:a", audio_enc(t)], None
     if t["codec"] == "A_TRUEHD":
-        af = ",".join(x for x in (af, thd_quant(bits, ch)) if x)
+        af = ",".join(x for x in (af, thd_quant(bits, ch, rate)) if x)
+        return ["-map", "0:a:%d" % idx, "-vn", "-sn", "-c:a", audio_enc(t)], af  # thd_quant's aformat is the rate and layout: no sample changes after the dither (ffmpeg 7.1 only renames 5.1 to 5.1(side))
     return ["-map", "0:a:%d" % idx, "-vn", "-sn", "-c:a", audio_enc(t), "-ar", str(rate), "-ac", str(ch)], af
 
 
@@ -4814,6 +4926,12 @@ def frame_copy(pre, donor, toff, lo, hi, codec, tk, secs, post=None, rate=None):
                 raise ToolError("the donor's frames end before the gap does")
     if not out:
         raise ToolError("the donor has no frame that decodes alone in the gap")
+    if codec == "A_EAC3" and (og := eac3_traits(pre[-1][2])) and any((tr := eac3_traits(x)) and tr[1] != og[1] for _g, x, _du in out):
+        from . import mp4audio  # imports this module
+        fixed = [eac3_set_dialnorm(x, og[1]) for _g, x, _du in out]
+        # all or none (a run of two levels is worse than one step); Atmos (unknown whether its protection covers the header) keeps today's copy
+        if None not in fixed and not mp4audio.eac3_joc(out[0][1]):
+            out = [(g, x, du) for (g, _x, du), x in zip(out, fixed)]
     if err > max(d / 2, 0.001) + secs(1) + 1e-6:  # a stamp rounds by up to a tick
         raise ToolError("the donor's frames sit %.1f ms from the grid, over half a frame (%.1f ms)" % (err * 1000, d * 500))
     return out, err, d
@@ -4960,11 +5078,11 @@ BLOCK_OPTS = {"A_MPEG/L3": ["-reservoir", "0"]}
 
 def enc_rate(t) -> int:
     """the sample rate an encode of audio track t runs at: an AAC track's core (its SBR doubles it on the way out),
-    a DTS track's 48 kHz core at most (the extensions above it are not made)"""
+    a DTS track's core (the extensions above it are not made): the rate itself up to 48 kHz, half of 88.2 and 96 kHz, a quarter above"""
     rate = int(t.get("rate") or 0)
     if canon(t["codec"]) == "A_AAC":
         return aac_core(t)[0] or rate
-    return min(rate, 48000) if t["codec"] == "A_DTS" else rate
+    return rate // 4 if t["codec"] == "A_DTS" and rate > 96000 else rate // 2 if t["codec"] == "A_DTS" and rate > 48000 else rate
 
 
 FLOAT_ENC = ("ac3", "eac3", "aac", "libopus", "libmp3lame", "libvorbis", "wmav1", "wmav2", "pcm_f32le", "pcm_f64le")  # take float samples
@@ -4979,6 +5097,73 @@ def enc_ch(t) -> int:
     """the channels an encode makes: AC-3, E-AC-3 and DTS cores take 5.1 at most (a 7.1 original gets its 5.1 in the
     independent substream; the encoders write no dependent substream or extension)"""
     return min(t["ch"], 6) if t["codec"] in ("A_AC3", "A_EAC3", "A_DTS") else t["ch"]
+
+
+def eac3_traits(data):
+    """(bit/s, dialnorm in dB) of the independent E-AC-3 frame (bsid 11 to 16) the packet `data` opens with, or None: a receiver
+    plays a frame of another dialnorm at another loudness (the decoder in ffmpeg ignores it), and a frame of another size is no
+    continuation. An AC-3 core (bsid 10 or less, as on a Blu-ray 7.1) has other fields: None, the encode keeps its old options"""
+    f = audunits.split("A_EAC3", data, getattr(data, "lace", 0))[0] if data[:2] == b"\x0b\x77" else b""
+    if len(f) < 7 or not 11 <= f[5] >> 3 <= 16 or f[2] >> 6 or f[4] >> 6 == 3:
+        return None
+    return int(len(f) * 8 * (48000, 44100, 32000)[f[4] >> 6] / (256 * (1, 2, 3, 6)[f[4] >> 4 & 3])), -(f[5] << 2 & 28 | f[6] >> 6 or 31)
+
+
+def eac3_opts(data):
+    """ffmpeg's options that make E-AC-3 frames of the size and dialnorm of the independent frame of packet `data`"""
+    tr = eac3_traits(data)
+    return ["-b:a", str(tr[0]), "-dialnorm", str(tr[1])] if tr else []
+
+
+def eac3_own(n, nxt, pre):
+    """eac3_opts of track n's own frames: its first packet from the cluster after the gap (nxt, or None), else, when that
+    cluster holds none of the track, its last before it (pre() lists the packets there)"""
+    p = next((x[3] for x in nxt[3] if x[0] == n), None) if nxt else None
+    return eac3_opts(p) if p is not None else eac3_opts((pre()[-1:] or [(0, 0, b"")])[0][2])
+
+
+def _crc16_ac3(b):
+    c = 0
+    for x in b:
+        c ^= x << 8
+        for _ in range(8):
+            c = ((c << 1) ^ 0x8005 if c & 0x8000 else c << 1) & 0xFFFF
+    return c
+
+
+@functools.lru_cache(maxsize=64)
+def _dn_crc(n, x5, x6):
+    """what changes in the closing CRC of an n-byte E-AC-3 frame when bytes 5 and 6 change by x5, x6 (the CRC is linear)"""
+    d = bytearray(n - 4)
+    d[3], d[4] = x5, x6
+    return _crc16_ac3(d)
+
+
+def eac3_set_dialnorm(data, dn):
+    """the E-AC-3 packet `data` with the dialnorm of each of its frames set to dn dB, or None when it cannot be told that the
+    result is right: a laced block, a dual mono frame (a second dialnorm), or frames that do not tile the packet"""
+    if getattr(data, "lace", 0):
+        return None
+    out = []
+    for f in audunits.split("A_EAC3", data):
+        if len(f) < 9 or f[:2] != b"\x0b\x77" or audunits._eac3_size(f, 0) != len(f) or not 11 <= f[5] >> 3 <= 16 or not f[4] >> 1 & 7:
+            return None
+        b = bytearray(f)
+        b[5], b[6] = b[5] & 0xF8 | -dn >> 2, b[6] & 0x3F | (-dn & 3) << 6
+        b[-2:] = (int.from_bytes(f[-2:], "big") ^ _dn_crc(len(f), b[5] ^ f[5], b[6] ^ f[6])).to_bytes(2, "big")
+        out.append(bytes(b))
+    return b"".join(out)
+
+
+def aud_rate_opts(t, own, opts, bps):
+    """the options that set the rate of the encode of audio track t (opts: its CodecPrivate options, bps: the original's mean rate):
+    the original's own (E-AC-3: eac3_own) or, without them, the rate nearest bps"""
+    cmd = list(own)
+    if t["codec"] not in LOSSLESS and "-q:a" not in opts and "-b:a" not in opts and not own:
+        if fixed_kbps(t):
+            bps = min(fixed_kbps(t), key=lambda k: abs(k * 1000 - bps)) * 1000
+        cmd += ["-b:a", str(int(bps))]
+    return cmd + opts
 
 
 def aux_step_ms(t) -> int:
@@ -5456,7 +5641,7 @@ def _vc1(why):
     return why
 
 
-def rebuild_blockers(path):
+def rebuild_blockers(path, walk=True):
     """Why a live rebuild could not fill a lost stretch of this file, or None when it can: the
     offload keeps such a file local."""
     from . import avistitch, mp4stitch
@@ -5505,13 +5690,6 @@ def rebuild_blockers(path):
         if len(m.vcues()) < 2:  # a stretch needs a cue on each side; seam_cut punches the whole middle below two
             return "fewer than 2 video cues"
         # a rebuild needs a video cue on each side of the lost stretch; an index that stops early leaves the rest unrebuildable
-        ct = [t * m.scale / NS for t, _ in m.vcues()]
-        dur = m.duration * m.scale / NS
-        holes = [(ct[0], 0.0)] + [(y - x, x) for x, y in zip(ct, ct[1:])] + ([(dur - ct[-1], ct[-1])] if dur > 0 else [])
-        gap, at = max(holes)
-        if gap > CUE_HOLE_MAX_S:
-            return f"video cues stop at {ct[-1]:.0f} s of {dur:.0f} s" if at == ct[-1] and dur > 0 and gap == dur - ct[-1] \
-                else f"video cue gap of {gap:.0f} s at {at:.0f} s"
         for x in vt:
             if why := dv_blocker(x["codec"], x["dv"], base_colour(x), carry=True):
                 return why
@@ -5519,11 +5697,35 @@ def rebuild_blockers(path):
                 return why
         if any((x["dv"] or (0,))[0] == 7 for x in vt[1:]):
             return "Dolby Vision profile 7 on a further video track"
+        # the checks below sample the file by its cue list: walk an index that stops early first (keep_cues keeps it)
+        gap, at, last, dur = cue_hole(m)
+        if gap > CUE_HOLE_MAX_S and len(vt) == 1:  # the walk finds the first video track's cues only; extra_video needs each track's
+            if not walk:  # the format watch runs on the runner's main pass: a short index is no format, asked again later
+                return "unreadable (index stops early, not walked)"
+            try:
+                from . import substitute
+                if m.walk_cues(substitute.STOP.is_set):
+                    gap, at, last, dur = cue_hole(m)
+            except (Unsupported, OSError) as e:
+                if isinstance(e, OSError) or substitute.STOP.is_set():  # temporary, not a final refusal
+                    return "unreadable (%s)" % type(e).__name__
+        if gap > CUE_HOLE_MAX_S:
+            return f"video cues stop at {last:.0f} s of {dur:.0f} s" if at == last and dur > 0 and gap == dur - last \
+                else f"video cue gap of {gap:.0f} s at {at:.0f} s"
+        for t in tr:  # a 7.1 sync the plan cannot make ours from: the file's first major sync says the layout (after the cue checks: the read stops at a cue)
+            if t["codec"] == "A_TRUEHD" and t["ch"] == 8 and (
+                    pre := [x for x in window_packets(m, 0, 2, want={t["number"]}).get(t["number"], []) if frame_sync(t["codec"], x[2])]):
+                try:
+                    thd_sync(8, pre)
+                except ToolError as e:
+                    return str(e)
         if vt[0]["codec"] == "V_MPEGH/ISO/HEVC" and (vt[0]["dv"] or (0,))[0] == 7 and dv7_layers(m, vt[0])[1]:
             return "Dolby Vision profile 7 with a full enhancement layer (FEL): its residual cannot be rebuilt on the GPU"
         if vt[0]["codec"] == "V_MPEGH/ISO/HEVC" and (why := hevc_il_blocker(m, vt[0])):  # ilprobe reads the first video track
             return why
-        return av1_blockers(m, vt[0]) if vt[0]["codec"] == "V_AV1" else vp9_blockers(m, vt[0]) if vt[0]["codec"] == "V_VP9" else None
+        if why := av1_blockers(m, vt[0]) if vt[0]["codec"] == "V_AV1" else vp9_blockers(m, vt[0]) if vt[0]["codec"] == "V_VP9" else None:
+            return why
+        return None
     finally:
         m.f.close()
 
@@ -5560,7 +5762,10 @@ def pick_stream(streams, kind, lang, used, ocodec=None, text_only=False, och=Non
     if same:
         return same[0][0], ""
     if cand and aud:
-        return cand[0][0], "no %s track in the replacement, used its first" % lang
+        if lang in ("eng", "und"):  # else the donor's first: which of its tracks is ours cannot be told
+            cand.sort(key=lambda c: (_is_comment(c[1]) != bool(ocomment),
+                                     lang_key(c[1].get("tags", {}).get("language")) not in ("eng", "und")))
+        return cand[0][0], "no %s track in the replacement, used the best fit" % lang
     return None, "no %s track in the replacement" % lang
 
 
@@ -5685,6 +5890,8 @@ def gpu_video_filter(v, pf):
             m = re.fullmatch(r"pad=(\d+):(\d+):(\d+):(\d+):black", x)
             if m:
                 x = "pad_vaapi=w=%s:h=%s:x=%s:y=%s" % m.groups()
+                if v.get("primaries") == "bt2020" or v.get("trc") in HDR_TRC:  # under bt2020 primaries the fill is 0/0/0, green (lab)
+                    x = "setparams=color_primaries=bt709,%s,setparams=color_primaries=%s" % (x, v.get("primaries") or "unknown")
             elif x in gpu:
                 x = gpu[x]
             elif not (x.startswith("crop=") or x == FREEZE):
@@ -5694,13 +5901,19 @@ def gpu_video_filter(v, pf):
     pre, post = tr(v.get("pre_vf")), tr(v.get("post_vf"))
     w, h = v.get("fit") or (v["w"], v["h"])
     # the tone map is Quick Sync's VPP, last: tonemap_vaapi refuses frames without mastering-display data (lab 2289,
-    # EINVAL); vpp_qsv tone maps them too. Pads before it stay p010 black, which maps to black. vpp_qsv leaves the
+    # EINVAL); vpp_qsv tone maps them too. vpp_qsv leaves the
     # frames tagged PQ (lab 2291): setparams gives them our tags, else the encoder writes PQ and ffmpeg converts on the CPU
     tags = "setparams=color_primaries=%s:color_trc=%s:colorspace=%s:range=%s" % tuple(
         v.get(k) if v.get(k) not in (None, "unknown") else d for k, d in
         (("primaries", "bt709"), ("trc", "bt709"), ("space", "bt709"), ("range", "tv")))
-    return ",".join(["hwupload"] + list(filter(None, tag_gap(v)[:1])) + ["setfield=mode=prog"] * (v.get("fake_il") is not None) + pre + ["fps=%s" % v["fps"], "scale_vaapi=w=%d:h=%d:format=%s" % (w, h, "p010" if tone else fmt)]
-                    + post + ["hwmap=derive_device=qsv", "format=qsv"] + (["vpp_qsv=format=%s:tonemap=1" % fmt, tags] if tone else []))
+    # pad_vaapi's fill follows the primaries tag, not the pixel format: bt2020 frames get zeros (grey bars of 69-75 after
+    # the tone map, lab). Behind the tone map and its SDR tags it fills limited-range black, so the post filters run there
+    qsv = ["hwmap=derive_device=qsv", "format=qsv"]
+    head = ["hwupload"] + list(filter(None, tag_gap(v)[:1])) + ["setfield=mode=prog"] * (v.get("fake_il") is not None) + pre + [
+        "fps=%s" % v["fps"], "scale_vaapi=w=%d:h=%d:format=%s" % (w, h, "p010" if tone else fmt)]
+    if not tone:
+        return ",".join(head + post + qsv)
+    return ",".join(head + qsv + ["vpp_qsv=format=%s:tonemap=1" % fmt, tags] + (["hwmap=derive_device=vaapi", "format=vaapi"] + post + qsv) * bool(post))
 
 
 def video_cmd(v, src, ss, dur, bps, maxrate, bufsize, keys, out, frames=None):
@@ -7168,10 +7381,12 @@ def _plan(a, rep, work, beside, due):
             except (IndexError, ValueError):
                 dch = 0
             level[n], info = donor_level(src, oaud.index(n), repl, idx, enc_ch(t), dch, cA, cB, off + adj.get(n, 0.0),
-                                         secs(orig.duration) if orig.duration else None, notes, int_enc=int_enc(t))
+                                         secs(orig.duration) if orig.duration else None, notes, int_enc=int_enc(t), oc=t["ch"])
             if info:
                 strat[n]["level"] = info
         return level[n]
+
+    own_of = {}  # track -> eac3_own, read once
 
     def aux_cmd(t, idx, ss, dur):
         """ffmpeg's command, less its output, that encodes `dur` seconds of replacement stream idx from `ss`
@@ -7190,11 +7405,10 @@ def _plan(a, rep, work, beside, due):
             cmd += m
             if af:
                 cmd += ["-af", af]
-            if t["codec"] not in LOSSLESS and "-q:a" not in opts and "-b:a" not in opts:
-                if fixed_kbps(t):
-                    bps = min(fixed_kbps(t), key=lambda k: abs(k * 1000 - bps)) * 1000
-                cmd += ["-b:a", str(int(bps))]
-            cmd += opts + (BLOCK_OPTS.get(t["codec"], []) if long_gap else [])
+            # E-AC-3: the size and dialnorm of the original's own frames (the average over both substreams of a 7.1 track is no size)
+            if t["codec"] == "A_EAC3" and t["number"] not in own_of:
+                own_of[t["number"]] = eac3_own(t["number"], nxt, lambda: window_packets(orig, cA - 3, cA, want={t["number"]}).get(t["number"], []))
+            cmd += aud_rate_opts(t, own_of.get(t["number"], []), opts, bps) + (BLOCK_OPTS.get(t["codec"], []) if long_gap else [])
         else:
             cmd += ["-map", "0:s:%d" % idx, "-vn", "-an", "-c:s", TEXT_SUBS[t["codec"]]]
         return cmd

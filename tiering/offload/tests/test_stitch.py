@@ -125,7 +125,7 @@ def make_mkv(path, n_clusters=4, tracks_body=DEFAULT_TRACKS, cues=True, vdata=No
     ebml = st.element(st.EBML_HDR, st.element(0x4282, b"matroska"))
     info = st.element(st.INFO, st.element(st.TSCALE, st.uint(1000000)) + st.element(st.DURATION, struct.pack(">d", dur)))
     tracks = st.element(st.TRACKS, tracks_body)
-    clusters = [st.cluster_bytes(i * 2000, [st.block_bytes(1, 0, True, vdata or b"k%d" % i), st.block_bytes(2, 10, False, b"a")])
+    clusters = [st.cluster_bytes(i * 2000, [st.block_bytes(1, 0, True, (vdata(i) if callable(vdata) else vdata) or b"k%d" % i), st.block_bytes(2, 10, False, b"a")])
                 for i in range(n_clusters)]
     # SeekHead and Cues have fixed sizes, so positions can be computed with placeholders
     def seek(eid, pos):
@@ -389,16 +389,56 @@ def test_rebuild_blockers_refuses_a_single_video_cue(tmp_path):
     assert st.rebuild_blockers(p) == "fewer than 2 video cues"
 
 
-def test_rebuild_blockers_refuses_cues_that_stop_early(tmp_path):
+def _punched(tmp_path, **kw):
+    """a stub beside its kept cues: keep_cues ran on the whole file, then a middle of it reads zeros"""
+    p = str(tmp_path / "id1.mkv")
+    make_mkv(p, n_clusters=40, dur=80000.0, **kw)
+    assert st.keep_cues(p) is None
+    pos = [q for _t, q in st.MkvLayout(p).vcues()]
+    with open(p, "r+b") as f:
+        f.seek(pos[5])
+        f.write(bytes(pos[35] - pos[5]))
+    return p
+
+
+def test_cues_that_stop_early_are_walked_from_the_cluster_headers(tmp_path):
     p = str(tmp_path / "f.mkv")
     make_mkv(p, n_clusters=40, cue_idx=range(5), dur=80000.0)  # cues cover 0-8 s of an 80 s file
+    assert st.rebuild_blockers(p) is None
+    assert len(st.MkvLayout(p).vcues()) == 5  # a layout takes the kept record only, never a walk's memory
+
+
+def test_a_cue_gap_is_walked_too(tmp_path):
+    p = str(tmp_path / "f.mkv")
+    make_mkv(p, n_clusters=40, cue_idx={0, 1, 2, 35, 36, 37, 38, 39}, dur=80000.0)
+    assert st.rebuild_blockers(p) is None
+
+
+def test_kept_cues_serve_a_punched_stub_and_a_missing_or_damaged_file_refuses(tmp_path):
+    p = _punched(tmp_path, cue_idx=range(5))
+    assert st.rebuild_blockers(p) is None  # no walk possible (zeros), the kept entries carry it
+    assert len(st.MkvLayout(p).vcues()) == 40
+    side = st.cues_path(p)
+    good = open(side).read()
+    open(side, "w").write(good.replace('"cues": [[', '"cues": [[1, ', 1))  # changed entries: the sum differs
+    assert st.rebuild_blockers(p) == "video cues stop at 8 s of 80 s"
+    open(side, "w").write("{")
+    assert st.rebuild_blockers(p) == "video cues stop at 8 s of 80 s"
+    os.unlink(side)
     assert st.rebuild_blockers(p) == "video cues stop at 8 s of 80 s"
 
 
-def test_rebuild_blockers_refuses_a_cue_gap(tmp_path):
-    p = str(tmp_path / "f.mkv")
-    make_mkv(p, n_clusters=40, cue_idx={0, 1, 2, 35, 36, 37, 38, 39}, dur=80000.0)
-    assert st.rebuild_blockers(p) == "video cue gap of 66 s at 4 s"
+def test_kept_cues_are_for_one_file_only(tmp_path):
+    p = _punched(tmp_path, cue_idx=range(5))
+    with open(p, "ab") as f:
+        f.write(b"\0")  # another size: an outdated record
+    assert st.rebuild_blockers(p) == "video cues stop at 8 s of 80 s"
+
+
+def test_a_file_with_nothing_missing_keeps_no_cues(tmp_path):
+    p = str(tmp_path / "id2.mkv")
+    make_mkv(p, n_clusters=40, dur=80000.0)
+    assert st.keep_cues(p) is None and not os.path.exists(st.cues_path(p))
 
 
 def test_rebuild_blockers_refuses_avi_and_garbage(tmp_path):
@@ -569,8 +609,63 @@ def test_pick_stream_language_and_fallback():
                {"codec_type": "audio", "codec_name": "eac3", "tags": {"language": "fre"}}]
     assert st.pick_stream(streams, "audio", "fra", set(), "eac3") == (1, "")
     idx, note = st.pick_stream(streams, "audio", "deu", set())
-    assert idx == 0 and "first" in note
+    assert idx == 0 and "no deu" in note
     assert st.pick_stream(streams, "subtitle", "eng", set())[0] is None
+
+
+def test_pick_stream_with_no_language_match_still_takes_the_main_track_of_the_right_kind():
+    # a donor whose tracks carry no language tag, a commentary first: our English main sound is never fed from it
+    def a(ch, comment=False):
+        return {"codec_type": "audio", "codec_name": "ac3", "channels": ch, "disposition": {"comment": int(comment)}}
+    streams = [{"codec_type": "video"}, a(2, True), a(6)]
+    used = set()
+    i, note = st.pick_stream(streams, "audio", "eng", used, "ac3", och=6)
+    assert i == 1 and "eng" in note
+    used.add(i)
+    assert st.pick_stream(streams, "audio", "eng", used, "ac3", och=2, ocomment=True)[0] == 0  # our commentary, theirs
+
+
+def test_pick_stream_keeps_the_donors_first_track_for_a_foreign_track_of_ours():
+    # sv here, swe in the donor: no match by spelling, the English dub must not outrank the donor's first track
+    streams = [{"codec_type": "video"}, _snd("ac3", 6, "swe"), _snd("ac3", 6, "eng")]
+    used, got = set(), []
+    for lang in ("sv", "eng"):
+        i, _ = st.pick_stream(streams, "audio", lang, used, "ac3", och=6)
+        used.add(i)
+        got.append(i)
+    assert got == [0, 1]
+
+
+def test_pick_stream_without_a_language_match_ranks_a_commentary_last_even_with_more_channels():
+    streams = [{"codec_type": "video"}, {**_snd("ac3", 6), "disposition": {"comment": 1}}, _snd("ac3", 6)]
+    assert st.pick_stream(streams, "audio", "eng", set(), "ac3", och=2)[0] == 1
+
+
+def _snd(codec, ch, lang=None):
+    return {"codec_type": "audio", "codec_name": codec, "channels": ch, "tags": {"language": lang} if lang else {}}
+
+
+@pytest.mark.parametrize("lang, donor, ours, want", [
+    # a track of ours with no language tag never lands on a foreign donor track while an English one exists
+    ("und", [_snd("truehd", 8, "eng"), _snd("ac3", 6, "fra")], [("truehd", 8, False), ("ac3", 6, False)], [0, 0]),
+    ("und", [_snd("truehd", 6, "eng"), _snd("truehd", 6, "ita")], [("ac3", 6, False), ("truehd", 6, True)], [0, 0]),
+    ("und", [_snd("ac3", 6, "eng"), _snd("truehd", 6, "ita")], [("ac3", 6, False), ("truehd", 6, True)], [0, 0]),
+    # a foreign track of ours: the donor's first track, whatever stands behind it
+    ("sv", [_snd("ac3", 2, "swe"), _snd("truehd", 8, "eng")], [("truehd", 8, True)], [0]),
+    ("sv", [{**_snd("ac3", 6, "swe"), "disposition": {"comment": 1}}, _snd("ac3", 6, "eng")], [("ac3", 6, False)], [0]),
+    ("eng", [_snd("ac3", 6, "fra"), _snd("ac3", 6)], [("ac3", 6, False)], [1]),
+    ("eng", [_snd("ac3", 2), _snd("ac3", 6), _snd("truehd", 6)], [("truehd", 6, True)], [0]),
+    # an untagged donor: ties stay with its first track, not an unused track of unknown content
+    ("eng", [_snd("truehd", 8), _snd("ac3", 2), _snd("ac3", 6)], [("truehd", 8, True), ("ac3", 6, False)], [0, 0]),
+])
+def test_pick_stream_without_a_language_match_prefers_english_and_the_first_track(lang, donor, ours, want):
+    streams = [{"codec_type": "video"}] + donor
+    used, got = set(), []
+    for codec, ch, lossless in ours:
+        i, _ = st.pick_stream(streams, "audio", lang, used, codec, och=ch, olossless=lossless)
+        used.add(i)
+        got.append(i)
+    assert got == want
 
 
 def test_pick_stream_takes_the_surround_main_track_not_an_unused_stereo_one():
@@ -2734,7 +2829,8 @@ def test_gpu_donor_tonemap_is_the_vpp_after_the_map(monkeypatch):
     c = gpu_cmd(monkeypatch, v)
     assert c[c.index("-vf") + 1] == (
         "hwupload,crop=3840:1600:0:280,fps=24000/1001,scale_vaapi=w=1920:h=800:format=p010,"
-        "pad_vaapi=w=1920:h=1080:x=0:y=140,hwmap=derive_device=qsv,format=qsv,vpp_qsv=format=nv12:tonemap=1,setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv")
+        "hwmap=derive_device=qsv,format=qsv,vpp_qsv=format=nv12:tonemap=1,setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv,"
+        "hwmap=derive_device=vaapi,format=vaapi,pad_vaapi=w=1920:h=1080:x=0:y=140,hwmap=derive_device=qsv,format=qsv")  # pad after the map: grey bars before
     same = dict(TONE_V, pre_vf=tone, primaries="bt470bg", space="bt470bg", trc="unknown")  # ours, unknown: bt709
     assert gpu_cmd(monkeypatch, same)[gpu_cmd(monkeypatch, same).index("-vf") + 1] == (
         "hwupload,fps=24000/1001,scale_vaapi=w=1920:h=1080:format=p010,"
@@ -2750,6 +2846,23 @@ def test_gpu_chain_takes_a_1_to_1_crop_and_pad_of_an_odd_original(monkeypatch):
                    "pad_vaapi=w=1920:h=1080:x=2:y=142,hwmap=derive_device=qsv,format=qsv")):
         c = gpu_cmd(monkeypatch, v)
         assert c[c.index("-vf") + 1] == vf
+
+
+@pytest.mark.parametrize("trc, primaries, wrap", (
+    ("smpte2084", "bt2020", "bt2020"), ("arib-std-b67", "bt2020", "bt2020"), ("bt2020-10", "bt2020", "bt2020"),
+    ("smpte2084", None, "unknown"),  # ours names none: never left at bt709
+    ("bt709", "bt709", None), ("smpte170m", "smpte170m", None)))
+def test_gpu_pad_is_filled_under_bt709_primaries_when_the_frames_may_be_bt2020(monkeypatch, trc, primaries, wrap):
+    # pad_vaapi writes zeros (dark green) into frames tagged with bt2020 primaries; matrix, transfer and range stay as they are
+    hdr = trc in st.HDR_TRC
+    v = dict(TONE_V, enc="hevc_qsv", pix_fmt="yuv420p10le", primaries=primaries, trc=trc, space="bt2020nc", range="tv",
+             **st.donor_vf((1920, 1080), (1918, 796, 2, 142), (1920, 800), (1918, 796, 0, 2)))
+    cmd = gpu_cmd(monkeypatch, v)
+    pad = "pad_vaapi=w=1920:h=1080:x=2:y=142"
+    if wrap:
+        pad = "setparams=color_primaries=bt709,%s,setparams=color_primaries=%s" % (pad, wrap)
+    vf = cmd[cmd.index("-vf") + 1]
+    assert "format=p010,%s,hwmap=" % pad in vf or (not hdr and vf.endswith("," + pad)), vf
 
 
 PQ_TAGS = {"color_primaries": "bt2020", "color_transfer": "smpte2084", "color_space": "bt2020nc", "color_range": "tv"}

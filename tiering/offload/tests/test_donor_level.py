@@ -4,6 +4,7 @@ import os
 import struct
 import subprocess
 import sys
+from types import SimpleNamespace
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "..", "..", ".."))
@@ -32,7 +33,9 @@ def clips(tmp_path_factory):
     ff("-f", "lavfi", "-i", "anullsrc=r=48000:cl=5.1", "-t", "30", "-c:a", "pcm_s16le", p("sil.mka"))
     ff("-f", "lavfi", "-i", "anoisesrc=d=30:r=48000:a=0.2:seed=2", "-af", "pan=7.1|" + "|".join(
         "%s=c0" % c for c in ("FL", "FR", "FC", "BL", "BR", "SL", "SR")) + "|LFE=0*c0", "-c:a", "pcm_s16le", p("o8.mka"))
-    return {k: p(k + ".mka") for k in ("o", "st", "quiet", "sil", "o8")}
+    ff("-f", "lavfi", "-i", "anoisesrc=d=30:r=48000:a=0.1:seed=3", "-af", "pan=7.1|" + "|".join(
+        "%s=c0" % c for c in ("FL", "FR", "FC", "LFE", "BL", "BR", "SL", "SR")), "-c:a", "pcm_s16le", p("n8.mka"))  # all eight alike
+    return {k: p(k + ".mka") for k in ("o", "st", "quiet", "sil", "o8", "n8")}
 
 
 def test_filter_branches():
@@ -210,3 +213,82 @@ def test_float_encoders_are_found_by_encoder_not_by_codec_id():
     """a legacy A_AAC/MPEG4/LC id still has the float AAC encoder; DTS, FLAC and PCM take integers"""
     assert not sx.int_enc({"codec": "A_AAC/MPEG4/LC"}) and not sx.int_enc({"codec": "A_VORBIS"})
     assert sx.int_enc({"codec": "A_DTS"}) and sx.int_enc({"codec": "A_FLAC"}) and sx.int_enc({"codec": "A_PCM/INT/LIT", "bits": 16})
+
+
+def rms_db(path, af):
+    """the overall RMS of all channels of the file after the filter, in dB"""
+    r = subprocess.run(["ffmpeg", "-nostdin", "-i", path, "-af", af + ",astats=measure_perchannel=none", "-f", "null", "-"],
+                       capture_output=True, text=True).stderr
+    return float(r.split("Overall")[1].split("RMS level dB:")[1].split()[0])
+
+
+@pytest.mark.parametrize("int_enc", [True, False], ids=["dts", "eac3"])
+@pytest.mark.parametrize("donor", ["same", "5.1"])
+def test_a_7_1_original_under_a_5_1_encode_is_measured_through_its_own_5_1(clips, tmp_path, int_enc, donor):
+    """the original's 8-channel mono mix is scaled differently from the 6-channel one the encode's sound gets: the rebuilt 5.1
+    played 2.2 dB under the original's own (a DTS core or E-AC-3 independent substream of a 7.1 track), from a donor of the
+    same track or a 5.1 made from it"""
+    fold = "aformat=sample_fmts=fltp:channel_layouts=5.1"
+    don = clips["n8"]
+    if donor == "5.1":
+        don = str(tmp_path / "d6.mka")
+        ff("-i", clips["n8"], "-af", fold, "-c:a", "pcm_s16le", don)
+    af, info = sx.donor_level(clips["n8"], 0, don, 0, 6, 6 if donor == "5.1" else 8, 12.0, 20.0, 0.0, 30.0, int_enc=int_enc, oc=8)
+    out = str(tmp_path / "r.wav")
+    ff("-i", don, *(["-af", af] if af else []), "-ac", "6", "-c:a", "pcm_f32le", out)
+    assert abs(rms_db(out, "anull") - rms_db(clips["n8"], fold)) < 0.3
+
+
+def test_an_original_with_the_encodes_channels_is_measured_as_before(clips):
+    assert sx.donor_level(clips["o"], 0, clips["o"], 0, 6, 6, 12.0, 20.0, 0.0, 30.0, oc=6)[0] is None
+    af, info = sx.donor_level(clips["o8"], 0, clips["o8"], 0, 6, 8, 12.0, 20.0, 0.0, 30.0, int_enc=True)
+    assert info["gain_db"] > 1.0  # no oc: the old 8-channel read
+
+
+@pytest.mark.parametrize("dep, want", [(True, 8), (False, 0)])
+def test_an_mp4_track_with_a_dependent_substream_tells_donor_level_the_original_is_7_1(monkeypatch, dep, want):
+    seen = {}
+    monkeypatch.setattr(ma.sx, "ffprobe_json", lambda *a, **k: {"streams": [{"channels": 6}]})
+    monkeypatch.setattr(ma.sx, "donor_level", lambda *a, **k: seen.update(k) or (None, None))
+    S = SimpleNamespace(src="o", repl="d", cA=1.0, cB=2.0, voff_a=0.0)
+    ma._level(S, {"ordinal": 0, "ch": 6, "key": "eac3", "dep": dep}, 0, {})
+    assert seen["oc"] == want
+
+
+@pytest.mark.parametrize("dep", [True, False])
+def test_an_mp4_7_1_track_is_measured_through_its_5_1_fold_and_a_5_1_one_marked_dependent_keeps_its_level(clips, dep):
+    S = SimpleNamespace(src=clips["n8"], repl=clips["n8"], cA=12.0, cB=20.0, voff_a=0.0, odur=30.0)
+    rep = {}
+    ma._level(S, {"ordinal": 0, "ch": 6, "key": "eac3", "dep": dep}, 0, rep)
+    assert (abs(rep["level"]["gain_db"]) < 0.3) is dep  # the fold reads the original as the encode's sound is
+    S = SimpleNamespace(src=clips["o"], repl=clips["quiet"], cA=12.0, cB=20.0, voff_a=0.0, odur=30.0)
+    rep = {}
+    ma._level(S, {"ordinal": 0, "ch": 6, "key": "eac3", "dep": dep}, 0, rep)
+    assert abs(rep["level"]["gain_db"] - 6.0) < 0.3  # a 5.1 original folded to 5.1 stays as measured
+
+
+def test_a_matroska_plan_tells_donor_level_the_originals_channels(monkeypatch, tmp_path):
+    """the plan's own donor_af (the closure the audio encodes call), run to the first audio encode on a stand-in layout"""
+    class Seen(Exception):
+        pass
+
+    def stop(*a, **k):
+        seen.update(k)
+        raise Seen
+    seen = {}
+    vt = {"number": 1, "type": 1, "codec": "V_MPEG4/ISO/AVC", "w": 1920, "h": 1080, "private": b"", "dd": 0, "lang": "und"}
+    at = {"number": 2, "type": 2, "codec": "A_EAC3", "ch": 8, "rate": 48000, "lang": "eng", "private": b""}
+    lay = SimpleNamespace(scale=sx.NS, tracks={1: vt, 2: at}, vcues=lambda: [(0, 100), (2 * sx.NS, 900)], duration=0, end=1000, first_cluster=0,
+                          clusters=lambda *a, **k: iter([]))
+    streams = [{"codec_type": "video", "codec_name": "h264"}, {"codec_type": "audio", "codec_name": "eac3", "channels": 8, "tags": {"language": "eng"}}]
+    for k, v in dict(open_layout=lambda p: lay, live_ramp=lambda *a: None, find_offset=lambda *a: 0.0, ffprobe_json=lambda *a, **k: {"streams": streams},
+                     gap_stats=lambda *a: ({}, 0), aux_layout=lambda *a: {2: (0, 2 * sx.NS, [0])}, MkvLayout=lambda p: (_ for _ in ()).throw(sx.Unsupported()),
+                     video_align=lambda *a, **k: (0.0, 1.0), donor_fit=lambda *a: {}, _mkv_start=lambda m: 0.0, kept_subs=lambda *a: ({}, {}),
+                     ended_audio=lambda *a: set(), hdr_meta=lambda p: {}, stretch_ps=lambda m, v, *a: v, parse_cp=lambda c, p: {"nal_len": 4, "nals": []},
+                     junction_at_b=lambda *a: ([], [], None, None), mean_period=lambda *a: 0, std_fps=lambda p: sx.Fraction(24),
+                     donor_level=stop).items():
+        monkeypatch.setattr(sx, k, v)
+    a = SimpleNamespace(orig="o", repl="r", at=100, to=900, lost=False, synth_lost=False, synth_shift=None, video_encoder="h264_nvenc")
+    with sx.ThreadPoolExecutor(1) as ex, pytest.raises(Seen):
+        sx._plan(a, {}, str(tmp_path), ex.submit, [])
+    assert (seen["oc"], seen["int_enc"]) == (8, False)

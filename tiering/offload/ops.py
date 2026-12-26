@@ -1295,12 +1295,17 @@ def _offload(db, row, stub_root, manifest_dir, tierfs_mount, apply, open_check,
     if step < 3:
         # One read, of the linked stub, checked against the sha256 qualify wrote (the tie to the
         # Usenet release); the chunk list, head/tail hashes and kept subtitles come from that same read.
-        if plan is None:  # resumed at step 1 or 2: nothing stands in for the read, or the cut
+        subkeep.remove(stub, id)  # one an earlier cycle left; this read writes a fresh one or none
+        from . import stitch
+        if why := stitch.keep_cues(stub, stop):  # before the cut and the punch: a punched stub cannot be walked
+            if stop is not None and stop():
+                raise Stopping()
+            return _abort_offload(db, id, why, lib, stub, manifest_dir, step, to_whole=True)
+        if plan is None or os.path.exists(stitch.cues_path(stub)):  # a resume, or the cut must come from the kept cues
             plan, why = _offload_plan(stub, size, head_len, tail_len)
             if why:
                 return _abort_offload(db, id, why, lib, stub, manifest_dir, step, to_whole=True)
         cut = plan["cut"]
-        subkeep.remove(stub, id)  # one an earlier cycle left; this read writes a fresh one or none
         tap, why = _offload_tap(plan, stub, id)
         if why:
             return _abort_offload(db, id, why, lib, stub, manifest_dir, step, to_whole=True)
@@ -1359,7 +1364,6 @@ def _offload(db, row, stub_root, manifest_dir, tierfs_mount, apply, open_check,
             "head_b3": cur["head_b3"], "tail_b3": cur["tail_b3"],
             "chunk_size": CHUNK_SIZE, "chunks_b3": blake3.blake3(chunks_blob).hexdigest(),
         }
-        from . import stitch
         gap = stitch.cue_gap(stub, head_len)
         if gap is not None:  # unknown: tierfs keeps its default lookahead
             man["cue_gap"] = gap
