@@ -1480,6 +1480,20 @@ def test_chunk_ranges_ramp_and_live_ramp_gate():
     assert st.live_ramp(SimpleNamespace(ramp_at=7), hd) == ()
 
 
+def test_a_4k_play_beside_a_second_rebuild_never_waits_past_the_limit():
+    """job 4236's play: the viewer reached the stretch 17 s after the first piece was begun, and a piece took about 1 s
+    plus 0.9 s per second it plays; the e2e test fails a play that stops for more than 5 s"""
+    def longest_wait(ramp):
+        ready = film = waited = longest = 0.0
+        for i0, i1 in st.chunk_ranges([1.0] * 240, st.CHUNK_S, ramp):
+            ready += 1.0 + 0.9 * (i1 - i0)
+            late = max(0.0, ready - (17.0 + film + waited))
+            film, waited, longest = film + i1 - i0, waited + late, max(longest, late)
+        return longest
+    assert longest_wait((4.0, 8.0, 16.0, 24.0)) > 5.0  # as it was: that play stopped for 8.1 s
+    assert longest_wait(st.LIVE_RAMP_S) < 5.0
+
+
 def test_chunk_ranges_ramp_from_starts_the_ramp_at_an_interval():
     assert st.chunk_ranges([2] * 40, 30, ramp=(4, 8, 16), ramp_from=0) == st.chunk_ranges([2] * 40, 30, ramp=(4, 8, 16))
     # 20 intervals: one 30 s chunk and a 10 s remainder, which joins it as in a plain call; then the ramp
