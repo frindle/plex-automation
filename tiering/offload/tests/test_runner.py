@@ -1012,7 +1012,8 @@ def test_load_deps_passes_path_map_and_no_stub_root(tmp_path, monkeypatch):
     pkg = runner.__package__
     ops = types.ModuleType(f"{pkg}.ops")
     ops.demote = lambda db, row, **kw: got.update(demote=kw)
-    ops.promote = lambda db, id, reader, **kw: got.update(promote=kw, rd=reader) or types.SimpleNamespace(ok=False)
+    ops.promote = lambda db, id, reader, torrent=None, **kw: (
+        got.update(promote=kw, rd=reader, torrent=torrent) or types.SimpleNamespace(ok=False))
     ops._read_restore_nzb = lambda path: b""  # the promote's article reader takes it (c73319a)
     alt = types.ModuleType(f"{pkg}.altmount")
     alt.WebDavReader = lambda: "reader"
@@ -1043,6 +1044,16 @@ def test_load_deps_passes_path_map_and_no_stub_root(tmp_path, monkeypatch):
     monkeypatch.setattr(runner, "_test_dead", lambda id: [(0, 4)])
     deps.promote("db", {"id": "x"}, True)
     assert isinstance(got["rd"], runner._ZeroRanges)
+    # a finished torrent would bring the test's lost stretch and no rebuild would run: only a test that asks gets it
+    monkeypatch.setattr(runner.torrent, "hook_for", lambda *a, **k: types.SimpleNamespace(tr=None))
+    par2 = tmp_path / "par2.json"
+    monkeypatch.setenv("TIERING_TEST_PAR2_FILE", str(par2))
+    for mark, dead, on in (("{}", [(0, 4)], False), ('{"x": true}', [(0, 4)], False),
+                           ('{"x": "torrent"}', [(0, 4)], True), ("{}", [], True)):
+        par2.write_text(mark)
+        monkeypatch.setattr(runner, "_test_dead", lambda id, dead=dead: dead)
+        deps.promote("db", {"id": "x"}, True)
+        assert (got["torrent"] is not None) is on, (mark, dead)
 
 
 def test_load_deps_confirm_exact_judges_articles_across_both_providers(tmp_path, monkeypatch):
