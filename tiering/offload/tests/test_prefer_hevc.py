@@ -145,3 +145,15 @@ def test_a_live_rebuild_of_an_hdr_file_takes_an_hdr_release_first_even_when_our_
 def test_a_whole_file_swap_still_puts_the_resolution_before_hdr():
     assert pick(ROW, ("Movie.2020.2160p.WEB-DL.H264-AAA", 4 * GB),
                 ("Movie.2020.1080p.WEB-DL.H264.HDR-ZZZ", 4 * GB)) == "Movie.2020.1080p.WEB-DL.H264.HDR-ZZZ"
+
+
+def test_a_4k_disc_release_counts_as_hdr_unless_it_says_sdr():
+    """4421: the donor of an SDR 4K movie was an unnamed PQ disc encode, SSIM 0.81-0.87"""
+    row = {**ROW, "release_name": "Movie (2020) WEBDL-2160p", "size": 14 * GB}
+    disc, web = "Movie.2020.2160p.UHD.BluRay.x265-AAA", "Movie.2020.2160p.WEB-DL.x264-ZZZ"
+    assert _donor(row, (disc, 14 * GB), (web, 14 * GB), hdr=False) == web
+    assert _donor(row, (disc, 14 * GB), (web, 14 * GB), hdr=True) == disc
+    named = "Movie.2020.2160p.SDR.UHD.BluRay.x265-AAA"
+    assert _donor(row, (named, 14 * GB), (web, 14 * GB), hdr=False) == named
+    # a 1080p encode of a 4K disc is mostly SDR
+    assert _donor(ROW, ("Movie.2020.1080p.UHD.BluRay.x264-AAA", 4 * GB), ("Movie.2020.1080p.WEB-DL.H264.HDR-ZZZ", 4 * GB)) == "Movie.2020.1080p.UHD.BluRay.x264-AAA"

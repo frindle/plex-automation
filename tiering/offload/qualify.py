@@ -206,6 +206,8 @@ _SPLIT = re.compile(
 _HEVC = re.compile(r"(?i)(?<![a-z0-9])(?:x\.?265|h\.?265|hevc)(?![a-z0-9])")
 _AV1 = re.compile(r"(?i)(?<![a-z0-9])av1(?![a-z0-9])")
 _HDR = re.compile(r"(?i)(?<![a-z0-9])(?:hdr10\+?|hdr|dv|dovi|dolby[ .-]?vision)(?![a-z0-9])")
+# a 4K disc release is HDR unless its name says SDR (4421: Beverly Hills Cop II, a PQ picture its name does not mention)
+_UHD_DISC = re.compile(r"(?i)^(?!.*(?<![a-z0-9])sdr(?![a-z0-9]))(?=.*(?<![a-z0-9])2160p(?![a-z0-9])).*(?<![a-z0-9])uhd[ ._-]?blu-?ray(?![a-z0-9])")
 PICTURE_MIN_FRAC = 0.8
 # names of video Quick Sync cannot decode (MPEG-4 ASP, VC-1, H.264 10-bit); MPEG-2 decodes
 _NO_GPU_DEC = re.compile(r"(?i)(?<![a-z0-9])(?:xvid|divx|vc-?1|wmv\d*|hi10p?)(?![a-z0-9])")
@@ -736,7 +738,7 @@ def score_restore(row: dict, indexers, own_ids: frozenset | None,
     own_hdr = fit.hdr if fit and fit.hdr is not None else bool(_HDR.search(release_name_of(row)))
 
     def other_hdr(r):  # by its name HDR against our SDR or the other way round: another picture
-        return bool(_HDR.search(r.title)) != own_hdr
+        return bool(_HDR.search(r.title) or _UHD_DISC.search(r.title)) != own_hdr
     # a live rebuild takes that before the resolution: an SDR release never fits an HDR file (each refusal costs
     # an import), and an HDR one tone mapped into an SDR file scored SSIM 0.82 (job 4359)
     cands.sort(key=lambda r: ((other_hdr(r), near(r.resolution)) if fit and fit.donor else (near(r.resolution), other_hdr(r)),
