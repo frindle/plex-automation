@@ -139,6 +139,7 @@ def test_a_live_pick_that_finds_nothing_says_why(monkeypatch, caplog, tmp_path):
     resc = live.make({"id": rid, "head_len": 0, "size": 10, "tail_len": 0}, str(tmp_path / "s.mkv"),
                      str(tmp_path / "s.fill"), 4, 1, None)
     assert resc._on_take == live.started
+    assert resc._pick == live.pick  # the pick beside a slow release (skip=) is this one
     resc._on_take()
     recs = [json.loads(x) for x in alerts.read_text().splitlines()]
     assert [(r["kind"], r["id"]) for r in recs] == [("live_rebuild_started", rid)]

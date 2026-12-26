@@ -126,6 +126,18 @@ class _SlowRelease(Exception):
     """the release's bytes come too slowly for the rebuild (_leave_slow): the next one, not a fault of this one"""
 
 
+def _play(S, c) -> float:
+    """seconds of picture piece c plays: its frame count, or without one (a copied picture, mp4, avi) its share of the
+    stretch by the cue intervals' times; 0.0 when unknown"""
+    if p := sx.chunk_play_s(S, c):
+        return p
+    try:
+        ch, d = S.chunks[c], [iv["end_t"] - iv["t"] for iv in S.ivs]
+        return S.gap_s * sum(d[ch["i0"]:ch["i1"]]) / sum(d)
+    except (KeyError, AttributeError, IndexError, TypeError, ZeroDivisionError):
+        return 0.0
+
+
 class _NoRelease(Exception):
     """the pick found no release to rebuild from at this ask: it is asked again (_first_source, _again)"""
 
@@ -300,6 +312,7 @@ class _Pieces:
         self.lock = threading.Lock()
         self.busy: dict[int, list] = {}  # piece -> [Event, its bytes or None] while one thread fetches it
         self.stat = {"wait_s": 0.0, "slow": 0, "longest": 0.0}  # source-read timing, under self.lock
+        self.waiting, self.since = 0, 0.0  # readers waiting on a piece not on disk now, and since when the first did
         self.users, self.closed = 0, False  # the fd closes after its last use, never under one
         self.pool = ThreadPoolExecutor(SERVE_AHEAD, thread_name_prefix="stitch-ahead")
 
@@ -342,9 +355,11 @@ class _Pieces:
         return self._keep(k, data)
 
     def stats(self):
-        """(seconds piece() callers waited on pieces not yet on disk, reads slower than SLOW_READ_S, longest read)"""
+        """(seconds in which a piece() caller waited on a piece not yet on disk (readers side by side count once),
+        reads slower than SLOW_READ_S, longest read)"""
         with self.lock:
-            return self.stat["wait_s"], self.stat["slow"], self.stat["longest"]
+            open_s = time.monotonic() - self.since if self.waiting else 0.0
+            return self.stat["wait_s"] + open_s, self.stat["slow"], self.stat["longest"]
 
     def _read_once(self, k):
         n = self._len(k)
@@ -428,13 +443,17 @@ class _Pieces:
                     self.pool.submit(self._get, j, False)
         with self.lock:
             cold = k not in self.have
-        t0 = time.monotonic()
+            if cold:
+                self.since = time.monotonic() if not self.waiting else self.since
+                self.waiting += 1
         try:
             return self._get(k)
         finally:
             if cold:
                 with self.lock:
-                    self.stat["wait_s"] += time.monotonic() - t0
+                    self.waiting -= 1
+                    if not self.waiting:
+                        self.stat["wait_s"] += time.monotonic() - self.since
 
     def close(self):
         self._gone.set()
@@ -602,7 +621,7 @@ class Rescue:
     are made one, so none waits for a chunk only a later one writes."""
 
     def __init__(self, row, stub, fpath, chunk_size, n_chunks, pick, want=None, encoder=None,
-                 plan=None, build=None, on_error=None, on_take=None, on_hold=None, spare=None):
+                 plan=None, build=None, on_error=None, on_take=None, on_hold=None):
         self.id, self.stub, self.fpath = row["id"], stub, fpath
         self.cs, self.n = chunk_size, n_chunks
         self.start, self.end = row["head_len"], row["size"] - row["tail_len"]
@@ -632,8 +651,9 @@ class Rescue:
         self._src = None  # (reader, remote)
         self._src_remote = None
         self._tried: list = []  # the releases (remote paths) given up on for this file
-        self._spare = spare  # spare(skip) -> whether a release beside those is at hand now (no search); None: none is left for slowness
         self._slow: set = set()  # the releases left for slowness: once each, they stay on the list (no failure)
+        self._ahead = None  # the pick of the next release, run beside a slow one: {"for": its release, "res": (reader, remote) or None, "done": Event}
+        self._handed = None  # that pick's release, handed to the next try (_source)
         self.failures: list = []  # why each try failed, for the alert when none is left
         self._cues = None
         self._scale = 1e9
@@ -1203,6 +1223,8 @@ class Rescue:
     def _one_run(self, job):
         # 1. the release to rebuild from (one for every stretch of this file)
         pre, t_pre = {}, time.monotonic()  # seconds of the setup before the plan, in the planned line
+        if self._ahead is not None and self._ahead["done"].is_set() and self._ahead["res"] is None:
+            self._ahead = None  # it found none: this stretch asks again
 
         def lap(k):
             nonlocal t_pre
@@ -1253,10 +1275,9 @@ class Rescue:
                             video_copy=not (job.get("built") and job.get("built_copy") is False),
                             ramp_at=job.get("ramp_at"))
         os.makedirs(os.path.join(self.work, "work"), exist_ok=True)
-        t0, prep, w_src = time.monotonic(), {}, self._src_stats()
+        t0, prep = time.monotonic(), {}
         S = self._plan(a, prep, os.path.join(self.work, "work"))  # may refuse: nothing written yet
         self._S = S
-        self._leave_slow(S, [], 0, 0.0, t0, w_src)
         S.placed_v = []
         enc = getattr(S, "enc", None) or enc  # the plan hands a stretch that cannot keep the SPS to the GPU
         al = prep.get("align") or {}
@@ -1313,7 +1334,7 @@ class Rescue:
         t_log = time.monotonic()
         gop = {"gops": 0, "passes": 0, "gop_s": 0.0, "dec_s": 0.0, "enc_s": 0.0, "frames": 0}  # an mp4's per-GOP timings
         times, src0 = [], self._src_stats()  # this stretch's piece build seconds; the source's counters at the piece's start
-        t_pc, w_pc, n_pc, play_pc = time.monotonic(), self._src_stats(), 0, 0.0  # this try's pieces: since when, and what they gave
+        recent, t_pc, w_pc = [], time.monotonic(), self._src_stats()  # (seconds, picture seconds, seconds waiting for the release) of each piece of this try
         lead = None  # (t0, play built, the job's "at" it started for): the viewer's lead on the picture built
         try:
             while todo:
@@ -1356,9 +1377,11 @@ class Rescue:
                          self.id[:8], c, t_b - t_p, (getattr(S, "clock", None) or {}).get("enc_wall", 0.0) - enc0,
                          time.monotonic() - t_b, time.monotonic() - t_w, time.monotonic() - t_p, len(blob))
                 index += _index(S, blob, pos)
-                n_pc, play_pc = n_pc + 1, play_pc + play
+                now, w1 = time.monotonic(), self._src_stats()
+                recent.append((now - t_pc, _play(S, c), w1[0] - w_pc[0] if w1 and w_pc else 0.0))
+                t_pc, w_pc = now, w1
                 if todo:
-                    self._leave_slow(S, todo, n_pc, play_pc, t_pc, w_pc)
+                    self._leave_slow(S, todo, recent)
             # 4. what changes outside the stretch: the picture at B, the cues
             index.sort()
             patches, cpatch, cue_rep = sx.end_patches(S, index)
@@ -1403,24 +1426,47 @@ class Rescue:
                  self.id[:8], job["A"], job["B"], S.gap_s, wall)
         shutil.rmtree(os.path.join(self.work, "work"), ignore_errors=True)
 
-    def _leave_slow(self, S, todo, n, play, t_from, w0):
-        """Raises _SlowRelease when this try's pieces (n of them, `play` s of picture since t_from; or the plan, n == 0)
-        went under SLOW_X for SLOW_SPAN_S, most of that time waiting for the release's bytes (w0: _src_stats then), the
-        rest would not be done sooner on it than a new plan and the rest at SLOW_X, and a release is at hand (_spare)."""
-        src, w1 = self._src, self._src_stats()
-        if self._spare is None or src is None or src[1] in self._slow or not (w0 and w1):
+    def _leave_slow(self, S, todo, recent):
+        """Asks for the next release, beside the build, when the last pieces (two or more, 45 s together) each went
+        under SLOW_X of play speed, most of that time waiting for the release's bytes, and the rest would not be done
+        sooner on it than a new plan and the rest at SLOW_X. Raises _SlowRelease at a piece boundary once the pick
+        holds one (it is handed to the next try); a pick that finds none or fails changes nothing."""
+        src = self._src
+        if src is None or src[1] in self._slow:
             return
-        el, waited = time.monotonic() - t_from, w1[0] - w0[0]
-        if n:
-            if n < 2 or not play or el < SLOW_SPAN_S or play >= SLOW_X * el or waited < el / 2:
-                return
-            rest = sum(sx.chunk_play_s(S, c) for c in todo)
-            if el * rest / play <= SWITCH_S + rest / SLOW_X:
-                return
-        elif waited < SLOW_SPAN_S:
+        win = []
+        for p in reversed(recent):
+            win.append(p)
+            if len(win) >= 2 and sum(x[0] for x in win) >= SLOW_SPAN_S:
+                break
+        else:
             return
-        if self._spare([*self._tried, src[1]]):
+        el, play, waited = (sum(x[i] for x in win) for i in range(3))
+        if not all(x[1] and x[1] < SLOW_X * x[0] for x in win) or waited < el / 2:
+            return
+        rest = sum(_play(S, c) for c in todo)
+        if el * rest / play <= SWITCH_S + rest / SLOW_X:
+            return
+        a = self._ahead
+        if a is None or a["for"] != src[1]:
+            self._ask(src[1])
+        elif a["res"] is not None:
             raise _SlowRelease("the release gave %.1f s of picture in %.0f s, %.0f s of it waiting for its bytes" % (play, el, waited))
+
+    def _ask(self, cur):
+        """the normal pick, skipping what was tried and `cur`, in a thread of its own: the viewer goes on with `cur`
+        meanwhile. It never outlives the rebuild's use of it (daemon, nothing joins it); its release stays in `used`"""
+        a = self._ahead = {"for": cur, "res": None, "done": threading.Event()}
+        skip = [*self._tried, cur]
+
+        def run():
+            try:
+                a["res"] = self._pick(skip=skip)
+            except Exception as e:  # noqa: BLE001  # none, or a fault: the viewer's rebuild goes on unchanged
+                log.info("live stitch of %s: no other release for the slow one (%s)", self.id[:8], _why(e, 200))
+            finally:
+                a["done"].set()
+        threading.Thread(target=run, name=f"stitch-next-{self.id[:8]}", daemon=True).start()
 
     def _src_stats(self):
         try:
@@ -1641,11 +1687,12 @@ class Rescue:
             # resume: the same release, or another one when it is gone; else one that is none of those given up on
             kw = {"remote": self._src_remote} if self._src_remote else {"skip": list(self._tried)} if self._tried else {}
             try:
-                reader, remote = self._pick(**kw)
+                reader, remote = self._handed or self._pick(**kw)  # _handed: asked beside a slow release (_ask)
             except RescueError as e:
                 # the pick's own "no release now" (a provider or an indexer did not answer, none is left):
                 # asked again like any failed pick (_first_source, _again), not a fault of the stretch's layout
                 raise _NoRelease(str(e)) from None
+            self._handed = None
             size = int(reader.size(remote))
             log.info("live stitch of %s: the release to rebuild from is ready in %.0f s", self.id[:8],
                      time.monotonic() - t0)
@@ -1688,6 +1735,15 @@ class Rescue:
         GIVE_UP_S of that, or a refusal the original itself causes (sx.OrigRefuse: no release changes
         it), does e stand."""
         why = f"{type(e).__name__}: {_why(e, 200)}"
+        back = next((r for r in reversed(self._tried) if r in self._slow), None)
+        if back and self._src is None and not self._src_remote:
+            # the pick after a switch for slowness found none (or failed): the slow one is known to work, so it goes on
+            # at once, with no pause, failure or alert; it may be left for slowness again
+            log.info("live stitch of %s: no other release (%s); back to the slow one", self.id[:8], why)
+            self._again_state(job)
+            self._slow.discard(back)
+            self._src_remote = back
+            return
         slow = isinstance(e, _SlowRelease)  # no failure: not reported, not held, not struck from the backup list
         if not slow:
             self._fail(why)
@@ -1728,6 +1784,7 @@ class Rescue:
         self._tried.append(src[1] if src else self._src_remote)
         if slow:
             self._slow.add(self._tried[-1])
+            self._handed, self._ahead = self._ahead["res"], None
         self._src_remote = None
         with self._cv:
             for j in self._jobs:

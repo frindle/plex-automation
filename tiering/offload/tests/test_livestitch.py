@@ -1722,89 +1722,161 @@ def test_when_the_pick_finds_no_other_release_the_one_that_failed_is_asked_again
     assert ls.applied(stub.path, ID) == [(5 * KIB, 7 * KIB)]
 
 
-# ---- a release that is only slow gives way too (not keeping up with play, most of it waiting for its bytes)
+# ---- a release that is only slow gives way too (not keeping up with play, most of it waiting for its bytes):
+# the next one is picked beside the build, and taken only once the pick holds one
 
-def _slow_run(stub, monkeypatch, spare, plays=(10.0, 10.0, 10.0, 10.0), share=1.0, plan_wait=0.0, pick=None):
-    """a 4-piece stretch on a fake clock: each piece takes 40 s, `share` of it waiting for the release's bytes, and
-    the plan takes plan_wait s of waiting; returns (rescue, picks, [(release of the piece, piece)])"""
-    clock, waited, picks, calls = [1000.0], [0.0], [], []
+SLOW = "/r/slow.mkv"
+_REAL = time.monotonic  # the fake clock of these tests replaces the module's: waits for the rescue use this one
+
+
+def _slow_run(stub, monkeypatch, took=lambda c: 40.0, plays=None, share=1.0, n=10, pick=None, plan_fails=()):
+    """an n-piece stretch on a fake clock: piece c takes took(c) s on the slow release (the first picked), `share` of it
+    waiting for its bytes, 2 s on any other; the pick of the next release is waited for before each build;
+    returns (rescue, picks, [(release, piece)], on_hold calls, pauses)"""
+    clock, waited, picks, calls, held, pauses, box = [1000.0], [0.0], [], [], [], [], []
+    plays = plays or [10.0] * n
     monkeypatch.setattr(ls.time, "monotonic", lambda: clock[0])
-    monkeypatch.setattr(ls, "HOLD_PAUSES", (0.01,))
-    monkeypatch.setattr(sx, "chunk_span", lambda S, c: S.chunks[c])
     monkeypatch.setattr(sx, "chunk_play_s", lambda S, c: plays[c])
     monkeypatch.setattr(ls.Rescue, "_src_stats", lambda self: (waited[0], 0, 0.0))
+    monkeypatch.setattr(ls.Rescue, "_pause", lambda self, job, e, why: pauses.append(why))
+
+    def default_pick(remote=None, skip=()):
+        picks.append(list(skip))
+        return BytesReader(os.urandom(SIZE)), remote or (f"/r/next{len(skip)}.mkv" if skip else SLOW)
 
     def plan(a, rep, work):
-        clock[0] += plan_wait
-        waited[0] += plan_wait
-        q = (a.to - a.at) // 4
-        return SimpleNamespace(chunks=[(a.at + k * q, a.to if k == 3 else a.at + (k + 1) * q) for k in range(4)],
-                               gap_s=10.0, strat={}, repl=a.repl, orig=SimpleNamespace(cues_crc=None))
+        if box[0]._src[1] in plan_fails:
+            raise sx.Refuse("replacement does not line up: other cut or speed")
+        k = [a.at + (a.to - a.at) * i // n for i in range(n + 1)]
+        return SimpleNamespace(chunks=list(zip(k, k[1:])), gap_s=10.0 * n, strat={}, orig=SimpleNamespace(cues_crc=None))
 
     def build(S, c):
-        calls.append((S.repl, c))
-        clock[0] += 40.0
-        waited[0] += 40.0 * share
+        ahead = box[0]._ahead
+        if ahead:
+            ahead["done"].wait(5)
+        calls.append((box[0]._src[1], c))
+        slow = box[0]._src[1] == SLOW
+        clock[0] += took(c) if slow else 2.0
+        waited[0] += took(c) * share if slow else 0.0
         return _build(S, c)
-    r = ls.Rescue(stub.row, stub.path, stub.fpath, KIB, 14, pick or _picker(picks), encoder=("libx264", "veryfast"),
-                  plan=plan, build=build, spare=spare)
-    _run(r, 1e6)  # the patched clock is global
-    return r, picks, calls
+    r = ls.Rescue(stub.row, stub.path, stub.fpath, KIB, 14, pick or default_pick, encoder=("libx264", "veryfast"),
+                  plan=plan, build=build, on_hold=held.append)
+    box.append(r)
+    try:
+        assert r.take(4)
+        r.seen(set(range(14)) - {4})
+        t = _REAL() + 20
+        while r.pending() and _REAL() < t:
+            time.sleep(0.02)
+        assert not r.pending()
+    finally:
+        r.close()
+    return r, picks, calls, held, pauses
 
 
-def test_a_release_too_slow_for_its_bytes_gives_way_to_the_next_and_the_built_pieces_stay(stub, monkeypatch):
-    r, picks, calls = _slow_run(stub, monkeypatch, lambda skip: len(skip) == 1)
-    assert r.error() is None and picks == [[], ["/r/other1.mkv"]]  # at once: no retry of the same release first
-    assert [c for _u, c in calls] == [0, 1, 2, 3] and calls[0][0] == calls[1][0] != calls[2][0] == calls[3][0]
-    assert r.failures == [] and r._tried == ["/r/other1.mkv"] and r._slow == {"/r/other1.mkv"}  # no failure to report
+def _on_slow(calls):
+    return sum(1 for rel, _c in calls if rel == SLOW)
+
+
+def test_a_slow_release_gives_way_to_the_next_picked_beside_it_and_the_built_pieces_stay(stub, monkeypatch):
+    overdue = []
+    monkeypatch.setattr(ls.Rescue, "_overdue", lambda self, job, e: overdue.append(e))
+    r, picks, calls, held, pauses = _slow_run(stub, monkeypatch)
+    assert r.error() is None and picks == [[], [SLOW]]  # the pick beside the build, once, and handed on: not picked again
+    assert [c for _u, c in calls] == list(range(10))
+    assert _on_slow(calls) == 3  # asked after 2 slow pieces, taken at the boundary after the next
+    assert {rel for rel, _c in calls[3:]} == {"/r/next1.mkv"}
+    assert r.failures == [] and r._tried == [SLOW] and r._slow == {SLOW}  # no failure to report
+    assert not overdue and not held and not pauses  # a switch for slowness counts toward no give-up
     assert ls.applied(stub.path, ID) == [(5 * KIB, 7 * KIB)]
 
 
-def test_a_slow_release_stays_when_no_other_is_at_hand(stub, monkeypatch):
-    r, picks, calls = _slow_run(stub, monkeypatch, lambda skip: False)
-    assert r.error() is None and picks == [[]] and len({u for u, _c in calls}) == 1
+@pytest.mark.parametrize("name,took,plays,n_slow", [
+    ("good start, then slow", lambda c: 15.0 if c < 20 else 150.0, [30.0] * 30, 23),  # judged by the last pieces only
+    ("one slow piece among fast ones", lambda c: 5.0 if c == 0 else 80.0, None, 4),  # two pieces, not one
+    ("the last pieces together under 45 s", lambda c: 20.0, None, 4),  # a third piece makes the 45 s
+    ("a fast piece before", lambda c: 40.0, [36.0] + [10.0] * 9, 4),  # each piece under SLOW_X, not their sum
+])
+def test_a_release_is_judged_by_its_last_pieces(stub, monkeypatch, name, took, plays, n_slow):
+    r, picks, calls, _h, _p = _slow_run(stub, monkeypatch, took=took, plays=plays, n=len(plays or [0] * 10))
+    assert r.error() is None and _on_slow(calls) == n_slow, name
 
 
-def test_a_rebuild_that_is_slow_for_its_own_encoder_stays(stub, monkeypatch):
-    r, picks, calls = _slow_run(stub, monkeypatch, lambda skip: True, share=0.1)
-    assert r.error() is None and picks == [[]] and len({u for u, _c in calls}) == 1
+def test_a_stall_at_the_start_followed_by_full_speed_never_switches(stub, monkeypatch):
+    r, picks, calls, _h, _p = _slow_run(stub, monkeypatch, took=lambda c: 100.0 if c == 0 else 3.0, plays=[30.0] * 10)
+    assert r.error() is None and picks == [[]] and _on_slow(calls) == 10
+
+
+def test_a_release_that_mostly_does_not_wait_for_its_bytes_stays(stub, monkeypatch):
+    r, picks, calls, _h, _p = _slow_run(stub, monkeypatch, share=0.1)
+    assert r.error() is None and picks == [[]] and _on_slow(calls) == 10
 
 
 def test_a_slow_release_is_not_left_when_the_rest_is_done_sooner_on_it(stub, monkeypatch):
-    r, picks, calls = _slow_run(stub, monkeypatch, lambda skip: True, plays=(10.0, 10.0, 1.0, 1.0))
-    assert r.error() is None and picks == [[]] and len({u for u, _c in calls}) == 1
+    r, picks, calls, _h, _p = _slow_run(stub, monkeypatch, n=4, plays=[10.0, 10.0, 10.0, 1.0])
+    assert r.error() is None and picks == [[]] and _on_slow(calls) == 4
 
 
-def test_a_plan_that_waited_long_for_the_bytes_gives_way_to_the_next(stub, monkeypatch):
-    r, picks, calls = _slow_run(stub, monkeypatch, lambda skip: len(skip) == 1, share=0.0, plan_wait=60.0)
-    assert r.error() is None and picks == [[], ["/r/other1.mkv"]] and r.failures == []
-    assert [c for _u, c in calls] == [0, 1, 2, 3]  # the second release is planned and builds them all
-
-
-def test_a_release_left_for_slowness_comes_back_when_the_others_fail_and_is_not_left_again(stub, monkeypatch):
+def test_a_pick_that_finds_none_changes_nothing_and_is_asked_once_for_the_stretch(stub, monkeypatch):
     picks = []
 
     def pick(remote=None, skip=()):
         picks.append(list(skip))
         if skip:
+            raise ls.RescueError("no release")
+        return BytesReader(os.urandom(SIZE)), SLOW
+    r, _p, calls, held, pauses = _slow_run(stub, monkeypatch, pick=pick)
+    assert r.error() is None and picks == [[], [SLOW]] and _on_slow(calls) == 10
+    assert r.failures == [] and not held and not pauses and r._slow == set()
+
+
+def test_a_pick_that_raises_changes_nothing(stub, monkeypatch):
+    def pick(remote=None, skip=()):
+        if skip:
+            raise OSError("disk I/O error")
+        return BytesReader(os.urandom(SIZE)), SLOW
+    r, _p, calls, held, pauses = _slow_run(stub, monkeypatch, pick=pick)
+    assert r.error() is None and _on_slow(calls) == 10 and r.failures == [] and not held and not pauses
+
+
+def test_the_slow_release_is_taken_again_at_once_when_the_next_one_fails_and_none_is_left(stub, monkeypatch):
+    picks = []
+
+    def pick(remote=None, skip=()):
+        picks.append(list(skip))
+        if remote:
+            return BytesReader(os.urandom(SIZE)), remote
+        if len(skip) > 1:
             raise ls.RescueError("every release left to rebuild from already failed")
-        return BytesReader(os.urandom(SIZE)), "/r/slow.mkv"
-    r, _p, calls = _slow_run(stub, monkeypatch, lambda skip: True, pick=pick)
-    assert r.error() is None and picks == [[], ["/r/slow.mkv"], []]
-    assert [c for _u, c in calls] == [0, 1, 2, 3]  # the one switch only: it is not left twice
+        return BytesReader(os.urandom(SIZE)), f"/r/next{len(skip)}.mkv" if skip else SLOW
+    r, _p, calls, held, pauses = _slow_run(stub, monkeypatch, pick=pick, plan_fails=("/r/next1.mkv",))
+    assert r.error() is None and [c for _u, c in calls] == list(range(10))
+    assert not held and not pauses  # known to work: no pause, no alert
+    assert len(r.failures) == 1 and "Refuse" in r.failures[0]  # only the next release's own failure
+    assert {rel for rel, _c in calls} == {SLOW}
 
 
-def test_a_release_is_left_for_slowness_once(stub, monkeypatch):
-    monkeypatch.setattr(sx, "chunk_play_s", lambda S, c: 10.0)
-    monkeypatch.setattr(ls.Rescue, "_src_stats", lambda self: (100.0, 0, 0.0))
-    r = ls.Rescue(stub.row, stub.path, stub.fpath, KIB, 14, _picker([]), spare=lambda skip: True)
-    r._src = (None, "/r/a.mkv")
-    t = ls.time.monotonic() - 100.0
-    r._slow.add("/r/a.mkv")
-    r._leave_slow(None, [0, 1], 2, 20.0, t, (0.0, 0, 0.0))  # it stands: the release was left already
-    r._slow.clear()
-    with pytest.raises(ls._SlowRelease):
-        r._leave_slow(None, [0, 1], 2, 20.0, t, (0.0, 0, 0.0))
+def test_readers_side_by_side_count_their_waiting_once(tmp_path, monkeypatch):
+    clock = [100.0]
+    monkeypatch.setattr(ls.time, "monotonic", lambda: clock[0])
+    s = ls._Pieces(BytesReader(b"x" * 100), "/r/x.mkv", 100, str(tmp_path / "c"))
+    s.waiting, s.since = 2, 100.0  # two readers wait on pieces from the same moment
+    clock[0] = 103.0
+    assert s.stats()[0] == 3.0  # not 6.0
+    s.waiting = 1
+    s.stat["wait_s"], s.since = 3.0, 103.0
+    clock[0] = 104.0
+    assert s.stats()[0] == 4.0
+    s.close()
+
+
+def test_a_piece_without_frame_counts_plays_its_share_of_the_stretch(monkeypatch):
+    ivs = [dict(t=0, end_t=10), dict(t=10, end_t=20), dict(t=20, end_t=60)]
+    S = SimpleNamespace(chunks=[dict(i0=0, i1=2), dict(i0=2, i1=3)], ivs=ivs, gap_s=60.0, fps=24)
+    assert ls._play(S, 0) == 20.0 and ls._play(S, 1) == 40.0
+    S.chunks = [dict(i0=0, i1=1, k0=0, k1=48)]
+    assert ls._play(S, 0) == 2.0  # a frame count wins
+    assert ls._play(SimpleNamespace(chunks=[dict(i0=0, i1=1)], gap_s=1.0), 0) == 0.0
 
 
 # ---- a release that is gone: the probe, and one stretch for the rest of the file
