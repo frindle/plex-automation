@@ -69,8 +69,8 @@ def test_running_check_byte_is_the_one_the_original_stores_at_its_next_major_syn
     ms = [i for i, x in enumerate(orig) if major(x)]
     a, b = ms[1], ms[2]
     subs = stitch.thd_substreams(orig[b], orig[b][20] >> 4)
-    stored = int.from_bytes(orig[b][subs[-1][0]:subs[-1][0] + 32], "big") >> 157 & 0xFF
-    assert stitch.thd_running_check(str(tmp_path / "c.thd"), orig[a:b], [orig[b]]) == stored
+    stored = [int.from_bytes(orig[b][x[0]:x[0] + 32], "big") >> 157 & 0xFF for x in subs]  # one per presentation
+    assert stitch.thd_running_check(str(tmp_path / "c.thd"), orig[a:b], [orig[b]]) == stored == stitch.thd_check(orig[b])
 
 
 def copy_join(tmp, tag):
@@ -135,8 +135,9 @@ def test_a_decoder_that_holds_zero_is_told_from_one_that_holds_nothing(tmp_path,
     def fake(cmd, **k):
         seen.append(1)
         # first decode: no warning (the stored 0 equals the held 0); second, with 0x5a stored: it names its own 00
-        err = b"" if len(seen) == 1 else b"[truehd @ 0x1] Lossless check failed - expected 5a, calculated 00\n"
+        err = b"" if len(seen) % 2 else b"[truehd @ 0x1] Lossless check failed - expected 5a, calculated 00\n"
         return subprocess.CompletedProcess(cmd, 0, b"", err)
     monkeypatch.setattr(stitch, "audio_run", fake)
-    assert stitch.thd_running_check(str(tmp_path / "c.thd"), [], [orig[0]]) == 0
-    assert len(seen) == 2
+    n = orig[0][20] >> 4  # a decode of two for each presentation: the unit's substreams
+    assert stitch.thd_running_check(str(tmp_path / "c.thd"), [], [orig[0]]) == [0] * n
+    assert len(seen) == 2 * n
