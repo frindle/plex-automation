@@ -17,8 +17,9 @@ class Planned(BaseException):
     pass
 
 
-def files(tmp_path, monkeypatch, thd, donor_audio=("-ac", "2", "-c:a", "ac3"), cut=(), ac3=False):
-    """(original with a TrueHD track, and the AC3 track of the recorded encode that lines the donor up if ac3, donor): thd is the TrueHD sound's -af, or the units of a 7.1 track"""
+def files(tmp_path, monkeypatch, thd, donor_audio=("-ac", "2", "-c:a", "ac3"), cut=(), ac3=False, delay=0, gate=None, skew=0):
+    """(original with a TrueHD track, and the AC3 track of the recorded encode that lines the donor up if ac3, donor): thd is the TrueHD sound's -af,
+    or the units of a 7.1 track; the donor's sound is delay seconds late, the original's skew seconds after its video's clusters; the offload gate says gate (None: the original may be offloaded)"""
     monkeypatch.setattr(st, "av1_seq_edits", lambda *a: {})
     monkeypatch.setattr(st, "_AV1_FIT", {})
     p = lambda n: str(tmp_path / n)  # noqa: E731
@@ -30,16 +31,24 @@ def files(tmp_path, monkeypatch, thd, donor_audio=("-ac", "2", "-c:a", "ac3"), c
         _ff("-f", "truehd", "-i", p("o.thd"), "-c", "copy", p("t.mka"))
     else:
         _ff(*NOISE, "-af", thd + ",aformat=sample_fmts=s32", "-c:a", "truehd", "-strict", "-2", p("t.mka"))
-    _ff("-i", p("rav1e.mkv"), "-i", p("t.mka"), "-map", "0" if ac3 else "0:v", "-map", "1:a", "-c", "copy", p("orig.mkv"))
-    _ff("-i", p("d0.mkv"), *cut, *NOISE, "-map", "0:v", "-map", "1:a", "-c:v", "copy", *donor_audio, p("donor.mkv"))
-    assert st.rebuild_blockers(p("orig.mkv")) is None
+    _ff("-i", p("rav1e.mkv"), "-itsoffset", str(skew), "-i", p("t.mka"), "-map", "0" if ac3 else "0:v", "-map", "1:a", "-c", "copy", p("orig.mkv"))
+    _ff("-i", p("d0.mkv"), *cut, *NOISE, "-map", "0:v", "-map", "1:a", "-c:v", "copy", "-af", "adelay=%d:all=1" % (delay * 1000), *donor_audio, p("donor.mkv"))
+    why = st.rebuild_blockers(p("orig.mkv"))
+    assert (why is None) if gate is None else gate in why, why
     return p("orig.mkv"), p("donor.mkv")
 
 
-def plan(tmp_path, monkeypatch, orig, donor):
-    """(plan's namespace or None, what the TrueHD helpers were called with in order, the report): the helpers run as they are"""
+def plan(tmp_path, monkeypatch, orig, donor, cmds=None):
+    """(plan's namespace or None, what the TrueHD helpers were called with in order, the report): the helpers run as they are;
+    the ffmpeg commands that write TrueHD are added to cmds"""
     log, box = [], []
-    real = st.plan
+    real, run = st.plan, st.audio_run
+
+    def spy_run(cmd, *a, **k):
+        if cmds is not None and ("-c:a", "truehd") in zip(cmd, cmd[1:]):
+            cmds.append(cmd)
+        return run(cmd, *a, **k)
+    monkeypatch.setattr(st, "audio_run", spy_run)
 
     def stop(a, rep, work):
         box.append(real(a, rep, work))
@@ -65,12 +74,29 @@ def plan(tmp_path, monkeypatch, orig, donor):
     return None, log, json.load(open(str(tmp_path / "out" / "report.json")))
 
 
-def units(S, n):
-    return [x[2] for x in sorted((x for iv in S.aux_by for x in iv if x[0] == n), key=lambda x: x[1])]
+def aux_of(S, n):
+    """[(tick, unit)] of track n's units the plan stored for the gap, in time order"""
+    return sorted(((x[1], x[2]) for iv in S.aux_by for x in iv if x[0] == n), key=lambda x: x[0])  # stable: units share a tick
 
 
-def check_run(S, log, ch):
-    """the order plan calls the helpers in and what it gives them; returns (track, units, g)"""
+def original_units(S, n):
+    """(the original's own units of track n [(seconds, data)], the index of the first one lost, the index of the first one of B's cluster,
+    the index of the major sync after the gap): what the run has to take the place of. The lost stretch is the clusters from A on, B's stays"""
+    sc = S.orig.scale / st.NS
+    allp = [(t * sc, data, pos) for pos, _e, _ts, blocks in S.orig.clusters(S.orig.first_cluster, S.orig.end, strict=False)
+            for tr, t, _k, data, _d in blocks if tr == n]
+    i0 = next(i for i, x in enumerate(allp) if x[2] >= S.A)
+    ib = next(i for i, x in enumerate(allp) if x[2] >= S.B)
+    return allp, i0, ib, next(i for i in range(ib, len(allp)) if st.frame_sync("A_TRUEHD", allp[i][1]))
+
+
+def encode_start(S, allp, i0, j):
+    """seconds into the donor at which the encode of the run's unit j starts: the original's last unit before the gap plus j + 1 units, and the donor's offset"""
+    return allp[i0 - 1][0] + (j + 1) / 1200 + S.off - st._mkv_start(S.orig)
+
+
+def check_run(S, log, ch, cmds, delay):
+    """the order plan calls the helpers in and what it gives them, against the original's own units and the donor's offset; returns (track, units, g)"""
     n = next(t["number"] for t in S.otr if t["codec"] == "A_TRUEHD")
     names = [x[0] for x in log]
     assert names[:3] == ["thd_open", "thd_finish", "thd_fit"] and names.count("thd_open") == names.count("thd_fit") == 1
@@ -82,30 +108,78 @@ def check_run(S, log, ch):
     N = finishes[0][2]
     assert [x[1] for x in finishes] == [0] * len(finishes) and {x[2] for x in finishes} == {N} and finishes[-1][3] == bits  # one run from unit 0
     assert [x[3] for x in finishes] == list(st.THD_BITS[:len(finishes)])
-    got = units(S, n)
-    assert got == us and len(got) == N and major(got[0]) and st.thd_check(got[0]) == g["lc"]  # the first join carries thd_open's check bytes
+    tks, got = zip(*aux_of(S, n))
+    assert list(got) == us and major(got[0]) and st.thd_check(got[0]) == g["lc"]  # the first join carries thd_open's check bytes
     assert major(got[16]) and st.thd_check(got[16]) != g["lc"]
     assert budget == pytest.approx(S.stats[n][0] / max(S.gap_s * 1200, 1) * N) and sum(map(len, got)) <= budget  # the bytes the original's units took
+    # the units: from the first one lost to the one before the original's next major sync, each in the time of the original's own
+    allp, i0, ib, js = original_units(S, n)
+    assert len(got) == N == js - i0
+    assert all(abs(t - S.tk(allp[i0 + j][0])) <= 1 for j, t in enumerate(tks))  # a tick is the original's own, give or take the rounding of its ms
+    assert S.lay[n][0] <= tks[0] and S.lay[n][1] > tks[-1]
+    # the donor: the encode starts where the donor holds the first unit's sound (it was made delay late), and is as long as the run
+    assert abs(S.off - delay) < 0.05 and len(cmds) == 1 + len(finishes)
+    for c in cmds:
+        assert float(c[c.index("-ss") + 1]) == pytest.approx(encode_start(S, allp, i0, 0), abs=2e-6)
+    assert [float(c[c.index("-t") + 1]) for c in cmds[1:]] == [pytest.approx((N + 2) / 1200)] * len(finishes)
+    # the seam after: the units of B's cluster before the sync are voided, the sync's check byte is ours
+    buf = S.orig._read(S.nxt[0], S.nxt[1] - S.nxt[0])
+    at = S.nxt[0] + buf.find(allp[js][1])
+    patch = [x for x in S.tvoids if at <= x[0] < at + len(allp[js][1])]
+    assert patch and all(x[1] == st.VOID for x in S.tvoids if x not in patch) and len(S.tvoids) - len(patch) == js - ib
     return n, got, g
 
 
-def test_a_5_1_track_is_opened_then_fitted_and_finished_from_unit_0_in_the_room_of_the_original_s_bytes(av1_ffmpeg, tmp_path, monkeypatch):  # noqa: F811
-    orig, donor = files(tmp_path, monkeypatch, FIVE_ONE % 1)
-    S, log, rep = plan(tmp_path, monkeypatch, orig, donor)
+@pytest.mark.parametrize("skew", [0, 0.005])  # B's cluster opens on a major sync, or some units before one
+def test_a_5_1_track_is_opened_then_fitted_and_finished_from_unit_0_in_the_room_of_the_original_s_bytes(av1_ffmpeg, tmp_path, monkeypatch, skew):  # noqa: F811
+    orig, donor = files(tmp_path, monkeypatch, FIVE_ONE % 1, delay=0.5, skew=skew)
+    cmds = []
+    S, log, rep = plan(tmp_path, monkeypatch, orig, donor, cmds)
     assert S is not None, rep
-    n, got, g = check_run(S, log, 6)
+    n, got, g = check_run(S, log, 6, cmds, 0.5)
     assert major(g["sync"]) and len(g["lc"]) == got[0][20] >> 4 and log[2][2][1] == st.THD_BITS[0]
 
 
 def test_an_original_of_few_bytes_gets_fewer_significant_bits_and_the_note_says_so(av1_ffmpeg, tmp_path, monkeypatch):  # noqa: F811
-    orig, donor = files(tmp_path, monkeypatch, "volume=0.003,pan=5.1|FL=c0|FR=c0|FC=c0")
-    S, log, rep = plan(tmp_path, monkeypatch, orig, donor)
+    orig, donor = files(tmp_path, monkeypatch, "volume=0.003,pan=5.1|FL=c0|FR=c0|FC=c0", delay=0.5)
+    cmds = []
+    S, log, rep = plan(tmp_path, monkeypatch, orig, donor, cmds=cmds)
     assert S is not None, rep
-    n, got, _g = check_run(S, log, 6)
+    n, got, _g = check_run(S, log, 6, cmds, 0.5)
     bits = log[2][2][1]
     assert bits < st.THD_BITS[0] and len(log[3:]) > 1
     assert log[-2][4] > log[2][1] >= log[-1][4]  # one try too big for the room, the last fits
     assert any("%d of 24 significant bits" % bits in x for x in S.strat[n]["notes"])
+
+
+@pytest.mark.parametrize("ac", ["1", "8"])  # the dither wants one expression per channel of ours, whatever the donor has
+def test_a_donor_of_another_channel_count_is_dithered_under_a_5_1_track(av1_ffmpeg, tmp_path, monkeypatch, ac):  # noqa: F811
+    monkeypatch.setattr(st, "THD_BITS", (16,))
+    orig, donor = files(tmp_path, monkeypatch, FIVE_ONE % 1, donor_audio=("-ac", ac, "-c:a", "flac"))
+    S, log, rep = plan(tmp_path, monkeypatch, orig, donor)
+    assert S is not None and log[2][2][1] == 16, rep
+
+
+def test_a_gap_over_aux_block_s_probes_three_places_and_hands_its_blocks_to_aux_block(av1_ffmpeg, tmp_path, monkeypatch):  # noqa: F811
+    monkeypatch.setattr(st, "AUX_BLOCK_S", 1.0)
+    monkeypatch.setattr(st, "THD_PROBE_UNITS", 480)
+    orig, donor = files(tmp_path, monkeypatch, FIVE_ONE % 1, delay=0.5)
+    cmds = []
+    S, log, rep = plan(tmp_path, monkeypatch, orig, donor, cmds=cmds)
+    assert S is not None, rep
+    n = next(t["number"] for t in S.otr if t["codec"] == "A_TRUEHD")
+    allp, i0, ib, js = original_units(S, n)
+    N = js - i0
+    _, budget, (us, bits) = log[2]
+    assert len(us) == 3 * 480 and budget == pytest.approx(S.stats[n][0] / (S.gap_s * 1200) * 480 * 3)  # the room of all three probes
+    probes = [round((float(c[c.index("-ss") + 1]) - encode_start(S, allp, i0, 0)) * 1200) for c in cmds[1:4]]
+    assert all(j % st.THD_MAJOR_UNITS == 0 for j in probes) and probes[0] == 0
+    assert [abs(j - N * f) < 16 for j, f in zip(probes, (0, 1 / 3, 2 / 3))] == [True] * 3  # spread over the gap
+    assert [(t["number"], i) for t, i in S.aux_enc] == [(n, S.aux_enc[0][1])] and not aux_of(S, n)  # the rest is made as played
+    # the blocks: aux_block makes the whole track out of it, each unit where the original's own is
+    got = [(x[1], x[2]) for iv in st.aux_block(S, 0, len(S.ivt)) for x in iv if x[0] == n]
+    assert len(got) == N and major(got[0][1])
+    assert all(abs(t - S.tk(allp[i0 + j][0])) <= 1 for j, (t, _x) in enumerate(got))
 
 
 def seven_one(syn, secs):
@@ -116,14 +190,24 @@ def seven_one(syn, secs):
 
 
 def test_a_7_1_track_takes_the_originals_plain_7_1_sync_and_merges_two_encodes(av1_ffmpeg, synthetic, tmp_path, monkeypatch):  # noqa: F811
-    orig, donor = files(tmp_path, monkeypatch, seven_one(synthetic, 18), ac3=True)
-    S, log, rep = plan(tmp_path, monkeypatch, orig, donor)
+    orig_units = seven_one(synthetic, 18)
+    real = st.thd_units
+
+    def units(pk, cnt, ch, sync):
+        try:
+            return real(pk, cnt, ch, sync)
+        except st.ToolError as e:  # an ffmpeg that writes 5.1 as one substream (the sandbox's 5.1): the recorded merged units stand in for the merge, which test_truehd_encode covers
+            if "one substream" not in str(e):
+                raise
+            return [orig_units[i % 16] for i in range(cnt)]
+    monkeypatch.setattr(st, "thd_units", units)
+    orig, donor = files(tmp_path, monkeypatch, orig_units, ac3=True, delay=0.5)
+    cmds = []
+    S, log, rep = plan(tmp_path, monkeypatch, orig, donor, cmds=cmds)
     _, och, g = log[0]
     assert och == 8 and major(g["sync"]) and int.from_bytes(g["sync"][10:12], "big") & 0x1FFF == st.THD_71  # opened with the original's own sync
-    if S is None and "one substream" in str(rep):
-        pytest.skip("this ffmpeg writes 5.1 TrueHD as one substream")
     assert S is not None, rep
-    n, got, g = check_run(S, log, 8)
+    n, got, g = check_run(S, log, 8, cmds, 0.5)
     assert len(g["lc"]) == 3
     assert all(x[20] >> 4 == 3 and x[10:12] == g["sync"][10:12] for x in got if major(x))  # the original's sync announces ours, three substreams
 
@@ -138,7 +222,7 @@ def not_plain(u):
 
 def test_an_8_channel_original_that_is_not_plain_7_1_is_refused_before_anything_is_encoded(av1_ffmpeg, synthetic, tmp_path, monkeypatch):  # noqa: F811
     o8 = [not_plain(u) if major(u) else u for u in seven_one(synthetic, 18)]
-    orig, donor = files(tmp_path, monkeypatch, o8, ac3=True)
+    orig, donor = files(tmp_path, monkeypatch, o8, ac3=True, gate="8-channel major sync assigns channels")  # the offload keeps such a file local
     S, log, rep = plan(tmp_path, monkeypatch, orig, donor)
     assert S is None and "cannot be encoded: the original's 8-channel major sync assigns channels" in rep["result"], rep
     assert [x[0] for x in log] == ["thd_open"]  # no encode of the donor: not the probe, not a fit
@@ -152,7 +236,8 @@ def test_a_donor_whose_sound_ends_before_the_gap_does_is_refused_not_played_sile
 
 def test_a_donor_of_another_rate_is_made_into_units_of_the_originals(av1_ffmpeg, tmp_path, monkeypatch):  # noqa: F811
     orig, donor = files(tmp_path, monkeypatch, FIVE_ONE % 1, donor_audio=("-ac", "2", "-ar", "44100", "-c:a", "ac3"))
-    S, log, rep = plan(tmp_path, monkeypatch, orig, donor)
+    cmds = []
+    S, log, rep = plan(tmp_path, monkeypatch, orig, donor, cmds=cmds)
     assert S is not None, rep
-    n, got, g = check_run(S, log, 6)
+    n, got, g = check_run(S, log, 6, cmds, 0)
     assert all(x[8] >> 4 == 0 for x in got if major(x))  # 48000 Hz, the sampling rate code of the original's

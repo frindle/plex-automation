@@ -4366,7 +4366,8 @@ def thd_quant(bits, ch):
         return "aformat=sample_fmts=s32p"
     q = 1 << (bits - 1)
     e = "|".join("floor(val(%d)*%d+random(0)-random(0)+0.5)/%d" % (c, q, q) for c in range(ch))
-    return "aeval=%s:c=same,aformat=sample_fmts=s32p" % e
+    lay = "aformat=channel_layouts=%s," % _AC_LAYOUT[ch] if ch in _AC_LAYOUT else ""  # a mono or 7.1 donor: aeval wants one expression per channel
+    return "%saeval=%s:c=same,aformat=sample_fmts=s32p" % (lay, e)
 
 
 def thd_guard(t):
@@ -5485,6 +5486,12 @@ def rebuild_blockers(path):
         if other:
             return "track type %s" % ",".join(map(str, other))
         audio = sorted({why for t in tr if t["type"] == 2 and (why := audio_blocker(t))})
+        for t in tr:  # a 7.1 sync the plan cannot make ours from: the file's first major sync says the layout
+            if t["codec"] == "A_TRUEHD" and t["ch"] == 8 and not audio:
+                try:
+                    thd_sync(8, [x for x in window_packets(m, 0, 2, want={t["number"]}).get(t["number"], []) if frame_sync(t["codec"], x[2])])
+                except ToolError as e:
+                    audio.append(str(e))
         if audio:
             return "; ".join(audio)
         if (end := m.sound_end_s()) is not None and m.duration > 0 and end < m.duration * m.scale / NS * SOUND_MIN_FRAC:
