@@ -4855,6 +4855,23 @@ def thd_seam_checks(path, before, run, after):
     return run, thd_restart(after, None, thd_running_check(path, before, run + [after]))
 
 
+def unlaced(pk):
+    """window_packets' packets with each laced block taken apart into its frames, their times spread evenly up to the next block's"""
+    out = []
+    for i, (t, key, data, dur) in enumerate(pk):
+        try:
+            fr = audunits.unlace(data, getattr(data, "lace", 0))
+        except (ValueError, IndexError):
+            raise ToolError("a laced sound block's frame sizes cannot be read")
+        if len(fr) == 1:
+            out.append((t, key, fr[0], dur))
+            continue
+        # the last block has no next one: its frames are as long as those before it
+        step = (pk[i + 1][0] - t) / len(fr) if i + 1 < len(pk) else out[-1][0] - out[-2][0] if len(out) > 1 else 0
+        out += [(t + k * step, key, f, None) for k, f in enumerate(fr)]
+    return out
+
+
 def frame_copy(pre, donor, toff, lo, hi, codec, tk, secs, post=None, rate=None):
     """The donor's frames for the gap [lo, hi) (seconds on the original's clock), each stamped on the original's own frame grid
     (the last frame before the gap plus whole frame periods): ([(t, data, dur)], max stamp error s, frame period s).
@@ -4866,9 +4883,11 @@ def frame_copy(pre, donor, toff, lo, hi, codec, tk, secs, post=None, rate=None):
     including that sync. rate: the track's sampling rate, to snap the period to whole FRAME_UNIT samples.
     The other codecs: the donor's frame nearest the gap's first frame time, then one frame per grid step (each frame to its
     nearest step lets two whole-ms stamps land on one, lab 2891)."""
+    truehd = codec == "A_TRUEHD"
+    if not truehd:  # mkvmerge laces up to 8 frames into a block: read as one frame it has no sync word and the wrong period (4387)
+        pre, donor = unlaced(pre), unlaced(sorted(donor, key=lambda x: x[0]))
     if len(pre) < 8:
         raise ToolError("too few frames before the gap to place the donor's on the original's grid")
-    truehd = codec == "A_TRUEHD"
     w = pre[-400:]
     # an access unit is 40 samples at 48 kHz; the others: the mean over the window, as ms stamps round (a 10.67 ms DTS frame is 10 or 11)
     d = 1 / 1200 if truehd else (w[-1][0] - w[0][0]) / (len(w) - 1)

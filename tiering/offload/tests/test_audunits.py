@@ -152,6 +152,42 @@ def test_frame_copy_stamps_donor_frames_on_the_originals_grid_and_starts_on_a_sy
         sx.frame_copy(pre[:3], donor, 1.0, lo, lo + 0.5, "A_EAC3", _tk, _sec)
 
 
+def _laced(pk, sizes=(8, 8, 5)):
+    """the packets as mkvmerge writes them: up to 8 frames in one block (Xiph lacing), fewer where a cluster ends"""
+    out, i, k = [], 0, 0
+    while i < len(pk):
+        grp = pk[i:i + sizes[k % len(sizes)]]
+        i, k = i + len(grp), k + 1
+        head = bytes([len(grp) - 1]) + b"".join(b"\xff" * (len(x[2]) // 255) + bytes([len(x[2]) % 255]) for x in grp[:-1])
+        data = sx.Laced(head + b"".join(x[2] for x in grp))
+        data.lace = 0x02
+        out.append((grp[0][0], 1, data, None))
+    return out
+
+
+@pytest.mark.parametrize("lace_pre,lace_donor", [(True, False), (False, True), (True, True)])
+@pytest.mark.parametrize("codec,per,make", [("A_DTS", 512 / 48000, dts), ("A_EAC3", 0.032, eac3)])
+def test_frame_copy_takes_laced_blocks_apart(codec, per, make, lace_pre, lace_donor):
+    """4387, 4420: a block of 8 frames read as one gave a period 7 times too long, or a donor without a sync word"""
+    ms = lambda x: round(x * 1000) / 1000  # noqa: E731
+    pre = [(ms(i * per), 1, make(i % 250), None) for i in range(200)]
+    donor = [(ms(i * per + 2.003), 1, make(i % 250), None) for i in range(150, 900)]
+    lo, hi = ms(200 * per), ms(800 * per)
+    plain, _e, _d = sx.frame_copy(pre, donor, 2.0, lo, hi, codec, _tk, _sec, rate=48000)
+    out, _e, d = sx.frame_copy(_laced(pre) if lace_pre else pre, _laced(donor) if lace_donor else donor, 2.0, lo, hi, codec, _tk, _sec, rate=48000)
+    assert d == pytest.approx(per) and len(out) == 600
+    assert [x[1] for x in out] == [x[1] for x in plain] == [make(i % 250) for i in range(200, 800)]
+    assert max(abs(a[0] - b[0]) for a, b in zip(out, plain)) < 0.0015
+    assert not any(getattr(x[1], "lace", 0) for x in out)
+
+
+def test_frame_copy_refuses_a_laced_block_it_cannot_read():
+    bad = sx.Laced(bytes([7, 255, 255]))
+    bad.lace = 0x02
+    with pytest.raises(sx.ToolError, match="cannot be read"):
+        sx.frame_copy([(0.0, 1, bad, None)], [], 0.0, 1.0, 2.0, "A_DTS", _tk, _sec, rate=48000)
+
+
 def test_frame_copy_dts_on_whole_ms_stamps_takes_one_frame_per_grid_step():
     """lab 2891: 10.67 ms DTS frames on whole-ms stamps, a donor nearly half a frame off; each frame to its nearest step put two on one"""
     per = 512 / 48000
