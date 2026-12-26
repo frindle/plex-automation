@@ -125,7 +125,7 @@ def make_mkv(path, n_clusters=4, tracks_body=DEFAULT_TRACKS, cues=True, vdata=No
     ebml = st.element(st.EBML_HDR, st.element(0x4282, b"matroska"))
     info = st.element(st.INFO, st.element(st.TSCALE, st.uint(1000000)) + st.element(st.DURATION, struct.pack(">d", dur)))
     tracks = st.element(st.TRACKS, tracks_body)
-    clusters = [st.cluster_bytes(i * 2000, [st.block_bytes(1, 0, True, vdata or b"k%d" % i), st.block_bytes(2, 10, False, b"a")])
+    clusters = [st.cluster_bytes(i * 2000, [st.block_bytes(1, 0, True, (vdata(i) if callable(vdata) else vdata) or b"k%d" % i), st.block_bytes(2, 10, False, b"a")])
                 for i in range(n_clusters)]
     # SeekHead and Cues have fixed sizes, so positions can be computed with placeholders
     def seek(eid, pos):
@@ -389,16 +389,56 @@ def test_rebuild_blockers_refuses_a_single_video_cue(tmp_path):
     assert st.rebuild_blockers(p) == "fewer than 2 video cues"
 
 
-def test_rebuild_blockers_refuses_cues_that_stop_early(tmp_path):
+def _punched(tmp_path, **kw):
+    """a stub beside its kept cues: keep_cues ran on the whole file, then a middle of it reads zeros"""
+    p = str(tmp_path / "id1.mkv")
+    make_mkv(p, n_clusters=40, dur=80000.0, **kw)
+    assert st.keep_cues(p) is None
+    pos = [q for _t, q in st.MkvLayout(p).vcues()]
+    with open(p, "r+b") as f:
+        f.seek(pos[5])
+        f.write(bytes(pos[35] - pos[5]))
+    return p
+
+
+def test_cues_that_stop_early_are_walked_from_the_cluster_headers(tmp_path):
     p = str(tmp_path / "f.mkv")
     make_mkv(p, n_clusters=40, cue_idx=range(5), dur=80000.0)  # cues cover 0-8 s of an 80 s file
+    assert st.rebuild_blockers(p) is None
+    assert len(st.MkvLayout(p).vcues()) == 5  # a layout takes the kept record only, never a walk's memory
+
+
+def test_a_cue_gap_is_walked_too(tmp_path):
+    p = str(tmp_path / "f.mkv")
+    make_mkv(p, n_clusters=40, cue_idx={0, 1, 2, 35, 36, 37, 38, 39}, dur=80000.0)
+    assert st.rebuild_blockers(p) is None
+
+
+def test_kept_cues_serve_a_punched_stub_and_a_missing_or_damaged_file_refuses(tmp_path):
+    p = _punched(tmp_path, cue_idx=range(5))
+    assert st.rebuild_blockers(p) is None  # no walk possible (zeros), the kept entries carry it
+    assert len(st.MkvLayout(p).vcues()) == 40
+    side = st.cues_path(p)
+    good = open(side).read()
+    open(side, "w").write(good.replace('"cues": [[', '"cues": [[1, ', 1))  # changed entries: the sum differs
+    assert st.rebuild_blockers(p) == "video cues stop at 8 s of 80 s"
+    open(side, "w").write("{")
+    assert st.rebuild_blockers(p) == "video cues stop at 8 s of 80 s"
+    os.unlink(side)
     assert st.rebuild_blockers(p) == "video cues stop at 8 s of 80 s"
 
 
-def test_rebuild_blockers_refuses_a_cue_gap(tmp_path):
-    p = str(tmp_path / "f.mkv")
-    make_mkv(p, n_clusters=40, cue_idx={0, 1, 2, 35, 36, 37, 38, 39}, dur=80000.0)
-    assert st.rebuild_blockers(p) == "video cue gap of 66 s at 4 s"
+def test_kept_cues_are_for_one_file_only(tmp_path):
+    p = _punched(tmp_path, cue_idx=range(5))
+    with open(p, "ab") as f:
+        f.write(b"\0")  # another size: an outdated record
+    assert st.rebuild_blockers(p) == "video cues stop at 8 s of 80 s"
+
+
+def test_a_file_with_nothing_missing_keeps_no_cues(tmp_path):
+    p = str(tmp_path / "id2.mkv")
+    make_mkv(p, n_clusters=40, dur=80000.0)
+    assert st.keep_cues(p) is None and not os.path.exists(st.cues_path(p))
 
 
 def test_rebuild_blockers_refuses_avi_and_garbage(tmp_path):

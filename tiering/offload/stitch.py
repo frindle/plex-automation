@@ -745,6 +745,69 @@ class _Punched:
 INDEX_MAX = 256 << 20  # far above any real SeekHead, Info, Tracks or Cues (a cue for every frame of three tracks is about 10 MiB)
 
 
+_WALKED = {}  # (device, inode, size, mtime, Cues digest) -> the cues walk_cues found
+
+
+@contextlib.contextmanager
+def _idle_io():
+    """this thread's disk reads at idle priority, as audio_cmd runs ffmpeg, then at the default again"""
+    ion, tid = shutil.which("ionice"), str(threading.get_native_id())
+    try:
+        if ion:
+            subprocess.run([ion, "-c", "3", "-p", tid], capture_output=True, check=False)
+        yield
+    finally:
+        if ion:
+            subprocess.run([ion, "-c", "2", "-n", "4", "-p", tid], capture_output=True, check=False)
+
+
+def cues_path(path):
+    return os.path.join(os.path.dirname(path) or ".", ".cues-" + os.path.splitext(os.path.basename(path))[0])
+
+
+def _cues_sum(cues):
+    return hashlib.sha256(json.dumps(cues).encode()).hexdigest()
+
+
+def cue_hole(m):
+    """(seconds, start, last cue's time, duration) of the widest stretch the video cues skip, up to the end of the film"""
+    ct = [t * m.scale / NS for t, _ in m.vcues()]
+    dur = m.duration * m.scale / NS
+    holes = [(ct[0], 0.0)] + [(y - x, x) for x, y in zip(ct, ct[1:])] + ([(dur - ct[-1], ct[-1])] if dur > 0 else [])
+    return (*max(holes), ct[-1], dur)
+
+
+def keep_cues(stub, stop=None):
+    """None, or why not: the video cues a whole stub's index lacks are walked and kept beside it (cues_path, fsynced) before
+    its middle is punched, so the rebuild finds the clusters around a lost stretch; a hole that is still there is refused"""
+    try:
+        m = open_layout(stub)
+    except OSError as e:
+        return "video cues not kept: %s" % type(e).__name__
+    except Exception:  # noqa: BLE001  # not Matroska: nothing to keep
+        return None
+    try:
+        if not isinstance(m, MkvLayout) or m.vtrack is None or not m.vcues() or cue_hole(m)[0] <= CUE_HOLE_MAX_S:
+            return None
+        m.walk_cues(stop)
+        if (gap := cue_hole(m)[0]) > CUE_HOLE_MAX_S:
+            return f"video cues still skip {gap:.0f} s after the walk"
+        cues = [[t, p] for t, _tr, p in m.added]
+        tmp = cues_path(stub) + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump({"size": m.size, "index": m._cue_tag, "cues": cues, "sum": _cues_sum(cues)}, f)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, cues_path(stub))
+        from . import ops
+        ops._fsync_dir(os.path.dirname(stub) or ".")
+    except (Unsupported, OSError) as e:
+        return "video cues not kept: %s" % type(e).__name__
+    finally:
+        m.f.close()
+    return None
+
+
 class MkvLayout:
     """Matroska container layer: header, tracks, cues, cluster reading, cluster packing."""
 
@@ -776,6 +839,10 @@ class MkvLayout:
         self._load()
         vt = sorted(t["number"] for t in self.tracks.values() if t["type"] == 1)
         self.vtrack = vt[0] if vt else None
+        self.added = []  # cues beyond the Cues element's own (see _more_cues)
+        if self.vtrack is not None and self._cue_src is not None:
+            self._cue_tag = hashlib.sha256(self._cue_src[0]).hexdigest()
+            self._add_cues(self._more_cues())
         fill_ps(self)
 
     def first_key(self, before=None, track=None):
@@ -883,6 +950,42 @@ class MkvLayout:
             have = {p for _t, tr, p in self.cues if tr in (vt, 0)}
             self.cues = sorted(self.cues + [c for c in self._key_cues(vt) if c[2] not in have])
 
+    def _cue_key(self):
+        st = os.stat(self.path)
+        return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, self._cue_tag
+
+    def _add_cues(self, extra):
+        have = {p for _t, tr, p in self.cues if tr in (self.vtrack, 0)}
+        new = [(t, self.vtrack, p) for t, _tr, p in extra if p not in have]
+        self.added += new
+        self.cues = sorted(self.cues + new)
+        return bool(new)
+
+    def _more_cues(self):
+        """[(time, track, position)] the Cues element lacks, as kept beside the stub (keep_cues; once it is punched its
+        clusters cannot be walked); [] when there are none, they are damaged, or the file is a URL"""
+        if str(self.path).startswith(("http://", "https://")):
+            return []
+        try:
+            with open(cues_path(self.path)) as f:
+                d = json.load(f)
+            if d["size"] == self.size and d["index"] == self._cue_tag and d["sum"] == _cues_sum(d["cues"]):
+                return [(t, 0, p) for t, p in d["cues"]]
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
+        return []
+
+    def walk_cues(self, stop=None):
+        """True when the video keyframes the Cues lack were found from the cluster and block headers of this whole file
+        (a punched stub reads zeros there: nothing is found). Once per file and process; a failed walk is not kept."""
+        if self._cue_src is None or self.vtrack is None:
+            return False
+        key = self._cue_key()
+        if key not in _WALKED:
+            with _idle_io():
+                _WALKED[key] = self._key_cues(self.vtrack, stop)
+        return self._add_cues(_WALKED[key])
+
     def sound_end_s(self):
         """seconds the first sound track runs by the muxer's DURATION tag, or None (no tag, no Tags, unreadable)"""
         a = next((t for t in self.tracks.values() if t["type"] == 2), None)
@@ -907,11 +1010,13 @@ class MkvLayout:
             pass
         return None
 
-    def _key_cues(self, vt):
+    def _key_cues(self, vt, stop=None):
         """[(time, track, cluster position relative to the segment data)] of the first video keyframe of
         every cluster, from the cluster and block headers alone (no block data is read or decoded)"""
         out, pos, cl, cend, ts = [], self.first_cluster, None, None, 0
         while pos < self.end:
+            if stop is not None and stop():
+                raise Unsupported("stopped")
             h = self._read(pos, 16)
             if len(h) < 2:
                 break
@@ -5536,7 +5641,7 @@ def _vc1(why):
     return why
 
 
-def rebuild_blockers(path):
+def rebuild_blockers(path, walk=True):
     """Why a live rebuild could not fill a lost stretch of this file, or None when it can: the
     offload keeps such a file local."""
     from . import avistitch, mp4stitch
@@ -5585,12 +5690,27 @@ def rebuild_blockers(path):
         if len(m.vcues()) < 2:  # a stretch needs a cue on each side; seam_cut punches the whole middle below two
             return "fewer than 2 video cues"
         # a rebuild needs a video cue on each side of the lost stretch; an index that stops early leaves the rest unrebuildable
-        ct = [t * m.scale / NS for t, _ in m.vcues()]
-        dur = m.duration * m.scale / NS
-        holes = [(ct[0], 0.0)] + [(y - x, x) for x, y in zip(ct, ct[1:])] + ([(dur - ct[-1], ct[-1])] if dur > 0 else [])
-        gap, at = max(holes)
+        for x in vt:
+            if why := dv_blocker(x["codec"], x["dv"], base_colour(x), carry=True):
+                return why
+            if not cpu_encode() and (why := _mkv_gpu_blocker(x)):
+                return why
+        if any((x["dv"] or (0,))[0] == 7 for x in vt[1:]):
+            return "Dolby Vision profile 7 on a further video track"
+        # the checks below sample the file by its cue list: walk an index that stops early first (keep_cues keeps it)
+        gap, at, last, dur = cue_hole(m)
+        if gap > CUE_HOLE_MAX_S and len(vt) == 1:  # the walk finds the first video track's cues only; extra_video needs each track's
+            if not walk:  # the format watch runs on the runner's main pass: a short index is no format, asked again later
+                return "unreadable (index stops early, not walked)"
+            try:
+                from . import substitute
+                if m.walk_cues(substitute.STOP.is_set):
+                    gap, at, last, dur = cue_hole(m)
+            except (Unsupported, OSError) as e:
+                if isinstance(e, OSError) or substitute.STOP.is_set():  # temporary, not a final refusal
+                    return "unreadable (%s)" % type(e).__name__
         if gap > CUE_HOLE_MAX_S:
-            return f"video cues stop at {ct[-1]:.0f} s of {dur:.0f} s" if at == ct[-1] and dur > 0 and gap == dur - ct[-1] \
+            return f"video cues stop at {last:.0f} s of {dur:.0f} s" if at == last and dur > 0 and gap == dur - last \
                 else f"video cue gap of {gap:.0f} s at {at:.0f} s"
         for t in tr:  # a 7.1 sync the plan cannot make ours from: the file's first major sync says the layout (after the cue checks: the read stops at a cue)
             if t["codec"] == "A_TRUEHD" and t["ch"] == 8 and (
@@ -5599,18 +5719,13 @@ def rebuild_blockers(path):
                     thd_sync(8, pre)
                 except ToolError as e:
                     return str(e)
-        for x in vt:
-            if why := dv_blocker(x["codec"], x["dv"], base_colour(x), carry=True):
-                return why
-            if not cpu_encode() and (why := _mkv_gpu_blocker(x)):
-                return why
-        if any((x["dv"] or (0,))[0] == 7 for x in vt[1:]):
-            return "Dolby Vision profile 7 on a further video track"
         if vt[0]["codec"] == "V_MPEGH/ISO/HEVC" and (vt[0]["dv"] or (0,))[0] == 7 and dv7_layers(m, vt[0])[1]:
             return "Dolby Vision profile 7 with a full enhancement layer (FEL): its residual cannot be rebuilt on the GPU"
         if vt[0]["codec"] == "V_MPEGH/ISO/HEVC" and (why := hevc_il_blocker(m, vt[0])):  # ilprobe reads the first video track
             return why
-        return av1_blockers(m, vt[0]) if vt[0]["codec"] == "V_AV1" else vp9_blockers(m, vt[0]) if vt[0]["codec"] == "V_VP9" else None
+        if why := av1_blockers(m, vt[0]) if vt[0]["codec"] == "V_AV1" else vp9_blockers(m, vt[0]) if vt[0]["codec"] == "V_VP9" else None:
+            return why
+        return None
     finally:
         m.f.close()
 
