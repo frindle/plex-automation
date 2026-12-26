@@ -1,5 +1,6 @@
 """stitch.py proof tool: EBML primitives, Void padding, a synthetic segment, cluster writing, NAL
 helpers and the envelope alignment. Pure Python, no ffmpeg."""
+import inspect
 import os
 import random
 import struct
@@ -14,6 +15,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "..", "..", ".."))
 
 import pytest  # noqa: E402
+from tiering.offload import avistitch, mp4stitch  # noqa: E402
 from tiering.offload import stitch as st  # noqa: E402
 
 
@@ -3885,7 +3887,7 @@ def test_active_area_uses_the_crop_lines_read_before_the_decoder_failed_past_the
     _fake_ffmpeg(monkeypatch, 0, b"", CROP)
     assert st.active_area("in.mkv", 0, 20, 1916, 1080) == (1904, 1072, 6, 4)
     _fake_ffmpeg(monkeypatch, 0, b"", b"")
-    assert st.active_area("in.mkv", 0, 20, 1916, 1080) == (1916, 1080, 0, 0)
+    assert st.active_area("in.mkv", 0, 20, 1916, 1080) is None  # nothing read: more frames may still show an area
 
 
 def test_grey_frames_keeps_the_whole_frames_in_the_window_when_the_decoder_fails_past_it(monkeypatch):
@@ -4175,3 +4177,57 @@ def test_a_failed_fine_read_keeps_the_1khz_answer(monkeypatch):
         raise st.ToolError("ffmpeg failed: boom")
     monkeypatch.setattr(st, "pcm", broken)
     assert st.fine_offset("o", "r", [1.0] * 3000, 10.0, 1.25) == 1.25
+
+
+def _gpu_reads(monkeypatch):
+    monkeypatch.setenv("TIERING_QSV", "1")
+    monkeypatch.setenv("TIERING_QSV_DEVICE", "/dev/dri/renderD129")
+    monkeypatch.delenv("TIERING_HWDEC", raising=False)
+    cmds = []
+    monkeypatch.setattr(st, "run", lambda c, **k: cmds.append(c) or subprocess.CompletedProcess(c, 0, b"", b""))
+    return cmds
+
+
+def test_4k_grey_frames_are_shrunk_on_the_gpu_before_the_download_and_read_as_before_when_that_gives_none(monkeypatch):
+    cmds = _gpu_reads(monkeypatch)
+    st.grey_frames("in.mkv", 0, 3, big=True)
+    gpu, again = cmds
+    assert gpu[gpu.index("-hwaccel_output_format") + 1] == "vaapi"
+    vf = gpu[gpu.index("-vf") + 1]
+    assert vf.startswith("scale_vaapi=w=trunc(iw/16)*2:h=trunc(ih/16)*2,hwdownload,format=nv12|p010le,scale=32:18:flags=area")
+    assert "-hwaccel_output_format" not in again and again[again.index("-vf") + 1].startswith("scale=32:18")
+    cmds.clear()
+    st.grey_frames("in.mkv", 0, 3)  # not 4K
+    st.grey_frames("in.mkv", 0, 3, "crop=3840:1600:0:280", big=True)  # a crop does not run on GPU frames
+    st.grey_frames("in.mkv", 0, 3, size=(96, 80), big=True)  # full-size pictures
+    assert len(cmds) == 3 and not any("scale_vaapi" in c[c.index("-vf") + 1] for c in cmds)
+    monkeypatch.setenv("TIERING_HWDEC", "0")
+    cmds.clear()
+    st.grey_frames("in.mkv", 0, 3, big=True)
+    assert len(cmds) == 1 and "scale_vaapi" not in cmds[0][cmds[0].index("-vf") + 1]
+
+
+SRT = ("1\n00:00:01,000 --> 00:00:03,000\nbefore\n\n2\n00:01:38,500 --> 00:01:41,000\nbegun before the gap\nsecond row\n\n"
+       "3\n00:01:45,250 --> 00:01:47,000\n<i>inside</i> gap\n\n4\n00:03:00,000 --> 00:03:02,000\nafter\n")
+LINE = "1\\n00:00:06,750 --> 00:00:08,500\\n<i>inside</i> gap\\n\\n"
+
+
+def test_a_plan_wires_the_short_gpu_reads():
+    plan = inspect.getsource(st._plan)
+    assert "video_align(src, repl, cA - 0.5, off, big=vt[\"w\"] > GPU_SHRINK_W)" in plan
+    fit = inspect.getsource(st.donor_fit)
+    assert fit.count("big=osz[0] > GPU_SHRINK_W") == 1 and fit.count("big=rsz[0] > GPU_SHRINK_W") == 1
+    for mod in (mp4stitch, avistitch):
+        assert 'video_align(src, repl, cA - 0.5, off, big=vt["w"] > sx.GPU_SHRINK_W)' in inspect.getsource(mod)
+
+
+def test_the_video_encoders_settings_of_every_plan_path_carry_the_donors_tags():
+    import ast
+    import inspect
+    tree = ast.parse(inspect.getsource(st))
+    sites = [n for n in ast.walk(tree) if isinstance(n, ast.Call) and getattr(n.func, "id", "") == "dict"
+             and {"enc", "trc", "hdr"} <= {k.arg for k in n.keywords}]
+    assert len(sites) >= 2  # v and v2 of the plan
+    for n in sites:
+        d = [k.value for k in n.keywords if k.arg == "donor"]
+        assert d and getattr(d[0].func, "id", "") == "donor_tags"

@@ -559,7 +559,7 @@ def test_zeroed_stretch_of_the_stub_plans_with_a_release_of_another_size(tmp_pat
     whole call on its error rate (each zeroed sample an error, only a few keyframes decoded)"""
     monkeypatch.setattr(m4, "OPEN_GOP", True)
     monkeypatch.setattr(st, "find_offset", lambda *a: 0.0)
-    monkeypatch.setattr(st, "video_align", lambda *a: (0.0, 1.0))
+    monkeypatch.setattr(st, "video_align", lambda *a, **k: (0.0, 1.0))
     _o, _r, a = _zero_stub(tmp_path, monkeypatch, HEVC_OG)
     small = tmp_path / "small.mkv"
     subprocess.run(SRC + ["-vf", "scale=160:90", "-c:v", "ffv1", str(small)], check=True)

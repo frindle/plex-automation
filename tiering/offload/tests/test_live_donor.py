@@ -4,6 +4,7 @@ with the framing proved; a whole-file swap keeps the same-class rules."""
 import dataclasses
 import os
 import random
+import subprocess
 import sys
 import threading
 from fractions import Fraction
@@ -196,9 +197,9 @@ def tools(monkeypatch):
         raise AssertionError("ffmpeg run for a donor that needs nothing: %s" % cmd[:3])
     monkeypatch.setattr(st, "run", no_run)
     monkeypatch.setattr(st, "need_filters", lambda names: seen["filters"].append(tuple(names)))
-    monkeypatch.setattr(st, "active_area", lambda path, s, d, w, h, keys=True, vi=0:
+    monkeypatch.setattr(st, "active_area", lambda path, s, d, w, h, keys=True, vi=0, **_:
                         seen["areas"].get((path, keys), seen["areas"].get(path, (w, h, 0, 0))))
-    monkeypatch.setattr(st, "grey_frames", lambda path, s, d, vf="", vi=0: seen["grey"][path])
+    monkeypatch.setattr(st, "grey_frames", lambda path, s, d, vf="", vi=0, **_: seen["grey"][path])
     return seen
 
 
@@ -272,7 +273,7 @@ def test_a_donor_with_less_picture_than_ours_goes_inside_ours_with_bars(tools, m
     tools["areas"].update(o=(1920, 1080, 0, 0), r=(3840, 1600, 0, 280))  # ours IMAX 16:9, theirs scope
     mid, other = frames(1, t0=596.5), frames(2, t0=598.0)
     # the cut donor (its middle 16:9) is not our picture; the whole donor is the middle band of ours
-    monkeypatch.setattr(st, "grey_frames", lambda path, s, d, vf="", vi=0: {
+    monkeypatch.setattr(st, "grey_frames", lambda path, s, d, vf="", vi=0, **_: {
         ("o", ""): frames(3, t0=596.5), ("o", "crop=1920:800:0:140"): mid,
         ("r", "crop=2844:1600:498:280"): other, ("r", "crop=3840:1600:0:280"): frames(1, t0=598.0)}[(path, vf)])
     rep = {}
@@ -353,8 +354,8 @@ def test_our_picture_and_the_donors_are_read_side_by_side(tools, monkeypatch):
     gate = threading.Barrier(2, timeout=5)
     pic = {"o": frames(1, t0=596.5), "r": frames(1, t0=598.0)}
     monkeypatch.setattr(st, "active_area", lambda path, s, d, w, h, keys=True, vi=0: (
-        gate.wait(), (1920, 1080 if path == "o" or not keys else 800, 0, 0))[1])  # the keyframes disagree: every frame is read too
-    monkeypatch.setattr(st, "grey_frames", lambda path, s, d, vf="", vi=0: (gate.wait(), pic[path])[1])
+        gate.wait(), (1920, 1080, 0, 0) if not keys else (1800, 1080, 60, 0) if path == "o" else (1920, 800, 0, 140))[1])  # the keyframes disagree: every frame of both is read too
+    monkeypatch.setattr(st, "grey_frames", lambda path, s, d, vf="", vi=0, **_: (gate.wait(), pic[path])[1])
     assert st.donor_fit("o", "r", 600.0, 1.5, (1920, 1080), OURS, {"width": 1920, "height": 1088}, {})
     assert st.video_align("o", "r", 599.5, 1.5)[0] == pytest.approx(1.5, abs=0.05)
 
@@ -362,7 +363,7 @@ def test_our_picture_and_the_donors_are_read_side_by_side(tools, monkeypatch):
 def _near_size_tools(tools, monkeypatch, ours, donor, scaled, grey=None):
     tools["grey"].update(o=frames(1, t0=596.5), r=frames(1, t0=598.0))
     t = lambda b, off: [(597.0 + off + i / 24, b) for i in range(5)]  # noqa: E731  the donor's times are ours plus voff
-    monkeypatch.setattr(st, "grey_frames", grey or (lambda path, s, d, vf="", vi=0, size=None: (
+    monkeypatch.setattr(st, "grey_frames", grey or (lambda path, s, d, vf="", vi=0, size=None, **_: (
         tools["grey"][path] if size is None else t(ours, 0) if path == "o" else t(scaled if "scale=" in vf else donor, 1.5))))
 
 
@@ -371,7 +372,7 @@ def test_donor_fit_lays_a_near_equal_donor_1_to_1_and_says_so(tools, monkeypatch
     _near_size_tools(tools, monkeypatch, _crop(c, 100, 2, 2, 96, 80), c, bytes(96 * 80))
     tools["areas"].update(o=(96, 80, 0, 0), r=(100, 84, 0, 0))
     grey, gate = st.grey_frames, threading.Barrier(3, timeout=5)  # the three full-size reads run side by side
-    monkeypatch.setattr(st, "grey_frames", lambda *a, size=None: (size and gate.wait(), grey(*a, size=size))[1])
+    monkeypatch.setattr(st, "grey_frames", lambda *a, size=None, **_: (size and gate.wait(), grey(*a, size=size))[1])
     rep = {}
     f = st.donor_fit("o", "r", 600.0, 1.5, (96, 80), OURS, {"width": 100, "height": 84}, rep)
     assert f == {"pre_vf": "crop=96:80:2:2"} and rep["donor"]["fit11"] == [[96, 80, 0, 0], [96, 80, 2, 2]]
@@ -384,7 +385,7 @@ def test_a_pan_with_the_offset_one_frame_off_keeps_the_scaling(tools, monkeypatc
     c = _tex(140, 84)
     donor = [(598.5 + (i + late) / 24, _crop(c, 140, 20 + 2 * i, 0, 100, 84)) for i in range(-4, 10)]
     ours = [(597.0 + i / 24, _crop(c, 140, 22 + 2 * i, 2, 96, 80)) for i in range(5)]
-    _near_size_tools(tools, monkeypatch, b"", b"", b"", lambda path, s, d, vf="", vi=0, size=None: (
+    _near_size_tools(tools, monkeypatch, b"", b"", b"", lambda path, s, d, vf="", vi=0, size=None, **_: (
         tools["grey"][path] if size is None else ours if path == "o" else
         [(t, bytes(96 * 80)) for t, _b in donor] if "scale=" in vf else donor))
     tools["areas"].update(o=(96, 80, 0, 0), r=(100, 84, 0, 0))
@@ -403,7 +404,7 @@ def test_donor_fit_keeps_the_scaling_on_a_doubt_or_a_fault(tools, monkeypatch):
     rep = {}
     assert st.donor_fit("o", "r", 600.0, 1.5, (96, 80), OURS, {"width": 100, "height": 84}, rep) == today
     assert rep["donor"]["fit11"] is None
-    monkeypatch.setattr(st, "grey_frames", lambda path, s, d, vf="", vi=0, size=None: 1 / 0 if size else tools["grey"][path])
+    monkeypatch.setattr(st, "grey_frames", lambda path, s, d, vf="", vi=0, size=None, **_: 1 / 0 if size else tools["grey"][path])
     assert st.donor_fit("o", "r", 600.0, 1.5, (96, 80), OURS, {"width": 100, "height": 84}, {}) == today
     # more than 8 pixels apart is not tried at all
     _near_size_tools(tools, monkeypatch, ours, c, ours)
@@ -439,3 +440,35 @@ def test_a_missing_filter_refuses_the_release(monkeypatch):
     st.need_filters(("cropdetect",))
     with pytest.raises(st.Refuse, match="zscale"):
         st.need_filters(("cropdetect", "zscale"))
+
+
+def _area_calls(monkeypatch, area):
+    calls = []
+    monkeypatch.setattr(st, "active_area", lambda path, s, d, w, h, keys=True, vi=0: calls.append((path, keys)) or area(path, keys, w, h))
+    return calls
+
+
+def test_a_file_whose_keyframes_show_its_whole_frame_is_not_read_again(tools, monkeypatch):
+    tools["grey"].update(o=frames(1, t0=596.5), r=frames(1, t0=598.0, gain=0.8, lift=12))
+    # ours shows less in its keyframes (a dark one), the donor's whole frame: only ours can grow
+    calls = _area_calls(monkeypatch, lambda p, keys, w, h: (1800, 1080, 60, 0) if p == "o" and keys else (w, h, 0, 0))
+    st.donor_fit("o", "r", 600.0, 1.5, (1920, 1080), OURS, {"width": 1280, "height": 720}, {})
+    assert calls == [("o", True), ("r", True), ("o", False)]
+    # both whole: the aspects agree, nothing more is read
+    calls = _area_calls(monkeypatch, lambda p, keys, w, h: (w, h, 0, 0))
+    st.donor_fit("o", "r", 600.0, 1.5, (1920, 1080), OURS, {"width": 1280, "height": 720}, {})
+    assert calls == [("o", True), ("r", True)]
+
+
+def test_a_keyframe_read_that_says_nothing_is_not_taken_for_a_whole_frame(tools, monkeypatch):
+    tools["grey"].update(o=frames(1, t0=596.5), r=frames(1, t0=598.0))
+    calls = _area_calls(monkeypatch, lambda p, keys, w, h: (1800, 1080, 60, 0) if p == "o" else None if keys else (w, h, 0, 0))
+    st.donor_fit("o", "r", 600.0, 1.5, (1920, 1080), OURS, {"width": 1280, "height": 720}, {})
+    assert calls == [("o", True), ("r", True), ("o", False), ("r", False)]
+
+
+def test_active_area_is_none_when_cropdetect_says_nothing_and_whole_when_it_overshoots(monkeypatch):
+    out = []
+    monkeypatch.setattr(st, "run", lambda c, **k: subprocess.CompletedProcess(c, 0, b"", out.pop(0)))
+    out[:] = [b"", b"crop=0:0:0:0", b"crop=4000:2000:0:0", b"crop=1800:1080:61:0"]
+    assert [st.active_area("f", 0, 5, 1920, 1080) for _ in range(4)] == [None, None, (1920, 1080, 0, 0), (1800, 1080, 60, 0)]
