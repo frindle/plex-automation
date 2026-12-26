@@ -34,7 +34,7 @@ from typing import Callable, NamedTuple, Protocol
 
 import blake3
 
-from . import livestitch, paths, subkeep
+from . import livestitch, paths, subkeep, torrent
 from . import state as st
 
 log = logging.getLogger("tiering.offload")
@@ -1194,7 +1194,9 @@ def _offload(db, row, stub_root, manifest_dir, tierfs_mount, apply, open_check,
     resume = state == "offloading" and step >= 1
 
     if not cur.get("nzb_path"):
-        return Result(False, state, step, "row has no nzb_path (the byte-identical release's NZB)")
+        reason = _torrent_refusal(db, id, cur)
+        if reason:
+            return Result(False, state, step, reason)
     if not cur.get("sha256"):
         return Result(False, state, step, "offload needs the sha256 that qualify wrote")
     if apply:
@@ -1220,6 +1222,9 @@ def _offload(db, row, stub_root, manifest_dir, tierfs_mount, apply, open_check,
         for k, v in (("size", lst.st_size), ("mtime_ns", lst.st_mtime_ns)):
             if cur.get(k) is not None and cur[k] != v:
                 return Result(False, state, step, f"{k} differs from recorded value; file changed")
+        reason = _torrent_refusal(db, id, {**cur, "size": lst.st_size}, lay.head_len, lst.st_size - lay.tail_len)
+        if reason:
+            return Result(False, state, step, reason)
         if not apply:
             log.info("dry run: would offload %s (%s): hash, link stub %s, chunk list, manifest, "
                      "exchange symlink -> %s, punch [%d, %d)", id, lib, stub, target,
@@ -1542,6 +1547,23 @@ def _punch_released(used: int, size: int, head_len: int, tail_len: int,
     return used <= size - punched + slack
 
 
+def _torrent_refusal(db, id, cur, lo=None, hi=None) -> str:
+    """"" or why a row with no NZB of its own may not be offloaded: its exact copy is a torrent whose
+    verified pieces (the twin's lead and trail are the bytes they leave out) cover every byte of
+    [lo, hi) in a file whose sha256 is the row's."""
+    if cur.get("nzb_path"):
+        return ""
+    tw = torrent.twin_of(db, id)
+    if not (isinstance(tw, dict) and cur.get("sha256") and tw.get("sha256") == cur["sha256"]):
+        return "row has no nzb_path and no verified torrent twin of this file (sha256)"
+    lead, trail = tw.get("lead"), tw.get("trail")
+    if not (isinstance(lead, int) and isinstance(trail, int) and 0 <= lead and 0 <= trail):
+        return "torrent twin has no verified span; not offloading"
+    if lo is not None and (lo < lead or hi > cur["size"] - trail):
+        return "the cut reaches bytes no torrent piece verified; not offloading"
+    return ""
+
+
 def _punch_and_verify(db, id, cur, stub) -> str:
     """Returns "" on success or a refusal reason (nothing punched)."""
     size, head_len, tail_len = cur["size"], cur["head_len"], cur["tail_len"]
@@ -1553,6 +1575,9 @@ def _punch_and_verify(db, id, cur, stub) -> str:
         if fs.st_nlink != 1:
             return f"stub has {fs.st_nlink} links (a live name still points at it); not punching"
         lo, hi = punch_range(cur)
+        reason = _torrent_refusal(db, id, cur, lo, hi)
+        if reason:
+            return reason
         # written since it was hashed (a process that held L open over the swap): the bytes the
         # punch would drop are no longer the ones the remote holds. A punch that was cut short
         # before the mtime was put back has the range released already, and goes on.

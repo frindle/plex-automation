@@ -6253,6 +6253,9 @@ class Runner:
             if not st.update_if(db, id, "whole", **fields):
                 log.info("demote %s dropped: row changed during qualify", id)
                 return
+            twin = ((getattr(q, "steps", None) or {}).get("torrent") or {}).get("twin")
+            if twin:  # a row with no NZB of its own: ops refuses to punch it without this twin
+                torrent.set_twin(db, id, twin)
             hs = (getattr(q, "steps", None) or {}).get("hash") or {}
             if hs.get("path"):  # which proof ran (par2, par2-rar, full) and why a fallback: the morning report counts them
                 st.log_event(db, id, "qualify", {k: hs[k] for k in ("path", "why") if k in hs})
