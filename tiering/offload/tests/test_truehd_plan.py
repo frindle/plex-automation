@@ -182,6 +182,28 @@ def test_a_gap_over_aux_block_s_probes_three_places_and_hands_its_blocks_to_aux_
     assert all(abs(t - S.tk(allp[i0 + j][0])) <= 1 for j, (t, _x) in enumerate(got))
 
 
+def test_a_later_block_of_a_long_gap_starts_at_its_own_unit_and_keeps_the_bit_depth(av1_ffmpeg, tmp_path, monkeypatch):  # noqa: F811
+    monkeypatch.setattr(st, "AUX_BLOCK_S", 1.0)
+    monkeypatch.setattr(st, "PRE_ROLL_S", 0.25)  # the gap is 3 s: the default pre-roll and step (15 s for TrueHD) would start every block's encode at the gap's first unit
+    monkeypatch.setattr(st, "aux_step_ms", lambda t: 1)
+    monkeypatch.setattr(st, "THD_PROBE_UNITS", 480)
+    orig, donor = files(tmp_path, monkeypatch, "volume=0.003,pan=5.1|FL=c0|FR=c0|FC=c0", delay=0.5)
+    cmds = []
+    S, log, rep = plan(tmp_path, monkeypatch, orig, donor, cmds=cmds)
+    assert S is not None, rep
+    n = next(t["number"] for t in S.otr if t["codec"] == "A_TRUEHD")
+    allp, i0, _ib, _js = original_units(S, n)
+    bits, k = log[2][2][1], len(S.ivt) // 2
+    assert bits < st.THD_BITS[0] and k >= 1
+    del cmds[:]
+    assert st.aux_block(S, k, len(S.ivt))
+    c = cmds[-1]  # the block's encode
+    j = round((float(c[c.index("-ss") + 1]) - encode_start(S, allp, i0, 0)) * 1200)
+    assert j > 0 and j % st.THD_MAJOR_UNITS == 0  # its own start, on a major sync, not the gap's first unit
+    assert abs(j / 1200 - (S.secs(S.lay[n][2][k] - S.tol - S.lay[n][0]) - st.PRE_ROLL_S)) < 0.05
+    assert "/%d" % (1 << (bits - 1)) in c[c.index("-af") + 1]  # the bit depth the probes chose
+
+
 def seven_one(syn, secs):
     """a plain 7.1 original of secs seconds: the stored merged units over and over, each with the timing that continues the one before"""
     e5, e4, _ref = syn
@@ -228,6 +250,18 @@ def test_an_8_channel_original_that_is_not_plain_7_1_is_refused_before_anything_
     assert [x[0] for x in log] == ["thd_open"]  # no encode of the donor: not the probe, not a fit
 
 
+def test_a_7_1_original_whose_sound_starts_after_the_first_2_s_is_not_refused_by_the_gate(av1_ffmpeg, synthetic, tmp_path, monkeypatch):  # noqa: F811
+    files(tmp_path, monkeypatch, seven_one(synthetic, 18), ac3=True, skew=2.5)  # files() asserts the gate says None
+
+
+def test_an_8_channel_original_without_cues_is_refused_without_reading_its_sound(av1_ffmpeg, synthetic, tmp_path, monkeypatch):  # noqa: F811
+    orig, _donor = files(tmp_path, monkeypatch, seven_one(synthetic, 18), ac3=True)
+    nocue = str(tmp_path / "nocue.mkv")
+    _ff("-i", orig, "-map", "0", "-c", "copy", "-live", "1", nocue)
+    monkeypatch.setattr(st, "window_packets", lambda *a, **k: pytest.fail("the gate read the file before its cue checks"))
+    assert "video cues" in st.rebuild_blockers(nocue)
+
+
 def test_a_donor_whose_sound_ends_before_the_gap_does_is_refused_not_played_silent(av1_ffmpeg, tmp_path, monkeypatch):  # noqa: F811
     orig, donor = files(tmp_path, monkeypatch, FIVE_ONE % 1, cut=("-t", "14.5"))
     S, log, rep = plan(tmp_path, monkeypatch, orig, donor)
@@ -241,3 +275,17 @@ def test_a_donor_of_another_rate_is_made_into_units_of_the_originals(av1_ffmpeg,
     assert S is not None, rep
     n, got, g = check_run(S, log, 6, cmds, 0)
     assert all(x[8] >> 4 == 0 for x in got if major(x))  # 48000 Hz, the sampling rate code of the original's
+
+
+def test_a_donor_of_another_rate_fits_a_small_room_at_fewer_bits(av1_ffmpeg, tmp_path, monkeypatch):  # noqa: F811
+    orig, donor = files(tmp_path, monkeypatch, "volume=0.003,pan=5.1|FL=c0|FR=c0|FC=c0", donor_audio=("-ac", "2", "-ar", "44100", "-c:a", "ac3"))
+    S, log, rep = plan(tmp_path, monkeypatch, orig, donor)  # the rate converted after the dither gave larger encodes at fewer bits: never a fit
+    assert S is not None and log[2][2][1] < st.THD_BITS[0], rep
+
+
+@pytest.mark.parametrize("pan", ["2.1|FL=c0|FR=c0|LFE=c0", "4.0|FL=c0|FR=c0|FC=c0|BC=c0", "5.0(side)|FL=c0|FR=c0|FC=c0|SL=c0|SR=c0"])
+def test_a_donor_of_fewer_channels_is_dithered_under_a_3_4_or_5_channel_track(av1_ffmpeg, tmp_path, monkeypatch, pan):  # noqa: F811
+    monkeypatch.setattr(st, "THD_BITS", (16,))
+    orig, donor = files(tmp_path, monkeypatch, "volume=1,pan=" + pan, donor_audio=("-ac", "2", "-c:a", "flac"))
+    S, log, rep = plan(tmp_path, monkeypatch, orig, donor)
+    assert S is not None and log[2][2][1] == 16, rep

@@ -56,7 +56,7 @@ def donor(tmp, kind, secs, seed=2):
 def stretch(src, ss, n, ch, bits, dch):
     """what thd_make does: n units from donor `src` at ss seconds, in `ch` channels, at `bits`, from a major sync"""
     out = os.path.join(os.path.dirname(str(src)), "enc.mka")
-    af = ",".join(x for x in (stitch.donor_filter(ch, dch, 0), stitch.thd_quant(bits, ch)) if x)
+    af = ",".join(x for x in (stitch.donor_filter(ch, dch, 0), stitch.thd_quant(bits, ch, 48000)) if x)
     ff("-ss", "%.6f" % ss, "-t", "%.6f" % ((n + 2) * D), "-i", str(src), "-map", "0:a:0", "-vn", "-c:a", "truehd", "-strict", "-2",
        "-ar", "48000", "-ac", str(ch), "-af", af, out)
     return stitch.thd_whole(mkv_units(out), n)
@@ -443,7 +443,8 @@ def test_the_graph_and_the_filter_follow_the_layout_of_the_track():
     t6 = {"number": 1, "codec": "A_TRUEHD", "ch": 6, "rate": 48000}
     m, af = stitch.aux_map(t6, 3, "volume=2", bits(16))
     assert "-filter_complex" not in m and m[m.index("-map") + 1] == "0:a:3" and m[m.index("-ac") + 1] == "6"
-    assert af == "volume=2," + stitch.thd_quant(16, 6) and stitch.aux_map(t6, 3, None, bits(24))[1] == "aformat=sample_fmts=s32p"
+    assert af == "volume=2," + stitch.thd_quant(16, 6, 48000)
+    assert stitch.aux_map(t6, 3, None, bits(24))[1] == "aformat=sample_rates=48000:channel_layouts=5.1(side):sample_fmts=s32p"
     assert stitch.aux_map({**t6, "codec": "A_AC3"}, 3, "volume=2", {})[1] == "volume=2"  # no run, no bits: another codec
 
 
