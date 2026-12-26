@@ -3825,10 +3825,11 @@ def _power(cmd):
     return sum(x * x for x in a) / 32768.0 ** 2, len(a)
 
 
-def donor_gain_db(src, oi, repl, ri, cA, cB, off, af=None, dur=None, notes=None, pre=0.5, post=0.5):
+def donor_gain_db(src, oi, repl, ri, cA, cB, off, af=None, dur=None, notes=None, pre=0.5, post=0.5, af_o=None):
     """dB to add to donor audio stream ri (after the filter `af`) so that it plays as loud as original stream oi: the powers of
     both, mono at 8 kHz, in the windows just before cA and after cB (donor time = original time + off). 0.0 when a track is
-    silent, nothing could be measured, the difference is under 1 dB, or a decode failed (said in `notes`); within +-12 dB"""
+    silent, nothing could be measured, the difference is under 1 dB, or a decode failed (said in `notes`); within +-12 dB.
+    af_o is the filter for the original's read"""
     po = pd = n_o = n_d = 0.0
     try:
         for lo, hi in ((cA - pre - LEVEL_WIN_S, cA - pre), (cB + post, cB + post + LEVEL_WIN_S)):
@@ -3841,7 +3842,7 @@ def donor_gain_db(src, oi, repl, ri, cA, cB, off, af=None, dur=None, notes=None,
                 return ["ffmpeg", "-nostdin", "-v", "error", "-ss", "%.3f" % t0, "-t", "%.3f" % (hi - lo), "-i", path,
                         "-map", "0:a:%d" % i, "-vn", "-sn"] + (["-af", f] if f else []) + [
                         "-ac", "1", "-ar", "8000", "-f", "s16le", "-"]
-            (p1, k1), (p2, k2) = _power(cmd(src, oi, lo)), _power(cmd(repl, ri, lo + off, af))
+            (p1, k1), (p2, k2) = _power(cmd(src, oi, lo, af_o)), _power(cmd(repl, ri, lo + off, af))
             po, n_o, pd, n_d = po + p1 * k1, n_o + k1, pd + p2 * k2, n_d + k2
     except ToolError as e:
         if notes is not None:
@@ -3859,12 +3860,15 @@ def donor_gain_db(src, oi, repl, ri, cA, cB, off, af=None, dur=None, notes=None,
 _AC_LAYOUT = {1: "mono", 2: "stereo", 6: "5.1", 8: "7.1"}  # the layouts ffmpeg's -ac 1/2/6/8 write
 
 
-def donor_level(src, oi, repl, ri, och, dch, cA, cB, off, dur=None, notes=None, pre=0.5, post=0.5, int_enc=False):
+def donor_level(src, oi, repl, ri, och, dch, cA, cB, off, dur=None, notes=None, pre=0.5, post=0.5, int_enc=False, oc=0):
     """(the -af for donor stream ri's encodes or None, what was measured for the report): the upmix, then the gain measured on
     it; took_s: the measuring reads sit before the first rebuilt piece of a live rebuild. int_enc: the encoder takes integer
-    samples (DTS, FLAC, MP2, PCM)"""
+    samples (DTS, FLAC, MP2, PCM). oc: the original's channels, when more than the encode writes (och)"""
     t0 = time.monotonic()
     pan = donor_filter(och, dch, 0)
+    # the original's 7.1 is measured through the 8-channel mono mix, whose integer scaling differs from the 6-channel one the
+    # encode's sound gets: fold it to the encode's layout first, in float, so that both sides are measured alike
+    fold = "aformat=sample_fmts=fltp:channel_layouts=%s" % _AC_LAYOUT[och] if oc > och and och in _AC_LAYOUT else None
     # an encode with fewer channels than the donor (7.1 -> a DTS/E-AC-3 core's 5.1, 5.1 -> stereo) downmixes it quieter (lab
     # 2979 dtsx: -2.3 dB): measure it through the layout the encode's -ac gives
     # the sample format matters: swresample scales an integer downmix to stay under full scale and leaves a float one alone, so
@@ -3873,7 +3877,7 @@ def donor_level(src, oi, repl, ri, och, dch, cA, cB, off, dur=None, notes=None, 
     # the encode, 7.7 dB quieter (lab open: 5.1 -> stereo PCM, A-law, ADPCM)
     down = "aformat=sample_fmts=%s:channel_layouts=%s" % ("s32" if int_enc else "fltp", _AC_LAYOUT[och]) \
         if dch > och and och in _AC_LAYOUT else None
-    g = donor_gain_db(src, oi, repl, ri, cA, cB, off, pan or down, dur, notes, pre, post)
+    g = donor_gain_db(src, oi, repl, ri, cA, cB, off, pan or down, dur, notes, pre, post, fold)
     # the encode runs that downmix first, so it is what was measured whatever its own graph does (the framed MP2 graph downmixes
     # in float; the MP3, Opus and HE-AAC encodes keep the integers of a FLAC or PCM donor) and the limiter sees the
     # downmixed sound: the scaled sum cannot clip
@@ -4966,11 +4970,11 @@ BLOCK_OPTS = {"A_MPEG/L3": ["-reservoir", "0"]}
 
 def enc_rate(t) -> int:
     """the sample rate an encode of audio track t runs at: an AAC track's core (its SBR doubles it on the way out),
-    a DTS track's 48 kHz core at most (the extensions above it are not made)"""
+    a DTS track's core (the extensions above it are not made): the rate itself up to 48 kHz, half of 88.2 and 96 kHz, a quarter above"""
     rate = int(t.get("rate") or 0)
     if canon(t["codec"]) == "A_AAC":
         return aac_core(t)[0] or rate
-    return min(rate, 48000) if t["codec"] == "A_DTS" else rate
+    return rate // 4 if t["codec"] == "A_DTS" and rate > 96000 else rate // 2 if t["codec"] == "A_DTS" and rate > 48000 else rate
 
 
 FLOAT_ENC = ("ac3", "eac3", "aac", "libopus", "libmp3lame", "libvorbis", "wmav1", "wmav2", "pcm_f32le", "pcm_f64le")  # take float samples
@@ -7241,7 +7245,7 @@ def _plan(a, rep, work, beside, due):
             except (IndexError, ValueError):
                 dch = 0
             level[n], info = donor_level(src, oaud.index(n), repl, idx, enc_ch(t), dch, cA, cB, off + adj.get(n, 0.0),
-                                         secs(orig.duration) if orig.duration else None, notes, int_enc=int_enc(t))
+                                         secs(orig.duration) if orig.duration else None, notes, int_enc=int_enc(t), oc=t["ch"])
             if info:
                 strat[n]["level"] = info
         return level[n]
