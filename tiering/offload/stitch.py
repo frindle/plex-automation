@@ -4855,6 +4855,23 @@ def thd_seam_checks(path, before, run, after):
     return run, thd_restart(after, None, thd_running_check(path, before, run + [after]))
 
 
+def unlaced(pk):
+    """window_packets' packets with each laced block taken apart into its frames, their times spread evenly up to the next block's"""
+    out = []
+    for i, (t, key, data, dur) in enumerate(pk):
+        try:
+            fr = audunits.unlace(data, getattr(data, "lace", 0))
+        except (ValueError, IndexError):
+            raise ToolError("a laced sound block's frame sizes cannot be read")
+        if len(fr) == 1:
+            out.append((t, key, fr[0], dur))
+            continue
+        # the last block has no next one: its frames are as long as those before it
+        step = (pk[i + 1][0] - t) / len(fr) if i + 1 < len(pk) else out[-1][0] - out[-2][0] if len(out) > 1 else 0
+        out += [(t + k * step, key, f, None) for k, f in enumerate(fr)]
+    return out
+
+
 def frame_copy(pre, donor, toff, lo, hi, codec, tk, secs, post=None, rate=None):
     """The donor's frames for the gap [lo, hi) (seconds on the original's clock), each stamped on the original's own frame grid
     (the last frame before the gap plus whole frame periods): ([(t, data, dur)], max stamp error s, frame period s).
@@ -4866,9 +4883,11 @@ def frame_copy(pre, donor, toff, lo, hi, codec, tk, secs, post=None, rate=None):
     including that sync. rate: the track's sampling rate, to snap the period to whole FRAME_UNIT samples.
     The other codecs: the donor's frame nearest the gap's first frame time, then one frame per grid step (each frame to its
     nearest step lets two whole-ms stamps land on one, lab 2891)."""
+    truehd = codec == "A_TRUEHD"
+    if not truehd:  # mkvmerge laces up to 8 frames into a block: read as one frame it has no sync word and the wrong period (4387)
+        pre, donor = unlaced(pre), unlaced(sorted(donor, key=lambda x: x[0]))
     if len(pre) < 8:
         raise ToolError("too few frames before the gap to place the donor's on the original's grid")
-    truehd = codec == "A_TRUEHD"
     w = pre[-400:]
     # an access unit is 40 samples at 48 kHz; the others: the mean over the window, as ms stamps round (a 10.67 ms DTS frame is 10 or 11)
     d = 1 / 1200 if truehd else (w[-1][0] - w[0][0]) / (len(w) - 1)
@@ -5100,7 +5119,11 @@ def eac3_traits(data):
     """(bit/s, dialnorm in dB) of the independent E-AC-3 frame (bsid 11 to 16) the packet `data` opens with, or None: a receiver
     plays a frame of another dialnorm at another loudness (the decoder in ffmpeg ignores it), and a frame of another size is no
     continuation. An AC-3 core (bsid 10 or less, as on a Blu-ray 7.1) has other fields: None, the encode keeps its old options"""
-    f = audunits.split("A_EAC3", data, getattr(data, "lace", 0))[0] if data[:2] == b"\x0b\x77" else b""
+    try:
+        f = audunits.unlace(data, getattr(data, "lace", 0))[0]
+    except (ValueError, IndexError):
+        f = b""
+    f = audunits.split("A_EAC3", f)[0] if f[:2] == b"\x0b\x77" else b""
     if len(f) < 7 or not 11 <= f[5] >> 3 <= 16 or f[2] >> 6 or f[4] >> 6 == 3:
         return None
     return int(len(f) * 8 * (48000, 44100, 32000)[f[4] >> 6] / (256 * (1, 2, 3, 6)[f[4] >> 4 & 3])), -(f[5] << 2 & 28 | f[6] >> 6 or 31)
@@ -7355,8 +7378,9 @@ def _plan(a, rep, work, beside, due):
             continue
         copy_pk[n] = [(n, tk(g), d_, tk(du)) for g, d_, du in fr]
         aux += copy_pk[n]
-        if post is not None:  # place() takes the units on both sides of the gap too
-            lay[n] = (min(lo_n, copy_pk[n][0][1]), max(hi_n, copy_pk[n][-1][1] + 1), (lay.get(n) or (0, 0, ivt))[2])
+        # place() takes the units on both sides of the gap too, and a first frame ahead of an edge worked out from a laced block's rounded times
+        lay[n] = (min(lo_n, copy_pk[n][0][1]), max(hi_n, copy_pk[n][-1][1] + 1), (lay.get(n) or (0, 0, ivt))[2])
+        if post is not None:
             tvoids += tv
             s["notes"].append("frame copy seams: the run starts on the donor's major sync %d units before the gap and ends on the "
                               "original's, %d units after it; %d of the original's units voided" % (k, len(post) - 1, len(tv)))

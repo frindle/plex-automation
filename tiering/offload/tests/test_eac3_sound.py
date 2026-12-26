@@ -93,6 +93,9 @@ def test_traits_of_the_independent_frame_only(tmp_path):
     dep = bytearray(f)
     dep[2] = dep[2] & 0x3F | 0x40  # a dependent frame leads: no frame that says what the track is
     assert stitch.eac3_traits(bytes(dep)) is None and stitch.eac3_opts(b"") == []
+    laced = stitch.Laced(bytes([1]) + b"\xff" * (len(f) // 255) + bytes([len(f) % 255]) + f + f)  # two frames in one block, as mkvmerge stores them
+    laced.lace = 0x02
+    assert stitch.eac3_traits(laced) == (768000, -27)
 
 
 def test_an_ac3_core_with_a_dependent_frame_gives_no_traits(tmp_path):

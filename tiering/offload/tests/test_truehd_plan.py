@@ -17,7 +17,7 @@ class Planned(BaseException):
     pass
 
 
-def files(tmp_path, monkeypatch, thd, donor_audio=("-ac", "2", "-c:a", "ac3"), cut=(), ac3=False, delay=0, gate=None, skew=0):
+def files(tmp_path, monkeypatch, thd, donor_audio=("-ac", "2", "-c:a", "ac3"), cut=(), ac3=False, delay=0, gate=None, skew=0, enc="truehd"):
     """(original with a TrueHD track, and the AC3 track of the recorded encode that lines the donor up if ac3, donor): thd is the TrueHD sound's -af,
     or the units of a 7.1 track; the donor's sound is delay seconds late, the original's skew seconds after its video's clusters; the offload gate says gate (None: the original may be offloaded)"""
     monkeypatch.setattr(st, "av1_seq_edits", lambda *a: {})
@@ -30,7 +30,7 @@ def files(tmp_path, monkeypatch, thd, donor_audio=("-ac", "2", "-c:a", "ac3"), c
         open(p("o.thd"), "wb").write(b"".join(thd))
         _ff("-f", "truehd", "-i", p("o.thd"), "-c", "copy", p("t.mka"))
     else:
-        _ff(*NOISE, "-af", thd + ",aformat=sample_fmts=s32", "-c:a", "truehd", "-strict", "-2", p("t.mka"))
+        _ff(*NOISE, "-af", thd + ",aformat=sample_fmts=s32", "-c:a", enc, "-strict", "-2", p("t.mka"))
     _ff("-i", p("rav1e.mkv"), "-itsoffset", str(skew), "-i", p("t.mka"), "-map", "0" if ac3 else "0:v", "-map", "1:a", "-c", "copy", p("orig.mkv"))
     _ff("-i", p("d0.mkv"), *cut, *NOISE, "-map", "0:v", "-map", "1:a", "-c:v", "copy", "-af", "adelay=%d:all=1" % (delay * 1000), *donor_audio, p("donor.mkv"))
     why = st.rebuild_blockers(p("orig.mkv"))
@@ -287,3 +287,23 @@ def test_a_5_channel_original_is_refused_without_reading_its_sound(av1_ffmpeg, t
     orig, _donor = files(tmp_path, monkeypatch, "volume=1,pan=5.0(side)|FL=c0|FR=c0|FC=c0|SL=c0|SR=c0", ac3=True, gate="only 2, 6 and 8 are rebuilt")
     monkeypatch.setattr(st, "window_packets", lambda *a, **k: pytest.fail("the gate read the sound of a layout it refuses"))
     assert "only 2, 6 and 8 are rebuilt" in st.rebuild_blockers(orig)
+
+
+def test_the_first_copied_dts_frame_is_kept_when_the_gap_s_edge_was_worked_out_a_little_late(av1_ffmpeg, tmp_path, monkeypatch):  # noqa: F811
+    """a laced block's frames are counted in whole ms (11 for a 10.67 ms DTS frame): the edge of an unreadable gap lands up to 3 ms late"""
+    orig, donor = files(tmp_path, monkeypatch, "aformat=channel_layouts=stereo", enc="dca",
+                        donor_audio=("-af", "volume=0.97,aformat=channel_layouts=stereo", "-strict", "-2", "-c:a", "dca"))
+    real, edge = st.aux_layout, []
+
+    def late(*a, **k):
+        r = real(*a, **k)
+        lo, hi, starts = r[2]
+        edge.append(lo)
+        r[2] = (lo + 3, hi, [lo + 3, *starts[1:]])
+        return r
+    monkeypatch.setattr(st, "aux_layout", late)
+    S, _log, rep = plan(tmp_path, monkeypatch, orig, donor)
+    assert S and edge, rep
+    assert S.strat[2]["strategy"] == "frames", S.strat[2]
+    ts = [t for t, _d in aux_of(S, 2)]
+    assert abs(ts[0] - edge[0]) <= 1 and all(10 <= b - a <= 11 for a, b in zip(ts, ts[1:])), ts[:4]
