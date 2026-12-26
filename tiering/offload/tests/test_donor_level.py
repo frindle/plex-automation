@@ -32,7 +32,9 @@ def clips(tmp_path_factory):
     ff("-f", "lavfi", "-i", "anullsrc=r=48000:cl=5.1", "-t", "30", "-c:a", "pcm_s16le", p("sil.mka"))
     ff("-f", "lavfi", "-i", "anoisesrc=d=30:r=48000:a=0.2:seed=2", "-af", "pan=7.1|" + "|".join(
         "%s=c0" % c for c in ("FL", "FR", "FC", "BL", "BR", "SL", "SR")) + "|LFE=0*c0", "-c:a", "pcm_s16le", p("o8.mka"))
-    return {k: p(k + ".mka") for k in ("o", "st", "quiet", "sil", "o8")}
+    ff("-f", "lavfi", "-i", "anoisesrc=d=30:r=48000:a=0.1:seed=3", "-af", "pan=7.1|" + "|".join(
+        "%s=c0" % c for c in ("FL", "FR", "FC", "LFE", "BL", "BR", "SL", "SR")), "-c:a", "pcm_s16le", p("n8.mka"))  # all eight alike
+    return {k: p(k + ".mka") for k in ("o", "st", "quiet", "sil", "o8", "n8")}
 
 
 def test_filter_branches():
@@ -210,3 +212,33 @@ def test_float_encoders_are_found_by_encoder_not_by_codec_id():
     """a legacy A_AAC/MPEG4/LC id still has the float AAC encoder; DTS, FLAC and PCM take integers"""
     assert not sx.int_enc({"codec": "A_AAC/MPEG4/LC"}) and not sx.int_enc({"codec": "A_VORBIS"})
     assert sx.int_enc({"codec": "A_DTS"}) and sx.int_enc({"codec": "A_FLAC"}) and sx.int_enc({"codec": "A_PCM/INT/LIT", "bits": 16})
+
+
+def rms_db(path, af):
+    """the overall RMS of all channels of the file after the filter, in dB"""
+    r = subprocess.run(["ffmpeg", "-nostdin", "-i", path, "-af", af + ",astats=measure_perchannel=none", "-f", "null", "-"],
+                       capture_output=True, text=True).stderr
+    return float(r.split("Overall")[1].split("RMS level dB:")[1].split()[0])
+
+
+@pytest.mark.parametrize("int_enc", [True, False], ids=["dts", "eac3"])
+@pytest.mark.parametrize("donor", ["same", "5.1"])
+def test_a_7_1_original_under_a_5_1_encode_is_measured_through_its_own_5_1(clips, tmp_path, int_enc, donor):
+    """the original's 8-channel mono mix is scaled differently from the 6-channel one the encode's sound gets: the rebuilt 5.1
+    played 2.2 dB under the original's own (a DTS core or E-AC-3 independent substream of a 7.1 track), from a donor of the
+    same track or a 5.1 made from it"""
+    fold = "aformat=sample_fmts=fltp:channel_layouts=5.1"
+    don = clips["n8"]
+    if donor == "5.1":
+        don = str(tmp_path / "d6.mka")
+        ff("-i", clips["n8"], "-af", fold, "-c:a", "pcm_s16le", don)
+    af, info = sx.donor_level(clips["n8"], 0, don, 0, 6, 6 if donor == "5.1" else 8, 12.0, 20.0, 0.0, 30.0, int_enc=int_enc, oc=8)
+    out = str(tmp_path / "r.wav")
+    ff("-i", don, *(["-af", af] if af else []), "-ac", "6", "-c:a", "pcm_f32le", out)
+    assert abs(rms_db(out, "anull") - rms_db(clips["n8"], fold)) < 0.3
+
+
+def test_an_original_with_the_encodes_channels_is_measured_as_before(clips):
+    assert sx.donor_level(clips["o"], 0, clips["o"], 0, 6, 6, 12.0, 20.0, 0.0, 30.0, oc=6)[0] is None
+    af, info = sx.donor_level(clips["o8"], 0, clips["o8"], 0, 6, 8, 12.0, 20.0, 0.0, 30.0, int_enc=True)
+    assert info["gain_db"] > 1.0  # no oc: the old 8-channel read

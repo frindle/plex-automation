@@ -3,6 +3,7 @@
 import array
 import math
 import os
+import shutil
 import subprocess
 import sys
 
@@ -15,9 +16,12 @@ SFREQ = {48000: 13, 44100: 8}  # the core header's sampling frequency codes
 
 
 def ff(*a):
+    if not shutil.which("ffmpeg"):
+        pytest.skip("no ffmpeg")
     r = subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-y", *a], capture_output=True)
-    if r.returncode:
-        pytest.skip("ffmpeg cannot do this here: %s" % r.stderr[:200].decode(errors="replace"))
+    if b"Unknown encoder" in r.stderr or b"Encoder (codec dca) not found" in r.stderr:
+        pytest.skip("this ffmpeg has no dca encoder")
+    assert r.returncode == 0, r.stderr[:300]
     return r.stdout
 
 
@@ -65,7 +69,6 @@ def test_core_decodes_on_through_a_change_of_frame_size(tmp_path):
     """the encode's frames are not the original core's size (its 1509 kbit/s core is 2013 bytes, ours 2048): the decoder takes the join"""
     fr = {}
     for kb in (768, 1536):
-        t = {"codec": "A_DTS", "ch": 6, "rate": 48000.0}
         ins = [x for i in range(6) for x in ("-f", "lavfi", "-i", "sine=f=%d:r=48000:d=1" % (300 * (i + 1)))]
         ff(*ins, "-filter_complex", "".join("[%d:a]" % i for i in range(6)) + "amerge=inputs=6,aformat=sample_fmts=s32:channel_layouts=5.1",
            "-c:a", "dca", "-strict", "-2", "-b:a", str(kb * 1000), "-f", "dts", str(tmp_path / ("%d.dts" % kb)))
@@ -74,7 +77,6 @@ def test_core_decodes_on_through_a_change_of_frame_size(tmp_path):
             n = header(b)["fsize"] + 1
             fr[kb].append(b[:n])
             b = b[n:]
-        assert t
     seq = fr[768][2:20] + fr[1536][20:40] + fr[768][40:60] + fr[1536][60:80]
     (tmp_path / "s.dts").write_bytes(b"".join(seq))
     r = subprocess.run(["ffmpeg", "-nostdin", "-v", "warning", "-i", str(tmp_path / "s.dts"), "-f", "s32le", "-"], capture_output=True)
@@ -124,7 +126,7 @@ def core(n, size):
 def ext(size, size_type=0, idx=0):
     hb, sb = (8, 16) if size_type == 0 else (12, 20)
     v = idx << 38 | size_type << 37 | 12 << (37 - hb) | (size - 1) << (37 - hb - sb)
-    return audunits.DTS_EXT_SYNC + v.to_bytes(6, "big") + bytes(size - 10)
+    return audunits.DTS_EXT_SYNC + v.to_bytes(6, "big") + ((audunits.DTS_SYNC + b"\1") * size)[:size - 10]  # core syncs inside
 
 
 @pytest.mark.parametrize("units", [
