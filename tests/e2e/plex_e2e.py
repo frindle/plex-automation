@@ -1846,7 +1846,15 @@ def sc_l():
         st, _ = plex.raw(base + "stop", {"session": sid}, hdr, timeout=30)
         say("INFO", scn, f"transcode session stopped (HTTP {st})")
         blocked["stop"] = True
-    time.sleep(5)  # a read still blocked when the session stopped counts its wait as it ends
+        time.sleep(5)  # a read still blocked when the session stopped counts its wait as it ends
+        # here, not after the wait for the whole file: a job that ends early must not leave the title on deck (the runner restores those)
+        was, seen = _int(md.get("viewOffset")), _int(md.get("viewCount"))
+        if was:  # the owner's own place in it
+            st, _ = plex.raw("/:/progress", {"key": row["rating_key"], "identifier": PROVIDER, "time": was, "state": "stopped"})
+        elif not seen:
+            st, _ = plex.raw("/:/unscrobble", {"key": row["rating_key"], "identifier": PROVIDER})
+        # shortcut: a title the owner had watched to the end keeps this run's resume point, until the tests play as their own user
+        say("INFO", scn, "watched before: this run's resume point stays" if seen and not was else f"resume point put back to {was // 1000}s (HTTP {st})")
     bound = float(os.environ.get("E2E_L_TIERFS_WAIT_S") or 30)
     n0, _ = waits_over(m0, bound)
     n1, le = waits_over(tierfs_metrics(), bound)
@@ -1873,8 +1881,6 @@ def sc_l():
     while r and r["state"] != "whole" and time.time() < whole_by:
         time.sleep(15)
         r = row_of(id)
-    if not (_int(md.get("viewCount")) or _int(md.get("viewOffset"))):  # else the owner's Continue Watching keeps the title
-        plex.call("GET", "/:/unscrobble", {"key": row["rating_key"], "identifier": PROVIDER})
     if not check(scn, bool(r) and r["state"] == "whole", f"the row is whole again (state {r['state'] if r else '?'}, "
                  f"{time.time() - t0:.0f}s after the start)"):
         _end(scn, id, t0, ev0)
