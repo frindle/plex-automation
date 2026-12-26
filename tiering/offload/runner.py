@@ -32,6 +32,7 @@ import threading
 import time
 import traceback
 from collections import deque
+import dataclasses
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -1200,9 +1201,9 @@ def load_deps(cfg: Config, short_lived: bool = False) -> Deps:
 
     prove_backup = None
     if not os.environ.get("TIERING_QUALIFY_FACTORY"):
-        def prove_backup(db, row, path):
+        def prove_backup(db, row, path, donor=False):
             from . import substitute as sub
-            return sub.prove_backup(db, row, wiring.substitute_deps(cfg), path)
+            return sub.prove_backup(db, row, dataclasses.replace(wiring.substitute_deps(cfg), donor=donor), path)
 
     hash_resume = None
     if not os.environ.get("TIERING_QUALIFY_FACTORY"):
@@ -6171,7 +6172,8 @@ class Runner:
             # qualify reads the file, so it gets the disk path; the DB row keeps the share path
             with self.mu:
                 self.own_read.add(id)
-            q = self.deps.qualify({**row, "lib_path": disk})
+            from . import substitute as sub
+            q = self.deps.qualify({**row, "lib_path": disk, "bad_sources": st.kv_get(db, f"{sub.BAD_KEY}:{id}")})
             read = int(getattr(q, "read_bytes", 0) or 0)
             if read:  # a whole-upload read (a download) counts against the night's cap, whatever the verdict
                 with self.mu:
@@ -6193,6 +6195,22 @@ class Runner:
                     self._alert("remote_read_fault", id, first_bad=hs.get("first_bad"),
                                 read_faults=hs.get("read_faults", 0))
                 return
+            twin = ((getattr(q, "steps", None) or {}).get("torrent") or {}).get("twin")
+            if twin:  # the other release must be one today's live rebuild accepts: proven like a backup, or no offload
+                path2 = q.fields["nzb_path2"]
+                try:
+                    pb = self.deps.prove_backup(db, {**row, **q.fields}, path2, donor=True)
+                except Exception as e:  # noqa: BLE001  # no answer: not tonight
+                    log.info("demote %s skipped: its second source could not be proven (%s)", id, type(e).__name__)
+                    return
+                if not pb["ok"]:
+                    why = pb.get("why") or "no proof"
+                    if not pb.get("durable") and why.startswith(sub.UNREAD):  # no answer either
+                        log.info("demote %s skipped: its second source could not be proven (%s)", id, why)
+                        return
+                    sub._mark_bad(db, id, path2)  # the next search picks another
+                    twin, q = None, dataclasses.replace(q, ok=False, reasons=["no_exact_nzb"], steps={
+                        "torrent": {"ok": False, "why": f"second source: {why}"}})
             if not q.ok:
                 log.info("demote %s skipped: qualify failed: %s%s", id, ",".join(q.reasons),
                          _struck_words(q))
@@ -6247,20 +6265,6 @@ class Runner:
                     self._once("local_file_damaged", id, first_bad=hs.get("first_bad"),
                                usenet=hs.get("usenet"))
                 return
-            twin = ((getattr(q, "steps", None) or {}).get("torrent") or {}).get("twin")
-            if twin:  # the other release must be one today's live rebuild accepts: proven like a backup, or no offload
-                try:
-                    pb = self.deps.prove_backup and self.deps.prove_backup(db, {**row, **q.fields}, q.fields["nzb_path2"])
-                except Exception as e:  # noqa: BLE001  # no answer: not tonight
-                    log.info("demote %s skipped: its second source could not be proven (%s)", id, type(e).__name__)
-                    return
-                if not (pb or {}).get("ok"):
-                    log.info("demote %s skipped: its second source is not proven: %s", id, (pb or {}).get("why", "no proof"))
-                    st.log_event(db, id, "qualify_failed", {"reasons": ["second_source_unproven"]})
-                    with self.mu:
-                        self.nzb_miss[str(id)] = now
-                    self._kv_set_copy(db, "nzb_miss", self.nzb_miss)
-                    return
             cols = set(getattr(st, "COLUMNS", None) or FALLBACK_COLUMNS) - set(PROTECTED_COLUMNS)
             fields = {k: v for k, v in (q.fields or {}).items() if k in cols}
             fields.setdefault("last_check_ts", now)

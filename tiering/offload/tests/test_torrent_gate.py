@@ -4,12 +4,14 @@ import hashlib
 import json
 import os
 import sys
+import urllib.error
 
 import pytest
 
 from tiering.offload import ops
 from tiering.offload import qualify as qualify_mod
 from tiering.offload import state as st
+from tiering.offload import substitute as sub
 from tiering.offload import torrent as tt
 from tiering.offload.tests.test_ops import ID, MIB, Crash, Env, _punch_supported
 from tiering.offload.tests.test_torrent import benc, blob, cfg_for, res
@@ -202,6 +204,25 @@ def test_a_failed_download_is_a_question_not_asked_and_reads_are_counted_per_rea
         raise OSError("indexer timeout")
     with pytest.raises(OSError):
         gate(tmp_path, torrent_of([d]), d, fetch=down)  # not "no torrent"
+
+    def one_of(how):
+        def fetch(c, link):
+            return torrent_of([d]) if link == "good" else how(link)
+        cands = [res(NAME, len(d), k, s) for k, s in (("bad", 90), ("good", 20))]
+        return {"fetch": fetch, "search": lambda c, q: cands}
+    assert gate(tmp_path, None, d, **one_of(lambda k: down(0, k)))["seeders"] == 20  # the others are still asked
+
+    def http(code):
+        def get(url, timeout):
+            raise urllib.error.HTTPError(url, code, "no", None, None)
+        return lambda c, link: tt.fetch_torrent(c, link, get=get)
+    for code in (302, 403, 404):  # a magnet link or a tracker that says no does not hold the movie for good
+        assert gate(tmp_path, None, d, fetch=http(code)) is None
+    for code in (408, 429, 503):
+        with pytest.raises(OSError):
+            gate(tmp_path, None, d, fetch=http(code))
+    with pytest.raises(tt.Refused):
+        tt.fetch_torrent(None, "magnet:?xt=urn:btih:00")
     # three torrents whose last piece is wrong: two reads, then the question ends without an answer
     bad = {f"l{i}": torrent_of([d[:-1] + bytes([i])]) for i in range(3)}
     takes = []
@@ -289,19 +310,42 @@ def test_twin_goes_the_whole_way_and_the_second_source_is_proven(tmp_path, monke
         rig.runner.complete, rig.deps.weekly = True, None
         proofs, done = [], []
         rig.deps.qualify = lambda r: w.run(row={**w.row, **r})
-        rig.deps.prove_backup = lambda db, row, path: proofs.append((row["remote_path"], path)) or {"ok": proofs_ok[0]}
+
+        def prove(db, row, path, donor):
+            proofs.append((row["remote_path"], path))
+            assert donor  # the rules of a live rebuild, not those for replacing our file
+            if isinstance(verdict[0], Exception):
+                raise verdict[0]
+            return verdict[0]
+        rig.deps.prove_backup = prove
+        replaced = []
+        rig.runner._replace_on = lambda: True
+        rig.runner._spawn = lambda fn: fn()
+        rig.runner._replace_one = lambda id, why: replaced.append(why)
         rig.deps.demote = lambda db, row, apply, **k: done.append(ops.offload(db, row, **e.kw(after_step=e.hook()))) or done[-1]
-        proofs_ok = [False]
+        verdict = [None]
+        for v in (OSError("a provider is silent"), {"ok": False, "why": "a stretch cannot be read (OSError)", "durable": False}):
+            verdict[0] = v  # no answer: no offload tonight, and nothing is held against the row
+            rig.runner._demote_one(rig.db, ID, rig.clock())
+            assert not done and not replaced and ID not in rig.runner.nzb_miss and sub.bad_releases(rig.db, ID) == []
+            rig.runner._tonight(rig.clock())["tried"].remove(ID)
+        verdict[0] = {"ok": False, "why": "other sound", "durable": False}
         rig.runner._demote_one(rig.db, ID, rig.clock())
-        assert len(proofs) == 1 and not done and tt.twin_of(rig.db, ID) is None  # an unproven second source: no offload
+        assert len(proofs) == 3 and not done and tt.twin_of(rig.db, ID) is None  # an unproven second source: no offload
         assert st.get(rig.db, ID)["nzb_path"] is None and st.get(rig.db, ID)["remote_path"] is None
-        assert rig.runner.nzb_miss[ID]
+        assert rig.runner.nzb_miss[ID] and replaced == ["no_exact_nzb"]  # as if there were no torrent
+        bad = sub.bad_releases(rig.db, ID)
+        assert bad == [proofs[-1][1]]
+        again = {**st.get(rig.db, ID), "lib_path": e.lib}
+        assert rig.deps.qualify(again).ok
+        assert rig.deps.qualify({**again, "bad_sources": bad}).reasons == ["no_exact_nzb"]  # not picked again
+        st.kv_set(rig.db, f"{sub.BAD_KEY}:{ID}", [])
         rig.runner.nzb_miss.clear()
         rig.runner._tonight(rig.clock())["tried"].remove(ID)
-        proofs_ok[0] = True
+        verdict[0] = {"ok": True}
         rig.runner._demote_one(rig.db, ID, rig.clock())
         row = st.get(rig.db, ID)
-        assert proofs[1][0] == row["remote_path"] and proofs[1][1] == row["nzb_path2"]
+        assert proofs[-1][0] == row["remote_path"] and proofs[-1][1] == row["nzb_path2"]
         assert tt.twin_of(rig.db, ID)["sha256"] == e.sha
         assert done and done[0].ok and ops.punch_range(st.get(rig.db, ID))[0] > 0
     finally:

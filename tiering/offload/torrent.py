@@ -219,11 +219,18 @@ def _api_key(cfg):
         return json.load(f)["APIKey"]
 
 
+class Refused(OSError):
+    """The server's answer is no: asking again gives the same."""
+
+
 def _fetch(get, url):
     try:
         return (get or _default_get)(url, 30)
     except Exception as e:  # the url holds the API key: say only what failed
-        raise OSError(f"jackett request failed: {type(e).__name__}") from None
+        code = getattr(e, "code", 0) or 0
+        # 3xx is a magnet link: urllib follows every other redirect
+        kind = Refused if 300 <= code < 500 and code not in (408, 429) else OSError
+        raise kind(f"jackett request failed: {type(e).__name__} {code or ''}") from None
 
 
 def search(cfg, query, *, get=None) -> list:
@@ -256,6 +263,8 @@ def search(cfg, query, *, get=None) -> list:
 
 
 def fetch_torrent(cfg, link, *, get=None) -> bytes:
+    if link.startswith("magnet:"):
+        raise Refused("a magnet link")
     data = _fetch(get, link)
     if len(data) > MAX_FETCH:
         raise ValueError("torrent too large")
@@ -378,13 +387,16 @@ def find_whole(cfg, row, path, take, *, stop=None, search=None, fetch=None):
     comes from that same read. OSError: the search could not be asked, or the read budget is spent."""
     search_fn, fetch_fn = search or globals()["search"], fetch or fetch_torrent
     cands = [r for r in _candidates(cfg, row, search_fn) if (r.seeders or 0) >= MIN_SEEDERS]
-    reads = 0
+    reads, unasked = 0, None
     for r in cands[:cfg.max_candidates]:
-        raw = fetch_fn(cfg, r.link)  # a failed download is a question not asked (OSError), not a wrong candidate
         try:
+            raw = fetch_fn(cfg, r.link)
             meta = parse_torrent(raw)
-        except ValueError as e:
+        except (ValueError, Refused) as e:
             log.info("torrent whole %s: candidate %r skipped (%s)", row["id"], r.title, e)
+            continue
+        except OSError as e:  # a question not asked, not a wrong candidate: the others are still looked at
+            unasked = e
             continue
         for idx, f in enumerate(meta.files):
             if f.length != row["size"] or meta.v2:
@@ -402,6 +414,8 @@ def find_whole(cfg, row, path, take, *, stop=None, search=None, fetch=None):
             if got and got[1] >= cfg.min_verified:
                 twin = _accept(cfg, row, r, raw, meta, idx, got[1])
                 return {**twin, "sha256": got[0], "lead": got[2], "trail": got[3]}
+    if unasked:
+        raise unasked
     return None
 
 

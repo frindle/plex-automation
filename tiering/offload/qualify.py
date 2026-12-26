@@ -1637,7 +1637,9 @@ def _torrent_only(row: dict, res: QualifyResult, *, indexers, stat_primary, stat
         return res
     ident, providers = identity(row), present((("secondary", stat_secondary), ("primary", stat_primary)))
     try:
-        sc = score_with_packs(row, indexers, frozenset(), stop_at=1, verify=lambda raw: _stat_ok(raw, providers, archive_dir, {}),
+        bad = " ".join(row.get("bad_sources") or ())  # archive paths, named by the sha256 of the NZB
+        sc = score_with_packs(row, indexers, frozenset(), stop_at=1, fit=Fit(donor=True),
+                              verify=lambda raw: hashlib.sha256(raw).hexdigest() not in bad and _stat_ok(raw, providers, archive_dir, {}),
                               found=_search(indexers, ident, _enough_for(row, ident)),
                               pack_search=lambda: _search_packs(indexers, ident))
         cand = sc.get("candidate")
