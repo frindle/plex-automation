@@ -1596,8 +1596,11 @@ def qualify(row: dict, *, reader, importer, indexers, stat_primary, stat_seconda
                        archive_dir=archive_dir, clock=clock, reads=reads, uses_path=uses_path,
                        par2=par2, full_read=full_read, stop=stop, fields=fields)
         if res.reasons == ["no_exact_nzb"]:
+            guess = res.fields.get("remote_path")  # an import the refuted guess left behind
             res = _torrent_only(row, res, indexers=indexers, stat_primary=stat_primary,
                                 stat_secondary=stat_secondary, archive_dir=archive_dir, reads=reads, stop=stop)
+            if res.ok:
+                _drop_import(importer, guess, uses_path)
         if not res.ok:  # fields["remote_path"] is only set once our own import succeeded
             _drop_import(importer, res.fields.get("remote_path"), uses_path)
         _log_timings(row, res, laps, subs)

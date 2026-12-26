@@ -6247,13 +6247,26 @@ class Runner:
                     self._once("local_file_damaged", id, first_bad=hs.get("first_bad"),
                                usenet=hs.get("usenet"))
                 return
+            twin = ((getattr(q, "steps", None) or {}).get("torrent") or {}).get("twin")
+            if twin:  # the other release must be one today's live rebuild accepts: proven like a backup, or no offload
+                try:
+                    pb = self.deps.prove_backup and self.deps.prove_backup(db, {**row, **q.fields}, q.fields["nzb_path2"])
+                except Exception as e:  # noqa: BLE001  # no answer: not tonight
+                    log.info("demote %s skipped: its second source could not be proven (%s)", id, type(e).__name__)
+                    return
+                if not (pb or {}).get("ok"):
+                    log.info("demote %s skipped: its second source is not proven: %s", id, (pb or {}).get("why", "no proof"))
+                    st.log_event(db, id, "qualify_failed", {"reasons": ["second_source_unproven"]})
+                    with self.mu:
+                        self.nzb_miss[str(id)] = now
+                    self._kv_set_copy(db, "nzb_miss", self.nzb_miss)
+                    return
             cols = set(getattr(st, "COLUMNS", None) or FALLBACK_COLUMNS) - set(PROTECTED_COLUMNS)
             fields = {k: v for k, v in (q.fields or {}).items() if k in cols}
             fields.setdefault("last_check_ts", now)
             if not st.update_if(db, id, "whole", **fields):
                 log.info("demote %s dropped: row changed during qualify", id)
                 return
-            twin = ((getattr(q, "steps", None) or {}).get("torrent") or {}).get("twin")
             if twin:  # a row with no NZB of its own: ops refuses to punch it without this twin
                 torrent.set_twin(db, id, twin)
             hs = (getattr(q, "steps", None) or {}).get("hash") or {}
