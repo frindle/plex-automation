@@ -4166,63 +4166,6 @@ SRT = ("1\n00:00:01,000 --> 00:00:03,000\nbefore\n\n2\n00:01:38,500 --> 00:01:41
 LINE = "1\\n00:00:06,750 --> 00:00:08,500\\n<i>inside</i> gap\\n\\n"
 
 
-def _srt_timed(prog=None, seen=None):
-    """timed as _plan has it, but the donor read (the command with -flush_packets) is the program prog, which gets the
-    output file as its last argument"""
-    def timed(cmd, lim=st.AUDIO_TIMEOUT_S):
-        seen.append((cmd, lim)) if seen is not None else None
-        if prog is not None and "-flush_packets" in cmd:
-            return st.audio_run([sys.executable, "-c", prog, "-map", "-vn"] + cmd[1:], timeout=1)
-        return st.audio_run(cmd)
-    return timed
-
-
-def _lines(out):
-    return [(round(ts_, 3), data, du) for _tr, ts_, _k, data, du in st.read_stream(out)[1]]
-
-
-def test_a_subtitle_read_stopped_at_its_limit_uses_the_lines_in_its_file_though_the_program_ignores_a_polite_stop(tmp_path):
-    # the program goes on reading and ignores SIGTERM, as ffmpeg does while it looks for the next packet of a sparse track
-    prog = ("import signal, sys, time\nsignal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
-            "f = open(sys.argv[-1], 'w'); f.write('%s'.encode().decode('unicode_escape')); f.flush(); time.sleep(60)" % LINE)
-    seen, notes, out = [], [], str(tmp_path / "o.mkv")
-    timed = _srt_timed(prog, seen)
-    assert st.srt_read(timed, ["ffmpeg", "-i", "x"], 20.0, out, notes)
-    assert _lines(out) == [(6.75, b"<i>inside</i> gap", 1.75)]
-    assert len(notes) == 1 and "stopped at its limit of 90 s" in notes[0] and "no line" not in notes[0]
-    cmd, lim = seen[0]
-    assert lim == st.SUB_TIMEOUT_S and cmd[-7:-1] == ["-t", "20.000000", "-flush_packets", "1", "-f", "srt"]
-    assert not os.path.exists(out + ".srt")
-    assert st.srt_read(timed, ["ffmpeg", "-i", "x"], 20.0, out, notes) and len(notes) == 1  # said once
-    with pytest.raises(st.ToolError, match="failed"):  # any other failure still fails the piece
-        st.srt_read(_srt_timed("import sys; sys.exit(3)"), ["ffmpeg", "-i", "x"], 20.0, out, notes)
-
-
-def test_a_subtitle_read_stopped_before_its_first_line_is_reported_as_stopped_with_no_lines(tmp_path):
-    notes, out = [], str(tmp_path / "o.mkv")
-    assert not st.srt_read(_srt_timed("import time; time.sleep(60)"), ["ffmpeg", "-i", "x"], 20.0, out, notes)
-    assert len(notes) == 1 and "stopped at its limit" in notes[0]
-    notes = []  # one that ended on its own and found no line is not a stopped one
-    assert not st.srt_read(_srt_timed("import sys; open(sys.argv[-1], 'w')"), ["ffmpeg", "-i", "x"], 20.0, out, notes)
-    assert notes == []
-
-
-def test_a_subtitle_read_to_a_plain_file_gives_the_packets_of_the_matroska_read(tmp_path):
-    src = tmp_path / "s.srt"
-    src.write_text(SRT)
-    mkv = str(tmp_path / "s.mkv")
-    subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-y", "-i", str(src), "-vn", "-an", "-c:s", "srt", "-f", "matroska", mkv], check=True)
-    for ss, dur in ((100.0, 20.0), (99.0, 50.0), (0.0, 400.0)):
-        cmd = ["ffmpeg", "-nostdin", "-v", "error", "-y", "-ss", "%.6f" % ss, "-t", "%.6f" % dur, "-i", mkv, "-strict", "-2",
-               "-map", "0:s:0", "-vn", "-an", "-c:s", "srt"]
-        today = str(tmp_path / "today.mkv")
-        st.audio_run(cmd + ["-t", "%.6f" % dur, "-f", "matroska", today])
-        out = str(tmp_path / "out.mkv")
-        notes = []
-        assert st.srt_read(_srt_timed(), cmd, dur, out, notes) is True and notes == []
-        assert _lines(out) == _lines(today) and _lines(out)
-
-
 def test_a_plan_wires_the_short_gpu_reads():
     plan = inspect.getsource(st._plan)
     assert "video_align(src, repl, cA - 0.5, off, big=vt[\"w\"] > GPU_SHRINK_W)" in plan

@@ -3591,9 +3591,6 @@ def run(cmd, check=True, timeout=None):
 
 AUDIO_MEM_B = 2 << 30  # address-space cap of one CPU audio ffmpeg; sized from the lab's peak with headroom
 AUDIO_TIMEOUT_S = (300, 30)  # seconds + per media second: niced at 19 on a busy box an encode is slow, not hung
-# a text track is a few lines of data: a read that takes a tenth of an audio encode's time found no line near the gap and is
-# reading the donor to its end (14 GB for 20 s)
-SUB_TIMEOUT_S = (30, 3)
 try:
     AUDIO_SLOTS = max(1, int(os.environ.get("TIERING_AUDIO_SLOTS", "4")))
 except ValueError:
@@ -3668,32 +3665,6 @@ def audio_run(cmd, timeout=None, check=True):
     at most AUDIO_SLOTS at once. Video never goes through here (it encodes on the GPU)"""
     assert "-map" in cmd and "-vn" in cmd, "audio_run is for audio-only commands"
     return _bounded(audio_cmd(cmd), cmd[0], timeout, check)
-
-
-def srt_read(timed, cmd, dur, out, notes):
-    """Run cmd, aux_cmd's command for a SubRip track, into the matroska file `out`: whether it holds a line. The lines go to a
-    plain file flushed after each, the read has SUB_TIMEOUT_S, and when it is stopped there the lines in the file are used
-    (a note says so). -t on the output too: else ffmpeg reads the donor to its end for a track with no line after the gap.
-    ASS keeps the matroska read: its file form numbers ReadOrder otherwise and gives a line begun before the gap a negative time"""
-    txt = out + ".srt"
-    try:
-        timed(cmd + ["-t", "%.6f" % dur, "-flush_packets", "1", "-f", "srt", txt], SUB_TIMEOUT_S)
-    except ToolError as e:
-        if "still running" not in str(e):
-            raise
-        note = "the read of the donor's subtitles was stopped at its limit of %d s: the lines it had read are used" % (
-            SUB_TIMEOUT_S[0] + SUB_TIMEOUT_S[1] * dur)
-        if note not in notes:
-            notes.append(note)
-    try:
-        if not os.path.getsize(txt):
-            return False
-        timed(["ffmpeg", "-nostdin", "-v", "error", "-y", "-i", txt, "-map", "0:s:0", "-vn", "-an", "-c:s", "srt", "-f", "matroska", out])
-        return True
-    except FileNotFoundError:  # stopped before its first line
-        return False
-    finally:
-        _rm_quiet(txt)
 
 
 def audio_read(cmd, timeout=None, check=True):
@@ -7093,11 +7064,11 @@ def _plan(a, rep, work, beside, due):
 
     clock, clock_lock = {"enc_wall": 0.0}, threading.Lock()
 
-    def timed(cmd, lim=AUDIO_TIMEOUT_S):  # encodes of one chunk's intervals run side by side (enc_intervals): their seconds add up
+    def timed(cmd):  # encodes of one chunk's intervals run side by side (enc_intervals): their seconds add up
         t = time.time()
         dur = float(cmd[cmd.index("-t") + 1]) if "-t" in cmd else None
         if "-vn" in cmd:  # audio and text: the CPU, niced, within the audio slots
-            audio_run(cmd, timeout=None if dur is None else lim[0] + lim[1] * dur)
+            audio_run(cmd, timeout=None if dur is None else AUDIO_TIMEOUT_S[0] + AUDIO_TIMEOUT_S[1] * dur)
         else:
             run(cmd, timeout=None if dur is None else ENC_TIMEOUT_S[0] + ENC_TIMEOUT_S[1] * dur)
         with clock_lock:
@@ -7245,10 +7216,7 @@ def _plan(a, rep, work, beside, due):
             with clock_lock:
                 clock["enc_wall"] += time.time() - t0
             return aux_whole(t, pk, dur, after), False
-        if t["codec"] != "S_TEXT/UTF8":
-            timed(aux_cmd(t, idx, ss, dur) + ["-f", "matroska", out])
-        elif not srt_read(timed, aux_cmd(t, idx, ss, dur), dur, out, strat[t["number"]]["notes"]):
-            return [], False
+        timed(aux_cmd(t, idx, ss, dur) + ["-f", "matroska", out])
         m2, pk = read_stream(out)
         tn = sorted(x["number"] for x in m2.tracks.values())[0]
         pad = enc_pad(t) if t["type"] == 2 else 0.0
