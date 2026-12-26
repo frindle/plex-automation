@@ -4368,7 +4368,7 @@ def thd_quant(bits, ch):
 
 def thd_guard(t):
     """a ToolError when ffmpeg's TrueHD encoder cannot write track t's layout or rate on the grid frame_copy places units on"""
-    if t["ch"] > THD_MAX_CH:
+    if t["ch"] > THD_MAX_CH and t["ch"] != 8:  # 7.1 is two encodes merged (thd8_merge)
         raise ToolError("ffmpeg's TrueHD encoder writes %d channels at most, the original has %d" % (THD_MAX_CH, t["ch"]))
     if t.get("rate") not in THD_RATES:
         raise ToolError("a TrueHD unit is 1/1200 s only at %s Hz, not %s" % ("/".join(map(str, THD_RATES)), t.get("rate")))
@@ -4412,6 +4412,141 @@ def thd_group(kept, key, us, at):
         c = thd_check(y[2])
         return x if c is None else (*x[:2], thd_restart(x[2], None, c), *x[3:])
     return us[:a] + [checked(grp[0], us[a])] + grp[1:-1] + [checked(us[b], grp[-1])] + us[b + 1:]
+
+
+def thd8_graph(idx, af, rate, bits):
+    """ffmpeg's -filter_complex for 7.1: donor stream idx (after the filter af) as a 5.1(side) encode [a], and a 4.0 encode [b] with the
+    back pair in channels 2-3 (silent FL, FR). The layout is set before thd_quant: nothing may convert after the dither"""
+    pre = ",".join(x for x in (af, "aformat=sample_rates=%d:channel_layouts=7.1" % rate, thd_quant(bits, 8)) if x)
+    return "[0:a:%d]%s,asplit[x][y];[x]pan=5.1(side)|c0=c0|c1=c1|c2=c2|c3=c3|c4=c6|c5=c7[a];[y]pan=4.0|c2=c4|c3=c5[b]" % (idx, pre)
+
+
+def thd8_crc16(b):
+    """ffmpeg's ff_mlp_checksum16: MSB first, polynomial 0x002D, start 0"""
+    c = 0
+    for x in b:
+        c ^= x << 8
+        for _ in range(8):
+            c = (c << 1 ^ (0x2D if c & 0x8000 else 0)) & 0xFFFF
+    return c
+
+
+def thd8_sync_crc(h):
+    """the two bytes that close a major sync, h being the sync without them"""
+    return (thd8_crc16(h[:-2]) ^ int.from_bytes(h[-2:], "big")).to_bytes(2, "big")
+
+
+def thd8_major(orig, enc):
+    """the original's major sync (orig: the unit) as a plain 7.1 one of 3 substreams, no object substream, peak rate of the encode enc"""
+    h = bytearray(orig[4:30])
+    h[10:12] = b"\0\0"
+    h[14:16] = enc[18:20]
+    h[16:18] = b"\x30\x7c"
+    h[25] &= 0xFE
+    return bytes(h) + thd8_sync_crc(h)
+
+
+def thd8_tail(s):
+    """substream data s with its trailing parity and checksum bytes"""
+    c, p = 0x3C, 0xA9
+    for x in s[:-1]:
+        c = THD_CRC_TAIL[c ^ x]
+    for x in s:
+        p ^= x
+    return bytes(s) + bytes([p, c ^ s[-1]])
+
+
+def thd8_bits(s):
+    """a reader: r(k) is the next k bits of s, r.p the bits read"""
+    v, n = int.from_bytes(s, "big"), len(s) * 8
+
+    def r(k):
+        r.p += k
+        return v >> (n - r.p) & ((1 << k) - 1)
+    r.p = 0
+    return r
+
+
+def thd8_head(s):
+    """({field: value}, the bit where the channel params start) of a substream's restart header in a major sync unit; a ToolError
+    when the header is none or carries presence flags or a matrix"""
+    r = thd8_bits(s)
+    if r(2) != 3 or r(14) != 0x31EA:
+        raise ToolError("no restart header in a substream")
+    f = {k: r(w) for k, w in (("out", 16), ("mn", 4), ("mx", 4), ("mm", 4), ("nsh", 4), ("seed", 23), ("shift", 4), ("lsbs", 5), ("bits", 5),
+                              ("bits2", 5), ("chk", 1), ("lossless", 8), ("ign", 16))}
+    r(6 * (f["mm"] + 1) + 8)
+    f["os"], f["qs"], f["size"] = [0] * (f["mm"] + 1), [0] * (f["mx"] + 1), None
+    if r(1):
+        raise ToolError("a substream with presence flags")
+    if r(1):
+        f["size"] = r(9)
+    if r(1):
+        raise ToolError("a substream with a matrix")
+    if r(1):
+        f["os"] = [r(4) for _ in f["os"]]
+    if r(1):
+        f["qs"] = [r(4) for _ in f["qs"]]
+    return f, r.p
+
+
+def thd8_third(six, back):
+    """substream 2 (channels 6-7) of a major sync unit: substream 1 of the 5.1 encode's unit (six) and of the 4.0 encode's (back,
+    FL FR silent, the back pair in channels 2-3), the back pair's header and blocks as the third substream's, matrix-free"""
+    a, _ = thd8_head(six)
+    b, p = thd8_head(back)
+    if (a["mn"], a["mx"], b["mn"], b["mx"]) != (2, 5, 2, 3):
+        raise ToolError("the encodes' substreams are not the layouts expected (5.1 and 4.0)")
+    out = n = 0
+    c, bits = b["lossless"], max(a["bits"], b["bits"])
+    for v, k in ((3, 2), (0x31EB, 14), (b["out"], 16), (6, 4), (7, 4), (7, 4), (0, 4), (0, 23), (max(a["shift"], b["shift"]), 4), (b["lsbs"], 5),
+                 (bits, 5), (bits, 5), (b["chk"], 1), (a["lossless"] ^ (c << 4 | c >> 4) & 0xFF, 8), (0, 16)) + tuple((i, 6) for i in range(8)):
+        out, n = out << k | v, n + k
+    k = n  # the header's checksum goes here
+    fields = [(0, 8), (0, 1)] + [(1, 1), (b["size"], 9)] * (b["size"] is not None) + [(0, 1)] * (b["size"] is None) + [(0, 1), (1, 1)]
+    fields += [(x, 4) for x in a["os"] + b["os"][2:]] + [(1, 1)] + [(x, 4) for x in a["qs"] + b["qs"][2:]]
+    for v, w in fields:
+        out, n = out << w | v, n + w
+    rest = len(back) * 8 - 16 - p  # back's bits after its header, without parity and checksum
+    v = int.from_bytes(back[:-2], "big") & ((1 << rest) - 1)
+    z = (v & -v).bit_length() - 1  # the last block ends in a 1 bit: the zeros after it pad to 16 bits, and a whole word too many is an error
+    v, rest = v >> z, rest - z
+    out, n = out << rest | v, n + rest
+    pad = -n % 16
+    s = bytearray((out << pad).to_bytes((n + pad) // 8, "big"))
+    ck = thd_restart_checksum(s[:40], k - 2)
+    s[:32] = (int.from_bytes(s[:32], "big") | ck << 256 - k - 8).to_bytes(32, "big")
+    return thd8_tail(s)
+
+
+def thd8_merge(a, b, orig):
+    """one 8-channel access unit from the 5.1 encode's unit a and the 4.0 encode's unit b, both major sync units or both not;
+    orig: the original's last major sync unit, whose sync the plain 7.1 one is made from"""
+    maj = a[4:8] == TRUEHD_MAJOR
+    if maj != (b[4:8] == TRUEHD_MAJOR):
+        raise ToolError("the two encodes' major syncs differ")
+    if maj:
+        if a[20] >> 4 != 2 or b[20] >> 4 != 2:
+            raise ToolError("this ffmpeg writes 5.1 TrueHD as one substream")
+        (a0, _, _), (a1, a2, _) = thd_substreams(a, 2)
+        _, (b1, b2, _) = thd_substreams(b, 2)
+        s2, h, body, d = thd8_third(a[a1:a2], b[b1:b2]), thd8_major(orig, a), a[a0:a2], a[32:36]
+    else:
+        s2, h, body, d = b[8 + (int.from_bytes(b[4:6], "big") & 0xFFF) * 2:], b"", a[8:], a[4:8]
+        r = thd8_bits(s2[:3])  # the first block's params: no restart header, presence flags, matrix, output shift or quant step
+        if r(1) and (r(2) or (r(9) if r(1) else 0) < 0 or r(3)):
+            raise ToolError("the encode's channel fields change inside a group")
+    d += ((0x2000 if maj else 0x6000) | (len(body) + len(s2)) // 2).to_bytes(2, "big")
+    out = bytearray(a[:4] + h + d + body + s2)
+    n = len(out) // 2
+    if n > 0xFFF:
+        raise ToolError("a merged unit longer than a length word holds")
+    out[0], out[1] = n >> 8, n & 0xFF
+    p = 0
+    for x in out[:4] + d:
+        p ^= x >> 4 ^ x & 15
+    out[0] |= (p ^ 15) << 4
+    return bytes(out)
 
 
 AUX_SHORT_S = 1.0  # sound that ends this long before the end asked for: no encoder's last frame is that long (0.4 s at most)
@@ -6924,11 +7059,15 @@ def _plan(a, rep, work, beside, due):
             cmd[1:1] = ["-threads", "1", "-filter_threads", "1"]
             bps = stats.get(t["number"], [0, 0])[0] * 8 / gap_s
             opts = enc_opts(t)[0] or []
-            cmd += ["-map", "0:a:%d" % idx, "-vn", "-sn", "-c:a", audio_enc(t), "-ar", str(enc_rate(t)),
-                    "-ac", str(enc_ch(t))]
             af = donor_af(t, idx)
-            if t["codec"] == "A_TRUEHD":
-                af = ",".join(x for x in (af, thd_quant(thd[t["number"]]["bits"], enc_ch(t))) if x)
+            if t["codec"] == "A_TRUEHD" and enc_ch(t) == 8:  # 7.1 as two encodes (thd8_merge): a 5.1 one, and a 4.0 one with the back pair in channels 2-3
+                cmd += ["-filter_complex_threads", "1", "-filter_complex", thd8_graph(idx, af, enc_rate(t), thd[t["number"]]["bits"]),
+                        "-map", "[a]", "-map", "[b]", "-vn", "-sn", "-c:a", audio_enc(t)]
+                af = None
+            else:
+                cmd += ["-map", "0:a:%d" % idx, "-vn", "-sn", "-c:a", audio_enc(t), "-ar", str(enc_rate(t)), "-ac", str(enc_ch(t))]
+                if t["codec"] == "A_TRUEHD":
+                    af = ",".join(x for x in (af, thd_quant(thd[t["number"]]["bits"], enc_ch(t))) if x)
             if af:
                 cmd += ["-af", af]
             if t["codec"] not in LOSSLESS and "-q:a" not in opts and "-b:a" not in opts:
@@ -7014,7 +7153,13 @@ def _plan(a, rep, work, beside, due):
             m2.f.close()
         finally:
             _rm_quiet(out)
-        us = thd_whole([x[3] for x in pk], cnt)
+        if t["ch"] == 8:  # the 5.1 encode's packets and the 4.0 encode's, merged unit by unit
+            two = [[x[3] for x in pk if x[0] == n] for n in sorted({x[0] for x in pk})]
+            if len(two) != 2:
+                raise ToolError("the 7.1 encode gave %d tracks, not 2" % len(two))
+            us = [thd8_merge(a, b, g["sync"]) for a, b in zip(*(thd_whole(x, cnt) for x in two))]
+        else:
+            us = thd_whole([x[3] for x in pk], cnt)
         us = [truehd_retime(x, g["tm"](1 + j0 + i)) for i, x in enumerate(us)]
         for i, x in enumerate(us):
             if frame_sync(t["codec"], x):  # output timing runs on from the original's; the first major's check byte is the original's running one
@@ -7063,6 +7208,10 @@ def _plan(a, rep, work, beside, due):
             raise ToolError("no unit of the original is lost")
         thd[n] = g = dict(g1=g0 + d, d=d, tm=tm, om=om, lc=None, N=N, bits=THD_BITS[0])
         mj = next((i for i in range(len(pre) - 1, -1, -1) if frame_sync(t["codec"], pre[i][2])), None)
+        if mj is not None:
+            g["sync"] = pre[mj][2]
+        elif t["ch"] == 8:
+            raise ToolError("no major sync of the original in the stretch before the gap to make its 7.1 sync from")
         if mj is not None:  # the decoder compares each restart header's check byte with the XOR of the samples it decoded since the last one
             try:  # a decoder only warns of a wrong byte, and a failed lookup is no reason to stop the rebuild (thd_track's ToolError is a Refuse)
                 with tempfile.TemporaryDirectory(dir=work) as td:

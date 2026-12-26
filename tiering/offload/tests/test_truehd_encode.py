@@ -224,7 +224,8 @@ def test_retiming_a_donor_that_already_continues_the_timing_changes_no_byte(tmp_
 
 def test_a_layout_or_rate_the_encoder_cannot_write_is_refused():
     stitch.thd_guard({"ch": 6, "rate": 48000})
-    for t in ({"ch": 8, "rate": 48000}, {"ch": 6, "rate": 44100}):
+    stitch.thd_guard({"ch": 8, "rate": 48000})
+    for t in ({"ch": 7, "rate": 48000}, {"ch": 10, "rate": 48000}, {"ch": 6, "rate": 44100}, {"ch": 8, "rate": 44100}):
         with pytest.raises(stitch.ToolError):
             stitch.thd_guard(t)
 
@@ -243,3 +244,132 @@ def test_thd_stamp_same_tick_from_any_block():
         ticks = {ms + round(stitch.thd_stamp(g1, j, d, ms) * 1000) for ms in (0, 1, 999, 4321, 123457, 899999)}
         assert len(ticks) == 1, j
         assert ticks == {round((g1 + j * d) * 1000)}
+
+
+# 7.1: the 5.1 encode's substreams 0-1 and the second one of a 4.0 encode (the back pair) as substream 2, merged unit by unit
+AMP = [.30, .25, .20, .15, .10, .08, .06, .04]  # a level of its own for every channel: a swap shows
+
+
+def encode8(tmp, src, ss, n, bits, af=None, rate=48000):
+    """what thd_make does for 7.1: the 5.1 encode's n whole units and the 4.0 encode's; skips when this ffmpeg writes 5.1 as one substream"""
+    out = str(tmp / "e8.mka")
+    ff("-ss", "%.6f" % ss, "-t", "%.6f" % ((n + 2) * D), "-i", str(src), "-strict", "-2", "-filter_complex_threads", "1",
+       "-filter_complex", stitch.thd8_graph(0, af, rate, bits), "-map", "[a]", "-map", "[b]", "-c:a", "truehd", out)
+    m, pk = stitch.read_stream(out)
+    m.f.close()
+    two = [[x[3] for x in pk if x[0] == k] for k in sorted({x[0] for x in pk})]
+    if len(two) != 2 or two[0][0][20] >> 4 != 2:
+        pytest.skip("this ffmpeg writes 5.1 TrueHD as one substream")
+    return [stitch.thd_whole(x, n) for x in two]
+
+
+def tones(tmp, name, layout, amp, secs, codec):
+    ex = "|".join("%g*(random(%d)*2-1)*0.5+%g*sin(2*PI*%d*t)" % (a, i, a, 200 + 110 * i) for i, a in enumerate(amp))
+    p = tmp / name
+    ff("-f", "lavfi", "-i", "aevalsrc=exprs='%s':c=%s:s=48000:d=%g" % (ex, layout, secs), "-strict", "-2", "-c:a", *codec, str(p))
+    return p
+
+
+def original8(tmp, secs=6):
+    """(units, the original's last major sync unit as the encode's 5.1 one announcing 7.1): 7.1 noise and tones of 48000 * secs samples"""
+    src = tones(tmp, "o8.mka", "7.1", AMP, secs, ["pcm_s32le"])
+    a, b = encode8(tmp, src, 0, secs * 1200, 24)
+    sync = bytearray(a[0])
+    sync[11] = 0x4F
+    return [stitch.thd8_merge(x, y, bytes(sync)) for x, y in zip(a, b)], bytes(sync)
+
+
+def decode8(tmp, us):
+    """(returncode, samples, messages) of ffmpeg decoding the units at -v warning, every message an error"""
+    f = tmp / "j8.thd"
+    f.write_bytes(b"".join(us))
+    r = subprocess.run(["ffmpeg", "-nostdin", "-v", "warning", "-xerror", "-err_detect", "explode", "-i", str(f), "-f", "s16le", "-"],
+                       capture_output=True)
+    a = array.array("h")
+    a.frombytes(r.stdout[:len(r.stdout) // 2 * 2])
+    return r.returncode, a, [x for x in r.stderr.decode(errors="replace").splitlines() if x.strip()]
+
+
+def levels(a, lo, hi):
+    return [10 * math.log10(max(sum(x * x for x in a[lo * 8 + c:hi * 8:8]) / (hi - lo), .01)) for c in range(8)]
+
+
+def test_a_7_1_original_announces_3_substreams_and_decodes_as_7_1(tmp_path):
+    orig, _sync = original8(tmp_path, 2)
+    assert orig[0][4:8] == stitch.TRUEHD_MAJOR and orig[0][20] >> 4 == 3 and all(parity_ok(x) for x in orig[1:16])
+    rc, a, msgs = decode8(tmp_path, orig)
+    assert (rc, msgs) == (0, []) and len(a) // 8 == 2 * 48000 and len(a) % 8 == 0
+    lv = levels(a, 4000, 90000)
+    assert len({round(x) for x in lv}) >= 7  # a level of its own per channel: none swapped into another's place
+
+
+@pytest.mark.parametrize("kind", ["7.1", "eac3"])
+def test_a_7_1_stretch_from_a_7_1_or_5_1_donor_joins_clean_with_every_channel_in_its_place(tmp_path, kind):
+    orig, sync = original8(tmp_path)
+    a = next(i for i in range(5 * 16 + 5, len(orig)) if not major(orig[i]))
+    b = next_major(orig, a + 40 * 16 + 7)
+    if kind == "7.1":
+        don = tones(tmp_path, "d8.mka", "7.1", AMP, 6, ["flac"])
+    else:
+        don = tones(tmp_path, "d6.mka", "5.1", AMP[:4] + AMP[6:], 6, ["eac3", "-b:a", "640k"])
+    af = stitch.donor_filter(8, 8 if kind == "7.1" else 6, 0)
+    e5, e4 = encode8(tmp_path, don, a * D, b - a, 24, af)
+    run = [stitch.thd8_merge(x, y, sync) for x, y in zip(e5, e4)]
+    assert major(run[0]) and all(len(x) <= 0xFFF * 2 for x in run)
+    j = join(orig, a, b, run)
+    lc = stitch.thd_running_check(str(tmp_path / "chk.thd"), orig[max(i for i in range(a) if major(orig[i])):a], [run[0]])
+    j[a] = stitch.thd_restart(j[a], None, lc)
+    j[b] = stitch.thd_restart(j[b], None, stitch.thd_running_check(str(tmp_path / "chk.thd"), [], run + [orig[b]]))
+    rc, p, msgs = decode8(tmp_path, j)
+    assert (rc, msgs) == (0, []) and len(p) == len(decode8(tmp_path, orig)[1])
+    o = decode8(tmp_path, orig)[1]
+    assert p[:a * 40 * 8] == o[:a * 40 * 8] and p[b * 40 * 8:] == o[b * 40 * 8:]  # outside the gap: the original's own samples
+    lo, hi = a * 40 + 4000, (b - 2) * 40
+    got, want = levels(p, lo, hi), levels(o, lo, hi)
+    for c in range(8):
+        if kind == "eac3" and c in (4, 5):
+            assert got[c] < 20  # the donor has no back pair: silent
+        elif kind == "7.1" or c != 3:  # E-AC-3 takes the low-frequency tone off the LFE channel
+            assert abs(got[c] - want[c]) < 1.0, (c, got, want)
+
+
+@pytest.mark.parametrize("bits", [24, 16])
+def test_the_merged_units_play_what_the_two_encodes_play(tmp_path, bits):
+    src = tones(tmp_path, "m8.mka", "7.1", AMP, 2, ["pcm_s32le"])
+    e5, e4 = encode8(tmp_path, src, 0, 1200, bits)
+    sync = bytearray(e5[0])
+    sync[11] = 0x4F
+    rc, p, msgs = decode8(tmp_path, [stitch.thd8_merge(x, y, bytes(sync)) for x, y in zip(e5, e4)])
+    assert (rc, msgs) == (0, [])
+    _rc, p5, _m = decode8(tmp_path, e5)
+    _rc, p4, _m = decode8(tmp_path, e4)
+    ch5, ch4 = len(p5) // 6, len(p4) // 4
+    assert len(p) // 8 == ch5 == ch4
+    # the decoder's order: the 5.1's first four, the 4.0's channels 2-3 (the back pair) next, the 5.1's last two (the sides) after
+    for i in range(0, ch5, 997):
+        assert list(p[i * 8:i * 8 + 4]) == list(p5[i * 6:i * 6 + 4]) and list(p[i * 8 + 4:i * 8 + 6]) == list(p4[i * 4 + 2:i * 4 + 4])
+        assert list(p[i * 8 + 6:i * 8 + 8]) == list(p5[i * 6 + 4:i * 6 + 6])
+
+
+def test_an_atmos_style_sync_is_made_a_plain_7_1_one_with_a_good_crc():
+    h = bytearray(range(1, 27))
+    h[10:12] = b"\x10\x00"
+    h[16:18] = b"\x40\x7c"
+    h[25] |= 1
+    out = stitch.thd8_major(b"\0" * 4 + bytes(h), b"\0" * 4 + bytes(26))
+    assert len(out) == 28 and out[16:18] == b"\x30\x7c" and out[10:12] == b"\0\0" and not out[25] & 1
+    assert stitch.thd8_crc16(out[:24]) == int.from_bytes(out[24:26], "big") ^ int.from_bytes(out[26:], "big")
+
+
+def test_a_merge_that_cannot_be_made_is_refused(tmp_path):
+    src = tones(tmp_path, "r8.mka", "7.1", AMP, 1, ["pcm_s32le"])
+    e5, e4 = encode8(tmp_path, src, 0, 48, 24)
+    sync = e5[0]
+    with pytest.raises(stitch.ToolError):  # a major sync against a unit that is none
+        stitch.thd8_merge(e5[0], e4[1], sync)
+    with pytest.raises(stitch.ToolError):  # a 5.1 encode in one substream (a 4.0 stands in)
+        stitch.thd8_merge(e4[0], e4[0], sync)
+    with pytest.raises(stitch.ToolError):  # a group whose second substream changes its channel fields
+        bad = bytearray(e4[1])
+        bad[8 + (int.from_bytes(bad[4:6], "big") & 0xFFF) * 2] = 0xFF  # the second substream's first block: params present, a restart header
+        stitch.thd8_merge(e5[1], bytes(bad), sync)
