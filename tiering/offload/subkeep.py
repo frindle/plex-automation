@@ -542,7 +542,7 @@ def covers_subs(stub, id, sha256, n: int) -> bool:
 
 def remove(stub, id) -> None:
     for p in (path_for(stub, id), path_for(stub, id) + ".tmp", ahash_path(stub, id), ahash_path(stub, id) + ".tmp",
-              hdrm_path(stub, id), hdrm_path(stub, id) + ".tmp"):
+              hdrm_path(stub, id), hdrm_path(stub, id) + ".tmp", sx.cues_path(stub), sx.cues_path(stub) + ".tmp"):
         try:
             os.unlink(p)
         except FileNotFoundError:

@@ -745,6 +745,53 @@ class _Punched:
 INDEX_MAX = 256 << 20  # far above any real SeekHead, Info, Tracks or Cues (a cue for every frame of three tracks is about 10 MiB)
 
 
+_WALKED = {}  # (device, inode, size, mtime, Cues digest) -> the cues walk_cues found
+
+
+def cues_path(path):
+    return os.path.join(os.path.dirname(path) or ".", ".cues-" + os.path.splitext(os.path.basename(path))[0])
+
+
+def _cues_sum(cues):
+    return hashlib.sha256(json.dumps(cues).encode()).hexdigest()
+
+
+def cue_hole(m):
+    """(seconds, start, last cue's time, duration) of the widest stretch the video cues skip, up to the end of the film"""
+    ct = [t * m.scale / NS for t, _ in m.vcues()]
+    dur = m.duration * m.scale / NS
+    holes = [(ct[0], 0.0)] + [(y - x, x) for x, y in zip(ct, ct[1:])] + ([(dur - ct[-1], ct[-1])] if dur > 0 else [])
+    return (*max(holes), ct[-1], dur)
+
+
+def keep_cues(stub):
+    """None, or why not: the video cues a whole stub's index lacks are kept beside it (cues_path) before its middle is
+    punched, so the rebuild finds the clusters around a lost stretch; a file with nothing missing keeps nothing"""
+    try:
+        m = open_layout(stub)
+    except Exception:  # noqa: BLE001  # not Matroska: nothing to keep
+        return None
+    try:
+        if not isinstance(m, MkvLayout) or m.vtrack is None or not m.vcues():
+            return None
+        if cue_hole(m)[0] > CUE_HOLE_MAX_S:
+            m.walk_cues()
+        if not m.added:
+            return None
+        cues = [[t, p] for t, _tr, p in m.added]
+        tmp = cues_path(stub) + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump({"size": m.size, "index": m._cue_tag, "cues": cues, "sum": _cues_sum(cues)}, f)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, cues_path(stub))
+    except OSError as e:
+        return "video cues not kept: %s" % type(e).__name__
+    finally:
+        m.f.close()
+    return None
+
+
 class MkvLayout:
     """Matroska container layer: header, tracks, cues, cluster reading, cluster packing."""
 
@@ -776,6 +823,10 @@ class MkvLayout:
         self._load()
         vt = sorted(t["number"] for t in self.tracks.values() if t["type"] == 1)
         self.vtrack = vt[0] if vt else None
+        self.added = []  # cues beyond the Cues element's own (see _more_cues)
+        if self.vtrack is not None and self._cue_src is not None:
+            self._cue_tag = hashlib.sha256(self._cue_src[0]).hexdigest()
+            self._add_cues(self._more_cues())
         fill_ps(self)
 
     def first_key(self, before=None, track=None):
@@ -882,6 +933,44 @@ class MkvLayout:
             # a damaged or cut-off Cues may miss video keyframes: index them from the block headers
             have = {p for _t, tr, p in self.cues if tr in (vt, 0)}
             self.cues = sorted(self.cues + [c for c in self._key_cues(vt) if c[2] not in have])
+
+    def _cue_key(self):
+        st = os.stat(self.path)
+        return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, self._cue_tag
+
+    def _add_cues(self, extra):
+        have = {p for _t, tr, p in self.cues if tr in (self.vtrack, 0)}
+        new = [(t, self.vtrack, p) for t, _tr, p in extra if p not in have]
+        self.added += new
+        self.cues = sorted(self.cues + new)
+        return bool(new)
+
+    def _more_cues(self):
+        """[(time, track, position)] the Cues element lacks, as kept beside the stub (keep_cues; once it is punched its
+        clusters cannot be walked), else what walk_cues found on this process's whole file; [] when the kept ones are damaged"""
+        try:
+            with open(cues_path(self.path)) as f:
+                d = json.load(f)
+            if d["size"] == self.size and d["index"] == self._cue_tag and d["sum"] == _cues_sum(d["cues"]):
+                return [(t, 0, p) for t, p in d["cues"]]
+            return []
+        except FileNotFoundError:
+            return _WALKED.get(self._cue_key(), [])
+        except (OSError, ValueError, KeyError, TypeError):
+            return []
+
+    def walk_cues(self):
+        """True when the video keyframes the Cues lack were found from the cluster and block headers of this whole file
+        (a punched stub reads zeros there: nothing is found). Once per file and process."""
+        if self._cue_src is None or self.vtrack is None:
+            return False
+        key = self._cue_key()
+        if key not in _WALKED:
+            try:
+                _WALKED[key] = self._key_cues(self.vtrack)
+            except (Unsupported, OSError):
+                _WALKED[key] = []
+        return self._add_cues(_WALKED[key])
 
     def sound_end_s(self):
         """seconds the first sound track runs by the muxer's DURATION tag, or None (no tag, no Tags, unreadable)"""
@@ -5492,12 +5581,11 @@ def rebuild_blockers(path):
         if len(m.vcues()) < 2:  # a stretch needs a cue on each side; seam_cut punches the whole middle below two
             return "fewer than 2 video cues"
         # a rebuild needs a video cue on each side of the lost stretch; an index that stops early leaves the rest unrebuildable
-        ct = [t * m.scale / NS for t, _ in m.vcues()]
-        dur = m.duration * m.scale / NS
-        holes = [(ct[0], 0.0)] + [(y - x, x) for x, y in zip(ct, ct[1:])] + ([(dur - ct[-1], ct[-1])] if dur > 0 else [])
-        gap, at = max(holes)
+        gap, at, last, dur = cue_hole(m)
+        if gap > CUE_HOLE_MAX_S and m.walk_cues():  # the offload keeps what it finds (keep_cues)
+            gap, at, last, dur = cue_hole(m)
         if gap > CUE_HOLE_MAX_S:
-            return f"video cues stop at {ct[-1]:.0f} s of {dur:.0f} s" if at == ct[-1] and dur > 0 and gap == dur - ct[-1] \
+            return f"video cues stop at {last:.0f} s of {dur:.0f} s" if at == last and dur > 0 and gap == dur - last \
                 else f"video cue gap of {gap:.0f} s at {at:.0f} s"
         for x in vt:
             if why := dv_blocker(x["codec"], x["dv"], base_colour(x), carry=True):

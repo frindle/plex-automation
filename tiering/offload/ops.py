@@ -1328,6 +1328,9 @@ def _offload(db, row, stub_root, manifest_dir, tierfs_mount, apply, open_check,
             sb3 = seams_b3(stub, size, head_len, tail_len, *cut) if cut else None
         except (OpsError, OSError) as e:
             return _abort_offload(db, id, str(e), lib, stub, manifest_dir, step, to_whole=True)
+        from . import stitch
+        if why := stitch.keep_cues(stub):  # before the punch: a punched stub cannot be walked
+            return _abort_offload(db, id, why, lib, stub, manifest_dir, step, to_whole=True)
         mtime_ns = sc["mtime_ns"]  # the mtime the read started from (it was checked unchanged at its end)
         # the row's facts first: a manifest must never outlive the head, tail and cut it was made with
         if not st.update_if(db, id, "offloading", head_b3=sc["head_b3"], tail_b3=sc["tail_b3"],
@@ -1354,7 +1357,6 @@ def _offload(db, row, stub_root, manifest_dir, tierfs_mount, apply, open_check,
             "head_b3": cur["head_b3"], "tail_b3": cur["tail_b3"],
             "chunk_size": CHUNK_SIZE, "chunks_b3": blake3.blake3(chunks_blob).hexdigest(),
         }
-        from . import stitch
         gap = stitch.cue_gap(stub, head_len)
         if gap is not None:  # unknown: tierfs keeps its default lookahead
             man["cue_gap"] = gap

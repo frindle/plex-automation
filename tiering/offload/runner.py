@@ -3676,7 +3676,8 @@ class Runner:
             return None
         mfiles = [os.path.join(self.cfg.manifests, f"{id}{x}") for x in (".json", ".chunks", ".fill")]
         mfiles += [subkeep.path_for(stub, id), subkeep.path_for(stub, id) + ".tmp", subkeep.ahash_path(stub, id), subkeep.ahash_path(stub, id) + ".tmp",
-                   subkeep.hdrm_path(stub, id), subkeep.hdrm_path(stub, id) + ".tmp"]
+                   subkeep.hdrm_path(stub, id), subkeep.hdrm_path(stub, id) + ".tmp",
+                   stitch.cues_path(stub), stitch.cues_path(stub) + ".tmp"]
         try:
             with open(mfiles[0]) as fh:
                 man = json.load(fh)
