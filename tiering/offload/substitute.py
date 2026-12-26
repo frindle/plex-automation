@@ -732,7 +732,8 @@ def _choose(db, row, d: Deps, apply=True, avoid=frozenset(), only=None, late=Non
 
     kw = {}
     if d.fit is not None:
-        kw["fit"] = d.fit(accept=accept if d.probe else None)
+        kw["fit"] = d.fit(accept=accept if d.probe else None,
+                          hdr=bool(mine["hdr"]) if mine and mine.get("hdr") is not None else None)
     try:
         sc = d.score(row, d.indexers, frozenset(own | planned_ids | bad_ids | avoid), stop_at=1, verify=verify, **kw)
     except Exception as e:  # noqa: BLE001  # no indexer answered, or any other fault

@@ -117,3 +117,31 @@ def test_donor_names_the_gpu_cannot_decode(monkeypatch, title, bad):
     assert q.gpu_undecodable(title) is bad
     monkeypatch.setenv("TIERING_CPU_ENCODE", "1")
     assert q.gpu_undecodable(title) is False
+
+
+def _donor(row, *releases, **kw):
+    s, ix = idx(*releases)
+    try:
+        return q.score_restore(row, ix, IDS, stop_at=1, fit=q.Fit(donor=True, **kw))["candidate"]["title"]
+    finally:
+        s.close()
+
+
+def test_a_live_rebuild_of_an_sdr_file_takes_an_sdr_release_before_an_hdr_one():
+    hdr, sdr = "Movie.2020.1080p.WEB-DL.H264.HDR-AAA", "Movie.2020.1080p.WEB-DL.H264-ZZZ"
+    assert _donor(ROW, (hdr, 4 * GB), (sdr, 4 * GB)) == sdr
+    assert pick(ROW, (hdr, 4 * GB), (sdr, 4 * GB)) == sdr  # a whole-file swap too
+    assert _donor(ROW, (hdr, 4 * GB), ("Movie.2020.720p.WEB-DL.H264-ZZZ", 2 * GB)) == "Movie.2020.720p.WEB-DL.H264-ZZZ"
+    assert _donor(ROW, (hdr, 4 * GB)) == hdr  # the only one there is still counts
+
+
+def test_a_live_rebuild_of_an_hdr_file_takes_an_hdr_release_first_even_when_our_name_does_not_say_hdr():
+    row = {**ROW, "release_name": "Movie (2020) WEBDL-2160p", "size": 14 * GB}
+    sdr, hdr = "Movie.2020.2160p.WEB-DL.x265-AAA", "Movie.2020.2160p.WEB-DL.DV.HDR.x265-ZZZ"
+    assert _donor(row, (sdr, 14 * GB), (hdr, 14 * GB), hdr=True) == hdr
+    assert _donor(row, (sdr, 14 * GB), (hdr, 14 * GB)) == sdr  # unread: the name decides
+
+
+def test_a_whole_file_swap_still_puts_the_resolution_before_hdr():
+    assert pick(ROW, ("Movie.2020.2160p.WEB-DL.H264-AAA", 4 * GB),
+                ("Movie.2020.1080p.WEB-DL.H264.HDR-ZZZ", 4 * GB)) == "Movie.2020.1080p.WEB-DL.H264.HDR-ZZZ"

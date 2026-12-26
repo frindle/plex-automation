@@ -557,6 +557,7 @@ class Fit:
     max_refused: int = 3
     same_res: bool = True  # a candidate whose name gives another resolution than the source's is dropped unread
     donor: bool = False  # a live rebuild's source, scaled into our picture: every class from 720p up, nearest first
+    hdr: bool | None = None  # our picture is HDR, as the probe read it; None: go by the names
 
 
 def name_tags(row: dict, tags) -> frozenset:
@@ -731,7 +732,13 @@ def score_restore(row: dict, indexers, own_ids: frozenset | None,
     # decides, only the message-ids do. An unknown source resolution keeps highest first.
     near = _nearest_first(source_resolution(row))
     limit = size_limit(row)
-    cands.sort(key=lambda r: (near(r.resolution),
+    own_hdr = fit.hdr if fit and fit.hdr is not None else bool(_HDR.search(release_name_of(row)))
+
+    def other_hdr(r):  # by its name HDR against our SDR or the other way round: another picture
+        return bool(_HDR.search(r.title)) != own_hdr
+    # a live rebuild takes that before the resolution: an SDR release never fits an HDR file (each refusal costs
+    # an import), and an HDR one tone mapped into an SDR file scored SSIM 0.82 (job 4359)
+    cands.sort(key=lambda r: ((other_hdr(r), near(r.resolution)) if fit and fit.donor else (near(r.resolution), other_hdr(r)),
                               () if fit and fit.donor  # a live rebuild's source replaces nothing: no size order
                               else size_tier(r, row, limit, (r.link or r.guid) in pack_ids),
                               (r.link or r.guid) in pack_ids or not prefer_hevc(r, row),
