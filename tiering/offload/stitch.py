@@ -5630,17 +5630,17 @@ def pick_stream(streams, kind, lang, used, ocodec=None, text_only=False, och=Non
             if not text_only or s.get("codec_name") in TEXT_NAMES]
     same = [(i, s) for i, s in cand if lang_key(s.get("tags", {}).get("language")) == lang]
     aud = kind == "audio"
-    note = ""
-    fb = not same and bool(cand) and aud
-    if fb:  # sound beats silence: never a commentary for a main track, English or untagged before a foreign tongue (for a track of ours that is English or untagged)
-        same, note = cand, "no %s track in the replacement, used the best fit" % lang
     same.sort(key=lambda c: (aud and _is_comment(c[1]) != bool(ocomment),
-                             fb and lang in ("eng", "en", "und", "") and lang_key(c[1].get("tags", {}).get("language")) not in ("eng", "und"),
                              aud and bool(och) and int(c[1].get("channels") or 0) < och,
                              aud and bool(olossless) and not _is_lossless(c[1]),
-                             not fb and c[0] in used, not fb and c[1].get("codec_name") != ocodec))
+                             c[0] in used, c[1].get("codec_name") != ocodec))
     if same:
-        return same[0][0], note
+        return same[0][0], ""
+    if cand and aud:
+        if lang in ("eng", "und"):  # else the donor's first: which of its tracks is ours cannot be told
+            cand.sort(key=lambda c: (_is_comment(c[1]) != bool(ocomment),
+                                     lang_key(c[1].get("tags", {}).get("language")) not in ("eng", "und")))
+        return cand[0][0], "no %s track in the replacement, used the best fit" % lang
     return None, "no %s track in the replacement" % lang
 
 

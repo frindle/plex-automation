@@ -610,6 +610,11 @@ def _snd(codec, ch, lang=None):
     ("und", [_snd("truehd", 8, "eng"), _snd("ac3", 6, "fra")], [("truehd", 8, False), ("ac3", 6, False)], [0, 0]),
     ("und", [_snd("truehd", 6, "eng"), _snd("truehd", 6, "ita")], [("ac3", 6, False), ("truehd", 6, True)], [0, 0]),
     ("und", [_snd("ac3", 6, "eng"), _snd("truehd", 6, "ita")], [("ac3", 6, False), ("truehd", 6, True)], [0, 0]),
+    # a foreign track of ours: the donor's first track, whatever stands behind it
+    ("sv", [_snd("ac3", 2, "swe"), _snd("truehd", 8, "eng")], [("truehd", 8, True)], [0]),
+    ("sv", [{**_snd("ac3", 6, "swe"), "disposition": {"comment": 1}}, _snd("ac3", 6, "eng")], [("ac3", 6, False)], [0]),
+    ("eng", [_snd("ac3", 6, "fra"), _snd("ac3", 6)], [("ac3", 6, False)], [1]),
+    ("eng", [_snd("ac3", 2), _snd("ac3", 6), _snd("truehd", 6)], [("truehd", 6, True)], [0]),
     # an untagged donor: ties stay with its first track, not an unused track of unknown content
     ("eng", [_snd("truehd", 8), _snd("ac3", 2), _snd("ac3", 6)], [("truehd", 8, True), ("ac3", 6, False)], [0, 0]),
 ])
