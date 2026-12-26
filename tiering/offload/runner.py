@@ -998,6 +998,29 @@ class LiveStitch:
             log.warning("live stitch of %s: the picked release's message-ids are unreadable", self.id[:8])
         return d.reader, res["remote"]
 
+    def spare(self, skip):
+        """whether a backup of the row is left that none of `skip` (releases of this rebuild) shares articles with:
+        read from the list only, no search, no proof (a viewer waits on the slow release meanwhile)"""
+        from . import state as st
+        from . import substitute as sub
+        if not skip or any(r not in self.ids for r in skip):
+            return False  # a release resumed after a restart: its articles are unknown, so it cannot be told from a backup
+        d = self._deps()
+        avoid = frozenset().union(*(self.ids[r] for r in skip))
+        db = st.open_existing_db(self.cfg.db)
+        try:
+            bad = sub.bad_releases(db, self.id)
+            for e in backups.load(db, st.get(db, self.id) or self.row):
+                try:
+                    ids = frozenset(d.ids_of(d.read_nzb(e["nzb"])))
+                except Exception:  # noqa: BLE001  # an archive that cannot be read is no alternative
+                    continue
+                if e["nzb"] not in bad and ids and not ids & avoid:
+                    return True
+            return False
+        finally:
+            db.close()
+
     def started(self):
         """The first stretch is taken (the first sign, minutes before the viewer reaches it). Not
         at the pick: that may start early, for a chunk that then reads right after all."""
@@ -1010,7 +1033,7 @@ class LiveStitch:
         self.id, self.row = row["id"], dict(row)
         box = []  # the rescue, for its error alert (it may fail before the name below is bound)
         r = livestitch.Rescue(row, stub, fpath, chunk_size, n_chunks, self.pick, want,
-                              on_take=self.started,
+                              on_take=self.started, spare=self.spare,
                               on_hold=lambda why: self._alert("live_rebuild_held", reason=livestitch._why(why, 500)),
                               on_error=lambda e: self._alert(
                                   "live_rebuild_failed", reason=livestitch._why(f"{type(e).__name__}: {e}", 500),

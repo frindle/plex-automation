@@ -103,6 +103,9 @@ SERVE_AHEAD = 8  # pieces read at once ahead of the reader
 SERVE_KEEP = 16 << 30  # most bytes of the replacement kept on disk during one rebuild
 SLOW_READ_S = 5.0  # a read of one piece of the release slower than this is counted
 SLOW_PIECE_S = 20.0  # a piece slower than this and than twice the usual says why in the log
+SLOW_X = 0.7  # built at less than this of play speed is not keeping up (a player's buffer drains under 1x; the margin is jitter)
+SLOW_SPAN_S = 45.0  # for this long and two pieces: a new plan (SWITCH_S) must be able to pay back
+SWITCH_S = 30.0  # the longest plan of the next release
 SERVE_BAD_S = 60.0  # a piece that came back cut is not read ahead again for this long
 ZERO_RUN = bytes(64 * 1024)  # AltMount zero-fills a segment it could not fetch
 FETCH_PAUSES = (1.0, 3.0)  # a piece that came back cut or zero-filled is read again after each of these
@@ -117,6 +120,10 @@ class RescueError(Exception):
 class _NoGpu(RescueError):
     """no GPU encoder opened at this look and the CPU may not encode video: the rebuild holds and
     looks again (_machine)"""
+
+
+class _SlowRelease(Exception):
+    """the release's bytes come too slowly for the rebuild (_leave_slow): the next one, not a fault of this one"""
 
 
 class _NoRelease(Exception):
@@ -558,7 +565,7 @@ def _blame(e) -> str:
         return "machine" if sx.CPU_OFF in str(e) and str(e) != sx.CPU_OFF else "orig"
     if isinstance(e, (_NoGpu, _GpuGaveUp)):
         return "machine"
-    if isinstance(e, sx.Refuse):
+    if isinstance(e, (sx.Refuse, _SlowRelease)):
         return "donor"
     if isinstance(e, sx.ToolError):
         t = str(e)
@@ -595,7 +602,7 @@ class Rescue:
     are made one, so none waits for a chunk only a later one writes."""
 
     def __init__(self, row, stub, fpath, chunk_size, n_chunks, pick, want=None, encoder=None,
-                 plan=None, build=None, on_error=None, on_take=None, on_hold=None):
+                 plan=None, build=None, on_error=None, on_take=None, on_hold=None, spare=None):
         self.id, self.stub, self.fpath = row["id"], stub, fpath
         self.cs, self.n = chunk_size, n_chunks
         self.start, self.end = row["head_len"], row["size"] - row["tail_len"]
@@ -625,6 +632,8 @@ class Rescue:
         self._src = None  # (reader, remote)
         self._src_remote = None
         self._tried: list = []  # the releases (remote paths) given up on for this file
+        self._spare = spare  # spare(skip) -> whether a release beside those is at hand now (no search); None: none is left for slowness
+        self._slow: set = set()  # the releases left for slowness: once each, they stay on the list (no failure)
         self.failures: list = []  # why each try failed, for the alert when none is left
         self._cues = None
         self._scale = 1e9
@@ -1244,9 +1253,10 @@ class Rescue:
                             video_copy=not (job.get("built") and job.get("built_copy") is False),
                             ramp_at=job.get("ramp_at"))
         os.makedirs(os.path.join(self.work, "work"), exist_ok=True)
-        t0, prep = time.monotonic(), {}
+        t0, prep, w_src = time.monotonic(), {}, self._src_stats()
         S = self._plan(a, prep, os.path.join(self.work, "work"))  # may refuse: nothing written yet
         self._S = S
+        self._leave_slow(S, [], 0, 0.0, t0, w_src)
         S.placed_v = []
         enc = getattr(S, "enc", None) or enc  # the plan hands a stretch that cannot keep the SPS to the GPU
         al = prep.get("align") or {}
@@ -1303,6 +1313,7 @@ class Rescue:
         t_log = time.monotonic()
         gop = {"gops": 0, "passes": 0, "gop_s": 0.0, "dec_s": 0.0, "enc_s": 0.0, "frames": 0}  # an mp4's per-GOP timings
         times, src0 = [], self._src_stats()  # this stretch's piece build seconds; the source's counters at the piece's start
+        t_pc, w_pc, n_pc, play_pc = time.monotonic(), self._src_stats(), 0, 0.0  # this try's pieces: since when, and what they gave
         lead = None  # (t0, play built, the job's "at" it started for): the viewer's lead on the picture built
         try:
             while todo:
@@ -1345,6 +1356,9 @@ class Rescue:
                          self.id[:8], c, t_b - t_p, (getattr(S, "clock", None) or {}).get("enc_wall", 0.0) - enc0,
                          time.monotonic() - t_b, time.monotonic() - t_w, time.monotonic() - t_p, len(blob))
                 index += _index(S, blob, pos)
+                n_pc, play_pc = n_pc + 1, play_pc + play
+                if todo:
+                    self._leave_slow(S, todo, n_pc, play_pc, t_pc, w_pc)
             # 4. what changes outside the stretch: the picture at B, the cues
             index.sort()
             patches, cpatch, cue_rep = sx.end_patches(S, index)
@@ -1388,6 +1402,25 @@ class Rescue:
         log.info("live stitch of %s: stretch %d-%d (%.0f s of picture) applied in %.0f s",
                  self.id[:8], job["A"], job["B"], S.gap_s, wall)
         shutil.rmtree(os.path.join(self.work, "work"), ignore_errors=True)
+
+    def _leave_slow(self, S, todo, n, play, t_from, w0):
+        """Raises _SlowRelease when this try's pieces (n of them, `play` s of picture since t_from; or the plan, n == 0)
+        went under SLOW_X for SLOW_SPAN_S, most of that time waiting for the release's bytes (w0: _src_stats then), the
+        rest would not be done sooner on it than a new plan and the rest at SLOW_X, and a release is at hand (_spare)."""
+        src, w1 = self._src, self._src_stats()
+        if self._spare is None or src is None or src[1] in self._slow or not (w0 and w1):
+            return
+        el, waited = time.monotonic() - t_from, w1[0] - w0[0]
+        if n:
+            if n < 2 or not play or el < SLOW_SPAN_S or play >= SLOW_X * el or waited < el / 2:
+                return
+            rest = sum(sx.chunk_play_s(S, c) for c in todo)
+            if el * rest / play <= SWITCH_S + rest / SLOW_X:
+                return
+        elif waited < SLOW_SPAN_S:
+            return
+        if self._spare([*self._tried, src[1]]):
+            raise _SlowRelease("the release gave %.1f s of picture in %.0f s, %.0f s of it waiting for its bytes" % (play, el, waited))
 
     def _src_stats(self):
         try:
@@ -1655,14 +1688,17 @@ class Rescue:
         GIVE_UP_S of that, or a refusal the original itself causes (sx.OrigRefuse: no release changes
         it), does e stand."""
         why = f"{type(e).__name__}: {_why(e, 200)}"
-        self._fail(why)
+        slow = isinstance(e, _SlowRelease)  # no failure: not reported, not held, not struck from the backup list
+        if not slow:
+            self._fail(why)
         blame = _blame(e)
         if job["state"] == "applied" or blame == "orig":
             raise e  # its records failed after it stood, or no release can rebuild it
         if blame == "machine":
             self._machine(job, e)
             return
-        self._overdue(job, e)
+        if not slow:
+            self._overdue(job, e)
         tries = job["tries"] = job.get("tries", 0) + 1
         self._again_state(job)
         if blame == "" and tries <= len(RETRY_PAUSES) and not isinstance(e, (RescueError, _NoRelease)):  # (a pick that found none left: below)
@@ -1682,14 +1718,16 @@ class Rescue:
             self._pause(job, e, why)
             job["tries"] = 0
             return
-        log.warning("live stitch of %s: release %d cannot rebuild the stretch at %d (%s); trying the next",
-                    self.id[:8], len(self._tried) + 1, job["A"], why)
+        log.warning("live stitch of %s: release %d %s the stretch at %d (%s); trying the next",
+                    self.id[:8], len(self._tried) + 1, "is too slow for" if slow else "cannot rebuild", job["A"], why)
         with self._wlock:
             serve, self._serve = self._serve, None
             src, self._src = self._src, None
         if serve is not None:
             serve.close()
         self._tried.append(src[1] if src else self._src_remote)
+        if slow:
+            self._slow.add(self._tried[-1])
         self._src_remote = None
         with self._cv:
             for j in self._jobs:
