@@ -289,6 +289,7 @@ class _Pieces:
         self.have: set[int] = set()
         self.kept = 0
         self.nokeep = False  # the disk refused a write: serve straight from the release
+        self.holed = False  # a piece still came back short or zero-filled at its last try: the release misses data
         self.bad: dict[int, float] = {}  # piece -> when it last came back cut: not read ahead for SERVE_BAD_S
         self.lock = threading.Lock()
         self.busy: dict[int, list] = {}  # piece -> [Event, its bytes or None] while one thread fetches it
@@ -330,9 +331,11 @@ class _Pieces:
         read again after each pause of FETCH_PAUSES (the fill reads the same release at the same time)."""
         for pause in (*FETCH_PAUSES, None):
             data = self._read_once(k)
-            if data is not None or pause is None or self._gone.wait(pause):
+            if data or pause is None or self._gone.wait(pause):
                 break
-        return self._keep(k, data)
+        if data == b"" and pause is None:
+            self.holed = True
+        return self._keep(k, data or None)
 
     def stats(self):
         """(seconds piece() callers waited on pieces not yet on disk, reads slower than SLOW_READ_S, longest read)"""
@@ -340,6 +343,7 @@ class _Pieces:
             return self.stat["wait_s"], self.stat["slow"], self.stat["longest"]
 
     def _read_once(self, k):
+        """piece k, None when the read failed, b"" when the answer was short or holds missing segments"""
         n = self._len(k)
         t0 = time.monotonic()
         try:
@@ -353,7 +357,7 @@ class _Pieces:
             self.stat["longest"] = max(self.stat["longest"], dt)
         if data is not None and (len(data) != n or ZERO_RUN in data):
             log.warning("replacement read of piece %d is short or holds missing segments", k)
-            data = None
+            data = b""
         return data
 
     def _keep(self, k, data):
@@ -1430,7 +1434,7 @@ class Rescue:
             except sx.ToolError as e:
                 why = _why(e, n=900, tail=True)  # all of err_text: the encoder's first line says why
                 blame = _blame(e)
-                if blame == "donor":
+                if blame == "donor" or (blame == "" and self._holed()):
                     raise  # the release's own data: the same command reads the same bytes
                 if blame == "machine" and enc.endswith(("_nvenc", "_qsv")):
                     raise _GpuGaveUp(enc, why) from None  # a failed device is not helped by the same command
@@ -1442,6 +1446,11 @@ class Rescue:
                 if self._stop.wait(GPU_WAIT_S):
                     raise _Stopped() from None
         raise AssertionError("unreachable")
+
+    def _holed(self) -> bool:
+        """whether the release in use misses data (_Pieces.holed)"""
+        serve = self._serve
+        return serve is not None and serve.pieces.holed
 
     def _cut_since(self, t0) -> bool:
         """whether a read of the release came back cut or zero-filled since t0 (_Pieces._keep)"""
@@ -1649,14 +1658,14 @@ class Rescue:
         """The stretch's rebuild failed with e. It is not left there while anything is left to try
         (the viewer keeps waiting at it and sees no error): a fault that may pass (a read of the
         replacement, an encode) is tried again with the same release after RETRY_PAUSES; a plan
-        that release cannot meet (another cut or speed, timing, room), or a fault that stays, gives
-        way to the next release at once (_blame). When none is left, or the host cannot encode, it holds
+        that release cannot meet (another cut or speed, timing, room), data it misses (_holed), or a
+        fault that stays, gives way to the next release at once (_blame). When none is left, or the host cannot encode, it holds
         and asks again with growing pauses (_pause, _machine). The pieces already written stay. Only after
         GIVE_UP_S of that, or a refusal the original itself causes (sx.OrigRefuse: no release changes
         it), does e stand."""
         why = f"{type(e).__name__}: {_why(e, 200)}"
         self._fail(why)
-        blame = _blame(e)
+        blame = _blame(e) or ("donor" if self._holed() else "")
         if job["state"] == "applied" or blame == "orig":
             raise e  # its records failed after it stood, or no release can rebuild it
         if blame == "machine":

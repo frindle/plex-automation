@@ -1698,6 +1698,35 @@ def test_a_pick_that_finds_no_release_now_is_asked_again(stub, monkeypatch):
     assert ls.applied(stub.path, ID) == [(5 * KIB, 7 * KIB)]
 
 
+@pytest.mark.parametrize("cut,want", [(True, [[], ["/r/other1.mkv"]]), (False, [[]])])
+def test_a_release_with_missing_segments_gives_way_at_once_and_a_failed_read_does_not(stub, monkeypatch, cut, want):
+    monkeypatch.setattr(ls, "RETRY_PAUSES", (0.01, 0.01))
+    monkeypatch.setattr(ls, "FETCH_PAUSES", (0.0, 0.0))
+    picks, tries = [], []
+
+    class Holed(BytesReader):
+        def read_range(self, remote, off, n):
+            if len(tries) > 1:
+                return super().read_range(remote, off, n)
+            if cut:
+                return b"x" * (n - 1)
+            raise TimeoutError("one read timed out")
+
+    def pick(remote=None, skip=()):
+        picks.append(list(skip))
+        return Holed(os.urandom(SIZE)), f"/r/other{len(picks)}.mkv"
+
+    def plan(a, rep, work):
+        tries.append(1)
+        with urllib.request.urlopen(a.repl) as f:
+            f.read()
+        return _plan(a, rep, work)
+    r = ls.Rescue(stub.row, stub.path, stub.fpath, KIB, 14, pick, encoder=("libx264", "veryfast"),
+                  plan=plan, build=_build)
+    _run(r)
+    assert r.error() is None and picks == want and len(tries) == 2
+
+
 def test_when_the_pick_finds_no_other_release_the_one_that_failed_is_asked_again(stub, monkeypatch):
     monkeypatch.setattr(ls, "RETRY_PAUSES", (0.01, 0.01))
     monkeypatch.setattr(ls, "HOLD_PAUSES", (0.01,))
@@ -3335,7 +3364,7 @@ def test_an_encode_that_failed_while_a_read_of_the_release_came_back_cut_is_not_
             bad[3] = time.monotonic()
         raise sx.ToolError("encoder produced 10 frames, expected 48")
     r = _rescue(stub, [], build=build)
-    r._serve = SimpleNamespace(pieces=SimpleNamespace(lock=threading.Lock(), bad=bad))
+    r._serve = SimpleNamespace(pieces=SimpleNamespace(lock=threading.Lock(), bad=bad, holed=False))
     cut = True
     with pytest.raises(sx.ToolError) as ei:
         r._build_piece(None, 0, "hevc_qsv")
