@@ -1637,11 +1637,11 @@ def _decode_errors(path, start_s, length_s, original=None):
 
 def _picture_like(path, original, t):
     """(mean, worst second) of the luma SSIM of 5 s of `path` at `t` against the same show times of `original`. A picture
-    shown at a wrong time is compared with its neighbour, so it costs here too. GPU decode of both files."""
-    dec = ["-hwaccel", "vaapi", "-hwaccel_device", _qsv_dev(), "-hwaccel_output_format", "vaapi", "-ss", f"{t:.3f}", "-t", "5", "-i"]
+    shown at a wrong time is compared with its neighbour, so it costs here too. GPU decode of both files, into system
+    memory: with GPU pictures ffmpeg sets its filters up again at a join, and the 5 s start over there."""
+    dec = ["-hwaccel", "vaapi", "-hwaccel_device", _qsv_dev(), "-ss", f"{t:.3f}", "-t", "5", "-i"]
     r = subprocess.run(["sh", "-c", "ulimit -t 240 && exec nice -n 19 \"$@\"", "sh", "ffmpeg", "-nostdin", "-v", "error", *dec, path,
-                        *dec, original, "-an", "-sn", "-lavfi", "[0:v:0]hwdownload,format=nv12|p010le[a];"
-                        "[1:v:0]hwdownload,format=nv12|p010le[b];[a][b]ssim=stats_file=-", "-f", "null", "-"],
+                        *dec, original, "-an", "-sn", "-lavfi", "[0:v:0][1:v:0]ssim=stats_file=-", "-f", "null", "-"],
                        capture_output=True, text=True, timeout=600)
     y = [float(v) for v in re.findall(r"\bY:([0-9.]+)", r.stdout)]
     if r.returncode or len(y) < 48:
