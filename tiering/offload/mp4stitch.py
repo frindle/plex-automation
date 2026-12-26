@@ -1865,7 +1865,7 @@ def _plan(orig, a, rep, work):
     pre, post = seam_margins(*seam_audio_reach(orig, a.at, a.to, orig.cts[ia] / ts, orig.cts[ib] / ts, aclk), rep)
     tail = min(20.0, orig.duration / ts + clk - cB - post - 0.5)
     off = sx.find_offset(src, repl, cA, cB, tail, rep, pre, post)
-    voff, vmargin = sx.video_align(src, repl, cA - 0.5, off)
+    voff, vmargin = sx.video_align(src, repl, cA - 0.5, off, big=vt["w"] > sx.GPU_SHRINK_W)
     rep["video_align"] = {"offset_s": None if voff is None else round(voff, 4), "margin": round(vmargin, 3),
                           "audio_minus_video_ms": None if voff is None else round((off - voff) * 1000, 1)}
     if voff is None or abs(voff - off) > 0.25:

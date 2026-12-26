@@ -1,5 +1,6 @@
 """stitch.py proof tool: EBML primitives, Void padding, a synthetic segment, cluster writing, NAL
 helpers and the envelope alignment. Pure Python, no ffmpeg."""
+import inspect
 import os
 import random
 import struct
@@ -14,6 +15,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "..", "..", ".."))
 
 import pytest  # noqa: E402
+from tiering.offload import avistitch, mp4stitch  # noqa: E402
 from tiering.offload import stitch as st  # noqa: E402
 
 
@@ -3839,7 +3841,7 @@ def test_active_area_uses_the_crop_lines_read_before_the_decoder_failed_past_the
     _fake_ffmpeg(monkeypatch, 0, b"", CROP)
     assert st.active_area("in.mkv", 0, 20, 1916, 1080) == (1904, 1072, 6, 4)
     _fake_ffmpeg(monkeypatch, 0, b"", b"")
-    assert st.active_area("in.mkv", 0, 20, 1916, 1080) == (1916, 1080, 0, 0)
+    assert st.active_area("in.mkv", 0, 20, 1916, 1080) is None  # nothing read: more frames may still show an area
 
 
 def test_grey_frames_keeps_the_whole_frames_in_the_window_when_the_decoder_fails_past_it(monkeypatch):
@@ -4159,21 +4161,40 @@ def test_4k_grey_frames_are_shrunk_on_the_gpu_before_the_download_and_read_as_be
     assert len(cmds) == 1 and "scale_vaapi" not in cmds[0][cmds[0].index("-vf") + 1]
 
 
-def test_a_sparse_area_read_drops_the_frames_it_does_not_want_on_the_gpu(monkeypatch):
-    cmds = _gpu_reads(monkeypatch)
-    st.active_area("in.mkv", 0, 20, 3840, 2160, keys=False, every=1.0)
-    st.active_area("in.mkv", 0, 20, 3840, 2160, keys=False)
-    sparse, full = cmds
-    vf = sparse[sparse.index("-vf") + 1]
-    assert vf.startswith("select='isnan(prev_selected_t)+gte(t-prev_selected_t,1.0)',hwdownload,format=nv12|p010le,cropdetect=")
-    assert sparse[sparse.index("-hwaccel_output_format") + 1] == "vaapi"
-    assert full[full.index("-vf") + 1].startswith("cropdetect=") and "-hwaccel_output_format" not in full
-
-
 def test_a_subtitle_read_gets_a_tenth_of_the_time_an_audio_encode_does():
     assert st.aux_limit(["ffmpeg", "-vn", "-an", "-c:s", "srt"]) == st.SUB_TIMEOUT_S
     assert st.aux_limit(["ffmpeg", "-vn", "-sn", "-c:a", "ac3"]) == st.AUDIO_TIMEOUT_S
     assert st.SUB_TIMEOUT_S[0] + st.SUB_TIMEOUT_S[1] * 20 <= (st.AUDIO_TIMEOUT_S[0] + st.AUDIO_TIMEOUT_S[1] * 20) / 9
+
+
+def test_a_subtitle_read_at_its_limit_is_ended_so_that_it_keeps_its_lines(monkeypatch, tmp_path):
+    monkeypatch.setattr(st, "audio_cmd", lambda c: c)
+    monkeypatch.setattr(st, "_audio_limits", lambda pin=True: None)
+    out = tmp_path / "o"
+    prog = ("import signal,sys,time\nsignal.signal(signal.SIGTERM, lambda *a: (open(%r, 'w').write('closed'), sys.exit(255)))\n"
+            "print('x', flush=True); time.sleep(30)" % str(out))
+    cmd = [sys.executable, "-c", prog, "-map", "-vn"]
+    r = st.audio_run(cmd, timeout=1, stop=True)
+    assert r.stopped and out.read_text() == "closed"
+    with pytest.raises(st.ToolError, match="still running after 1 s"):  # an audio command is still killed
+        st.audio_run(cmd, timeout=1)
+    assert not hasattr(st.audio_run([sys.executable, "-c", "pass", "-map", "-vn"], stop=True), "stopped")
+
+
+def test_a_subtitle_command_stops_at_the_gap_on_its_output_too():
+    src = inspect.getsource(st)
+    assert '"-c:s", TEXT_SUBS[t["codec"]], "-t", "%.6f" % dur]' in src
+
+
+def test_a_plan_wires_the_subtitle_limit_the_short_gpu_reads_and_a_gap_without_lines():
+    plan = inspect.getsource(st._plan)
+    assert 'audio_run(cmd, timeout=None if dur is None else lim[0] + lim[1] * dur, stop="-an" in cmd)' in plan and "lim = aux_limit(cmd)" in plan
+    assert '"still running" not in str(e)' in plan and 'getattr(r, "stopped", False)' in plan
+    assert "video_align(src, repl, cA - 0.5, off, big=vt[\"w\"] > GPU_SHRINK_W)" in plan
+    fit = inspect.getsource(st.donor_fit)
+    assert fit.count("big=osz[0] > GPU_SHRINK_W") == 1 and fit.count("big=rsz[0] > GPU_SHRINK_W") == 1
+    for mod in (mp4stitch, avistitch):
+        assert 'video_align(src, repl, cA - 0.5, off, big=vt["w"] > sx.GPU_SHRINK_W)' in inspect.getsource(mod)
 
 
 def test_the_video_encoders_settings_of_every_plan_path_carry_the_donors_tags():

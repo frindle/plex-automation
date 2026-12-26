@@ -4,6 +4,7 @@ with the framing proved; a whole-file swap keeps the same-class rules."""
 import dataclasses
 import os
 import random
+import subprocess
 import sys
 import threading
 from fractions import Fraction
@@ -352,8 +353,8 @@ def test_our_picture_and_the_donors_are_read_side_by_side(tools, monkeypatch):
     # a viewer waits for the plan: each pair of reads must overlap (one after the other breaks the barrier)
     gate = threading.Barrier(2, timeout=5)
     pic = {"o": frames(1, t0=596.5), "r": frames(1, t0=598.0)}
-    monkeypatch.setattr(st, "active_area", lambda path, s, d, w, h, keys=True, vi=0, **_: (
-        gate.wait(), (1920, 1080 if path == "o" or not keys else 800, 0, 0))[1])  # the keyframes disagree: every frame is read too
+    monkeypatch.setattr(st, "active_area", lambda path, s, d, w, h, keys=True, vi=0: (
+        gate.wait(), (1920, 1080, 0, 0) if not keys else (1800, 1080, 60, 0) if path == "o" else (1920, 800, 0, 140))[1])  # the keyframes disagree: every frame of both is read too
     monkeypatch.setattr(st, "grey_frames", lambda path, s, d, vf="", vi=0, **_: (gate.wait(), pic[path])[1])
     assert st.donor_fit("o", "r", 600.0, 1.5, (1920, 1080), OURS, {"width": 1920, "height": 1088}, {})
     assert st.video_align("o", "r", 599.5, 1.5)[0] == pytest.approx(1.5, abs=0.05)
@@ -441,15 +442,33 @@ def test_a_missing_filter_refuses_the_release(monkeypatch):
         st.need_filters(("cropdetect", "zscale"))
 
 
-def test_keyframes_that_disagree_are_read_again_over_a_frame_a_second_before_every_frame(tools, monkeypatch):
+def _area_calls(monkeypatch, area):
     calls = []
+    monkeypatch.setattr(st, "active_area", lambda path, s, d, w, h, keys=True, vi=0: calls.append((path, keys)) or area(path, keys, w, h))
+    return calls
 
-    def area(path, s, d, w, h, keys=True, vi=0, every=0):
-        calls.append((keys, every))
-        return (1800, 1080, 60, 0) if path == "o" and (keys or sparse_dark) else (1920, 1080, 0, 0)
-    monkeypatch.setattr(st, "active_area", area)
+
+def test_a_file_whose_keyframes_show_its_whole_frame_is_not_read_again(tools, monkeypatch):
     tools["grey"].update(o=frames(1, t0=596.5), r=frames(1, t0=598.0, gain=0.8, lift=12))
-    for sparse_dark, last in ((False, (False, 1.0)), (True, (False, 0))):
-        calls.clear()
-        st.donor_fit("o", "r", 600.0, 1.5, (1920, 1080), OURS, {"width": 1280, "height": 720}, {})
-        assert calls[:2] == [(True, 0)] * 2 and calls[-1] == last and len(calls) == (6 if sparse_dark else 4)
+    # ours shows less in its keyframes (a dark one), the donor's whole frame: only ours can grow
+    calls = _area_calls(monkeypatch, lambda p, keys, w, h: (1800, 1080, 60, 0) if p == "o" and keys else (w, h, 0, 0))
+    st.donor_fit("o", "r", 600.0, 1.5, (1920, 1080), OURS, {"width": 1280, "height": 720}, {})
+    assert calls == [("o", True), ("r", True), ("o", False)]
+    # both whole: the aspects agree, nothing more is read
+    calls = _area_calls(monkeypatch, lambda p, keys, w, h: (w, h, 0, 0))
+    st.donor_fit("o", "r", 600.0, 1.5, (1920, 1080), OURS, {"width": 1280, "height": 720}, {})
+    assert calls == [("o", True), ("r", True)]
+
+
+def test_a_keyframe_read_that_says_nothing_is_not_taken_for_a_whole_frame(tools, monkeypatch):
+    tools["grey"].update(o=frames(1, t0=596.5), r=frames(1, t0=598.0))
+    calls = _area_calls(monkeypatch, lambda p, keys, w, h: (1800, 1080, 60, 0) if p == "o" else None if keys else (w, h, 0, 0))
+    st.donor_fit("o", "r", 600.0, 1.5, (1920, 1080), OURS, {"width": 1280, "height": 720}, {})
+    assert calls == [("o", True), ("r", True), ("o", False), ("r", False)]
+
+
+def test_active_area_is_none_when_cropdetect_says_nothing_and_whole_when_it_overshoots(monkeypatch):
+    out = []
+    monkeypatch.setattr(st, "run", lambda c, **k: subprocess.CompletedProcess(c, 0, b"", out.pop(0)))
+    out[:] = [b"", b"crop=0:0:0:0", b"crop=4000:2000:0:0", b"crop=1800:1080:61:0"]
+    assert [st.active_area("f", 0, 5, 1920, 1080) for _ in range(4)] == [None, None, (1920, 1080, 0, 0), (1800, 1080, 60, 0)]

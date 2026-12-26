@@ -36,6 +36,7 @@ import os
 import re
 import resource
 import shutil
+import signal
 import statistics
 import struct
 import subprocess
@@ -1537,19 +1538,17 @@ def side_by_side(*fs):
         return [x.result() for x in [ex.submit(f) for f in fs]]
 
 
-def active_area(path, start, dur, w, h, keys=True, vi=0, every=0):
+def active_area(path, start, dur, w, h, keys=True, vi=0):
     """(w, h, x, y) of the picture inside its black bars, from cropdetect over the keyframes (every frame
-    with keys=False, one a `every` s with that) in [start, start+dur): the largest area any of them shows (a dark
-    scene alone looks barred). The whole frame when cropdetect says nothing."""
-    gpu = bool(every) and hw_dec()  # the frames not asked for are dropped on the GPU, before the download
-    pick = ["select='isnan(prev_selected_t)+gte(t-prev_selected_t,%s)'" % every] + (["hwdownload", "format=nv12|p010le"] if gpu else []) if every else []
+    with keys=False) in [start, start+dur): the largest area any of them shows (a dark scene alone looks
+    barred). None when cropdetect says nothing: more frames could still show an area."""
     # -max_error_rate 1: the decoder reads on past the window, and when that runs into a lost stretch the stub reads
     # as zeros (an MP4's index hands each zeroed sample to it, an error each) ffmpeg failed the call on its error
     # rate, keyframes alone being few (smoke 1900). The frames in the window are what count
     # a non-zero exit is accepted when crop lines were read: VA-API fails the packet straddling the zeroed stretch (EIO), fatal in ffmpeg 7
     r = run(["ffmpeg", "-nostdin", "-v", "info", "-nostats", "-max_error_rate", "1"] + (["-skip_frame", "nokey"] if keys else []) +
-            hw_dec() + (["-hwaccel_output_format", "vaapi"] if gpu else []) + ["-ss", "%.3f" % max(0.0, start), "-t", "%.3f" % dur, "-i", path,
-             "-map", "0:v:%d" % vi, "-an", "-sn", "-dn", "-vf", ",".join(pick + ["cropdetect=limit=0.094:round=2:skip=0:reset=0"]),
+            hw_dec() + ["-ss", "%.3f" % max(0.0, start), "-t", "%.3f" % dur, "-i", path,
+             "-map", "0:v:%d" % vi, "-an", "-sn", "-dn", "-vf", "cropdetect=limit=0.094:round=2:skip=0:reset=0",
              "-f", "null", "-"], check=False)
     m = re.findall(rb"crop=(\d+):(\d+):(\d+):(\d+)", r.stderr)
     if r.returncode:
@@ -1557,9 +1556,11 @@ def active_area(path, start, dur, w, h, keys=True, vi=0, every=0):
             raise ToolError("ffmpeg failed: " + err_text(r.stderr))
         log.info("cropdetect: ffmpeg exited %d after %d crop lines: %s", r.returncode, len(m), err_text(r.stderr))
     if not m:
-        return (w, h, 0, 0)
+        return None
     cw, ch, cx, cy = (int(x) for x in m[-1])
-    if not cw or not ch or cw > w or ch > h:
+    if not cw or not ch:
+        return None
+    if cw > w or ch > h:
         return (w, h, 0, 0)
     return (cw, ch, cx - cx % 2, cy - cy % 2)
 
@@ -1700,15 +1701,15 @@ def donor_fit(src, repl, cA, voff, osz, ovs, rv, rep, vo=0, vr=0):
     laps, began = rep.setdefault("plan_laps", {}), time.monotonic()  # it runs beside other steps: lap() sees only its rest
     t0 = max(0.0, cA - 0.5 - DONOR_AREA_S)
     span = cA - 0.5 - t0
-    areas = lambda keys, every=0: side_by_side(lambda: active_area(src, t0, span, *osz, keys=keys, vi=vo, every=every),  # noqa: E731
-                                               lambda: active_area(repl, t0 + voff, span, *rsz, keys=keys, vi=vr, every=every))
-    oa, ra = areas(True)
-    # two encodes' keyframes are different frames, and a dark one looks barred: a frame a second of both first, every frame
-    # of both only when those still disagree
-    if cut_to(oa, _sar(ovs), ra, _sar(rv)) != ra:
-        oa, ra = areas(False, 1.0)
-    if cut_to(oa, _sar(ovs), ra, _sar(rv)) != ra:
-        oa, ra = areas(False)
+    oa, ra = side_by_side(lambda: active_area(src, t0, span, *osz, vi=vo), lambda: active_area(repl, t0 + voff, span, *rsz, vi=vr))
+    whole = lambda a, sz: a is not None and a[:2] == tuple(sz)  # noqa: E731
+    fill = lambda a, sz: a or (*sz, 0, 0)  # noqa: E731
+    # two encodes' keyframes are different frames, and a dark one looks barred: every frame of a file whose keyframes
+    # show less than its whole frame (more frames can only grow an area, never one that is whole)
+    if cut_to(fill(oa, osz), _sar(ovs), fill(ra, rsz), _sar(rv)) != fill(ra, rsz):
+        oa, ra = side_by_side(lambda: oa if whole(oa, osz) else active_area(src, t0, span, *osz, keys=False, vi=vo),
+                              lambda: ra if whole(ra, rsz) else active_area(repl, t0 + voff, span, *rsz, keys=False, vi=vr))
+    oa, ra = fill(oa, osz), fill(ra, rsz)
     ra0, ra = ra, cut_to(oa, _sar(ovs), ra, _sar(rv))
     laps["fit_area"] = round(time.monotonic() - began, 1)
     # the proof compares the two active pictures; a tonemap runs on a small copy, enough for 32x18 grey
@@ -3594,6 +3595,7 @@ AUDIO_TIMEOUT_S = (300, 30)  # seconds + per media second: niced at 19 on a busy
 # a text track is a few lines of data: a read that takes a tenth of an audio encode's time found no line near the gap and is
 # reading the donor to its end (14 GB for 20 s)
 SUB_TIMEOUT_S = (30, 3)
+STOP_GRACE_S = 30  # seconds an ffmpeg that got SIGTERM has to close its output
 
 
 def aux_limit(cmd):
@@ -3654,13 +3656,28 @@ def audio_cmd(cmd, ioclass=("-c", "3")):
     return (["ionice", *ioclass] if shutil.which("ionice") else []) + c
 
 
-def _bounded(cmd, name, timeout, check, read=False):
+def _bounded(cmd, name, timeout, check, read=False, stop=False):
     # a read (a short decode measured while planning) takes no slot and no core pin: nice 19 with one thread only takes
     # otherwise idle CPU, so planning does not wait behind other stitches' encodes and nothing else is paused or starved
     with contextlib.nullcontext() if read else audio_slot():
         try:
-            r = subprocess.run(cmd, capture_output=True, timeout=timeout,
-                               preexec_fn=functools.partial(_audio_limits, not read))
+            if stop:  # at the limit ffmpeg is ended by SIGTERM: it closes its output, what it wrote is there (r.stopped)
+                with subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, preexec_fn=functools.partial(_audio_limits, not read)) as p:
+                    try:
+                        so_, se_ = p.communicate(timeout=timeout)
+                        r = subprocess.CompletedProcess(cmd, p.returncode, so_, se_)
+                    except subprocess.TimeoutExpired:
+                        p.send_signal(signal.SIGTERM)
+                        try:
+                            so_, se_ = p.communicate(timeout=STOP_GRACE_S)
+                        except subprocess.TimeoutExpired:
+                            p.kill()
+                            raise
+                        r = subprocess.CompletedProcess(cmd, 0, so_, se_)
+                        r.stopped = True
+            else:
+                r = subprocess.run(cmd, capture_output=True, timeout=timeout,
+                                   preexec_fn=functools.partial(_audio_limits, not read))
         except subprocess.TimeoutExpired:
             raise ToolError("%s still running after %d s" % (name, timeout)) from None
     if check and r.returncode:
@@ -3668,11 +3685,11 @@ def _bounded(cmd, name, timeout, check, read=False):
     return r
 
 
-def audio_run(cmd, timeout=None, check=True):
+def audio_run(cmd, timeout=None, check=True, stop=False):
     """run an audio-only ffmpeg (-vn, an explicit -map) on the CPU: lowest priority, one thread, memory capped,
     at most AUDIO_SLOTS at once. Video never goes through here (it encodes on the GPU)"""
     assert "-map" in cmd and "-vn" in cmd, "audio_run is for audio-only commands"
-    return _bounded(audio_cmd(cmd), cmd[0], timeout, check)
+    return _bounded(audio_cmd(cmd), cmd[0], timeout, check, stop=stop)
 
 
 def audio_read(cmd, timeout=None, check=True):
@@ -7077,11 +7094,12 @@ def _plan(a, rep, work, beside, due):
         dur = float(cmd[cmd.index("-t") + 1]) if "-t" in cmd else None
         if "-vn" in cmd:  # audio and text: the CPU, niced, within the audio slots
             lim = aux_limit(cmd)
-            audio_run(cmd, timeout=None if dur is None else lim[0] + lim[1] * dur)
+            r = audio_run(cmd, timeout=None if dur is None else lim[0] + lim[1] * dur, stop="-an" in cmd)
         else:
-            run(cmd, timeout=None if dur is None else ENC_TIMEOUT_S[0] + ENC_TIMEOUT_S[1] * dur)
+            r = run(cmd, timeout=None if dur is None else ENC_TIMEOUT_S[0] + ENC_TIMEOUT_S[1] * dur)
         with clock_lock:
             clock["enc_wall"] += time.time() - t
+        return r
 
     # ---- audio and subtitles: encode what could not be copied
     aux = []  # (orig track, ticks, data, dur_ticks)
@@ -7205,7 +7223,8 @@ def _plan(a, rep, work, beside, due):
                 cmd += ["-b:a", str(int(bps))]
             cmd += opts + (BLOCK_OPTS.get(t["codec"], []) if long_gap else [])
         else:
-            cmd += ["-map", "0:s:%d" % idx, "-vn", "-an", "-c:s", TEXT_SUBS[t["codec"]]]
+            # -t on the output too: else ffmpeg reads the donor to its end for a track with no line after the gap
+            cmd += ["-map", "0:s:%d" % idx, "-vn", "-an", "-c:s", TEXT_SUBS[t["codec"]], "-t", "%.6f" % dur]
         return cmd
 
     def aux_make(t, idx, ss, dur, out):
@@ -7225,15 +7244,18 @@ def _plan(a, rep, work, beside, due):
             with clock_lock:
                 clock["enc_wall"] += time.time() - t0
             return aux_whole(t, pk, dur, after), False
+        note = "the read of the donor's subtitles was stopped at its limit of %d s: %s" % (SUB_TIMEOUT_S[0] + SUB_TIMEOUT_S[1] * dur, "%s")
         try:
-            timed(aux_cmd(t, idx, ss, dur) + ["-f", "matroska", out])
+            r = timed(aux_cmd(t, idx, ss, dur) + ["-f", "matroska", out])
         except ToolError as e:
             if t["type"] == 2 or "still running" not in str(e):
                 raise
-            note = "no line of the donor's subtitles found near the gap in %d s: the gap goes without" % (SUB_TIMEOUT_S[0] + SUB_TIMEOUT_S[1] * dur)
+            note %= "it did not end, the gap goes without"
             if note not in strat[t["number"]]["notes"]:
                 strat[t["number"]]["notes"].append(note)
             return [], False
+        if getattr(r, "stopped", False):
+            strat[t["number"]]["notes"].append(note % "the lines it had read are used")
         m2, pk = read_stream(out)
         tn = sorted(x["number"] for x in m2.tracks.values())[0]
         pad = enc_pad(t) if t["type"] == 2 else 0.0
