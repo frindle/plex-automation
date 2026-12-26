@@ -1596,8 +1596,11 @@ def qualify(row: dict, *, reader, importer, indexers, stat_primary, stat_seconda
                        archive_dir=archive_dir, clock=clock, reads=reads, uses_path=uses_path,
                        par2=par2, full_read=full_read, stop=stop, fields=fields)
         if res.reasons == ["no_exact_nzb"]:
+            guess = res.fields.get("remote_path")  # an import the refuted guess left behind
             res = _torrent_only(row, res, indexers=indexers, stat_primary=stat_primary,
                                 stat_secondary=stat_secondary, archive_dir=archive_dir, reads=reads, stop=stop)
+            if res.ok:
+                _drop_import(importer, guess, uses_path)
         if not res.ok:  # fields["remote_path"] is only set once our own import succeeded
             _drop_import(importer, res.fields.get("remote_path"), uses_path)
         _log_timings(row, res, laps, subs)
@@ -1634,7 +1637,9 @@ def _torrent_only(row: dict, res: QualifyResult, *, indexers, stat_primary, stat
         return res
     ident, providers = identity(row), present((("secondary", stat_secondary), ("primary", stat_primary)))
     try:
-        sc = score_with_packs(row, indexers, frozenset(), stop_at=1, verify=lambda raw: _stat_ok(raw, providers, archive_dir, {}),
+        bad = " ".join(row.get("bad_sources") or ())  # archive paths, named by the sha256 of the NZB
+        sc = score_with_packs(row, indexers, frozenset(), stop_at=1, fit=Fit(donor=True),
+                              verify=lambda raw: hashlib.sha256(raw).hexdigest() not in bad and _stat_ok(raw, providers, archive_dir, {}),
                               found=_search(indexers, ident, _enough_for(row, ident)),
                               pack_search=lambda: _search_packs(indexers, ident))
         cand = sc.get("candidate")

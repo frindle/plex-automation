@@ -112,7 +112,7 @@ def test_punch_keeps_both_seams_and_frees_the_cut(tmp_path):
     with open(p, "rb") as f:
         before = f.read()
     s = os.stat(p)
-    cur = {"id": "x", "size": size, "head_len": head, "tail_len": tail, "punch_lo": lo, "punch_hi": hi,
+    cur = {"id": "x", "nzb_path": "n", "size": size, "head_len": head, "tail_len": tail, "punch_lo": lo, "punch_hi": hi,
            "dev": s.st_dev, "ino": s.st_ino, "mtime_ns": s.st_mtime_ns,
            "head_b3": blake3.blake3(before[:head]).hexdigest(),
            "tail_b3": blake3.blake3(before[size - tail:]).hexdigest(),

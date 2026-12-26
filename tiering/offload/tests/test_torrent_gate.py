@@ -4,17 +4,21 @@ import hashlib
 import json
 import os
 import sys
+import urllib.error
 
 import pytest
 
 from tiering.offload import ops
+from tiering.offload import qualify as qualify_mod
 from tiering.offload import state as st
+from tiering.offload import substitute as sub
 from tiering.offload import torrent as tt
 from tiering.offload.tests.test_ops import ID, MIB, Crash, Env, _punch_supported
 from tiering.offload.tests.test_torrent import benc, blob, cfg_for, res
 
 sys.path.insert(0, os.path.dirname(__file__))
 from test_qualify import REL, World  # noqa: E402
+from test_runner_contract import Rig  # noqa: E402
 
 PL = 4096
 NAME = "Movie.2020.1080p.BluRay-GRP"
@@ -189,3 +193,176 @@ def test_the_punch_itself_refuses_on_a_resume(env):
 def test_a_verified_twin_offloads(env):
     twin(env)
     assert env.offload().ok and ops.punch_range(st.get(env.db, ID))[0] > 0
+
+
+# --- the fixes of the review round
+
+def test_a_failed_download_is_a_question_not_asked_and_reads_are_counted_per_read(tmp_path):
+    d = blob(20 * PL)
+
+    def down(c, link):
+        raise OSError("indexer timeout")
+    with pytest.raises(OSError):
+        gate(tmp_path, torrent_of([d]), d, fetch=down)  # not "no torrent"
+
+    def one_of(how):
+        def fetch(c, link):
+            return torrent_of([d]) if link == "good" else how(link)
+        cands = [res(NAME, len(d), k, s) for k, s in (("bad", 90), ("good", 20))]
+        return {"fetch": fetch, "search": lambda c, q: cands}
+    assert gate(tmp_path, None, d, **one_of(lambda k: down(0, k)))["seeders"] == 20  # the others are still asked
+
+    def http(code):
+        def get(url, timeout):
+            raise urllib.error.HTTPError(url, code, "no", None, None)
+        return lambda c, link: tt.fetch_torrent(c, link, get=get)
+    for code in (302, 403, 404):  # a magnet link or a tracker that says no does not hold the movie for good
+        assert gate(tmp_path, None, d, fetch=http(code)) is None
+    for code in (408, 429, 503):
+        with pytest.raises(OSError):
+            gate(tmp_path, None, d, fetch=http(code))
+    with pytest.raises(tt.Refused):
+        tt.fetch_torrent(None, "magnet:?xt=urn:btih:00")
+    # three torrents whose last piece is wrong: two reads, then the question ends without an answer
+    bad = {f"l{i}": torrent_of([d[:-1] + bytes([i])]) for i in range(3)}
+    takes = []
+    row = {"id": "r1", "size": len(d), "release_name": NAME}
+    f = tmp_path / "L.mkv"
+    f.write_bytes(d)
+    got = tt.find_whole(cfg_for(tmp_path), row, str(f), lambda: takes.append(1) or True,
+                        search=lambda c, q: [res(NAME, len(d), k, 20) for k in bad], fetch=lambda c, k: bad[k])
+    assert got is None and len(takes) == tt.MAX_WHOLE_READS
+    # a candidate of another size is not read and takes no slot
+    takes.clear()
+    assert gate(tmp_path, torrent_of([d + b"x"]), d, take=lambda: takes.append(1) or True) is None and not takes
+
+
+def test_a_short_torrent_a_longer_file_and_the_idle_class(tmp_path, monkeypatch):
+    d = blob(3 * PL)  # fewer verified pieces than cfg.min_verified
+    assert gate(tmp_path, torrent_of([d]), d) is None
+    d = blob(20 * PL)
+    f = tmp_path / "L.mkv"
+    f.write_bytes(d + b"x")  # the file is longer than the row's size and the torrent's
+    row = {"id": "r1", "size": len(d), "release_name": NAME}
+    ask = dict(search=lambda c, q: [res(NAME, len(d), "l", 20)], fetch=lambda c, link: torrent_of([d]))
+    assert tt.find_whole(cfg_for(tmp_path), row, str(f), lambda: True, **ask) is None
+    f.write_bytes(d)
+    seen, real = [], tt.subprocess.Popen
+    monkeypatch.setattr(tt.shutil, "which", lambda n: "/usr/bin/ionice")
+    monkeypatch.setattr(tt.subprocess, "Popen", lambda cmd, **k: seen.append(cmd) or real(cmd[3:], **k))
+    assert tt.find_whole(cfg_for(tmp_path), row, str(f), lambda: True, **ask)
+    assert seen[0][:3] == ["ionice", "-c", "3"]
+
+
+def test_the_torrent_way_is_only_for_no_exact_nzb(tw, monkeypatch):
+    tw.nz.releases["exact"] = {"title": REL, "nzb": tw.nzb}
+    tw.dav.files[f"/movies/{REL}/{REL}.mkv"] = os.urandom(len(tw.content))  # a Usenet copy that is not ours
+    monkeypatch.setattr(tt, "find_whole", lambda *a, **k: pytest.fail("the torrent was asked"))
+    r = tw.run(row={**tw.row, "size": len(tw.content)})
+    assert r.reasons == ["hash_mismatch"]
+
+
+def test_stopped_and_the_restore_search_that_cannot_answer(tw, monkeypatch):
+    row = {**tw.row, "size": len(tw.content)}
+    assert tw.run(row=row, stop=lambda: True).reasons == ["stopped"]
+    for sc in ({"partial": True, "unsure": False, "count": 0}, {"partial": False, "unsure": True, "count": 0}):
+        monkeypatch.setattr(qualify_mod, "score_with_packs", lambda *a, sc=sc, **k: {"note": "", **sc})
+        assert tw.run(row=row).reasons == ["torrent_unsure"]
+
+
+def test_a_refuted_guess_is_cleaned_up_when_the_torrent_answers(tw):
+    from test_loose_candidates import OBF, rel_size
+    tw.nz.releases["obf"] = {"title": OBF, "nzb": tw.nzb, "size": rel_size(tw, 1.04)}
+    tw.dav.files[f"/movies/{REL}/{REL}.mkv"] = tw.content + b"x"  # imported, then another size than ours
+    r = tw.run(row={**tw.row, "size": len(tw.content)})
+    assert r.ok and tw.am.deleted
+
+
+def test_a_failed_download_in_qualify_is_asked_again(tw, monkeypatch):
+    def down(cfg, link):
+        raise OSError("indexer timeout")
+    monkeypatch.setattr(tt, "fetch_torrent", down)
+    assert tw.run(row={**tw.row, "size": len(tw.content)}).reasons == ["torrent_unsure"]
+
+
+# --- the whole way: qualify, the runner, ops
+
+def test_twin_goes_the_whole_way_and_the_second_source_is_proven(tmp_path, monkeypatch):
+    if not _punch_supported():
+        pytest.skip("no PUNCH_HOLE")
+    for d in ("e", "w", "r"):
+        (tmp_path / d).mkdir()
+    e = Env(tmp_path / "e")
+    w = World(tmp_path / "w", content=e.data)
+    w.nz.releases.pop("exact")
+    cfgf = tmp_path / "torrent.json"
+    cfgf.write_text(json.dumps({"enabled": True, "offload": True, "torrent_dir": str(tmp_path / "t")}))
+    monkeypatch.setenv("TIERING_TORRENT_FILE", str(cfgf))
+    raw = torrent_of([e.data], pl=MIB)
+    monkeypatch.setattr(tt, "search", lambda cfg, q: [res(REL, len(e.data), "l", 15)])
+    monkeypatch.setattr(tt, "fetch_torrent", lambda cfg, link: raw)
+    rig = Rig(tmp_path / "r", monkeypatch)
+    try:
+        st.upsert(rig.db, {**e.row, "state": "whole", "nzb_path": None, "remote_path": None, "sha256": None,
+                           "size": len(e.data), "release_name": REL, "title": "Movie", "year": 2020,
+                           "play_ms": 2 * 3600 * 1000})
+        rig.runner.disk[ID] = e.lib
+        rig.runner.complete, rig.deps.weekly = True, None
+        proofs, done = [], []
+        rig.deps.qualify = lambda r: w.run(row={**w.row, **r})
+
+        def prove(db, row, path, donor):
+            proofs.append((row["remote_path"], path))
+            assert donor  # the rules of a live rebuild, not those for replacing our file
+            if isinstance(verdict[0], Exception):
+                raise verdict[0]
+            return verdict[0]
+        rig.deps.prove_backup = prove
+        replaced = []
+        rig.runner._replace_on = lambda: True
+        rig.runner._spawn = lambda fn: fn()
+        rig.runner._replace_one = lambda id, why: replaced.append(why)
+        rig.deps.demote = lambda db, row, apply, **k: done.append(ops.offload(db, row, **e.kw(after_step=e.hook()))) or done[-1]
+        verdict = [None]
+        for v in (OSError("a provider is silent"), {"ok": False, "why": "a stretch cannot be read (OSError)", "durable": False}):
+            verdict[0] = v  # no answer: no offload tonight, and nothing is held against the row
+            rig.runner._demote_one(rig.db, ID, rig.clock())
+            assert not done and not replaced and ID not in rig.runner.nzb_miss and sub.bad_releases(rig.db, ID) == []
+            rig.runner._tonight(rig.clock())["tried"].remove(ID)
+        verdict[0] = {"ok": False, "why": "other sound", "durable": False}
+        rig.runner._demote_one(rig.db, ID, rig.clock())
+        assert len(proofs) == 3 and not done and tt.twin_of(rig.db, ID) is None  # an unproven second source: no offload
+        assert st.get(rig.db, ID)["nzb_path"] is None and st.get(rig.db, ID)["remote_path"] is None
+        assert rig.runner.nzb_miss[ID] and replaced == ["no_exact_nzb"]  # as if there were no torrent
+        bad = sub.bad_releases(rig.db, ID)
+        assert bad == [proofs[-1][1]]
+        again = {**st.get(rig.db, ID), "lib_path": e.lib}
+        assert rig.deps.qualify(again).ok
+        assert rig.deps.qualify({**again, "bad_sources": bad}).reasons == ["no_exact_nzb"]  # not picked again
+        st.kv_set(rig.db, f"{sub.BAD_KEY}:{ID}", [])
+        rig.runner.nzb_miss.clear()
+        rig.runner._tonight(rig.clock())["tried"].remove(ID)
+        verdict[0] = {"ok": True}
+        rig.runner._demote_one(rig.db, ID, rig.clock())
+        row = st.get(rig.db, ID)
+        assert proofs[-1][0] == row["remote_path"] and proofs[-1][1] == row["nzb_path2"]
+        assert tt.twin_of(rig.db, ID)["sha256"] == e.sha
+        assert done and done[0].ok and ops.punch_range(st.get(rig.db, ID))[0] > 0
+    finally:
+        rig.close()
+        w.close()
+        e.db.close()
+
+
+def test_a_twin_one_byte_short_of_the_cut_is_refused_before_anything_is_removed(env):
+    twin(env)
+    with pytest.raises(Crash):
+        env.offload(after_step=env.hook(crash_at=5))
+    full = blocks(env)
+    lo, hi = ops.punch_range(st.get(env.db, ID))
+    for kw in ({"lead": lo + 1}, {"trail": len(env.data) - hi + 1}):
+        twin(env, **kw)
+        r = env.offload()
+        assert not r.ok and "no torrent piece" in r.reason and blocks(env) == full
+    twin(env, lead=lo, trail=len(env.data) - hi)
+    assert env.offload().ok and blocks(env) < full

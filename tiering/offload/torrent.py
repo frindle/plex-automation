@@ -37,6 +37,7 @@ log = logging.getLogger("tiering.offload")
 TORRENT_CFG_FILE = "/state/torrent.json"
 MAX_FETCH = 10 * 1024 * 1024
 MIN_SEEDERS = 15  # a torrent that may be the only exact copy of an offloaded file
+MAX_WHOLE_READS = 2  # whole-file reads of our file for one row in one qualify
 PIECE_CAP = 64  # pieces verified per held range: bounds the reads of one candidate
 GIB = 1024**3
 _PIECE_DONE = 3  # Deluge's per-piece state for a finished piece
@@ -218,11 +219,18 @@ def _api_key(cfg):
         return json.load(f)["APIKey"]
 
 
+class Refused(OSError):
+    """The server's answer is no: asking again gives the same."""
+
+
 def _fetch(get, url):
     try:
         return (get or _default_get)(url, 30)
     except Exception as e:  # the url holds the API key: say only what failed
-        raise OSError(f"jackett request failed: {type(e).__name__}") from None
+        code = getattr(e, "code", 0) or 0
+        # 3xx is a magnet link: urllib follows every other redirect
+        kind = Refused if 300 <= code < 500 and code not in (408, 429) else OSError
+        raise kind(f"jackett request failed: {type(e).__name__} {code or ''}") from None
 
 
 def search(cfg, query, *, get=None) -> list:
@@ -255,6 +263,8 @@ def search(cfg, query, *, get=None) -> list:
 
 
 def fetch_torrent(cfg, link, *, get=None) -> bytes:
+    if link.startswith("magnet:"):
+        raise Refused("a magnet link")
     data = _fetch(get, link)
     if len(data) > MAX_FETCH:
         raise ValueError("torrent too large")
@@ -377,23 +387,35 @@ def find_whole(cfg, row, path, take, *, stop=None, search=None, fetch=None):
     comes from that same read. OSError: the search could not be asked, or the read budget is spent."""
     search_fn, fetch_fn = search or globals()["search"], fetch or fetch_torrent
     cands = [r for r in _candidates(cfg, row, search_fn) if (r.seeders or 0) >= MIN_SEEDERS]
-    if cands and not take():
-        raise OSError("whole-file read budget spent")
+    reads, unasked = 0, None
     for r in cands[:cfg.max_candidates]:
         try:
             raw = fetch_fn(cfg, r.link)
             meta = parse_torrent(raw)
-            for idx, f in enumerate(meta.files):
-                if f.length != row["size"] or meta.v2:
-                    continue
-                got = _whole(meta, f, path, stop)
-                if got and got[1] >= cfg.min_verified:
-                    twin = _accept(cfg, row, r, raw, meta, idx, got[1])
-                    return {**twin, "sha256": got[0], "lead": got[2], "trail": got[3]}
-        except Stop:
-            raise
-        except (OSError, ValueError) as e:
+        except (ValueError, Refused) as e:
             log.info("torrent whole %s: candidate %r skipped (%s)", row["id"], r.title, e)
+            continue
+        except OSError as e:  # a question not asked, not a wrong candidate: the others are still looked at
+            unasked = e
+            continue
+        for idx, f in enumerate(meta.files):
+            if f.length != row["size"] or meta.v2:
+                continue
+            if reads == MAX_WHOLE_READS:
+                return None
+            if not take():  # one slot per read; a candidate that is not read takes none
+                raise OSError("whole-file read budget spent")
+            reads += 1
+            try:
+                got = _whole(meta, f, path, stop)
+            except OSError as e:
+                log.info("torrent whole %s: candidate %r skipped (%s)", row["id"], r.title, e)
+                break
+            if got and got[1] >= cfg.min_verified:
+                twin = _accept(cfg, row, r, raw, meta, idx, got[1])
+                return {**twin, "sha256": got[0], "lead": got[2], "trail": got[3]}
+    if unasked:
+        raise unasked
     return None
 
 

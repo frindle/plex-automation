@@ -141,6 +141,8 @@ UNPROBEABLE = "its first bytes cannot be probed"
 DURABLE_REFUSALS = tuple(f"it cannot be imported or read (ImportFailed: {w})"
                          for w in ("passworded", "rar_unreadable", "no_media")) + ("another cut:", "another format class", UNPROBEABLE)
 
+UNREAD = ("it cannot be imported or read", "a stretch cannot be read")  # not durable: a question not answered
+
 
 def _local_open(lib, d: Deps) -> bool:
     """True when something has the local original open, or that cannot be told (the swap waits).
