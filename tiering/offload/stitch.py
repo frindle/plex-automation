@@ -4602,7 +4602,7 @@ def aux_map(t, idx, af, thd):
                 "-c:a", audio_enc(t)], None
     if t["codec"] == "A_TRUEHD":
         af = ",".join(x for x in (af, thd_quant(bits, ch, rate)) if x)
-        return ["-map", "0:a:%d" % idx, "-vn", "-sn", "-c:a", audio_enc(t)], af  # thd_quant's aformat is the rate and layout: nothing is converted after the dither
+        return ["-map", "0:a:%d" % idx, "-vn", "-sn", "-c:a", audio_enc(t)], af  # thd_quant's aformat is the rate and layout: no sample changes after the dither (ffmpeg 7.1 only renames 5.1 to 5.1(side))
     return ["-map", "0:a:%d" % idx, "-vn", "-sn", "-c:a", audio_enc(t), "-ar", str(rate), "-ac", str(ch)], af
 
 

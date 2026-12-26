@@ -446,6 +446,7 @@ def test_the_graph_and_the_filter_follow_the_layout_of_the_track():
     assert af == "volume=2," + stitch.thd_quant(16, 6, 48000)
     assert stitch.aux_map(t6, 3, None, bits(24))[1] == "aformat=sample_rates=48000:channel_layouts=5.1:sample_fmts=s32p"
     t2 = {**t6, "ch": 2}
+    assert stitch.aux_map(t2, 3, None, bits(24))[1] == "aformat=sample_rates=48000:channel_layouts=stereo:sample_fmts=s32p"
     for t in (t2, t6, T8):  # the rate and layout are the dither's aformat: the command converts nothing after it
         assert "-ac" not in stitch.aux_map(t, 3, None, bits(24))[0] and "-ar" not in stitch.aux_map(t, 3, None, bits(24))[0]
     assert "-ac" in stitch.aux_map({**t6, "codec": "A_AC3"}, 3, None, {})[0]  # another codec's command is as it was
