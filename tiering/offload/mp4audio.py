@@ -809,7 +809,8 @@ def _level(S, t, ds, rep):
     notes = []
     af, info = sx.donor_level(S.src, t["ordinal"], S.repl, ds, t["ch"], int(d[0].get("channels") or 0), S.cA, S.cB, S.voff_a,
                               getattr(S, "odur", None), notes, getattr(S, "lpre", 0.5), getattr(S, "post", 0.5),
-                              int_enc=t["key"] == "mp2" or t["key"] == "pcm" and not t["kind"].startswith("pcm_f"))
+                              int_enc=t["key"] == "mp2" or t["key"] == "pcm" and not t["kind"].startswith("pcm_f"),
+                              oc=8 if t.get("dep") else 0)  # a dependent substream is the 7.1's: its independent one is the 5.1 core
     if info:
         rep["level"] = info
     if notes:
