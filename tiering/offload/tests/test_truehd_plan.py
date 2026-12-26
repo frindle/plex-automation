@@ -283,9 +283,7 @@ def test_a_donor_of_another_rate_fits_a_small_room_at_fewer_bits(av1_ffmpeg, tmp
     assert S is not None and log[2][2][1] < st.THD_BITS[0], rep
 
 
-@pytest.mark.parametrize("pan", ["2.1|FL=c0|FR=c0|LFE=c0", "4.0|FL=c0|FR=c0|FC=c0|BC=c0", "5.0(side)|FL=c0|FR=c0|FC=c0|SL=c0|SR=c0"])
-def test_a_donor_of_fewer_channels_is_dithered_under_a_3_4_or_5_channel_track(av1_ffmpeg, tmp_path, monkeypatch, pan):  # noqa: F811
-    monkeypatch.setattr(st, "THD_BITS", (16,))
-    orig, donor = files(tmp_path, monkeypatch, "volume=1,pan=" + pan, donor_audio=("-ac", "2", "-c:a", "flac"))
-    S, log, rep = plan(tmp_path, monkeypatch, orig, donor)
-    assert S is not None and log[2][2][1] == 16, rep
+def test_a_5_channel_original_is_refused_without_reading_its_sound(av1_ffmpeg, tmp_path, monkeypatch):  # noqa: F811
+    orig, _donor = files(tmp_path, monkeypatch, "volume=1,pan=5.0(side)|FL=c0|FR=c0|FC=c0|SL=c0|SR=c0", ac3=True, gate="only 2, 6 and 8 are rebuilt")
+    monkeypatch.setattr(st, "window_packets", lambda *a, **k: pytest.fail("the gate read the sound of a layout it refuses"))
+    assert "only 2, 6 and 8 are rebuilt" in st.rebuild_blockers(orig)
