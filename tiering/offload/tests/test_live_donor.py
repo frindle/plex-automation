@@ -29,19 +29,18 @@ GB = 1_000_000_000
 @pytest.mark.parametrize("tracks,ok", [
     ([("truehd", 8)], True),
     ([("dts", 8, True), ("truehd", 8)], True),  # the rebuild's pick_stream takes our codec among equals
-    ([("dts", 8, True)], False),  # lossless and 7.1: a swap could take it, the rebuild cannot
+    ([("dts", 8, True)], True),  # the encoder writes 7.1 from any lossless donor
     ([("truehd", 6)], False),  # another layout: no rung 1b frames
-    ([("flac", 8, True)], False),
+    ([("flac", 8, True)], True),
+    ([("ac3", 6, False)], False),  # lossy and fewer channels
 ])
-def test_a_truehd_track_of_ours_needs_a_truehd_donor_of_its_layout(tmp_path, monkeypatch, tracks, ok):
+def test_a_truehd_track_of_ours_takes_any_lossless_donor_of_its_channels(tmp_path, monkeypatch, tracks, ok):
     w = TS.world(tmp_path, monkeypatch)
     tr = lambda c, ch, ll=True: {"lang": "eng", "codec": c, "channels": ch, "lossless": ll}  # noqa: E731
     own, new = facts(audio_tracks=[tr("truehd", 8)]), facts(audio_tracks=[tr(*x) for x in tracks])
     why = w.sub.same_cut(own, new, w.deps, donor=True)
     assert (why is None) is ok
-    if tracks[0][0] in ("dts", "flac") and len(tracks) == 1:
-        assert "TrueHD 8-channel" in why
-        assert w.sub.same_cut(own, new, w.deps) is None  # a whole-file swap keeps audio_covered's bar only
+    assert (w.sub.same_cut(own, new, w.deps) is None) is ok  # a swap and a donor have the same sound bar
 
 
 def test_another_class_is_a_donor_but_never_a_swap(tmp_path, monkeypatch):

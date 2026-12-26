@@ -2,10 +2,14 @@
 re-timed to continue it, ending on the original's next major sync, at the first significant bits that fit the room.
 The plan's closures need a whole mkv and the GPU; these tests run the same steps on the same module functions."""
 import array
+import base64
+import json
 import math
 import os
+import pathlib
 import subprocess
 import sys
+import tempfile
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "..", ".."))
 import pytest  # noqa: E402
@@ -246,6 +250,7 @@ def test_thd_stamp_same_tick_from_any_block():
         assert ticks == {round((g1 + j * d) * 1000)}
 
 
+T8 = {"codec": "A_TRUEHD", "ch": 8, "rate": 48000}
 # 7.1: the 5.1 encode's substreams 0-1 and the second one of a 4.0 encode (the back pair) as substream 2, merged unit by unit
 AMP = [.30, .25, .20, .15, .10, .08, .06, .04]  # a level of its own for every channel: a swap shows
 
@@ -253,8 +258,7 @@ AMP = [.30, .25, .20, .15, .10, .08, .06, .04]  # a level of its own for every c
 def encode8(tmp, src, ss, n, bits, af=None, rate=48000):
     """what thd_make does for 7.1: the 5.1 encode's n whole units and the 4.0 encode's; skips when this ffmpeg writes 5.1 as one substream"""
     out = str(tmp / "e8.mka")
-    ff("-ss", "%.6f" % ss, "-t", "%.6f" % ((n + 2) * D), "-i", str(src), "-strict", "-2", "-filter_complex_threads", "1",
-       "-filter_complex", stitch.thd8_graph(0, af, rate, bits), "-map", "[a]", "-map", "[b]", "-c:a", "truehd", out)
+    ff("-ss", "%.6f" % ss, "-t", "%.6f" % ((n + 2) * D), "-i", str(src), "-strict", "-2", *stitch.aux_map(T8, 0, af, bits, rate, 8)[0], out)
     m, pk = stitch.read_stream(out)
     m.f.close()
     two = [[x[3] for x in pk if x[0] == k] for k in sorted({x[0] for x in pk})]
@@ -283,7 +287,7 @@ def decode8(tmp, us):
     """(returncode, samples, messages) of ffmpeg decoding the units at -v warning, every message an error"""
     f = tmp / "j8.thd"
     f.write_bytes(b"".join(us))
-    r = subprocess.run(["ffmpeg", "-nostdin", "-v", "warning", "-xerror", "-err_detect", "explode", "-i", str(f), "-f", "s16le", "-"],
+    r = subprocess.run(["ffmpeg", "-nostdin", "-v", "warning", "-xerror", "-err_detect", "explode", "-f", "truehd", "-i", str(f), "-f", "s16le", "-"],
                        capture_output=True)
     a = array.array("h")
     a.frombytes(r.stdout[:len(r.stdout) // 2 * 2])
@@ -356,7 +360,8 @@ def test_an_atmos_style_sync_is_made_a_plain_7_1_one_with_a_good_crc():
     h[10:12] = b"\x10\x00"
     h[16:18] = b"\x40\x7c"
     h[25] |= 1
-    out = stitch.thd8_major(b"\0" * 4 + bytes(h), b"\0" * 4 + bytes(26))
+    out = stitch.thd8_major(b"\0" * 4 + bytes(h))
+    assert int.from_bytes(out[14:16], "big") & 0x7FFF == stitch.THD8_PEAK  # the same in every block, whatever the encode wrote
     assert len(out) == 28 and out[16:18] == b"\x30\x7c" and out[10:12] == b"\0\0" and not out[25] & 1
     assert stitch.thd8_crc16(out[:24]) == int.from_bytes(out[24:26], "big") ^ int.from_bytes(out[26:], "big")
 
@@ -373,3 +378,113 @@ def test_a_merge_that_cannot_be_made_is_refused(tmp_path):
         bad = bytearray(e4[1])
         bad[8 + (int.from_bytes(bad[4:6], "big") & 0xFFF) * 2] = 0xFF  # the second substream's first block: params present, a restart header
         stitch.thd8_merge(e5[1], bytes(bad), sync)
+
+
+def pk_of(us, track):
+    return [(track, 0, 0, x, 0) for x in us]
+
+
+@pytest.fixture(scope="module")
+def synthetic():
+    """(the 5.1 encode's units, the 4.0 encode's, the 7.1 source's s16 samples): 18 units made once by ffmpeg 7.1 from generated tones,
+    so the merge runs on an ffmpeg that writes 5.1 as one substream too"""
+    f = json.load(open(os.path.join(os.path.dirname(__file__), "data", "thd8_units.json")))
+    a = array.array("h")
+    a.frombytes(base64.b64decode(f["pcm"]))
+    return [base64.b64decode(x) for x in f["five"]], [base64.b64decode(x) for x in f["four"]], a
+
+
+def assert_channels(p, ref):
+    """each decoded channel is the source's own, sample for sample (24 bits lossless): a swapped pair differs"""
+    assert len(p) == len(ref)
+    for c in range(8):
+        assert list(p[c::8]) == list(ref[c::8]), "channel %d" % c
+
+
+def test_the_merge_of_stored_encoder_units_decodes_to_each_channel_of_the_source(synthetic):
+    e5, e4, ref = synthetic
+    us = stitch.thd_units(pk_of(e5, 1) + pk_of(e4, 2), 18, 8, e5[0][:4] + e5[0][4:11] + b"\x4f" + e5[0][12:])
+    assert major(us[0]) and major(us[16]) and us[0][20] >> 4 == 3
+    declared = int.from_bytes(us[0][18:20], "big") & 0x7FFF
+    assert declared == stitch.THD8_PEAK and max(map(len, us)) <= declared * 48000 // 153600
+    rc, p, msgs = decode8(pathlib.Path(tempfile.mkdtemp()), us)
+    assert (rc, msgs) == (0, [])
+    assert_channels(p, ref)
+
+
+def test_the_merge_of_a_fresh_encode_decodes_to_each_channel_of_the_source(tmp_path):
+    src = tones(tmp_path, "s8.mka", "7.1", AMP, 2, ["pcm_s32le"])
+    e5, e4 = encode8(tmp_path, src, 0, 1200, 24)
+    sync = bytearray(e5[0])
+    sync[11] = 0x4F
+    rc, p, msgs = decode8(tmp_path, [stitch.thd8_merge(x, y, bytes(sync)) for x, y in zip(e5, e4)])
+    assert (rc, msgs) == (0, [])
+    ref = array.array("h")
+    ref.frombytes(ff("-i", str(src), "-f", "s16le", "-")[:len(p) * 2])
+    assert_channels(p, ref)
+
+
+def test_units_that_cannot_be_split_or_merged_or_exceed_the_peak_are_refused(synthetic, monkeypatch):
+    e5, e4, _ref = synthetic
+    with pytest.raises(stitch.ToolError):  # 7.1 from one encode
+        stitch.thd_units(pk_of(e5, 1), 18, 8, e5[0])
+    assert stitch.thd_units(pk_of(e5, 1), 3, 6, None) == e5[:3]  # 5.1 and stereo: the encode's own units
+    monkeypatch.setattr(stitch, "THD8_PEAK", 1000)
+    with pytest.raises(stitch.ToolError):  # a merged unit over the declared peak
+        stitch.thd_units(pk_of(e5, 1) + pk_of(e4, 2), 18, 8, e5[0])
+
+
+def test_the_graph_and_the_filter_follow_the_layout_of_the_track():
+    m, af = stitch.aux_map(T8, 2, "volume=2", 24, 48000, 8)
+    assert af is None and m[m.index("-filter_complex") + 1] == stitch.thd8_graph(2, "volume=2", 48000, 24) and m.count("-map") == 2
+    t6 = {"codec": "A_TRUEHD", "ch": 6, "rate": 48000}
+    m, af = stitch.aux_map(t6, 3, "volume=2", 16, 48000, 6)
+    assert "-filter_complex" not in m and m[m.index("-map") + 1] == "0:a:3" and m[m.index("-ac") + 1] == "6"
+    assert af == "volume=2," + stitch.thd_quant(16, 6) and stitch.aux_map(t6, 3, None, 24, 48000, 6)[1] == "aformat=sample_fmts=s32p"
+
+
+def sync_unit(ch_word):
+    return b"\0" * 4 + stitch.TRUEHD_MAJOR + b"\0\0" + ch_word.to_bytes(2, "big") + bytes(20)
+
+
+def test_an_8_channel_original_needs_a_plain_7_1_sync_to_make_ours_from():
+    plain = sync_unit(stitch.THD_71)
+    pre = [(0, 0, bytes(12), None), (0, 0, plain, None), (0, 0, bytes(12), None)]
+    assert stitch.thd_sync(8, pre) == (1, plain)
+    assert stitch.thd_sync(6, pre[:1]) == (None, None)
+    for bad in (pre[:1], [(0, 0, sync_unit(0x0F), None)], [(0, 0, sync_unit(0x104F | 0x1000), None)]):
+        with pytest.raises(stitch.ToolError):
+            stitch.thd_sync(8, bad)
+
+
+def test_the_gate_refuses_the_layouts_and_rates_the_rebuild_refuses():
+    ok = {"codec": "A_TRUEHD", "ch": 8, "rate": 48000}
+    assert stitch.audio_blocker(ok) is None and stitch.audio_blocker({**ok, "ch": 6}) is None
+    for bad in ({**ok, "ch": 7}, {**ok, "ch": 10}, {**ok, "rate": 44100}):
+        assert stitch.audio_blocker(bad)
+
+
+@pytest.mark.parametrize("ch", [6, 8])
+def test_the_probe_of_the_first_joins_check_byte_starts_on_a_major_sync(tmp_path, ch):
+    """thd_track probes with THD_FIRST_UNITS units: an encode of fewer has no major sync before its end"""
+    t = {"codec": "A_TRUEHD", "ch": ch, "rate": 48000}
+    src = tones(tmp_path, "p8.mka", "7.1", AMP, 2, ["pcm_s32le"]) if ch == 8 else donor(tmp_path, "ac3", 2)
+
+    def units(cnt):
+        out = str(tmp_path / "probe.mka")
+        m, af = stitch.aux_map(t, 0, None, 24, 48000, ch)
+        ff("-t", "%.6f" % ((cnt + 2) * D), "-i", str(src), "-strict", "-2", *m, *(["-af", af] if af else []), "-f", "matroska", out)
+        mk, pk = stitch.read_stream(out)
+        mk.f.close()
+        sync = bytearray(pk[0][3].ljust(12, b"\0"))
+        sync[11] = 0x4F
+        return stitch.thd_units(pk, cnt, ch, bytes(sync))
+    try:
+        first = units(stitch.THD_FIRST_UNITS)
+    except stitch.ToolError as e:
+        if "one substream" in str(e):
+            pytest.skip("this ffmpeg writes 5.1 TrueHD as one substream")
+        raise
+    assert major(first[0])
+    with pytest.raises(stitch.ToolError):
+        units(1)
