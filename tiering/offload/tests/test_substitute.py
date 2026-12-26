@@ -635,3 +635,11 @@ def test_a_probe_that_raises_on_the_remote_head_marks_only_a_bytes_fault_bad(tmp
     r = w.sub.substitute_release(w.db, w.row, dataclasses.replace(d, probe=probe))
     assert not r.ok
     assert w.sub.bad_releases(w.db, w.row["id"]) == (["plan.nzb"] if bad else [])
+
+
+def test_a_torrent_only_row_gets_a_donor_and_a_usenet_row_with_an_unreadable_nzb_does_not(tmp_path, monkeypatch):
+    w = world(tmp_path, monkeypatch)
+    res = w.sub.choose(w.db, {**w.row, "nzb_path": None, "remote_path": "/torrent/abc"}, w.deps, True)
+    assert res["ok"] and res["source"] == "planned"  # no message-ids of its own to keep clear of
+    res = w.sub.choose(w.db, {**w.row, "nzb_path": None, "remote_path": "/r/Movie.mkv"}, w.deps, True)
+    assert not res["ok"] and "own NZB" in res["reason"]

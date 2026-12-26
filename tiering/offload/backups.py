@@ -385,7 +385,7 @@ def fill(db, rows, *, search, archive, stop=None, spent=None, now=None, day=DEFA
     todo = []
     for r in rows:
         row = s.get(db, r["id"])
-        if row is None or row["state"] != "offloaded" or not row.get("nzb_path"):
+        if row is None or row["state"] != "offloaded" or not (row.get("nzb_path") or row.get("nzb_path2")):
             continue
         n = len(load(db, row, s))
         nxt = float(s.kv_get(db, NEXT + str(row["id"])) or 0)  # when it is due again; 0: never searched

@@ -433,3 +433,20 @@ def test_a_proof_that_could_not_be_checked_is_no_verdict(tmp_path, monkeypatch):
     assert bk.prove_some(w.db, [w.row], lambda row, p: w.sub.prove_backup(w.db, row, d, p)) == 0
     assert bk.best_proven(w.db, w.row) is None
     assert (w.st.kv_get(w.db, "backups:" + w.row["id"]) or {}).get("list") in (None, [])  # nothing was recorded
+
+
+def test_a_torrent_only_rows_short_list_is_topped_up_beside_its_restore_nzb(tmp_path):
+    e = Env(tmp_path, ["Alpha"])
+    try:
+        rid = f"{0:016x}"
+        n2 = nz.archive_nzb(make_nzb(["alt-Alpha@t"]), str(tmp_path / "arch"), "Alpha.2020.1080p.WEB-DL-ALT")
+        e.state.rows[rid].update(nzb_path=None, remote_path="/torrent/abc", nzb_path2=n2)
+        e.nz.releases["alt2-Alpha"] = {"title": "Alpha.2020.1080p.WEB-DL-ALT2", "nzb": make_nzb(["alt2-Alpha@t"])}
+        e.prim.ids.add("alt2-Alpha@t")
+        e.sec.ids.add("alt2-Alpha@t")
+        assert e.run() == []
+        rec = e.state.kv[f"backups:{rid}"]
+        assert len(rec["list"]) > 1 and all(x["nzb"].startswith(str(tmp_path / "arch")) for x in rec["list"])
+        assert any(x[:2] == (rid, "backup_added") for x in e.state.events)
+    finally:
+        e.close()

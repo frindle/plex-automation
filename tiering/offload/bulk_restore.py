@@ -722,6 +722,8 @@ def _wire_restore(cfg, e) -> dict:
 
     def precheck(row):
         """What a promote of an offloaded row reads must be there before a slot is spent."""
+        if ops.torrent_row(row):
+            return "the only exact copy is a torrent; the promote starts it, not a restore by hand"
         if not cfg.manifests or not os.path.isdir(cfg.manifests):
             return "manifest directory is not readable"
         for f in (ops.manifest_path(cfg.manifests, row["id"]),

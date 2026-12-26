@@ -21,6 +21,7 @@ import logging
 import math
 import os
 import re
+import shutil
 import threading
 import time
 import urllib.parse
@@ -580,6 +581,12 @@ def ensure_started(db, cfg, row_id, twin, deluge, read_local, have) -> bool:
             # started for this row before, or never by this row (the owner's own torrent, another
             # row's file of one pack): read from it; without a started key the janitor never removes it
             return True
+        if str((st.get(db, row_id) or {}).get("remote_path") or "").startswith("/torrent/"):
+            # the torrent is this row's only exact copy: it needs the whole torrent and the rest of the fill
+            need = twin["total"] + max(0, twin["file_length"] - sum(hi - lo for lo, hi in have))
+            if shutil.disk_usage(cfg.save_dir_local).free < need:
+                log.warning("torrent start for %s: not enough free space (%d bytes needed)", row_id, need)
+                return False
         seed_file(cfg, twin, read_local, have)
         with open(twin["torrent_file"], "rb") as f:
             raw = f.read()

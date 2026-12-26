@@ -1948,7 +1948,7 @@ def _promote(db, id, reader, apply, chunk, manifest_dir, after_step, path_map=No
         rp = repair if repair is not None and not row.get("twin_remote_path") else None
         try:
             _fill_middle(reader, row, stub, lib, chunk_size, chunk_digests, fpath, want, _retry_budget(),
-                         urgent, pause, rescue, gone_known=_articles_gone(db, id, row), torrent=torrent,
+                         urgent, pause, rescue, gone_known=_articles_gone(db, id, row) or torrent_row(row), torrent=torrent,
                          repair=rp, stop=stop)
             if rp is not None and rp.bad:
                 res = _repair_chunks(db, id, rp, row, stub, fpath, chunk_size, chunk_digests, step)
@@ -2457,6 +2457,11 @@ def _is_torrent(path) -> bool:
     return isinstance(path, str) and path.startswith(TORRENT_PREFIX)
 
 
+def torrent_row(row) -> bool:
+    """A row whose only exact copy is a torrent: its remote_path is `/torrent/<info hash>`, which no reader serves."""
+    return str(row.get("remote_path") or "").startswith("/torrent/")
+
+
 def _not_yet(e) -> bool:
     """The torrent copy has not got these bytes yet (torrent.NotYet; not imported: torrent.py stands alone)."""
     return bool(getattr(e, "not_yet", False))
@@ -2591,6 +2596,10 @@ def _fetch_from(reader, remote_path, off, n, digest, retry_s, abort=None,
                 raise ShortRead(off, n, len(data))
         except Exception as e:
             now = _mono()
+            if remote_path.startswith("/torrent/") and _absent(e):  # no reader has it: nothing to wait for
+                gone = ChunkMismatch(off)
+                gone.absent = True
+                raise gone from e
             if five_since is None and _five(e):
                 five_since = now  # a timeout after it does not start it over: a failing server gives both
             if deadline is None:
@@ -3119,7 +3128,7 @@ def _fill_middle(reader, row, stub, lib, chunk_size, digests, fpath, want, retry
         parked: set = set()  # in done, but unwritten: the repair writes them (not local for a torrent or a rescue)
         unlisted: set = set()  # verified and written, not in the fill file yet (a rescue is watching)
         last_wait = 0.0
-        gone = False  # the release is gone (_probe_gone said so once): a stretch for all the rest
+        gone = torrent_row(row)  # the release is gone (_probe_gone said so once): a stretch for all the rest
         absent_at: dict = {}  # chunk -> when the copy first said "no such file" for it, since a chunk last read right (_rest_gone)
         srv: dict = {}  # "out": the copy's server failed for FIVE_XX_CAP_S on a chunk, and gave none right since (_fetch_from)
         probe_after = 0.0  # no probe before this (_mono()): the last one found the release there
@@ -3186,6 +3195,8 @@ def _fill_middle(reader, row, stub, lib, chunk_size, digests, fpath, want, retry
                 left = off / bps - pos - TORRENT_VIEWER_LAG_S
             else:
                 left = (off - last_want) / bps + TORRENT_SLACK_S  # seconds before the reader reaches it
+            if torrent_row(row):
+                left -= livestitch.LIVE_LEAD_S  # the rebuild needs its lead, and it is the only other copy
             if (TORRENT_UNKNOWN_ETA_S if eta is None else eta) <= left:
                 return True
             if idx not in tor_told:
@@ -3519,6 +3530,8 @@ def _fill_middle(reader, row, stub, lib, chunk_size, digests, fpath, want, retry
                         if tor_usable():
                             tor_wait.add(idx)  # no rebuild for it: the torrent copy is the one left
                             continue
+                        if torrent_row(row):  # no hook, or a stalled torrent: the copy may come back, not a bad chunk
+                            raise TimeoutError("the torrent copy has not brought the chunk") from e
                         if (repair is not None and isinstance(e, ChunkMismatch)
                                 and (resc is None or not resc.owned()) and repair.park(off, e.data)):
                             done.add(idx)

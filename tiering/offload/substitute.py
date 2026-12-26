@@ -567,7 +567,7 @@ def _choose(db, row, d: Deps, apply=True, avoid=frozenset(), only=None, late=Non
         own = d.ids_of(d.read_nzb(row["nzb_path"])) if row.get("nzb_path") else None
     except Exception as e:  # noqa: BLE001  # unreadable archive: nothing can be proved disjoint
         return _fail(f"the row's own NZB cannot be read ({type(e).__name__})")
-    if not own and not local:
+    if not own and not local and not ops.torrent_row(row):  # a torrent has no message-ids
         return _fail("the row's own NZB has no message-ids to compare with")
     own = own or ()
     why: dict = {}
