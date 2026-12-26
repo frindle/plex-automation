@@ -645,7 +645,6 @@ class Rescue:
         self._cues = None
         self.sync_wait_s = 0.0  # seconds the fill loop was blocked on a sync (ops adds to it)
         self._ahead: dict = {}  # A -> the stretch the search of a lost run gave a start for, before it was taken (fit_ahead)
-        self._warmed: set = set()  # the A of each stretch whose minute before was read ahead (_read_ahead)
         self._scale = 1e9
         self.report: list = []
         old = load_state(stub, self.id)
@@ -714,19 +713,13 @@ class Rescue:
             if not group and sum(j["state"] != "applied" for j in self._jobs) >= MAX_JOBS:  # done ones take no slot
                 return False
             _carry_fit(new, group + list(self._ahead.values()))
+            self._ahead = {a: x for a, x in self._ahead.items() if "fit_pre" in x}  # no fit started: no other A waits behind it
             self._jobs = [j for j in self._jobs if not _among(j, group)] + [new]
             tell, self._told = not self._told and self._on_take is not None, True
             if len(new["dead"]) > 1:
                 log.info("live stitch of %s: a stretch of %.0f s for %d chunks", self.id[:8],
                          new["t"][1] - new["t"][0], len(new["dead"]))
-            s = self._scale / 1e9  # the minute of the original before A: lost_model reads it (stitch.py)
-            ahead = next((p for t, p in self._cues if t * s >= new["t"][0] - 60 and p < new["A"]), None)
-            ahead = None if new["A"] in self._warmed else ahead
-            self._warmed.add(new["A"])
             self._cv.notify_all()
-        if ahead is not None:
-            threading.Thread(target=self._read_ahead, args=(ahead, new["A"]), name=f"stitch-ahead-{self.id[:8]}",
-                             daemon=True).start()
         try:  # no reader may get a chunk of the stretch from now on, listed already or not
             with self._wlock:
                 self._hold(new["chunks"])
@@ -738,21 +731,6 @@ class Rescue:
             threading.Thread(target=self._tell, name=f"stitch-told-{self.id[:8]}", daemon=True).start()
         self._start()
         return True
-
-    def _read_ahead(self, lo, hi) -> None:
-        """[lo, hi) of the stub is read once and dropped: the plan's model of the lost stretch then finds the
-        original's minute before it in the page cache, not on a busy disk. Read only; a hole not local yet reads
-        as zeros here and is replaced by the fill's own write."""
-        try:
-            with open(self.stub, "rb") as f:
-                f.seek(lo)
-                while lo < hi and not self._stop.is_set():
-                    n = len(f.read(min(SERVE_PIECE, hi - lo)))
-                    if not n:
-                        return
-                    lo += n
-        except OSError as e:  # the plan reads it itself
-            log.debug("read-ahead of %s: %s", self.id[:8], type(e).__name__)
 
     def fit_ahead(self, k) -> None:
         """The search of a lost run found chunk k to be its lowest, with a chunk that read right below it: the

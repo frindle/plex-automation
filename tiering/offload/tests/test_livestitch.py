@@ -7,6 +7,7 @@ import http.client
 import io
 import json
 import os
+import sys
 import threading
 import time
 import urllib.request
@@ -294,6 +295,8 @@ def _sync_gate(monkeypatch, wait):
 def test_a_chunk_is_seen_by_the_rebuild_before_its_sync_and_listed_only_after(env, monkeypatch):
     reader, row = _dead_reader(env)
     fake = FakeRescue()
+    was = fake.pending
+    fake.pending = lambda: was() or not fake.unsynced.is_set()  # as the real rebuild: pending until applied, so the loop reports again
     at = {}
 
     def wait():
@@ -329,6 +332,7 @@ def test_the_rebuild_giving_up_waits_for_the_sync_before_it_rewrites_the_fill_fi
         if threading.current_thread().name.startswith("promote-sync"):
             with lock:
                 n["out"] += 1
+                n["peak"] = max(n.get("peak", 0), n["out"])
             time.sleep(0.2)
             real(fd)
             with lock:
@@ -342,6 +346,75 @@ def test_the_rebuild_giving_up_waits_for_the_sync_before_it_rewrites_the_fill_fi
     dead = row["head_len"] + 4 * MIB
     r = env.promote(FakeReader(env.data, corrupt_at=dead + 10), urgent=lambda: True, rescue=fake)
     assert not r.ok and fake.abandoned and left == [0]
+    assert n["peak"] >= 1  # a sync was under way when it gave up
+
+
+def test_a_full_group_tells_the_rebuild_of_its_chunks_before_the_fill_waits_for_the_sync(env, monkeypatch):
+    reader = FakeReader(env.data)
+    fake = FakeRescue()
+    monkeypatch.setattr(ops, "SYNC_GROUP_MAX", 2)
+    first = []
+
+    def wait():
+        if first:
+            return
+        first.append(1)
+        t = time.monotonic() + 5
+        while len(fake.done - fake.synced) < 2 and time.monotonic() < t:
+            time.sleep(0.02)
+        assert len(fake.done - fake.synced) >= 2, "the fill waited for the sync without telling the rebuild of the group"
+    _sync_gate(monkeypatch, wait)
+    r = env.promote(reader, urgent=lambda: True, rescue=fake)
+    assert r.ok and r.state == "whole", r
+
+
+def test_a_stop_lists_the_chunks_written_before_it(big, monkeypatch):
+    row, fake, stopped = st.get(big.db, ID), FakeRescue(), threading.Event()
+    _sync_gate(monkeypatch, lambda: stopped.wait(10))  # the sync ends only after the stop was asked
+    res = big.promote(FakeReader(big.data), urgent=lambda: True, rescue=fake,
+                      stop=lambda: len(fake.done) >= 3 and (stopped.set() or True))
+    assert res.reason == ops.STOPPED, res
+    seen = {row["head_len"] + k * 4 * MIB for k in fake.done}
+    listed = {int(x) for x in open(os.path.join(str(big.root / "manifests"), f"{ID}.fill")).read().split("\n") if x.isdigit()}
+    assert seen and seen <= listed  # chunks written and unsynced at the stop are listed, not refetched
+
+
+class _Late0(FakeReader):
+    """chunk 0 reads wrong only after the others were read"""
+    def __init__(self, data, row):
+        super().__init__(data)
+        self.row = row
+
+    def read_range(self, remote_path, offset, length):
+        if offset == self.row["head_len"]:
+            time.sleep(0.4)
+            b = bytearray(super().read_range(remote_path, offset, length))
+            b[10] ^= 0xFF
+            return bytes(b)
+        return super().read_range(remote_path, offset, length)
+
+
+def test_a_search_wait_does_not_tell_the_rebuild_a_chunk_is_synced_before_it_is_listed(env, monkeypatch):
+    row = st.get(env.db, ID)
+    calls = []
+
+    class Holds(FakeRescue):
+        def listable(self, k, done):
+            return False  # no chunk is listed while the search is out
+
+        def seen(self, done, synced=None):
+            if sys._getframe(1).f_code.co_name == "take_search":
+                calls.append((set(done), set(synced)))
+            super().seen(done, synced)
+
+    def search(*a, **kw):
+        t = time.monotonic() + 8
+        while len(calls) < 4 and time.monotonic() < t:
+            time.sleep(0.05)
+        return False, set()
+    monkeypatch.setattr(ops, "_search", search)
+    env.promote(_Late0(env.data, row), urgent=lambda: True, rescue=Holds())
+    assert calls and not [s for _d, s in calls if s], calls[:1]  # none was listed: none may be reported as synced
 
 
 def test_nobody_watching_fails_as_before(env):
@@ -604,43 +677,6 @@ def test_rebuild_writes_the_stretch_lists_it_and_keeps_the_patched_byte(stub):
     assert sorted(int(x) for x in lines if x.isdigit()) == [KIB + 4 * KIB, KIB + 5 * KIB]  # chunks 4 and 5
     assert _net(stub.fpath)[1] == set()  # nothing is held at the end
     assert picks == [None]
-
-
-def test_a_taken_stretch_has_the_minute_before_its_start_read_ahead_once(stub, monkeypatch):
-    got = []
-    monkeypatch.setattr(ls.Rescue, "_read_ahead", lambda self, lo, hi: got.append((lo, hi)))
-    r = _rescue(stub, [])
-    try:
-        assert r.take(4) and r.take(6)  # one stretch, widened: the same A
-        t = time.monotonic() + 5
-        while not got and time.monotonic() < t:
-            time.sleep(0.02)
-        time.sleep(0.2)
-    finally:
-        r.close()
-    assert got == [(KIB, 5 * KIB)]  # from the first cue in that minute to A
-
-
-def test_a_failing_or_slow_read_ahead_neither_delays_nor_fails_the_stretch_and_close_ends_it(stub, monkeypatch):
-    ended = threading.Event()
-
-    def slow(self, lo, hi):
-        self._stop.wait(30)  # as a read on a busy disk: nothing waits for it
-        ended.set()
-    with monkeypatch.context() as m:
-        m.setattr(ls.Rescue, "_read_ahead", slow)
-        r = _rescue(stub, [])
-        t0 = time.monotonic()
-        try:
-            assert r.take(4)
-            assert time.monotonic() - t0 < 5 and r.error() is None
-        finally:
-            r.close()
-        assert ended.wait(5)
-    r = _rescue(stub, [])
-    r.stub = stub.path + ".gone"
-    r._read_ahead(KIB, 5 * KIB)  # unreadable: logged, not raised
-    r.close()
 
 
 def test_the_release_is_picked_before_the_chunks_around_the_stretch_are_local(stub):
@@ -2254,6 +2290,17 @@ def test_a_stretch_taken_at_another_a_than_the_one_handed_over_is_fitted_afresh(
         assert starts == [5 * KIB, 9 * KIB]
     finally:
         gate.set()
+        r.close()
+
+
+def test_a_start_handed_over_with_no_fit_started_is_dropped_when_a_stretch_is_taken_elsewhere(stub):
+    r = _rescue(stub, [])
+    try:
+        r.fit_ahead(4)
+        assert r.take(8)
+        with r._cv:
+            assert r._ahead == {}  # no fit of the old A can hold up the one of the new
+    finally:
         r.close()
 
 

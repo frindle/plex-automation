@@ -3172,7 +3172,9 @@ def _fill_middle(reader, row, stub, lib, chunk_size, digests, fpath, want, retry
                 tor_start(start)
                 if tor_usable():
                     bad = resc.finished() | resc.owned()
-                    if resc.abandon():  # rebuilt bytes were in the stub: their lines go
+                    if not resc.abandon():  # nothing rebuilt: what a stretch took is the original, still to list
+                        unlisted.update((bad & done) - parked)
+                    else:  # rebuilt bytes were in the stub: their lines go
                         done.difference_update(bad)
                         unlisted.difference_update(bad)
                         _write_atomic(fpath, "".join(
@@ -3366,7 +3368,7 @@ def _fill_middle(reader, row, stub, lib, chunk_size, digests, fpath, want, retry
                 wait_line()
                 if resc is not None:  # the rescue's early fit starts when the chunks before its A are here
                     sync_poll()
-                    resc.seen(done - parked, done - parked - unsynced())
+                    resc.seen(done - parked, done - parked - unsynced() - unlisted)  # not listed: a stop could lose it under a patch
             if not fut.done():
                 return None
             if fut.exception() is not None:
@@ -3421,7 +3423,11 @@ def _fill_middle(reader, row, stub, lib, chunk_size, digests, fpath, want, retry
                         raise LocalWriteError(e) from e
                     unlisted.discard(k)
         while len(done) < n_chunks or (resc is not None and (resc.pending() or resc.error() is not None)):
-            if stop is not None and stop():  # between chunks: each written one is already fsynced and listed
+            if stop is not None and stop():  # between chunks: what was written is synced and listed first
+                if resc is not None:
+                    owned = resc.owned()
+                    settle()
+                    flush()
                 raise Stopping()
             needed: list = []
             if resc is not None and (err := resc.error()) is not None:
@@ -3669,8 +3675,13 @@ def _fill_middle(reader, row, stub, lib, chunk_size, digests, fpath, want, retry
                     unlisted.add(idx)
                     dirty.add(idx)
                     sync_poll()
-                    while len(unsynced()) >= SYNC_GROUP_MAX:
-                        sync_poll(wait=True)
+                    if len(unsynced()) >= SYNC_GROUP_MAX:
+                        resc.seen(done - parked, done - parked - unsynced())  # the rebuild learns of the last chunks before the wait
+                    while len(unsynced()) >= SYNC_GROUP_MAX:  # in steps: the fill file keeps its wait lines
+                        if flight:
+                            _wait_futures([flight[0][0]], timeout=1.0)
+                        wait_line()
+                        sync_poll()
                 if tor and not tor_lead and torrent.eta(0, row["size"]) == 0.0:
                     tor_lead = True  # every piece is in: a local read beats a Usenet miss per chunk
                     src.lead_extra()
