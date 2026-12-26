@@ -5606,7 +5606,7 @@ def rebuild_blockers(path, walk=True):
             return "Dolby Vision profile 7 on a further video track"
         # the checks below sample the file by its cue list: walk an index that stops early first (keep_cues keeps it)
         gap, at, last, dur = cue_hole(m)
-        if gap > CUE_HOLE_MAX_S:
+        if gap > CUE_HOLE_MAX_S and len(vt) == 1:  # the walk finds the first video track's cues only; extra_video needs each track's
             if not walk:  # the format watch runs on the runner's main pass: a short index is no format, asked again later
                 return "unreadable (index stops early, not walked)"
             try:

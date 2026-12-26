@@ -118,6 +118,15 @@ def test_a_stub_that_cannot_be_opened_refuses(tmp_path):
     assert sx.keep_cues(str(tmp_path / "gone.mkv")) == "video cues not kept: FileNotFoundError"
 
 
+def test_a_short_index_with_a_second_video_track_is_refused_without_a_walk(tmp_path, monkeypatch):
+    # the walk finds the first track's cues only, and extra_video refuses a stretch the second track has no cues for
+    n = walks(monkeypatch)
+    p = str(tmp_path / "two.mkv")
+    make_mkv(p, n_clusters=40, cue_idx=range(5), dur=80000.0, tracks_body=_track(1, 1, "V_MPEG4/ISO/AVC", w=640, h=360)
+             + _track(2, 2, "A_AC3", ch=2) + _track(3, 1, "V_MPEG4/ISO/AVC", w=640, h=360))
+    assert sx.rebuild_blockers(p) == "video cues stop at 8 s of 80 s" and not n
+
+
 def test_a_hole_that_is_still_there_after_the_walk_refuses(tmp_path, monkeypatch):
     p = short_index(tmp_path)
     monkeypatch.setattr(sx.MkvLayout, "_key_cues", lambda self, *a: [])
