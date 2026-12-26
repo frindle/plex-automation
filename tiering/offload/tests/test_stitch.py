@@ -3963,6 +3963,19 @@ def test_live_refill_past_deadline_runs_deploy_71s_one_pass_and_no_more():
     assert asked == [(1, 2, round(100 * min(1.8, 0.92 / 0.6), 2))]  # 0.9 is over LIVE0_MIN: not asked
 
 
+def test_the_fill_round_a_viewer_waits_for_runs_its_two_halves_at_once():
+    both, asked = threading.Barrier(2, timeout=10), []
+
+    def run(a, b, bps, maxr):
+        both.wait()  # breaks when one half waits for the other
+        asked.append((a, b))
+        return {i: [(0, 1, b"x" * 900)] for i in range(a, b)}
+    vpk = {i: [(0, 1, b"x" * 500)] for i in range(4)}
+    assert st.refill(0, 4, 100.0, 110.0, [1000] * 4, vpk, dict.fromkeys(range(4), 100), run, lambda i, pk: True, deadline=-1.0,
+                     now=lambda: 0.0) == {0, 1, 2, 3}
+    assert sorted(asked) == [(0, 2), (2, 4)] and all(len(p[0][2]) == 900 for p in vpk.values())
+
+
 def test_live_refill_stops_at_the_first_group_past_the_deadline_and_runs_nothing_later():
     # round 0: groups 0, 2, 4 (3 s each on this clock, 9 s as two at a time: 6 s for one alone); round 1 asks five groups:
     # the first runs (9 + 6 <= 15) and takes 5 s, the second does not
