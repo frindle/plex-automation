@@ -1537,17 +1537,20 @@ def side_by_side(*fs):
         return [x.result() for x in [ex.submit(f) for f in fs]]
 
 
-def active_area(path, start, dur, w, h, keys=True, vi=0):
+def active_area(path, start, dur, w, h, keys=True, vi=0, every=0):
     """(w, h, x, y) of the picture inside its black bars, from cropdetect over the keyframes (every frame
-    with keys=False) in [start, start+dur): the largest area any of them shows (a dark scene alone looks
-    barred). The whole frame when cropdetect says nothing."""
+    with keys=False, one a `every` s with that) in [start, start+dur): the largest area any of them shows (a dark
+    scene alone looks barred). The whole frame when cropdetect says nothing."""
+    gpu = bool(every) and hw_dec()  # the frames not asked for are dropped on the GPU, before the download
+    pick = ["select='isnan(prev_selected_t)+gte(t-prev_selected_t,%s)'" % every] + (["hwdownload", "format=nv12|p010le"] if gpu else []) if every else []
     # -max_error_rate 1: the decoder reads on past the window, and when that runs into a lost stretch the stub reads
     # as zeros (an MP4's index hands each zeroed sample to it, an error each) ffmpeg failed the call on its error
     # rate, keyframes alone being few (smoke 1900). The frames in the window are what count
     # a non-zero exit is accepted when crop lines were read: VA-API fails the packet straddling the zeroed stretch (EIO), fatal in ffmpeg 7
     r = run(["ffmpeg", "-nostdin", "-v", "info", "-nostats", "-max_error_rate", "1"] + (["-skip_frame", "nokey"] if keys else []) +
-            hw_dec() + ["-ss", "%.3f" % max(0.0, start), "-t", "%.3f" % dur, "-i", path, "-map", "0:v:%d" % vi, "-an", "-sn", "-dn",
-             "-vf", "cropdetect=limit=0.094:round=2:skip=0:reset=0", "-f", "null", "-"], check=False)
+            hw_dec() + (["-hwaccel_output_format", "vaapi"] if gpu else []) + ["-ss", "%.3f" % max(0.0, start), "-t", "%.3f" % dur, "-i", path,
+             "-map", "0:v:%d" % vi, "-an", "-sn", "-dn", "-vf", ",".join(pick + ["cropdetect=limit=0.094:round=2:skip=0:reset=0"]),
+             "-f", "null", "-"], check=False)
     m = re.findall(rb"crop=(\d+):(\d+):(\d+):(\d+)", r.stderr)
     if r.returncode:
         if not m:
@@ -1697,11 +1700,14 @@ def donor_fit(src, repl, cA, voff, osz, ovs, rv, rep, vo=0, vr=0):
     laps, began = rep.setdefault("plan_laps", {}), time.monotonic()  # it runs beside other steps: lap() sees only its rest
     t0 = max(0.0, cA - 0.5 - DONOR_AREA_S)
     span = cA - 0.5 - t0
-    areas = lambda keys: side_by_side(lambda: active_area(src, t0, span, *osz, keys=keys, vi=vo),  # noqa: E731
-                                      lambda: active_area(repl, t0 + voff, span, *rsz, keys=keys, vi=vr))
+    areas = lambda keys, every=0: side_by_side(lambda: active_area(src, t0, span, *osz, keys=keys, vi=vo, every=every),  # noqa: E731
+                                               lambda: active_area(repl, t0 + voff, span, *rsz, keys=keys, vi=vr, every=every))
     oa, ra = areas(True)
+    # two encodes' keyframes are different frames, and a dark one looks barred: a frame a second of both first, every frame
+    # of both only when those still disagree
     if cut_to(oa, _sar(ovs), ra, _sar(rv)) != ra:
-        # two encodes' keyframes are different frames, and a dark one looks barred: read every frame of both
+        oa, ra = areas(False, 1.0)
+    if cut_to(oa, _sar(ovs), ra, _sar(rv)) != ra:
         oa, ra = areas(False)
     ra0, ra = ra, cut_to(oa, _sar(ovs), ra, _sar(rv))
     laps["fit_area"] = round(time.monotonic() - began, 1)
@@ -1710,8 +1716,8 @@ def donor_fit(src, repl, cA, voff, osz, ovs, rv, rep, vo=0, vr=0):
 
     def proof(oa, ra):
         rvf = ",".join(x for x in (crop(ra, rsz), tone and "scale=64:36:flags=area," + tone) if x)
-        return framing_cost(*side_by_side(lambda: grey_frames(src, cA - 3.5, 3.0, crop(oa, osz), vo),
-                                          lambda: grey_frames(repl, cA - 3.5 + voff - 0.2, 3.4, rvf, vr)), voff)
+        return framing_cost(*side_by_side(lambda: grey_frames(src, cA - 3.5, 3.0, crop(oa, osz), vo, big=osz[0] > GPU_SHRINK_W),
+                                          lambda: grey_frames(repl, cA - 3.5 + voff - 0.2, 3.4, rvf, vr, big=rsz[0] > GPU_SHRINK_W)), voff)
     cost, boxed = proof(oa, ra), False
     if ra != ra0 and (cost is None or cost > DONOR_FRAME_MAX):
         # less picture than ours (ours IMAX, theirs scope): when it is the middle of ours it goes inside ours
@@ -3585,6 +3591,14 @@ def run(cmd, check=True, timeout=None):
 
 AUDIO_MEM_B = 2 << 30  # address-space cap of one CPU audio ffmpeg; sized from the lab's peak with headroom
 AUDIO_TIMEOUT_S = (300, 30)  # seconds + per media second: niced at 19 on a busy box an encode is slow, not hung
+# a text track is a few lines of data: a read that takes a tenth of an audio encode's time found no line near the gap and is
+# reading the donor to its end (14 GB for 20 s)
+SUB_TIMEOUT_S = (30, 3)
+
+
+def aux_limit(cmd):
+    """the timeout (seconds, per media second) of an audio-only (-vn) encode: a subtitle track (-an) has SUB_TIMEOUT_S"""
+    return SUB_TIMEOUT_S if "-an" in cmd else AUDIO_TIMEOUT_S
 try:
     AUDIO_SLOTS = max(1, int(os.environ.get("TIERING_AUDIO_SLOTS", "4")))
 except ValueError:
@@ -3743,20 +3757,25 @@ def pcm(path, start, dur, track=0, rate=1000):
 
 
 GREY_W, GREY_H = 32, 18
+GPU_SHRINK_W = 2560  # frames wider than this (4K) are shrunk on the GPU in grey_frames: below it the GPU's set-up costs more than it saves
 
 
-def grey_frames(path, start, dur, vf="", vi=0, keys=False, size=None):
+def grey_frames(path, start, dur, vf="", vi=0, keys=False, size=None, big=False):
     """[(pts_s, 32x18 grey bytes)] of the first video track for frames in [start, start+dur), after the filters `vf`
     (a crop of its bars, say). Times count from the file's start time, as a plain -ss and the decodes do.
     keys: only the keyframes are decoded (a wide range for a few pictures: no hardware decode, nothing to speed up)
-    size: (w, h) of the grey pictures instead of 32x18"""
+    size: (w, h) of the grey pictures instead of 32x18
+    big: the frames are wider than GPU_SHRINK_W: with GPU decode and no crop in `vf` (it cannot run on GPU frames) they are
+    shrunk to an eighth on the GPU before the download, so the CPU sees 1/64 of the pixels"""
     gw, gh = size or (GREY_W, GREY_H)
+    gpu = big and not (keys or size or "crop" in vf) and bool(hw_dec())
     # -max_error_rate 1: a window that ends at a stretch the stub reads as zeros is still read (see active_area)
     # a non-zero exit is accepted when whole frames in the window were read (the decoder fails past it, see active_area)
     r = run(["ffmpeg", "-nostdin", "-v", "info", "-nostats", "-max_error_rate", "1", "-copyts", "-start_at_zero"] +
-            (["-skip_frame", "nokey"] if keys else hw_dec()) +
+            (["-skip_frame", "nokey"] if keys else hw_dec()) + (["-hwaccel_output_format", "vaapi"] if gpu else []) +
             ["-ss", "%.3f" % max(0.0, start), "-t", "%.3f" % dur, "-i", path, "-map", "0:v:%d" % vi, "-an", "-sn", "-dn", "-fps_mode", "passthrough",
-             "-vf", (vf + "," if vf else "") + "scale=%d:%d:flags=area,format=gray,showinfo" % (gw, gh),
+             "-vf", ("scale_vaapi=w=trunc(iw/16)*2:h=trunc(ih/16)*2,hwdownload,format=nv12|p010le," if gpu else "") + (vf + "," if vf else "") +
+             "scale=%d:%d:flags=area,format=gray,showinfo" % (gw, gh),
              "-f", "rawvideo", "-"], check=False)
     pts = [float(m) for m in re.findall(rb"pts_time:\s*(-?[0-9.]+)", r.stderr)]
     n = gw * gh
@@ -3765,6 +3784,8 @@ def grey_frames(path, start, dur, vf="", vi=0, keys=False, size=None):
         b = r.stdout[i * n:(i + 1) * n]
         if len(b) == n and start <= t < start + dur:
             out.append((t, b))
+    if gpu and not out:  # a stream the GPU does not decode cannot feed the GPU chain: read as before
+        return grey_frames(path, start, dur, vf, vi, keys, size)
     if r.returncode:
         if not out:
             raise ToolError("ffmpeg failed: " + err_text(r.stderr))
@@ -3869,10 +3890,10 @@ def donor_level(src, oi, repl, ri, och, dch, cA, cB, off, dur=None, notes=None, 
                 "took_s": round(time.monotonic() - t0, 2)}
 
 
-def video_align(po, pr, t_end, off, wlen=3.0, search=0.3):
-    """video offset just before original time t_end, refined from the audio offset `off`"""
-    o, r = side_by_side(lambda: grey_frames(po, t_end - wlen, wlen),
-                        lambda: grey_frames(pr, t_end - wlen + off - search - 0.1, wlen + 2 * search + 0.2))
+def video_align(po, pr, t_end, off, wlen=3.0, search=0.3, big=False):
+    """video offset just before original time t_end, refined from the audio offset `off`; big: 4K frames (see grey_frames)"""
+    o, r = side_by_side(lambda: grey_frames(po, t_end - wlen, wlen, big=big),
+                        lambda: grey_frames(pr, t_end - wlen + off - search - 0.1, wlen + 2 * search + 0.2, big=big))
     return frame_shift(o, r, off, search)
 
 
@@ -6628,7 +6649,7 @@ def _plan(a, rep, work, beside, due):
     # ---- align
     off = find.result() if find else find_offset(src, repl, cA, cB, tail, rep)
     lap("audio_offset")
-    voff, vmargin = video_align(src, repl, cA - 0.5, off)
+    voff, vmargin = video_align(src, repl, cA - 0.5, off, big=vt["w"] > GPU_SHRINK_W)
     lap("video_align")
     rep["video_align"] = {"offset_s": None if voff is None else round(voff, 4), "margin": round(vmargin, 3),
                           "audio_minus_video_ms": None if voff is None else round((off - voff) * 1000, 1)}
@@ -6826,7 +6847,8 @@ def _plan(a, rep, work, beside, due):
         t = time.time()
         dur = float(cmd[cmd.index("-t") + 1]) if "-t" in cmd else None
         if "-vn" in cmd:  # audio and text: the CPU, niced, within the audio slots
-            audio_run(cmd, timeout=None if dur is None else AUDIO_TIMEOUT_S[0] + AUDIO_TIMEOUT_S[1] * dur)
+            lim = aux_limit(cmd)
+            audio_run(cmd, timeout=None if dur is None else lim[0] + lim[1] * dur)
         else:
             run(cmd, timeout=None if dur is None else ENC_TIMEOUT_S[0] + ENC_TIMEOUT_S[1] * dur)
         with clock_lock:
@@ -6976,7 +6998,15 @@ def _plan(a, rep, work, beside, due):
             with clock_lock:
                 clock["enc_wall"] += time.time() - t0
             return aux_whole(t, pk, dur, after), False
-        timed(aux_cmd(t, idx, ss, dur) + ["-f", "matroska", out])
+        try:
+            timed(aux_cmd(t, idx, ss, dur) + ["-f", "matroska", out])
+        except ToolError as e:
+            if t["type"] == 2 or "still running" not in str(e):
+                raise
+            note = "no line of the donor's subtitles found near the gap in %d s: the gap goes without" % (SUB_TIMEOUT_S[0] + SUB_TIMEOUT_S[1] * dur)
+            if note not in strat[t["number"]]["notes"]:
+                strat[t["number"]]["notes"].append(note)
+            return [], False
         m2, pk = read_stream(out)
         tn = sorted(x["number"] for x in m2.tracks.values())[0]
         pad = enc_pad(t) if t["type"] == 2 else 0.0

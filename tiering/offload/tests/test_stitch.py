@@ -4129,3 +4129,60 @@ def test_a_failed_fine_read_keeps_the_1khz_answer(monkeypatch):
         raise st.ToolError("ffmpeg failed: boom")
     monkeypatch.setattr(st, "pcm", broken)
     assert st.fine_offset("o", "r", [1.0] * 3000, 10.0, 1.25) == 1.25
+
+
+def _gpu_reads(monkeypatch):
+    monkeypatch.setenv("TIERING_QSV", "1")
+    monkeypatch.setenv("TIERING_QSV_DEVICE", "/dev/dri/renderD129")
+    monkeypatch.delenv("TIERING_HWDEC", raising=False)
+    cmds = []
+    monkeypatch.setattr(st, "run", lambda c, **k: cmds.append(c) or subprocess.CompletedProcess(c, 0, b"", b""))
+    return cmds
+
+
+def test_4k_grey_frames_are_shrunk_on_the_gpu_before_the_download_and_read_as_before_when_that_gives_none(monkeypatch):
+    cmds = _gpu_reads(monkeypatch)
+    st.grey_frames("in.mkv", 0, 3, big=True)
+    gpu, again = cmds
+    assert gpu[gpu.index("-hwaccel_output_format") + 1] == "vaapi"
+    vf = gpu[gpu.index("-vf") + 1]
+    assert vf.startswith("scale_vaapi=w=trunc(iw/16)*2:h=trunc(ih/16)*2,hwdownload,format=nv12|p010le,scale=32:18:flags=area")
+    assert "-hwaccel_output_format" not in again and again[again.index("-vf") + 1].startswith("scale=32:18")
+    cmds.clear()
+    st.grey_frames("in.mkv", 0, 3)  # not 4K
+    st.grey_frames("in.mkv", 0, 3, "crop=3840:1600:0:280", big=True)  # a crop does not run on GPU frames
+    st.grey_frames("in.mkv", 0, 3, size=(96, 80), big=True)  # full-size pictures
+    assert len(cmds) == 3 and not any("scale_vaapi" in c[c.index("-vf") + 1] for c in cmds)
+    monkeypatch.setenv("TIERING_HWDEC", "0")
+    cmds.clear()
+    st.grey_frames("in.mkv", 0, 3, big=True)
+    assert len(cmds) == 1 and "scale_vaapi" not in cmds[0][cmds[0].index("-vf") + 1]
+
+
+def test_a_sparse_area_read_drops_the_frames_it_does_not_want_on_the_gpu(monkeypatch):
+    cmds = _gpu_reads(monkeypatch)
+    st.active_area("in.mkv", 0, 20, 3840, 2160, keys=False, every=1.0)
+    st.active_area("in.mkv", 0, 20, 3840, 2160, keys=False)
+    sparse, full = cmds
+    vf = sparse[sparse.index("-vf") + 1]
+    assert vf.startswith("select='isnan(prev_selected_t)+gte(t-prev_selected_t,1.0)',hwdownload,format=nv12|p010le,cropdetect=")
+    assert sparse[sparse.index("-hwaccel_output_format") + 1] == "vaapi"
+    assert full[full.index("-vf") + 1].startswith("cropdetect=") and "-hwaccel_output_format" not in full
+
+
+def test_a_subtitle_read_gets_a_tenth_of_the_time_an_audio_encode_does():
+    assert st.aux_limit(["ffmpeg", "-vn", "-an", "-c:s", "srt"]) == st.SUB_TIMEOUT_S
+    assert st.aux_limit(["ffmpeg", "-vn", "-sn", "-c:a", "ac3"]) == st.AUDIO_TIMEOUT_S
+    assert st.SUB_TIMEOUT_S[0] + st.SUB_TIMEOUT_S[1] * 20 <= (st.AUDIO_TIMEOUT_S[0] + st.AUDIO_TIMEOUT_S[1] * 20) / 9
+
+
+def test_the_video_encoders_settings_of_every_plan_path_carry_the_donors_tags():
+    import ast
+    import inspect
+    tree = ast.parse(inspect.getsource(st))
+    sites = [n for n in ast.walk(tree) if isinstance(n, ast.Call) and getattr(n.func, "id", "") == "dict"
+             and {"enc", "trc", "hdr"} <= {k.arg for k in n.keywords}]
+    assert len(sites) >= 2  # v and v2 of the plan
+    for n in sites:
+        d = [k.value for k in n.keywords if k.arg == "donor"]
+        assert d and getattr(d[0].func, "id", "") == "donor_tags"
