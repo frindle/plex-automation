@@ -5632,9 +5632,9 @@ def donor_tags(ovs, rv):
 
 def tag_gap(v):
     """(setparams filter, bool): our matrix and range where the donor has none, without which ffmpeg guesses and converts;
-    and whether it has another one than ours. A tone map sets them all"""
-    d = {} if "tonemap" in (v.get("pre_vf") or "") else v.get("donor") or {}
-    gap = [k for k in d if v.get(k) not in (None, "unknown", d[k])]
+    and whether it has another one than ours (BT.601 has two names). A tone map, before or after the scaling, sets them all"""
+    d = {} if "tonemap" in "%s%s" % (v.get("pre_vf"), v.get("post_vf")) else v.get("donor") or {}
+    gap = [k for k in d if v.get(k) not in (None, "unknown", d[k]) and {v[k], d[k]} != {"bt470bg", "smpte170m"}]
     fill = ":".join("%s=%s" % ({"space": "colorspace"}.get(k, k), v[k]) for k in gap if not d[k])
     return "setparams=" * bool(fill) + fill, any(d[k] for k in gap)
 

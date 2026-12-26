@@ -2776,6 +2776,15 @@ def test_donor_tags_leave_an_untagged_original_and_a_tone_map_alone():
     d = {"space": "bt2020nc", "range": None}
     assert st.tag_gap(dict(TONE_V, space="unknown", donor=d)) == ("", False) == st.tag_gap(TONE_V)
     assert st.tag_gap(dict(TONE_V, space="bt709", range="tv", donor=d, pre_vf=st.tonemap_vf(PQ_TAGS, "yuv420p"))) == ("", False)
+    for rsz in ((1920, 1080), (3840, 2160)):  # a larger donor is tone mapped after the scaling, in post_vf
+        x = st.donor_vf((1920, 1080), (1920, 1080, 0, 0), rsz, rsz + (0, 0), tone=st.tonemap_vf(PQ_TAGS, "yuv420p"))
+        assert st.tag_gap(dict(TONE_V, space="bt709", range="tv", donor=dict(d, range="tv"), **x)) == ("", False), x
+
+
+def test_the_two_names_of_bt601_are_one_matrix():
+    v = dict(TONE_V, space="smpte170m", range="tv")
+    assert st.tag_gap(dict(v, donor={"space": "bt470bg", "range": "tv"})) == ("", False)
+    assert st.tag_gap(dict(v, donor={"space": "bt709", "range": "tv"})) == ("", True)
 
 
 def test_gpu_floors_use_gpu_filters_and_the_freeze_graph(monkeypatch):
