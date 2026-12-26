@@ -653,6 +653,28 @@ def test_a_rescue_needing_a_parked_chunk_ends_the_fill_instead_of_waiting_for_ev
     assert not r.ok and r.reason == ops.REASON_CHUNK_MISMATCH
 
 
+def test_a_rebuild_that_gives_up_to_the_torrent_does_not_list_a_parked_chunk(tmp_path, monkeypatch):
+    p = Promoted(tmp_path)
+    lo, wrote = 12 * MIB + 1000, []  # chunk 0 of the middle
+    rescue = _WaitingRescue()
+    rescue.ANSWERS = {**rescue.ANSWERS, "needed": [], "abandon": True}  # it had rebuilt bytes in the stub
+    rescue.error = lambda: RuntimeError("gave up") if p.hook.bad else None
+
+    class Torrent:  # it answers only once the chunk is parked
+        path = "/torrent/x"
+        start = starting = eta = lambda self, *a: None
+
+        def alive(self):
+            return bool(p.hook.bad)
+
+    atomic = ops._write_atomic
+    monkeypatch.setattr(ops, "_write_atomic", lambda path, b: (wrote.append((str(path), b)), atomic(path, b))[1])
+    p.env.promote(LossyReader(p.env.data, [(lo, lo + 300_000)]), repair=p.hook, rescue=rescue, torrent=Torrent())
+    lists = [b.decode().split() for path, b in wrote if path.endswith(".fill")]
+    parked = {str(o) for o in p.hook.bad}
+    assert parked and lists and not parked & set(lists[0])
+
+
 # ---- after a live stitch: the exact original back (Hook.restore)
 
 class Reader(FakeUsenet):

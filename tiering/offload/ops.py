@@ -3178,7 +3178,7 @@ def _fill_middle(reader, row, stub, lib, chunk_size, digests, fpath, want, retry
                         done.difference_update(bad)
                         unlisted.difference_update(bad)
                         _write_atomic(fpath, "".join(
-                            f"{start + k * chunk_size}\n" for k in sorted(done - unlisted)).encode())
+                            f"{start + k * chunk_size}\n" for k in sorted(done - unlisted - parked)).encode())
                         os.close(ffd)
                         ffd = os.open(fpath, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644)
                     resc, owned = None, set()
