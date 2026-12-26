@@ -2751,16 +2751,21 @@ def test_gpu_chain_takes_a_1_to_1_crop_and_pad_of_an_odd_original(monkeypatch):
         assert c[c.index("-vf") + 1] == vf
 
 
-def test_gpu_pad_of_an_hdr_original_is_filled_under_bt709_tags(monkeypatch):
-    # pad_vaapi writes zeros (dark green) into frames tagged PQ or HLG: bt709 tags around it, ours again after
-    donor = dict(zip(("primaries", "trc", "space", "range"), ("bt2020", "smpte2084", "bt2020nc", "tv")))
-    for trc in ("smpte2084", "arib-std-b67"):
-        v = dict(TONE_V, enc="hevc_qsv", pix_fmt="yuv420p10le", **donor, **st.donor_vf((1920, 1080), (1918, 796, 2, 142), (1920, 800), (1918, 796, 0, 2)))
-        v["trc"] = trc
-        assert gpu_cmd(monkeypatch, v)[gpu_cmd(monkeypatch, v).index("-vf") + 1] == (
-            "hwupload,crop=1918:796:0:2,fps=24000/1001,scale_vaapi=w=1918:h=796:format=p010,"
-            "setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv,pad_vaapi=w=1920:h=1080:x=2:y=142,"
-            "setparams=color_primaries=bt2020:color_trc=%s:colorspace=bt2020nc:range=tv,hwmap=derive_device=qsv,format=qsv" % trc)
+@pytest.mark.parametrize("trc, primaries, wrap", (
+    ("smpte2084", "bt2020", "bt2020"), ("arib-std-b67", "bt2020", "bt2020"), ("bt2020-10", "bt2020", "bt2020"),
+    ("smpte2084", None, "unknown"),  # ours names none: never left at bt709
+    ("bt709", "bt709", None), ("smpte170m", "smpte170m", None)))
+def test_gpu_pad_is_filled_under_bt709_primaries_when_the_frames_may_be_bt2020(monkeypatch, trc, primaries, wrap):
+    # pad_vaapi writes zeros (dark green) into frames tagged with bt2020 primaries; matrix, transfer and range stay as they are
+    hdr = trc in st.HDR_TRC
+    v = dict(TONE_V, enc="hevc_qsv", pix_fmt="yuv420p10le", primaries=primaries, trc=trc, space="bt2020nc", range="tv",
+             **st.donor_vf((1920, 1080), (1918, 796, 2, 142), (1920, 800), (1918, 796, 0, 2)))
+    cmd = gpu_cmd(monkeypatch, v)
+    pad = "pad_vaapi=w=1920:h=1080:x=2:y=142"
+    if wrap:
+        pad = "setparams=color_primaries=bt709,%s,setparams=color_primaries=%s" % (pad, wrap)
+    vf = cmd[cmd.index("-vf") + 1]
+    assert "format=p010,%s,hwmap=" % pad in vf or (not hdr and vf.endswith("," + pad)), vf
 
 
 PQ_TAGS = {"color_primaries": "bt2020", "color_transfer": "smpte2084", "color_space": "bt2020nc", "color_range": "tv"}

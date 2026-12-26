@@ -5651,10 +5651,6 @@ GPU_TONE = re.compile(r"zscale=tin=[^,]*,format=gbrpf32le,zscale=p=bt709,tonemap
                       r"zscale=t=bt709:m=bt709:r=limited,format=[^,]*")
 
 
-TAG_FLAGS = (("primaries", "color_primaries"), ("trc", "color_trc"), ("space", "colorspace"), ("range", "range"))
-SDR_TAGS = "setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv"
-
-
 def gpu_frames(v) -> bool:
     # scale_vaapi converts some matrix and range pairs wrongly or not at all (12-25 lab): swscale does those
     return v["enc"].endswith("_qsv") and bool(hw_dec()) and not tag_gap(v)[1]
@@ -5676,8 +5672,8 @@ def gpu_video_filter(v, pf):
             m = re.fullmatch(r"pad=(\d+):(\d+):(\d+):(\d+):black", x)
             if m:
                 x = "pad_vaapi=w=%s:h=%s:x=%s:y=%s" % m.groups()
-                if v.get("trc") in HDR_TRC:  # frames tagged PQ or HLG get a zero fill (green); under bt709 it is black
-                    x = ",".join((SDR_TAGS, x, "setparams=" + ":".join("%s=%s" % (f, v[k]) for k, f in TAG_FLAGS if v.get(k) not in (None, "unknown"))))
+                if v.get("primaries") == "bt2020" or v.get("trc") in HDR_TRC:  # under bt2020 primaries the fill is 0/0/0, green (lab)
+                    x = "setparams=color_primaries=bt709,%s,setparams=color_primaries=%s" % (x, v.get("primaries") or "unknown")
             elif x in gpu:
                 x = gpu[x]
             elif not (x.startswith("crop=") or x == FREEZE):
@@ -5692,7 +5688,7 @@ def gpu_video_filter(v, pf):
     tags = "setparams=color_primaries=%s:color_trc=%s:colorspace=%s:range=%s" % tuple(
         v.get(k) if v.get(k) not in (None, "unknown") else d for k, d in
         (("primaries", "bt709"), ("trc", "bt709"), ("space", "bt709"), ("range", "tv")))
-    # pad_vaapi's fill follows the colour tags, not the pixel format: frames tagged PQ get zeros (grey bars of 69-75 after
+    # pad_vaapi's fill follows the primaries tag, not the pixel format: bt2020 frames get zeros (grey bars of 69-75 after
     # the tone map, lab). Behind the tone map and its SDR tags it fills limited-range black, so the post filters run there
     qsv = ["hwmap=derive_device=qsv", "format=qsv"]
     head = ["hwupload"] + list(filter(None, tag_gap(v)[:1])) + ["setfield=mode=prog"] * (v.get("fake_il") is not None) + pre + [
