@@ -992,7 +992,9 @@ def test_a_held_stretch_is_tried_while_the_torrent_has_nothing_past_it(tmp_path,
     rd.hung = set()
 
     def read_range(path, off, n):
-        if off >= hi and fake.taken is not None and not fake.gave:
+        # the fill's own reads also before the take: six at once could bring them all while the search still probes
+        fill = threading.current_thread().name.startswith("promote-fetch")
+        if off >= hi and not fake.gave and (fill or fake.taken is not None):
             if path == TPATH:
                 waits.set()
                 raise NotYet()
@@ -1005,7 +1007,7 @@ def test_a_held_stretch_is_tried_while_the_torrent_has_nothing_past_it(tmp_path,
         give()
         rd.up.set()
     fake.give_way = give_way
-    late = threading.Timer(15, rd.up.set)
+    late = threading.Timer(15, lambda: (waits.set(), rd.up.set()))  # too late is a failure below, never a hang
     late.start()
     t0 = time.monotonic()
     r = env.promote(rd, torrent=hook, urgent=lambda: True, want=lambda: lo, rescue=fake)
