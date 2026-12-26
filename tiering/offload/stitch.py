@@ -4094,14 +4094,11 @@ PIC_MARGIN = 0.5          # the fine alignment's best offset beats its runner-up
 def sound_times(path, lo, dur):
     """packet times of the original's first audio track in [lo, lo+dur) from the container's index: a seek and a short
     read of the file, no decode"""
-    r = run(["ffprobe", "-v", "error", "-select_streams", "a:0", "-show_entries", "packet=pts_time", "-of", "csv=p=0",
-             "-read_intervals", "%.3f%%+%.3f" % (max(0.0, lo), dur), path])
-    ts = []
-    for x in r.stdout.decode("utf-8", "replace").split():
-        try:
-            ts.append(float(x.strip(",")))
-        except ValueError:
-            pass
+    # no -select_streams: it hides the picture track, the only one in the index, and ffprobe then reads from the file's start
+    d = ffprobe_json(path, "-show_entries", "stream=index,codec_type:packet=stream_index,pts_time",
+                     "-read_intervals", "%.3f%%+%.3f" % (max(0.0, lo), dur))
+    au = next((x["index"] for x in d.get("streams", []) if x.get("codec_type") == "audio"), None)
+    ts = [float(x["pts_time"]) for x in d.get("packets", []) if x["stream_index"] == au and "pts_time" in x]
     return [t for t in ts if lo - 0.01 <= t < lo + dur]  # a seek lands a packet or more early
 
 

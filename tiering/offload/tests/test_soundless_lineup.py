@@ -204,6 +204,25 @@ def test_sound_times_reads_the_packet_index_where_a_track_ends_early(tmp_path):
     assert st.sound_times(f, 8.0, 1.5) == []
 
 
+def test_sound_times_seeks_and_does_not_read_the_movie_from_its_start(tmp_path):
+    import shutil
+    import subprocess
+    if not shutil.which("ffmpeg") or not os.path.exists("/proc/self/io"):
+        pytest.skip("no ffmpeg or no byte count")
+    f, raw = str(tmp_path / "a.mkv"), str(tmp_path / "a.nut")
+    subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-f", "lavfi", "-i", "color=c=gray:s=320x240:r=5:d=40", "-f", "lavfi",
+                    "-i", "sine=d=40", "-pix_fmt", "yuv420p", "-c:v", "rawvideo", "-c:a", "ac3", raw], check=True)
+    # raw pictures (no video encode) copied into an mkv: its index lists the picture track alone, as in a movie
+    subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-i", raw, "-c", "copy", "-allow_raw_vfw", "1", f], check=True)
+
+    def read_so_far():
+        return int(open("/proc/self/io").read().split()[1])  # rchar, finished children included
+    n = read_so_far()
+    ts = st.sound_times(f, 35.0, 1.5)
+    assert ts and 34.9 <= min(ts) and max(ts) < 36.5
+    assert read_so_far() - n < os.path.getsize(f) / 4  # it lies at 7/8 of the file
+
+
 def test_every_path_gives_livestitch_what_its_plan_log_reads(monkeypatch):
     # livestitch logs al["path"], al["confidence"] and each read's (who, ..., seconds) of prep["align"] whenever it has reads
     for kw, tail in ((dict(), 20.0), (dict(sound_end=0.0), 20.0)):
