@@ -4370,26 +4370,28 @@ def thd_out_timing(data):
 
 THD_BITS = (24, 20, 16, 14, 12, 10, 8)  # significant bits an encode tries in turn while its units are larger than the room
 THD_RATES = (48000, 96000, 192000)      # a unit is 1/1200 s at these: the grid frame_copy places units on
-THD_MAX_CH = 6                          # the widest layout ffmpeg's TrueHD encoder writes (5.1)
+THD_LAYOUT = {2: "stereo", 6: "5.1", 8: "7.1"}  # the layouts of the originals we rebuild, by channels (8: two encodes, thd8_merge); no other layout can be told apart by its count
 THD_MAJOR_UNITS = 16                    # units between the encoder's major syncs (its max_interval)
 THD_FIRST_UNITS = THD_MAJOR_UNITS       # the first join's check byte is probed from this many units: a shorter encode has no major sync before its end
 THD_PROBE_UNITS = 4800                  # a long gap's bit depth is chosen from encodes this long (4 s at 48 kHz) spread over the gap
 
 
-def thd_quant(bits, ch):
-    """the -af tail that hands the TrueHD encoder `bits` significant bits: the samples rounded to that many with one step of
+def thd_quant(bits, ch, rate):
+    """the -af tail that hands the TrueHD encoder `bits` significant bits: the rate and layout of the original's (aeval wants one
+    expression per channel, and nothing may convert after the dither), then the samples rounded to that many with one step of
     triangular dither (random() keeps its state per expression, one per channel), as s32. 24 and up: the encoder's own."""
+    f = "aformat=sample_rates=%d:channel_layouts=%s" % (rate, THD_LAYOUT[ch])
     if bits >= 24:
-        return "aformat=sample_fmts=s32p"
+        return f + ":sample_fmts=s32p"
     q = 1 << (bits - 1)
     e = "|".join("floor(val(%d)*%d+random(0)-random(0)+0.5)/%d" % (c, q, q) for c in range(ch))
-    return "aeval=%s:c=same,aformat=sample_fmts=s32p" % e
+    return "%s,aeval=%s:c=same,aformat=sample_fmts=s32p" % (f, e)
 
 
 def thd_guard(t):
-    """a ToolError when ffmpeg's TrueHD encoder cannot write track t's layout or rate on the grid frame_copy places units on"""
-    if t["ch"] > THD_MAX_CH and t["ch"] != 8:  # 7.1 is two encodes merged (thd8_merge)
-        raise ToolError("ffmpeg's TrueHD encoder writes %d channels at most, the original has %d" % (THD_MAX_CH, t["ch"]))
+    """a ToolError when track t's layout is not one the TrueHD encoder is given as it is, or its rate is off the grid frame_copy places units on"""
+    if t["ch"] not in THD_LAYOUT:
+        raise ToolError("a TrueHD original of %d channels: only 2, 6 and 8 are rebuilt" % t["ch"])
     if t.get("rate") not in THD_RATES:
         raise ToolError("a TrueHD unit is 1/1200 s only at %s Hz, not %s" % ("/".join(map(str, THD_RATES)), t.get("rate")))
 
@@ -4439,7 +4441,7 @@ def thd8_graph(idx, af, rate, bits):
     """ffmpeg's -filter_complex for 7.1: donor stream idx (after the filter af) as a 5.1(side) encode [a], and a 4.0 encode [b] with the
     back pair in channels 2-3 (silent FL, FR). The layout is set before thd_quant: nothing may convert after the dither"""
     # shortcut: inside a gap the 5.1 presentation has no back channels and the stereo one no centre, only a device that cannot decode 7.1 notices
-    pre = ",".join(x for x in (af, "aformat=sample_rates=%d:channel_layouts=7.1" % rate, thd_quant(bits, 8)) if x)
+    pre = ",".join(x for x in (af, thd_quant(bits, 8, rate)) if x)
     return "[0:a:%d]%s,asplit[x][y];[x]pan=5.1(side)|c0=c0|c1=c1|c2=c2|c3=c3|c4=c6|c5=c7[a];[y]pan=4.0|c2=c4|c3=c5[b]" % (idx, pre)
 
 
@@ -4616,7 +4618,8 @@ def aux_map(t, idx, af, thd):
         return ["-filter_complex_threads", "1", "-filter_complex", thd8_graph(idx, af, rate, bits), "-map", "[a]", "-map", "[b]", "-vn", "-sn",
                 "-c:a", audio_enc(t)], None
     if t["codec"] == "A_TRUEHD":
-        af = ",".join(x for x in (af, thd_quant(bits, ch)) if x)
+        af = ",".join(x for x in (af, thd_quant(bits, ch, rate)) if x)
+        return ["-map", "0:a:%d" % idx, "-vn", "-sn", "-c:a", audio_enc(t)], af  # thd_quant's aformat is the rate and layout: no sample changes after the dither (ffmpeg 7.1 only renames 5.1 to 5.1(side))
     return ["-map", "0:a:%d" % idx, "-vn", "-sn", "-c:a", audio_enc(t), "-ar", str(rate), "-ac", str(ch)], af
 
 
@@ -5589,6 +5592,13 @@ def rebuild_blockers(path):
         if gap > CUE_HOLE_MAX_S:
             return f"video cues stop at {ct[-1]:.0f} s of {dur:.0f} s" if at == ct[-1] and dur > 0 and gap == dur - ct[-1] \
                 else f"video cue gap of {gap:.0f} s at {at:.0f} s"
+        for t in tr:  # a 7.1 sync the plan cannot make ours from: the file's first major sync says the layout (after the cue checks: the read stops at a cue)
+            if t["codec"] == "A_TRUEHD" and t["ch"] == 8 and (
+                    pre := [x for x in window_packets(m, 0, 2, want={t["number"]}).get(t["number"], []) if frame_sync(t["codec"], x[2])]):
+                try:
+                    thd_sync(8, pre)
+                except ToolError as e:
+                    return str(e)
         for x in vt:
             if why := dv_blocker(x["codec"], x["dv"], base_colour(x), carry=True):
                 return why

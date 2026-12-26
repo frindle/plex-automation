@@ -56,9 +56,9 @@ def donor(tmp, kind, secs, seed=2):
 def stretch(src, ss, n, ch, bits, dch):
     """what thd_make does: n units from donor `src` at ss seconds, in `ch` channels, at `bits`, from a major sync"""
     out = os.path.join(os.path.dirname(str(src)), "enc.mka")
-    af = ",".join(x for x in (stitch.donor_filter(ch, dch, 0), stitch.thd_quant(bits, ch)) if x)
+    af = ",".join(x for x in (stitch.donor_filter(ch, dch, 0), stitch.thd_quant(bits, ch, 48000)) if x)
     ff("-ss", "%.6f" % ss, "-t", "%.6f" % ((n + 2) * D), "-i", str(src), "-map", "0:a:0", "-vn", "-c:a", "truehd", "-strict", "-2",
-       "-ar", "48000", "-ac", str(ch), "-af", af, out)
+       "-af", af, out)
     return stitch.thd_whole(mkv_units(out), n)
 
 
@@ -229,7 +229,7 @@ def test_retiming_a_donor_that_already_continues_the_timing_changes_no_byte(tmp_
 def test_a_layout_or_rate_the_encoder_cannot_write_is_refused():
     stitch.thd_guard({"ch": 6, "rate": 48000})
     stitch.thd_guard({"ch": 8, "rate": 48000})
-    for t in ({"ch": 7, "rate": 48000}, {"ch": 10, "rate": 48000}, {"ch": 6, "rate": 44100}, {"ch": 8, "rate": 44100}):
+    for t in ({"ch": 5, "rate": 48000}, {"ch": 7, "rate": 48000}, {"ch": 10, "rate": 48000}, {"ch": 6, "rate": 44100}, {"ch": 8, "rate": 44100}):
         with pytest.raises(stitch.ToolError):
             stitch.thd_guard(t)
 
@@ -442,8 +442,14 @@ def test_the_graph_and_the_filter_follow_the_layout_of_the_track():
     assert "aformat=sample_rates=96000:" in stitch.aux_map({**T8, "rate": 96000}, 2, None, bits(24))[0][3]
     t6 = {"number": 1, "codec": "A_TRUEHD", "ch": 6, "rate": 48000}
     m, af = stitch.aux_map(t6, 3, "volume=2", bits(16))
-    assert "-filter_complex" not in m and m[m.index("-map") + 1] == "0:a:3" and m[m.index("-ac") + 1] == "6"
-    assert af == "volume=2," + stitch.thd_quant(16, 6) and stitch.aux_map(t6, 3, None, bits(24))[1] == "aformat=sample_fmts=s32p"
+    assert "-filter_complex" not in m and m[m.index("-map") + 1] == "0:a:3"
+    assert af == "volume=2," + stitch.thd_quant(16, 6, 48000)
+    assert stitch.aux_map(t6, 3, None, bits(24))[1] == "aformat=sample_rates=48000:channel_layouts=5.1:sample_fmts=s32p"
+    t2 = {**t6, "ch": 2}
+    assert stitch.aux_map(t2, 3, None, bits(24))[1] == "aformat=sample_rates=48000:channel_layouts=stereo:sample_fmts=s32p"
+    for t in (t2, t6, T8):  # the rate and layout are the dither's aformat: the command converts nothing after it
+        assert "-ac" not in stitch.aux_map(t, 3, None, bits(24))[0] and "-ar" not in stitch.aux_map(t, 3, None, bits(24))[0]
+    assert "-ac" in stitch.aux_map({**t6, "codec": "A_AC3"}, 3, None, {})[0]  # another codec's command is as it was
     assert stitch.aux_map({**t6, "codec": "A_AC3"}, 3, "volume=2", {})[1] == "volume=2"  # no run, no bits: another codec
 
 
@@ -463,8 +469,8 @@ def test_an_8_channel_original_needs_a_plain_7_1_sync_to_make_ours_from():
 
 def test_the_gate_refuses_the_layouts_and_rates_the_rebuild_refuses():
     ok = {"codec": "A_TRUEHD", "ch": 8, "rate": 48000}
-    assert stitch.audio_blocker(ok) is None and stitch.audio_blocker({**ok, "ch": 6}) is None
-    for bad in ({**ok, "ch": 7}, {**ok, "ch": 10}, {**ok, "rate": 44100}):
+    assert stitch.audio_blocker(ok) is None and stitch.audio_blocker({**ok, "ch": 6}) is None and stitch.audio_blocker({**ok, "ch": 2}) is None
+    for bad in ({**ok, "ch": 1}, {**ok, "ch": 3}, {**ok, "ch": 4}, {**ok, "ch": 5}, {**ok, "ch": 7}, {**ok, "ch": 10}, {**ok, "rate": 44100}):
         assert stitch.audio_blocker(bad)
 
 

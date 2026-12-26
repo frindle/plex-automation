@@ -712,3 +712,30 @@ def test_donor_rpus_reads_an_av1_donors_metadata_obus_by_display_time(tmp_path):
         assert st.donor_av1_meta({"w": 640, "h": 360}, dict(v, post_vf="x"), rv, m, {1: 2.0}) is None
     finally:
         m.f.close()
+
+
+def test_an_untagged_donor_gets_the_originals_colour_tags_filled_in_by_the_encode(av1_ffmpeg, tmp_path, monkeypatch):
+    """the recorded encode of the test above is from before this fill, so the decision is read off the plan's video settings
+    and the command made from them; nothing is encoded"""
+    monkeypatch.setattr(st, "av1_seq_edits", lambda *a: {})
+    monkeypatch.setattr(st, "_AV1_FIT", {})
+    if "librav1e" not in subprocess.run(["ffmpeg", "-hide_banner", "-encoders"], capture_output=True, text=True).stdout:
+        pytest.skip("no librav1e")
+    orig, donor = str(tmp_path / "rav1e.mkv"), str(tmp_path / "donor.mkv")
+    _ff(*SRC, "-pix_fmt", "yuv420p10le", "-color_primaries", "bt709", "-color_trc", "bt709", "-colorspace", "bt709",
+        "-c:v", "librav1e", "-speed", "10", "-qp", "100", "-g", str(FPS), "-c:a", "ac3", orig)
+    _ff(*SRC, *DONORS["sdr"], "-c:a", "ac3", donor)
+    assert st.rebuild_blockers(orig) is None  # the probe encode of the header, recorded: the plan finds its answer
+    seen, real = [], st.plan
+
+    def stop(a, rep, work):
+        seen.append(real(a, rep, work).v)
+        raise KeyboardInterrupt
+    monkeypatch.setattr(st, "plan", stop)
+    with pytest.raises(KeyboardInterrupt):
+        st.main(["--orig", orig, "--repl", donor, "--t0", str(T0), "--len", str(LEN), "--out", str(tmp_path / "out"), "--video-encoder", "libaom-av1"])
+    v = seen[0]
+    assert v["space"] == "bt709" and v["donor"]["space"] is None  # ours is tagged, the donor's pictures are not
+    c = st.video_cmd(v, donor, 0, 1.0, 1e6, 2e6, 2e6, [], str(tmp_path / "o.mkv"))
+    assert c[c.index("-vf") + 1].startswith("setparams=colorspace=bt709,")
+
