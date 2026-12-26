@@ -5119,7 +5119,11 @@ def eac3_traits(data):
     """(bit/s, dialnorm in dB) of the independent E-AC-3 frame (bsid 11 to 16) the packet `data` opens with, or None: a receiver
     plays a frame of another dialnorm at another loudness (the decoder in ffmpeg ignores it), and a frame of another size is no
     continuation. An AC-3 core (bsid 10 or less, as on a Blu-ray 7.1) has other fields: None, the encode keeps its old options"""
-    f = audunits.split("A_EAC3", data, getattr(data, "lace", 0))[0] if data[:2] == b"\x0b\x77" else b""
+    try:
+        f = audunits.unlace(data, getattr(data, "lace", 0))[0]
+    except (ValueError, IndexError):
+        f = b""
+    f = audunits.split("A_EAC3", f)[0] if f[:2] == b"\x0b\x77" else b""
     if len(f) < 7 or not 11 <= f[5] >> 3 <= 16 or f[2] >> 6 or f[4] >> 6 == 3:
         return None
     return int(len(f) * 8 * (48000, 44100, 32000)[f[4] >> 6] / (256 * (1, 2, 3, 6)[f[4] >> 4 & 3])), -(f[5] << 2 & 28 | f[6] >> 6 or 31)
@@ -7374,8 +7378,9 @@ def _plan(a, rep, work, beside, due):
             continue
         copy_pk[n] = [(n, tk(g), d_, tk(du)) for g, d_, du in fr]
         aux += copy_pk[n]
-        if post is not None:  # place() takes the units on both sides of the gap too
-            lay[n] = (min(lo_n, copy_pk[n][0][1]), max(hi_n, copy_pk[n][-1][1] + 1), (lay.get(n) or (0, 0, ivt))[2])
+        # place() takes the units on both sides of the gap too, and a first frame ahead of an edge worked out from a laced block's rounded times
+        lay[n] = (min(lo_n, copy_pk[n][0][1]), max(hi_n, copy_pk[n][-1][1] + 1), (lay.get(n) or (0, 0, ivt))[2])
+        if post is not None:
             tvoids += tv
             s["notes"].append("frame copy seams: the run starts on the donor's major sync %d units before the gap and ends on the "
                               "original's, %d units after it; %d of the original's units voided" % (k, len(post) - 1, len(tv)))
