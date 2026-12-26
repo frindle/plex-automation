@@ -7415,6 +7415,12 @@ def _plan(a, rep, work, beside, due):
         ([(seconds, data, seconds long or None)] of its packets, whether its CodecPrivate differs from the original's)"""
         if t["codec"] == "A_TRUEHD" and t["number"] in thd:
             return thd_block(t, idx, ss, dur), False
+        rt = [x for x in rtr if x["type"] == t["type"]]
+        if t["type"] == 17 and idx < len(rt) and rt[idx]["codec"] == t["codec"] and not rt[idx].get("enc"):
+            # as they are: ffmpeg reads on to the track's next line, past the window, with few lines the rest of the film
+            # shortcut: other text formats still go through ffmpeg, until a release with one is seen to be slow
+            lo = ss + adj.get(t["number"], 0.0) - so + _mkv_start(rm)
+            return [(x[0] - lo, x[2], x[3]) for x in window_packets(rm, lo, lo + dur, want={rt[idx]["number"]}).get(rt[idx]["number"], [])], False
         if t["type"] == 2 and fdk_profile(t):  # HE-AAC: fdkaac, its packets split from the ADTS (they fit the original's config)
             t0 = time.time()
             with tempfile.TemporaryDirectory(dir=os.path.dirname(out)) as d:
