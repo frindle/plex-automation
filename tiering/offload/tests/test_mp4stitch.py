@@ -728,6 +728,47 @@ def test_quick_sync_decode_stays_on_the_gpu_until_the_finished_picture(monkeypat
     assert r[-4:] == ["-y", "-f", "rawvideo", "g.raw"] and "-pix_fmt" not in r and "yuv4mpegpipe" not in r
 
 
+@pytest.mark.parametrize("gpu", [True, False])
+def test_a_donor_with_missing_equal_or_other_colour_tags_in_the_decode_command(monkeypatch, gpu):
+    monkeypatch.setattr(st, "intel_node", lambda: "/dev/dri/renderD128")
+    v = {"enc": "hevc_qsv", "w": 1280, "h": 720, "fps": Fraction(24), "pix_fmt": "yuv420p", "space": "bt709", "range": "tv"}
+    vf = lambda donor, raw=None: (lambda c: (c[c.index("-vf") + 1], c))(m4._dec_cmd(  # noqa: E731
+        SimpleNamespace(gpu=gpu, v=dict(v, donor=donor), repl="r.mkv"), 12.0, 48, raw=raw))
+    same = vf({"space": "bt709", "range": "tv"})[0]
+    assert "setparams" not in same and ("scale_vaapi" in same) is gpu  # equal tags: as before
+    miss = vf({"space": None, "range": "tv"})[0]
+    assert miss.startswith(("hwupload," if gpu else "") + "setparams=colorspace=bt709") and ("scale_vaapi" in miss) is gpu  # ours go on, no conversion
+    f, c = vf({"space": "bt601", "range": "tv"})
+    assert "scale_vaapi" not in f and "lanczos" in f and "hwdownload" not in f  # swscale converts; still no CPU encode
+    f, c = vf({"space": "bt601", "range": "tv"}, raw="g.raw")
+    if gpu:  # the spool still gets the GPU encoder's raw format
+        assert c[-4:] == ["-y", "-f", "rawvideo", "g.raw"] and c[c.index("-pix_fmt") + 1] == "nv12"
+    assert "libx264" not in c and "libx265" not in c
+
+
+@pytest.mark.parametrize("raw", [None, "g.raw"])
+def test_a_donor_with_another_matrix_or_range_is_converted_by_the_decode_output_options(raw):
+    v = {"enc": "hevc_qsv", "w": 1280, "h": 720, "fps": Fraction(24), "pix_fmt": "yuv420p10le", "space": "bt2020nc", "range": "tv"}
+    c = lambda donor: m4._dec_cmd(SimpleNamespace(gpu=True, v=dict(v, donor=donor), repl="r.mkv"), 12.0, 48, raw=raw)  # noqa: E731
+    for donor in ({"space": "bt709", "range": "tv"}, {"space": "bt2020nc", "range": "pc"}, {"space": None, "range": "pc"}):
+        o = c(donor)
+        assert o[o.index("-colorspace") + 1] == "bt2020nc" and o[o.index("-color_range") + 1] == "tv"
+        assert o.index("-colorspace") < o.index("-f") and "scale_vaapi" not in o[o.index("-vf") + 1]
+    for donor in ({"space": "bt2020nc", "range": "tv"}, {"space": None, "range": None}, None):
+        assert "-colorspace" not in c(donor) and "-color_range" not in c(donor)
+
+
+def test_plan_hands_the_donors_tags_to_the_encoders_settings():
+    import ast
+    import inspect
+    fn = next(n for n in ast.walk(ast.parse(inspect.getsource(m4))) if isinstance(n, ast.FunctionDef) and n.name == "_plan")
+    sites = [n for n in ast.walk(fn) if isinstance(n, ast.Call) and getattr(n.func, "id", "") == "dict" and {"enc", "trc", "hdr"} <= {k.arg for k in n.keywords}]
+    assert sites
+    for n in sites:
+        d = [k.value for k in n.keywords if k.arg == "donor"]
+        assert d and d[0].func.attr == "donor_tags"
+
+
 def test_spool_decode_must_fill_the_file_with_whole_pictures(tmp_path):
     raw = tmp_path / "r"
     cmd = lambda n: ["python3", "-c", "open(%r, 'wb').write(b'x' * %d)" % (str(raw), n)]  # noqa: E731
@@ -1785,6 +1826,8 @@ def test_nal_gop_running_past_the_replacements_end_takes_the_spool(monkeypatch, 
     (None, {"pre_vf": "scale=4:4"}, 2, "filter"),
     (None, {"fit": True}, 2, "filter"),
     (None, {"fake_il": 1}, 2, "filter"),
+    (None, {"space": "bt2020nc", "donor": {"space": "smpte170m", "range": None}}, 2, "filter"),  # another matrix: the converting decode
+    (None, {"range": "tv", "donor": {"space": None, "range": "pc"}}, 2, "filter"),
     ({"width": 4}, None, 2, "size"),
 ])
 def test_nal_plan_refuses_what_qsvenc_would_not_see_as_ffmpeg_does(monkeypatch, rv, v, w, why):

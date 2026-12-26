@@ -2778,6 +2778,15 @@ def test_donor_tags_leave_an_untagged_original_and_a_tone_map_alone():
     d = {"space": "bt2020nc", "range": None}
     assert st.tag_gap(dict(TONE_V, space="unknown", donor=d)) == ("", False) == st.tag_gap(TONE_V)
     assert st.tag_gap(dict(TONE_V, space="bt709", range="tv", donor=d, pre_vf=st.tonemap_vf(PQ_TAGS, "yuv420p"))) == ("", False)
+    for rsz in ((1920, 1080), (3840, 2160)):  # a larger donor is tone mapped after the scaling, in post_vf
+        x = st.donor_vf((1920, 1080), (1920, 1080, 0, 0), rsz, rsz + (0, 0), tone=st.tonemap_vf(PQ_TAGS, "yuv420p"))
+        assert st.tag_gap(dict(TONE_V, space="bt709", range="tv", donor=dict(d, range="tv"), **x)) == ("", False), x
+
+
+def test_the_two_names_of_bt601_are_one_matrix():
+    v = dict(TONE_V, space="smpte170m", range="tv")
+    assert st.tag_gap(dict(v, donor={"space": "bt470bg", "range": "tv"})) == ("", False)
+    assert st.tag_gap(dict(v, donor={"space": "bt709", "range": "tv"})) == ("", True)
 
 
 def test_gpu_floors_use_gpu_filters_and_the_freeze_graph(monkeypatch):
@@ -3429,6 +3438,43 @@ def test_add_meta_replaces_the_encoders_mastering_display_with_the_originals():
     au = st.length_prefixed([enc_md, enc_cll, sl], 4)
     got = list(st.split_nals(st.add_meta(au, 4, [ours]), 4))
     assert got == [st.sei_nal([(5, b"x" * 16)], b"\x4e\x01"), ours, sl]
+
+
+def test_add_meta_leaves_no_light_level_of_the_donors_when_the_original_has_only_a_mastering_display():
+    ours = st.static_sei(dict(master="G(1,2)B(3,4)R(5,6)WP(7,8)L(9,1)", cll=None))
+    enc = st.sei_nal([(137, bytes(24)), (144, b"\x00\x09\x00\x09")], b"\x4e\x01")
+    sl = b"\x26\x01\xaf"
+    assert list(st.split_nals(st.add_meta(st.length_prefixed([enc, sl], 4), 4, [ours]), 4)) == [ours, sl]
+
+
+def test_a_profile_8_original_takes_an_hdr10_or_profile_7_donor_but_never_an_sdr_hlg_or_profile_5_one():
+    ovs = dict(_dv(8), color_transfer="smpte2084", color_primaries="bt2020")
+    ok = {"color_transfer": "smpte2084", "color_primaries": "bt2020", "width": 3840, "height": 2160, "pix_fmt": "yuv420p10le"}
+    for rv in (ok, {**ok, **_dv(7, 6)}, {**ok, **_dv(8)}):  # HDR10 only, a disc remux, another profile 8
+        assert st.donor_fit("o.mkv", "r.mkv", 100.0, 0.0, (3840, 2160), ovs, rv, {}) == {}
+    for rv, why in (({**ok, "color_transfer": "bt709"}, "not HDR"), ({**ok, "color_transfer": "arib-std-b67"}, "another kind of HDR"),
+                    ({**ok, **_dv(5, 0)}, "profile 5 only"), ({**ok, **_dv(8, 4), "color_transfer": "arib-std-b67"}, "another kind of HDR")):
+        with pytest.raises(st.Refuse, match=why):
+            st.donor_fit("o.mkv", "r.mkv", 100.0, 0.0, (3840, 2160), ovs, rv, {})
+
+
+def test_a_profile_8_stretch_keeps_its_own_rpu_for_a_profile_7_or_hdr10_donor_and_each_picture_has_one():
+    vt, v, want = _stretch()
+    for rv in (_dv(7, 6), {**_dv(8), "side_data_list": []}):
+        meta, per = st.donor_meta(vt, v, rv, _donor(hp=False), want, [_RPU(99)])
+        assert meta == [_RPU(99)] and per is None  # the donor's profile 7 RPU maps an EL this picture has not
+    au = st.length_prefixed([bytes([1 << 1, 1, 7])], 4)
+    assert sum(st._is_rpu(x) for x in st.split_nals(st.add_meta(au, 4, meta), 4)) == 1
+
+
+def test_donor_rpus_follow_display_time_when_the_donor_stores_pictures_in_decode_order():
+    vt, v, want = _stretch()
+    d = _donor(hp=False, n=0)
+    order = [0, 3, 1, 2, 6, 4, 5, 9, 7, 8, 10]  # B pictures: block order is decode order, times are display times
+    blocks = [(1, i * 0.04, True, st.length_prefixed([bytes([1 << 1, 1, i]), _RPU(i)], 4), 0) for i in order]
+    d.clusters = lambda a, b, strict=False: [(0, 0, 0, blocks)]
+    meta, per = st.donor_meta(vt, v, _dv(8), d, want, [_RPU(99)])
+    assert per == {k: [_RPU(k)] for k in want}
 
 
 @pytest.mark.parametrize("lat_plus1, want", [(5, 3), (1, 0)])
