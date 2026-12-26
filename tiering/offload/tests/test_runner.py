@@ -362,6 +362,17 @@ def test_a_resumed_offload_still_goes_before_the_largest_row(tmp_path, monkeypat
     assert w.ops("demote") == ["cut", "big"]
 
 
+def test_movies_go_before_larger_episodes_and_a_resume_before_both(tmp_path, monkeypatch):
+    w = World(tmp_path, monkeypatch)
+    w.row("ep", 1, w.movie(1, path=_in_folder(w, "Show", "e.mkv")), "whole", size=9 * GB, kind="episode")
+    w.row("film", 2, w.movie(2, path=_in_folder(w, "Film", "m.mkv")), "whole", size=2 * GB, kind="movie")
+    cut = w.movie(3)
+    open(cut, "a").close()  # a kill before the link: the file is still there
+    w.row("cut", 3, cut, "offloading", kind="episode")
+    w.run()
+    assert w.ops("demote") == ["cut", "film", "ep"]
+
+
 def test_dry_run_plans_the_rows_behind_one_too_big_for_the_cap(tmp_path, monkeypatch, caplog):
     w = World(tmp_path, monkeypatch, apply=False, demote_bytes_per_night=int(2.5 * GB))
     w.row("big", 1, w.movie(1), "whole", size=3 * GB)

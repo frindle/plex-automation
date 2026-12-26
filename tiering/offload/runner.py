@@ -5421,8 +5421,9 @@ class Runner:
         for r in todo:
             d = os.path.dirname(r["lib_path"])
             big[d] = max(big[d], int(r.get("size") or 0))
-        todo.sort(key=lambda r: (r["state"] != "offloading", -big[os.path.dirname(r["lib_path"])],
-                                 os.path.dirname(r["lib_path"])))
+        # Movies before TV: Penn's order of 2026-12-25, until the movies are done.
+        todo.sort(key=lambda r: (r["state"] != "offloading", r.get("kind") != "movie",
+                                 -big[os.path.dirname(r["lib_path"])], os.path.dirname(r["lib_path"])))
         if not cfg.apply:
             used = n["bytes"] if n else 0
             for r in todo:
