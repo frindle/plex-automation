@@ -1660,7 +1660,8 @@ def active_area(path, start, dur, w, h, keys=True, vi=0):
     if r.returncode:
         if not m:
             raise ToolError("ffmpeg failed: " + err_text(r.stderr))
-        log.info("cropdetect: ffmpeg exited %d after %d crop lines: %s", r.returncode, len(m), err_text(r.stderr))
+        # the frames were read: the disk alert (it looks for "Input/output error") must not take this for a bad disk
+        log.info("cropdetect: ffmpeg exited %d after %d crop lines: %s", r.returncode, len(m), err_text(r.stderr).replace("Input/output error", "read error"))
     if not m:
         return None
     cw, ch, cx, cy = (int(x) for x in m[-1])
@@ -3888,7 +3889,7 @@ def grey_frames(path, start, dur, vf="", vi=0, keys=False, size=None, big=False)
     if r.returncode:
         if not out:
             raise ToolError("ffmpeg failed: " + err_text(r.stderr))
-        log.info("grey_frames: ffmpeg exited %d after %d frames: %s", r.returncode, len(out), err_text(r.stderr))
+        log.info("grey_frames: ffmpeg exited %d after %d frames: %s", r.returncode, len(out), err_text(r.stderr).replace("Input/output error", "read error"))
     return out
 
 
