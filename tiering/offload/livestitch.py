@@ -625,6 +625,8 @@ class Rescue:
         self._src = None  # (reader, remote)
         self._src_remote = None
         self._tried: list = []  # the releases (remote paths) given up on for this file
+        self._unfit = None  # the last release given up on for its picture (sx.PictureWrong): it serves when no other is left
+        self._unguarded = False  # that has happened: the picture guard only logs from now on
         self.failures: list = []  # why each try failed, for the alert when none is left
         self._cues = None
         self._scale = 1e9
@@ -1424,6 +1426,7 @@ class Rescue:
         shared GPU's encode sessions for a moment; a read of the replacement may have failed), and
         a GPU that still fails hands the stretch to the CPU encoder"""
         t0 = time.monotonic()
+        S.guard_warn = self._unguarded
         for i in range(GPU_TRIES):
             try:
                 return self._build(S, c)
@@ -1610,9 +1613,14 @@ class Rescue:
             try:
                 reader, remote = self._pick(**kw)
             except RescueError as e:
+                if self._unfit:  # a viewer is never left with nothing for a doubt: the release the guard refused serves, as it did before
+                    log.warning("live stitch of %s: no other release; the one whose picture the guard doubted serves", self.id[:8])
+                    self._src_remote, self._unfit, self._unguarded = self._unfit, None, True
+                    return self._source()
                 # the pick's own "no release now" (a provider or an indexer did not answer, none is left):
                 # asked again like any failed pick (_first_source, _again), not a fault of the stretch's layout
                 raise _NoRelease(str(e)) from None
+            self._unfit = None
             size = int(reader.size(remote))
             log.info("live stitch of %s: the release to rebuild from is ready in %.0f s", self.id[:8],
                      time.monotonic() - t0)
@@ -1690,6 +1698,8 @@ class Rescue:
         if serve is not None:
             serve.close()
         self._tried.append(src[1] if src else self._src_remote)
+        if isinstance(e, sx.PictureWrong):
+            self._unfit = self._tried[-1]
         self._src_remote = None
         with self._cv:
             for j in self._jobs:

@@ -17,6 +17,11 @@ import pytest  # noqa: E402
 from tiering.offload import stitch as st  # noqa: E402
 
 
+@pytest.fixture(autouse=True)
+def _no_picture_guard(monkeypatch):  # these encodes are stubs, with no picture to compare (test_picture_guard.py has the guard)
+    monkeypatch.setattr(st, "check_picture", lambda *a, **k: None)
+
+
 @pytest.mark.parametrize("v", [0, 1, 126, 127, 128, 16382, 16383, 2 ** 21, 2 ** 28 - 2, 2 ** 35])
 def test_size_round_trip(v):
     b = st.enc_size(v)
