@@ -1086,3 +1086,62 @@ def test_viewers_in_a_hung_usenet_all_get_the_torrent(places, wants, until):
     r = env.promote(rd, torrent=rd.hook, urgent=lambda: True, want=_wants(rd, wants, sorted(until)))
     assert r.ok and env.read_lib() == env.data
     assert rd.by_torrent  # every chunk came from the torrent while every Usenet read still hung
+
+
+# --- a row whose only exact copy is a torrent: remote_path "/torrent/<hash>", which no reader serves ---
+
+TROW = "/torrent/abc"
+
+
+class OnlyTorrent(World):
+    def read_range(self, remote_path, offset, length):
+        if remote_path == TROW:
+            with self.lock:
+                self.by.append((remote_path, offset))
+            raise OSError("webdav status 404")
+        return super().read_range(remote_path, offset, length)
+
+
+def torrent_only(tmp_path, monkeypatch, **kw):
+    monkeypatch.setenv("TIERING_PROMOTE_RETRY_S", "2")  # a 404 retried to the end of this fails the test
+    env = Env(tmp_path, size=60 * MIB)
+    assert env.offload().ok
+    assert st.update_if(env.db, ID, "offloaded", remote_path=TROW)
+    head = st.get(env.db, ID)["head_len"]
+    hook = Hook(**{k: kw.pop(k) for k in ("live", "eta", "fail_start", "complete", "mute") if k in kw})
+    return env, head, hook, OnlyTorrent(env.data, 0, 0, hook, **kw)
+
+
+def test_a_torrent_only_row_nobody_watches_is_filled_from_the_torrent(tmp_path, monkeypatch):
+    env, head, hook, rd = torrent_only(tmp_path, monkeypatch)
+    r = env.promote(rd, torrent=hook, urgent=lambda: False)
+    assert r.ok and r.state == "whole" and env.read_lib() == env.data
+    assert max(collections.Counter(rd.asked(TROW)).values()) == 1  # its 404 is never retried
+
+
+@pytest.mark.parametrize("kw", [{"live": False}, {"fail_start": True}, None])
+def test_a_torrent_only_row_with_no_torrent_to_wait_for_stays_promoting(tmp_path, monkeypatch, kw):
+    env, head, hook, rd = torrent_only(tmp_path, monkeypatch, **(kw or {}))
+    r = env.promote(rd, torrent=hook if kw else None, urgent=lambda: False)
+    assert not r.ok and r.state == "promoting"  # not "failed": the torrent may come back
+
+
+def test_a_torrent_only_row_hands_over_to_the_rebuild_by_its_lead_time(tmp_path, monkeypatch):
+    from tiering.offload.tests.test_livestitch import FakeRescue
+
+    class Rec(FakeRescue):
+        rest, warmed = None, False
+
+        def take(self, idx, rest=False, more=()):
+            self.rest = rest if self.rest is None else self.rest
+            return super().take(idx, rest, more)
+
+        def warm(self):
+            self.warmed = True
+
+    # eta 5 s with the viewer at the chunk (10 s slack): a Usenet row waits for it, this one needs the lead too
+    env, head, hook, rd = torrent_only(tmp_path, monkeypatch, eta=5.0)
+    fake = Rec()
+    env.promote(rd, torrent=hook, urgent=lambda: True, want=lambda: head, rescue=fake)
+    assert fake.taken is not None
+    assert fake.rest is True and fake.warmed  # no copy of the release exists: the whole rest, and the pick starts at once

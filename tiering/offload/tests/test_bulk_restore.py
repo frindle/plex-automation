@@ -1008,3 +1008,15 @@ def test_the_front_end_stays_the_reader_unless_the_direct_one_is_selected(tmp_pa
         assert "TIERFS_REMOTE_BASE" not in caplog.text and "needs a provider" in caplog.text
         assert br.main(["--apply"], {**direct, "NNTP_PRIMARY_HOST": "news.invalid"}) == 2
     assert "no state database" in caplog.text
+
+
+def test_the_real_precheck_refuses_a_torrent_only_row(tmp_path, monkeypatch):
+    monkeypatch.setenv("TIERFS_REMOTE_BASE", "http://127.0.0.1:9")
+    from tiering.offload import runner
+    e = Env(tmp_path)
+    assert e.offload().state == "offloaded"
+    cfg = runner.Config.from_env({"TIERING_DB": str(e.root / "state.db"),
+                                  "TIERFS_MANIFESTS": str(e.root / "manifests"),
+                                  "TIERING_APPLY": "0"})
+    pre = br._wire_restore(cfg, {"TIERFS_REMOTE_BASE": "http://x"})["precheck"]
+    assert "torrent" in pre({**st.get(e.db, ID), "remote_path": "/torrent/abc"})

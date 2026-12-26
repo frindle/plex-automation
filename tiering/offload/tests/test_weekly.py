@@ -304,3 +304,27 @@ def test_a_dead_second_provider_is_reported_and_holds_nothing_up(tmp_path, monke
         assert order == ["handed on", "asked"] and info["finished"]
     finally:
         e.close()
+
+
+def torrent_only(env, k=0):
+    """Row k as a movie whose only exact copy is a torrent: its alternative is the restore path."""
+    row = env.state.rows[f"{k:016x}"]
+    n = env.names[k]
+    alt = nz.archive_nzb(make_nzb([f"alt-{n}@t"]), str(env.tmp / "arch"), f"{n}.2020.1080p.WEB-DL-ALT")
+    row.update(nzb_path=None, remote_path="/torrent/abc", nzb_path2=alt, last_stat_ok_ts=None)
+    return row
+
+
+def test_a_torrent_only_row_is_checked_by_its_backups_alone(env, monkeypatch):
+    row = torrent_only(env)
+    row["restore_score"] = None
+    env.no_topup()
+    picked = []
+    monkeypatch.setattr(weekly, "_pick_chunk", lambda r, *a: picked.append(r["id"]))
+    promote = env.run(reader=object(), manifest_dir=str(env.tmp))
+    assert {r["title"] for r in promote} == {"Charlie"}  # not Alpha
+    assert row["restore_score"] == 1  # its backup was STATed and is live
+    assert row["id"] not in picked  # the read-back would read /torrent/ from the reader
+    t = env.text()
+    assert "no complete STAT" not in t  # it has no NZB of its own to STAT: not a missing check
+    assert "Files OK: 3." in t and "Files that could not be checked: 0." in t

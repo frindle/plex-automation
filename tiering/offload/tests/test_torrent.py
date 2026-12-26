@@ -5,6 +5,7 @@ import hashlib
 import json
 import random
 import time
+import types
 
 import pytest
 
@@ -538,3 +539,21 @@ def test_failures_do_not_leak_the_key(tmp_path):
     assert "SECRET" not in str(e.value)
     with pytest.raises(ValueError):
         tt.fetch_torrent(cfg, "l", get=lambda u, t: b"x" * (tt.MAX_FETCH + 1))
+
+
+@pytest.mark.parametrize("torrent_only,free_delta,started", [(True, -1, False), (True, 0, True), (False, -1, True)])
+def test_a_torrent_only_row_needs_room_for_the_whole_torrent_and_the_rest_of_its_fill(
+        tmp_path, monkeypatch, torrent_only, free_delta, started):
+    db = st.open_db(str(tmp_path / "s.db"))
+    st.upsert(db, {"id": "r1", "lib_path": "/l/m.mkv", "stub_path": "/s/m.mkv", "state": "offloaded", "size": 1000,
+                   "remote_path": "/torrent/ih" if torrent_only else "/r/m.mkv"})
+    d = blob(2 * PL)
+    raw, _, _ = make_torrent("m.mkv", [(None, d)])
+    tf = tmp_path / "x.torrent"
+    tf.write_bytes(raw)
+    tw = dict(_twin(d), info_hash="ih", torrent_file=str(tf), total=len(d))
+    need = tw["total"] + tw["file_length"] - PL  # the torrent, and what the fill does not hold yet
+    monkeypatch.setattr(tt.shutil, "disk_usage", lambda p: types.SimpleNamespace(free=need + free_delta))
+    dl = FakeDeluge()
+    assert tt.ensure_started(db, cfg_for(tmp_path), "r1", tw, dl, reader_of(d), [(0, PL)]) is started
+    assert bool(dl.added) is started
