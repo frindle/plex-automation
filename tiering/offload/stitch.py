@@ -4947,11 +4947,11 @@ BLOCK_OPTS = {"A_MPEG/L3": ["-reservoir", "0"]}
 
 def enc_rate(t) -> int:
     """the sample rate an encode of audio track t runs at: an AAC track's core (its SBR doubles it on the way out),
-    a DTS track's 48 kHz core at most (the extensions above it are not made)"""
+    a DTS track's core (the extensions above it are not made): the rate itself up to 48 kHz, half of 88.2 and 96 kHz, a quarter above"""
     rate = int(t.get("rate") or 0)
     if canon(t["codec"]) == "A_AAC":
         return aac_core(t)[0] or rate
-    return min(rate, 48000) if t["codec"] == "A_DTS" else rate
+    return rate // 4 if t["codec"] == "A_DTS" and rate > 96000 else rate // 2 if t["codec"] == "A_DTS" and rate > 48000 else rate
 
 
 FLOAT_ENC = ("ac3", "eac3", "aac", "libopus", "libmp3lame", "libvorbis", "wmav1", "wmav2", "pcm_f32le", "pcm_f64le")  # take float samples
