@@ -100,7 +100,7 @@ GONE_MASS = 25  # this many rows past the grace at once look like an unmounted d
 ALERT_EVENTS = ("promote_short_remote", "takeover_orphan", "substitute_hash_failed",
                 "substitute_arr_unsettled", "substitute_plex_unsettled",
                 "promote_disk_full", "promote_write_error", "promote_stub_unrepairable", "nzb_corrupt",
-                "parity_repaired", "parity_repair_failed", "torrent_seeders_unknown")
+                "parity_repaired", "parity_repair_failed")
 ONCE_KINDS = ALERT_EVENTS + ("l_missing", "l_gone", "promote_stuck", "lost_file",
                              "substitute_hash_gave_up", "orphan_l_incomplete", "lost_l_missing",
                              "l_shuffle")  # alerted once per id, ever
@@ -5051,6 +5051,8 @@ class Runner:
             seq = int(e.get("seq") or 0)
             if kind == "weekly_flag" and seq > self.flag_seq:
                 self.flagged.add(id)
+            elif kind == "torrent_seeders_unknown" and seq > self.ops_seq and self.cfg.apply:
+                self._alert(kind, id, **(e.get("detail") or {}))  # once per spell: the event is the dedupe
             elif kind in ALERT_EVENTS and seq > self.ops_seq:
                 self._once(kind, id, **(e.get("detail") or {}))
                 if kind == "promote_short_remote":

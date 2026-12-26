@@ -409,7 +409,7 @@ def _accept(cfg, row, r, raw, meta, idx, ok):
     return {"info_hash": meta.info_hash, "name": meta.name, "file_index": idx,
             "file_offset": f.offset, "file_path": list(f.path), "file_length": f.length,
             "piece_length": meta.piece_length, "num_pieces": len(meta.pieces) // 20,
-            "total": meta.total, "title": r.title, "indexer": r.indexer, "seeders": r.seeders,
+            "total": meta.total, "title": r.title, "indexer": r.indexer, "seeders": r.seeders, "listed_size": r.size,
             "verified": ok, "torrent_file": path, "multi": not meta.single}
 
 
@@ -850,6 +850,7 @@ def scan(db, cfg, ids=None, limit=10, now=None, **kw) -> dict:
 
 SEEDERS_MIN = 10  # fewer than this and the movie is brought back whole
 SEEDERS_DAY_S = 86400.0
+SEEDERS_EVERY_S = 20 * 3600.0  # due again after 20 h: a few failed runs still leave every row an answer a day
 SEEDERS_ALERT_S = 3 * 86400.0
 
 
@@ -863,38 +864,50 @@ def check_seeders(db, cfg, now=None, *, get=None) -> dict:
     if cfg.offload is not True:
         return {}
     now = time.time() if now is None else now
-    rows = [r for r in st.list_files(db, "offloaded")
-            if not r.get("nzb_path") and (r.get("remote_path") or "").startswith("/torrent/") and twin_of(db, r["id"])]
+    only = lambda r: not r.get("nzb_path") and (r.get("remote_path") or "").startswith("/torrent/")  # noqa: E731
+    offl, prom = st.list_files(db, "offloaded"), st.list_files(db, "promoting")
+    for k in st.kv_list(db, "torrent:seeders:"):  # a row that is whole again starts fresh when offloaded again
+        if k not in {str(r["id"]) for r in offl + prom}:
+            st.kv_del(db, f"torrent:seeders:{k}")
+    rows = [r for r in offl if only(r) and twin_of(db, r["id"])]
     seen = {r["id"]: st.kv_get(db, f"torrent:seeders:{r['id']}") or {"since": now} for r in rows}
-    busy = any(not r.get("nzb_path") and (r.get("remote_path") or "").startswith("/torrent/")
-               for r in st.list_files(db, "promoting")) or any(d.get("flagged_ts") for d in seen.values())
-    due = sorted((r for r in rows if now - seen[r["id"]].get("ok_ts", 0) >= SEEDERS_DAY_S),
+    save = lambda r: st.kv_set(db, f"torrent:seeders:{r['id']}", seen[r["id"]])  # noqa: E731
+    queued = set(st.kv_get(db, "flagged", [])) | {str(e["id"]) for e in st.events(
+        db, after_seq=st.kv_get(db, "weekly_flag_cursor", 0)) if e["kind"] == "weekly_flag"}
+    busy = any(only(r) for r in prom) or any(str(r["id"]) in queued for r in rows)
+    due = sorted((r for r in rows if now - seen[r["id"]].get("ok_ts", 0) >= SEEDERS_EVERY_S),
                  key=lambda r: seen[r["id"]].get("tried_ts", 0))
     out = {}
-    for r in due[:-(-len(rows) // 24)]:
+    for r in due[:-(-len(rows) // 15) + 1]:  # all of them in 15 hourly runs: room for the searches a failed run loses
         d, twin = seen[r["id"]], twin_of(db, r["id"])
-        d["tried_ts"] = now
+        d["tried_ts"] = now - SEEDERS_DAY_S / 2  # a failed search stays ahead of the rows asked today
         try:
             hits = [x for x in search(cfg, twin.get("title") or r["release_name"], get=get)
                     if (x.info_hash == twin["info_hash"].lower() if x.info_hash else
-                        (x.title, x.indexer, x.size) == (twin.get("title"), twin.get("indexer"), twin.get("total")))]
+                        (x.title, x.indexer, x.size) == (twin.get("title"), twin.get("indexer"), twin.get("listed_size")))]
         except OSError as e:
             log.info("torrent seeders %s: search failed (%s)", r["id"], e)
+            save(r)
             break  # the indexer is down: the next run asks again
+        d["tried_ts"] = now
         known = [x.seeders for x in hits if x.seeders is not None]
-        if not known:
-            continue
-        d.update(seeders=max(known), ok_ts=now, alerted=False)
-        out[r["id"]] = d["seeders"]
-        if d["seeders"] < SEEDERS_MIN and not busy:
-            st.log_event(db, r["id"], "weekly_flag", {"reasons": ["torrent seeders"]})
-            d["flagged_ts"], busy = now, True
+        if known:
+            d.update(seeders=max(known), ok_ts=now, alerted=False)
+            out[r["id"]] = d["seeders"]
+        save(r)
+    low = [(seen[r["id"]]["seeders"], r) for r in rows if seen[r["id"]].get("seeders", SEEDERS_MIN) < SEEDERS_MIN]
+    if low and not busy:  # decided from the stored counts, so a row found low while another was busy is next
+        st.log_event(db, min(low, key=lambda x: x[0])[1]["id"], "weekly_flag", {"reasons": ["torrent seeders"]})
+    quiet = {i: now - (d.get("ok_ts") or d["since"]) for i, d in ((r["id"], seen[r["id"]]) for r in rows)}
+    if any(t >= SEEDERS_ALERT_S and not seen[i].get("alerted") for i, t in quiet.items()):
+        # an outage silences the rows over one day: those a day behind the first belong to the same alert
+        spell = [i for i, t in quiet.items() if t >= SEEDERS_ALERT_S - SEEDERS_DAY_S]
+        st.log_event(db, max(spell, key=quiet.get), "torrent_seeders_unknown",
+                     {"days": SEEDERS_ALERT_S // 86400, "rows": len(spell)})
+        for i in spell:
+            seen[i]["alerted"] = True
     for r in rows:
-        d = seen[r["id"]]
-        if now - (d.get("ok_ts") or d["since"]) >= SEEDERS_ALERT_S and not d.get("alerted"):
-            st.log_event(db, r["id"], "torrent_seeders_unknown", {"days": SEEDERS_ALERT_S // 86400})
-            d["alerted"] = True
-        st.kv_set(db, f"torrent:seeders:{r['id']}", d)
+        save(r)
     return out
 
 

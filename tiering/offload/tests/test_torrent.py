@@ -588,7 +588,7 @@ class SeedEnv:
         monkeypatch.setattr(tt.st, "list_files",
                             lambda db, state=None: [r for r in self.rows if state in (None, r["state"])])
         for i in ids:
-            tt.set_twin(self.db, i, {"info_hash": IH, "title": "T", "indexer": "TL", "total": 100})
+            tt.set_twin(self.db, i, {"info_hash": IH, "title": "T", "indexer": "TL", "total": 999, "listed_size": 100})
         self.body, self.calls = _feed(), 0
 
     def get(self, url, timeout):
@@ -643,9 +643,9 @@ def test_one_check_per_day_and_off_by_default(tmp_path, monkeypatch):
     e = SeedEnv(tmp_path, monkeypatch)
     e.body = _feed(_item("T", "TL", 100, 30, IH))
     e.run(1e9)
-    e.run(1e9 + DAY - 60)
+    e.run(1e9 + tt.SEEDERS_EVERY_S - 60)
     assert e.calls == 1
-    e.run(1e9 + DAY + 60)
+    e.run(1e9 + tt.SEEDERS_EVERY_S + 60)
     assert e.calls == 2
     off = dataclasses.replace(e.cfg, offload=False)
     assert tt.check_seeders(e.db, off, now=1e9 + 9 * DAY, get=e.get) == {} and e.calls == 2
@@ -654,15 +654,15 @@ def test_one_check_per_day_and_off_by_default(tmp_path, monkeypatch):
 def test_a_day_is_spread_over_the_runs(tmp_path, monkeypatch):
     e = SeedEnv(tmp_path, monkeypatch, ids=[f"r{i}" for i in range(30)])
     e.body = _feed(_item("T", "TL", 100, 30, IH))
-    assert len(e.run(1e9)) == 2 and len(e.run(1e9 + 3600)) == 2
+    assert len(e.run(1e9)) == 3 and len(e.run(1e9 + 3600)) == 3
 
 
 def test_under_ten_flags_one_row_at_a_time(tmp_path, monkeypatch):
     e = SeedEnv(tmp_path, monkeypatch, ids=("a", "b"))
     e.body = _feed(_item("T", "TL", 100, 9, IH))
     flags = lambda: [x["id"] for x in e.events("weekly_flag")]  # noqa: E731
-    assert e.run(1e9) == {"a": 9} and flags() == ["a"]
-    assert e.run(1e9 + 3600) == {"b": 9} and flags() == ["a"]  # "a" still waits for its promote
+    assert e.run(1e9) == {"a": 9, "b": 9} and flags() == ["a"]
+    assert e.run(1e9 + 3600) == {} and flags() == ["a"]  # "a" still waits for its promote
     e.rows[0]["state"] = "promoting"
     e.run(1e9 + 2 * DAY)
     e.run(1e9 + 4 * DAY)
@@ -693,7 +693,153 @@ def test_a_down_indexer_stops_the_run_and_an_unanswered_row_goes_to_the_back(tmp
     e = SeedEnv(tmp_path, monkeypatch, ids=[f"r{i}" for i in range(30)])
     e.body = OSError("down")
     assert e.run(1e9) == {} and e.calls == 1
-    e = SeedEnv(tmp_path, monkeypatch, ids=("a", "b"))
-    tt.set_twin(e.db, "b", {"info_hash": "cd" * 20, "title": "U", "indexer": "TL", "total": 100})
+    e = SeedEnv(tmp_path, monkeypatch, ids=("a", "b", "c"))
+    tt.set_twin(e.db, "c", {"info_hash": "cd" * 20, "title": "U", "indexer": "TL", "total": 999, "listed_size": 100})
     e.body = _feed(_item("U", "TL", 100, 30, "cd" * 20))
-    assert e.run(1e9) == {} and e.run(1e9 + 3600) == {"b": 30}
+    assert e.run(1e9) == {} and e.run(1e9 + 3600) == {"c": 30}
+
+
+def test_a_new_cfg_has_the_switch_off():
+    assert tt.Cfg().offload is False
+
+
+def test_a_twin_remembers_the_size_the_indexer_listed(tmp_path):
+    row = {"id": "a", "size": 50, "release_name": "N"}
+    cfg = tt.Cfg(torrent_dir=str(tmp_path))
+    meta = types.SimpleNamespace(info_hash="ab" * 20, name="n", files=[], piece_length=1, pieces=b"", total=999,
+                                 single=True)
+    f = types.SimpleNamespace(offset=0, path=["n"], length=50)
+    meta.files = [f]
+    assert tt._accept(cfg, row, res("T", 12345), b"x", meta, 0, 1)["listed_size"] == 12345
+
+
+def test_a_rounded_listing_size_still_matches_and_an_unknown_size_never_does(tmp_path, monkeypatch):
+    e = SeedEnv(tmp_path, monkeypatch)
+    e.body = _feed(_item("T", "TL", 100, 4))
+    assert e.run(1e9) == {"a": 4}  # the listed size, not the torrent's byte total
+    tt.set_twin(e.db, "a", {"info_hash": IH, "title": "T", "indexer": "TL", "total": 100})  # no stored size
+    assert e.run(1e9 + 2 * DAY) == {}
+
+
+def test_the_hash_is_compared_in_lower_case_and_the_best_hit_counts(tmp_path, monkeypatch):
+    e = SeedEnv(tmp_path, monkeypatch)
+    tt.set_twin(e.db, "a", {"info_hash": IH.upper(), "title": "T", "indexer": "TL", "total": 999, "listed_size": 100})
+    e.body = _feed(_item("T", "TL", 100, 4, IH), _item("T", "Other", 100, 30, IH))
+    assert e.run(1e9) == {"a": 30}
+
+
+def test_only_rows_without_a_nzb_and_with_a_twin_are_asked(tmp_path, monkeypatch):
+    e = SeedEnv(tmp_path, monkeypatch, ids=("a", "b", "c"))
+    e.rows[1]["remote_path"] = "/usenet/x"
+    st.kv_del(e.db, "torrent:twin:c")
+    e.body = _feed(_item("T", "TL", 100, 30, IH))
+    assert e.run(1e9) == {"a": 30} and e.calls == 1
+
+
+def test_a_missing_count_in_the_twin_search_does_not_crash(tmp_path):
+    cfg = tt.Cfg(max_gb=1)
+    row = {"id": "a", "size": 50, "release_name": "N"}
+    assert tt.find_twin(cfg, row, None, None, search=lambda c, q: [res("N", 50, seeders=None)],
+                        fetch=lambda c, link: (_ for _ in ()).throw(OSError("x"))) is None
+
+
+def test_a_row_that_is_whole_again_starts_fresh(tmp_path, monkeypatch):
+    e = SeedEnv(tmp_path, monkeypatch, ids=("a",))
+    e.body = _feed(_item("T", "TL", 100, 9, IH))
+    e.run(1e9)
+    e.rows[0]["state"] = "whole"
+    e.run(1e9 + 3600)
+    assert st.kv_get(e.db, "torrent:seeders:a") is None
+    e.rows[0]["state"] = "offloaded"
+    e.body = OSError("down")  # its first search after the new offload times out
+    e.run(1e9 + 40 * DAY)
+    assert e.events("torrent_seeders_unknown") == []
+    assert "seeders" not in st.kv_get(e.db, "torrent:seeders:a")
+
+
+def test_a_low_row_found_while_another_is_busy_is_next_without_a_new_answer(tmp_path, monkeypatch):
+    e = SeedEnv(tmp_path, monkeypatch, ids=("a", "b"))
+    e.body = _feed(_item("T", "TL", 100, 9, IH))
+    e.run(1e9)
+    e.rows[0]["state"] = "whole"
+    e.body = OSError("gone from the indexer")
+    e.run(1e9 + 3600)
+    assert [x["id"] for x in e.events("weekly_flag")] == ["a", "b"]
+
+
+def test_the_lowest_stored_count_is_brought_back_first(tmp_path, monkeypatch):
+    e = SeedEnv(tmp_path, monkeypatch, ids=("a", "b"))
+    st.kv_set(e.db, "torrent:seeders:a", {"seeders": 8, "ok_ts": 1e9, "since": 1e9})
+    st.kv_set(e.db, "torrent:seeders:b", {"seeders": 3, "ok_ts": 1e9, "since": 1e9})
+    e.run(1e9 + 60)
+    assert [x["id"] for x in e.events("weekly_flag")] == ["b"]
+
+
+def test_a_flag_the_runner_has_not_taken_yet_counts_as_under_way(tmp_path, monkeypatch):
+    e = SeedEnv(tmp_path, monkeypatch, ids=("a", "b"))
+    e.body = _feed(_item("T", "TL", 100, 9, IH))
+    e.run(1e9)
+    st.kv_set(e.db, "weekly_flag_cursor", 1 << 30)  # taken: now it sits in the runner's list
+    st.kv_set(e.db, "flagged", ["a"])
+    e.run(1e9 + 3600)
+    assert [x["id"] for x in e.events("weekly_flag")] == ["a"]
+
+
+def test_an_outage_gives_one_alert_and_a_later_silence_gives_another(tmp_path, monkeypatch):
+    e = SeedEnv(tmp_path, monkeypatch, ids=("a", "b", "c"))
+    e.body = _feed(_item("T", "TL", 100, 30, IH))
+    for h in range(0, 24, 8):  # the rows' answers are spread over the day
+        e.run(1e9 + h * 3600)
+    e.body = OSError("down")
+    for h in range(24, 24 * 8, 3):
+        e.run(1e9 + h * 3600)
+    assert len(e.events("torrent_seeders_unknown")) == 1
+    e.body = _feed(_item("T", "TL", 100, 30, IH))
+    for h in range(24 * 8, 24 * 9, 2):
+        e.run(1e9 + h * 3600)
+    e.body = OSError("down")
+    for h in range(24 * 9, 24 * 14, 3):
+        e.run(1e9 + h * 3600)
+    assert len(e.events("torrent_seeders_unknown")) == 2
+
+
+def test_a_row_that_never_answers_does_not_mute_the_alert_for_the_others(tmp_path, monkeypatch):
+    e = SeedEnv(tmp_path, monkeypatch, ids=("a", "b", "c"))
+    st.kv_set(e.db, "torrent:seeders:a", {"since": 1e9 - 30 * DAY, "tried_ts": 1e9, "alerted": True})
+    for i in "bc":
+        st.kv_set(e.db, f"torrent:seeders:{i}", {"seeders": 30, "ok_ts": 1e9 - (i == "c") * 0.9 * DAY, "since": 1e9 - 30 * DAY})
+    e.body = OSError("down")
+    for h in range(0, 24 * 6, 3):
+        e.run(1e9 + h * 3600)
+    assert [x["detail"]["rows"] for x in e.events("torrent_seeders_unknown")] == [3]
+
+
+def test_a_row_is_stored_when_it_is_answered_and_a_failed_row_is_retried_within_the_day(tmp_path, monkeypatch):
+    e = SeedEnv(tmp_path, monkeypatch, ids=[f"r{i}" for i in range(200)])
+    e.body = _feed(_item("T", "TL", 100, 30, IH))
+    assert len(e.run(1e9)) == 15 and sum(st.kv_get(e.db, f"torrent:seeders:r{i}").get("ok_ts", 0) > 0 for i in range(200)) == 15
+    last, worst, ok = {}, 0, _feed(_item("T", "TL", 100, 30, IH))
+    for n in range(24 * 12):
+        now = 1e9 + 3600 + n * 3630
+        e.body = OSError("timeout") if n % 10 == 3 else ok
+        for i in e.run(now):
+            worst = max(worst, now - last.get(i, now))
+            last[i] = now
+    assert worst <= DAY
+
+
+def test_each_answer_is_stored_before_the_next_search_and_a_failed_row_is_not_sent_to_the_back(tmp_path, monkeypatch):
+    e = SeedEnv(tmp_path, monkeypatch, ids=("a", "b"))
+    e.body = _feed(_item("T", "TL", 100, 30, IH))
+    get = e.get
+
+    def stops_on_the_second(url, timeout):
+        if e.calls:
+            raise KeyboardInterrupt
+        return get(url, timeout)
+    with pytest.raises(KeyboardInterrupt):
+        tt.check_seeders(e.db, e.cfg, now=1e9, get=stops_on_the_second)
+    assert st.kv_get(e.db, "torrent:seeders:a")["seeders"] == 30
+    e.body = OSError("timeout")
+    e.run(1e9 + 2 * DAY)
+    assert st.kv_get(e.db, "torrent:seeders:b")["tried_ts"] < 1e9 + 2 * DAY
