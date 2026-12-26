@@ -5542,10 +5542,10 @@ def pick_stream(streams, kind, lang, used, ocodec=None, text_only=False, och=Non
     aud = kind == "audio"
     note = ""
     fb = not same and bool(cand) and aud
-    if fb:  # sound beats silence: never a commentary for a main track, English or untagged before a foreign tongue
+    if fb:  # sound beats silence: never a commentary for a main track, English or untagged before a foreign tongue (for a track of ours that is English or untagged)
         same, note = cand, "no %s track in the replacement, used the best fit" % lang
     same.sort(key=lambda c: (aud and _is_comment(c[1]) != bool(ocomment),
-                             fb and lang_key(c[1].get("tags", {}).get("language")) not in ("eng", "und"),
+                             fb and lang in ("eng", "en", "und", "") and lang_key(c[1].get("tags", {}).get("language")) not in ("eng", "und"),
                              aud and bool(och) and int(c[1].get("channels") or 0) < och,
                              aud and bool(olossless) and not _is_lossless(c[1]),
                              not fb and c[0] in used, not fb and c[1].get("codec_name") != ocodec))

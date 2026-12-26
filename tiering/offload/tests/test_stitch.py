@@ -583,6 +583,22 @@ def test_pick_stream_with_no_language_match_still_takes_the_main_track_of_the_ri
     assert st.pick_stream(streams, "audio", "eng", used, "ac3", och=2, ocomment=True)[0] == 0  # our commentary, theirs
 
 
+def test_pick_stream_keeps_the_donors_first_track_for_a_foreign_track_of_ours():
+    # sv here, swe in the donor: no match by spelling, the English dub must not outrank the donor's first track
+    streams = [{"codec_type": "video"}, _snd("ac3", 6, "swe"), _snd("ac3", 6, "eng")]
+    used, got = set(), []
+    for lang in ("sv", "eng"):
+        i, _ = st.pick_stream(streams, "audio", lang, used, "ac3", och=6)
+        used.add(i)
+        got.append(i)
+    assert got == [0, 1]
+
+
+def test_pick_stream_without_a_language_match_ranks_a_commentary_last_even_with_more_channels():
+    streams = [{"codec_type": "video"}, {**_snd("ac3", 6), "disposition": {"comment": 1}}, _snd("ac3", 6)]
+    assert st.pick_stream(streams, "audio", "eng", set(), "ac3", och=2)[0] == 1
+
+
 def _snd(codec, ch, lang=None):
     return {"codec_type": "audio", "codec_name": codec, "channels": ch, "tags": {"language": lang} if lang else {}}
 
