@@ -5686,8 +5686,14 @@ def gpu_video_filter(v, pf):
     tags = "setparams=color_primaries=%s:color_trc=%s:colorspace=%s:range=%s" % tuple(
         v.get(k) if v.get(k) not in (None, "unknown") else d for k, d in
         (("primaries", "bt709"), ("trc", "bt709"), ("space", "bt709"), ("range", "tv")))
-    return ",".join(["hwupload"] + list(filter(None, tag_gap(v)[:1])) + ["setfield=mode=prog"] * (v.get("fake_il") is not None) + pre + ["fps=%s" % v["fps"], "scale_vaapi=w=%d:h=%d:format=%s" % (w, h, "p010" if tone else fmt)]
-                    + post + ["hwmap=derive_device=qsv", "format=qsv"] + (["vpp_qsv=format=%s:tonemap=1" % fmt, tags] if tone else []))
+    # pad_vaapi fills p010 with zeros, and nv12 with zeros while the frames are tagged PQ: bars of grey 69-75 after the
+    # tone map (lab). Behind the tone map and its SDR tags it fills limited-range black, so the post filters run there
+    qsv = ["hwmap=derive_device=qsv", "format=qsv"]
+    head = ["hwupload"] + list(filter(None, tag_gap(v)[:1])) + ["setfield=mode=prog"] * (v.get("fake_il") is not None) + pre + [
+        "fps=%s" % v["fps"], "scale_vaapi=w=%d:h=%d:format=%s" % (w, h, "p010" if tone else fmt)]
+    if not tone:
+        return ",".join(head + post + qsv)
+    return ",".join(head + qsv + ["vpp_qsv=format=%s:tonemap=1" % fmt, tags] + (["hwmap=derive_device=vaapi", "format=vaapi"] + post + qsv) * bool(post))
 
 
 def video_cmd(v, src, ss, dur, bps, maxrate, bufsize, keys, out, frames=None):

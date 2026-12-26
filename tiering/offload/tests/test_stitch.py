@@ -2732,7 +2732,8 @@ def test_gpu_donor_tonemap_is_the_vpp_after_the_map(monkeypatch):
     c = gpu_cmd(monkeypatch, v)
     assert c[c.index("-vf") + 1] == (
         "hwupload,crop=3840:1600:0:280,fps=24000/1001,scale_vaapi=w=1920:h=800:format=p010,"
-        "pad_vaapi=w=1920:h=1080:x=0:y=140,hwmap=derive_device=qsv,format=qsv,vpp_qsv=format=nv12:tonemap=1,setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv")
+        "hwmap=derive_device=qsv,format=qsv,vpp_qsv=format=nv12:tonemap=1,setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv,"
+        "hwmap=derive_device=vaapi,format=vaapi,pad_vaapi=w=1920:h=1080:x=0:y=140,hwmap=derive_device=qsv,format=qsv")  # pad after the map: grey bars before
     same = dict(TONE_V, pre_vf=tone, primaries="bt470bg", space="bt470bg", trc="unknown")  # ours, unknown: bt709
     assert gpu_cmd(monkeypatch, same)[gpu_cmd(monkeypatch, same).index("-vf") + 1] == (
         "hwupload,fps=24000/1001,scale_vaapi=w=1920:h=1080:format=p010,"
