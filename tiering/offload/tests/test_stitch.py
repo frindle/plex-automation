@@ -7,6 +7,7 @@ import struct
 import subprocess
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from fractions import Fraction
 from types import SimpleNamespace
 import sys
@@ -4442,3 +4443,50 @@ def test_the_video_encoders_settings_of_every_plan_path_carry_the_donors_tags():
     for n in sites:
         d = [k.value for k in n.keywords if k.arg == "donor"]
         assert d and getattr(d[0].func, "id", "") == "donor_tags"
+
+
+def _early(monkeypatch, voff=2.0, fail=None):
+    from concurrent.futures import Future
+    monkeypatch.setattr(st, "open_layout", lambda p: SimpleNamespace(tracks={1: {"type": 1, "w": 3840, "h": 2160}}, f=SimpleNamespace(close=lambda: None)))
+    monkeypatch.setattr(st, "align", lambda *a, **kw: (voff, 0.9))
+    monkeypatch.setattr(st, "video_align", lambda *a, **kw: (voff, 1.0))
+    monkeypatch.setattr(st, "ffprobe_json", lambda p, *a: {"streams": [{"codec_type": "video"}]})
+    calls = []
+
+    def fit(*a):
+        calls.append(a[3])
+        if fail:
+            raise fail
+        a[-1]["donor"] = {"size": [1, 1]}
+        return {"pre_vf": "x"}
+    monkeypatch.setattr(st, "donor_fit", fit)
+    f = Future()
+    f.set_result(st.early_fit("o.mkv", "http://r", 100.0, 7))
+    return f, calls
+
+
+def test_the_early_donor_fit_is_taken_by_the_plan_when_its_alignment_comes_to_the_same_key(monkeypatch):
+    pre, calls = _early(monkeypatch)
+    rep = {"plan_laps": {"layout": 0.1}}
+    with ThreadPoolExecutor(1) as ex:
+        key, args = ("http://r", 7, 2.0, (3840, 2160)), ("o.mkv", "http://r", 100.0, 2.0, (3840, 2160), {}, {}, rep)
+        assert st.fit_beside(SimpleNamespace(fit_pre=pre), ex.submit, key, args).result() == {"pre_vf": "x"}
+        assert calls == [2.0] and rep["donor"] == {"size": [1, 1]} and rep["plan_laps"] == {"layout": 0.1}
+        # another alignment, or no early fit: donor_fit runs again with the plan's own arguments
+        assert st.fit_beside(SimpleNamespace(fit_pre=pre), ex.submit, key[:2] + (2.5,) + key[3:], args[:3] + (2.5,) + args[4:]).result()
+        assert st.fit_beside(SimpleNamespace(), ex.submit, key, args).result() and calls == [2.0, 2.5, 2.0]
+
+
+def test_a_refusal_of_the_early_donor_fit_surfaces_from_the_plan_as_the_same_refusal(monkeypatch):
+    pre, calls = _early(monkeypatch, fail=st.Refuse("framed otherwise"))
+    with ThreadPoolExecutor(1) as ex:
+        key, args = ("http://r", 7, 2.0, (3840, 2160)), ("o.mkv", "http://r", 100.0, 2.0, (3840, 2160), {}, {}, {})
+        with pytest.raises(st.Refuse, match="framed otherwise"):
+            st.fit_beside(SimpleNamespace(fit_pre=pre), ex.submit, key, args).result()
+    assert calls == [2.0]
+
+
+def test_no_early_donor_fit_when_the_quick_alignment_is_not_clear(monkeypatch):
+    monkeypatch.setattr(st, "open_layout", lambda p: SimpleNamespace(tracks={1: {"type": 1, "w": 1, "h": 1}}, f=SimpleNamespace(close=lambda: None)))
+    monkeypatch.setattr(st, "align", lambda *a, **kw: (0.0, 0.2))
+    assert st.early_fit("o.mkv", "http://r", 100.0, 7) is None

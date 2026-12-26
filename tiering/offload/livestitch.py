@@ -73,7 +73,7 @@ import statistics
 import subprocess
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import SimpleNamespace
 from urllib.parse import quote
@@ -88,6 +88,7 @@ log = logging.getLogger("tiering.livestitch")
 
 LOOK_BACK_S = 95.0  # the plan lines audio up over 90 s before A
 LOOK_AHEAD_S = 30.0  # and over 20 s after B
+FIT_BEFORE_S = 25.0  # the donor fit reads the original this far before A (the quick alignment 22 s, the picture area 20 s)
 MAX_JOBS = 4  # separate stretches in one file being rebuilt at once
 ANSWERS_LEN = 64 * 1024  # read of the replacement to see whether it answers (Rescue.answers): one article or two
 WIDEN_S = 30.0  # a stretch whose end picture cannot be joined (open GOP) ends at a later cue, this far at most
@@ -798,12 +799,22 @@ class Rescue:
             return out - self._fin
 
     def needed(self) -> list:
+        """the chunks just before A (nearest first) come first: the early donor fit and the plan's first reads use them;
+        then those from B up, then the far look-back"""
         with self._cv:
-            out = set()
+            rank = {}
             for j in self._jobs:
                 if j["state"] != "applied":
-                    out |= j["need"]
-            return sorted(out - self._local)
+                    near, b = self._near(j), (j["B"] - self.start) // self.cs
+                    for k in j["need"] - self._local:
+                        rank[k] = min(rank.get(k, (3, 0)), (0, -k) if k in near else (1, k) if k >= b else (2, -k))
+            return sorted(rank, key=rank.get)
+
+    def _near(self, job) -> set:
+        """the chunks of the original that the donor fit reads: the FIT_BEFORE_S before A (under _cv)"""
+        s = self._scale / 1e9
+        lo = next((p for t, p in reversed(self._cues) if t * s <= job["t"][0] - FIT_BEFORE_S), 0)
+        return self._middle_chunks(lo, job["A"]) - job["interior"]
 
     def seen(self, done) -> None:
         with self._cv:
@@ -1114,12 +1125,33 @@ class Rescue:
                 raise _Stopped()
             yield
 
+    def _early(self):
+        """The donor fit of a waiting stretch starts once the chunks just before its A are here, beside the wait for
+        the rest: the plan takes its answer when the same arguments come out (stitch.early_fit)."""
+        with self._cv:
+            serve = self._serve
+            jobs = [j for j in self._jobs if j["state"] == "wait" and "fit_pre" not in j and serve is not None
+                    and not self._near(j) - self._local]
+            for j in jobs:
+                j["fit_pre"] = Future()
+
+        def go(fut, url, cA, A):
+            try:
+                fut.set_result(sx.early_fit(self.stub, url, cA, A))
+            except Exception as e:  # noqa: BLE001  # the plan then fits it itself
+                log.info("early donor fit of %s not made: %s", self.id[:8], _why(e, 120))
+                fut.set_result(None)
+        for j in jobs:
+            threading.Thread(target=go, args=(j["fit_pre"], serve.url, j["t"][0], j["A"]), name=f"fit-{self.id[:8]}",
+                             daemon=True).start()
+
     def _main(self):
         try:
             # the release to rebuild from first: its search, import and probe take minutes, and
             # the promote spends that time filling what the stretch reads around it (`need`)
             self._first_source()
             while not self._stop.is_set():
+                self._early()
                 w = self._want() if self._want else None  # the stretch a viewer waits at goes first
                 with self._cv:
                     ready = [j for j in self._jobs if j["state"] in ("wait", "building")
@@ -1250,7 +1282,7 @@ class Rescue:
                             # pieces an earlier try encoded stay: the rest is encoded as well (a copied
                             # rest leaves the picture at B unpatched beside an encoded piece)
                             video_copy=not (job.get("built") and job.get("built_copy") is False),
-                            ramp_at=job.get("ramp_at"))
+                            ramp_at=job.get("ramp_at"), fit_pre=job.get("fit_pre"))
         os.makedirs(os.path.join(self.work, "work"), exist_ok=True)
         t0, prep = time.monotonic(), {}
         S = self._plan(a, prep, os.path.join(self.work, "work"))  # may refuse: nothing written yet

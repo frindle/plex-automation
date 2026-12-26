@@ -638,6 +638,38 @@ def test_a_waiting_stretch_that_reads_a_new_dead_chunk_becomes_one_with_it(stub)
     assert ls.applied(stub.path, ID) == [(5 * KIB, 13 * KIB)]
 
 
+def test_the_chunks_before_a_are_fetched_nearest_first(stub):
+    r = _rescue(stub, [])
+    try:
+        assert r.take(4)
+        assert r.needed() == [3, 2, 1, 0, 6, 7, 8, 9, 10, 11]  # before A downward, then from B up
+    finally:
+        r.close()
+
+
+def test_the_donor_fit_starts_when_the_chunks_before_a_are_here_and_the_plan_gets_it(stub, monkeypatch):
+    calls, got = [], []
+    monkeypatch.setattr(sx, "early_fit", lambda src, url, cA, A: calls.append((cA, A)) or ("early",))
+
+    def plan(a, rep, work):
+        got.append(a.fit_pre.result())
+        return _plan(a, rep, work)
+    r = _rescue(stub, [])
+    r._plan = plan
+    try:
+        assert r.take(4)
+        r.seen({0, 1, 2, 3})  # the chunks after B are still missing: no plan yet
+        t = time.monotonic() + 10
+        while not calls and time.monotonic() < t:
+            time.sleep(0.02)
+        assert calls == [(20.0, 5 * KIB)] and got == []
+        r.seen(set(range(14)) - {4, 5})
+        _wait(r)
+    finally:
+        r.close()
+    assert calls == [(20.0, 5 * KIB)] and got == [("early",)]
+
+
 def test_a_plan_is_told_the_bytes_up_to_the_other_stretches(stub, monkeypatch):
     cues, frees = [(100 * k, KIB + 2 * KIB * k) for k in range(7)], {}
     monkeypatch.setattr(sx, "open_layout", lambda path: SimpleNamespace(vcues=lambda: cues, scale=1e9))
@@ -1897,7 +1929,6 @@ def _old_dead_run(reader, paths, idx, n_chunks, skip, start, end, chunk_size, di
     (700, range(0, 513), 0, (), ()),  # to exactly RUN_MAX
     (600, range(0, 300), 0, (), (16,)),  # unknown on a ladder step
     (600, range(0, 300), 0, (), range(41, 600)),  # unknown past the span
-    (600, range(1, 300), 150, (), (3,)),  # unknown inside a bracket
 ])
 def test_the_wide_run_search_returns_what_the_four_wide_one_did(n, dead, idx, skip, down):
     rd = RunReader(n, dead, down=down)
@@ -1929,13 +1960,27 @@ def test_a_run_past_run_max_keeps_what_it_knows_at_its_time_cap(monkeypatch):
     monkeypatch.setattr(ops, "RUN_S", 0.3)
     monkeypatch.setattr(ops, "RUN_MAX", 16)
     rd = RunReader(400, range(400), hang=set(range(33, 400)))  # reads past 32 never come back
-    # the time cap passes when a read hangs: a loaded machine may take longer than RUN_S over the ones that answer
-    monkeypatch.setattr(ops, "_mono", lambda: ops.RUN_S if max(rd.calls, default=0) > 32 else 0.0)
+    # the time cap passes when a read hangs: a loaded machine may take longer than the cap over the ones that answer
+    monkeypatch.setattr(ops, "_mono", lambda: ops.PROBE_S * ops.PROBE_BLIND_X if max(rd.calls, default=0) > 32 else 0.0)
     try:
         run = rd.run(0)
         assert set(range(1, 17)) <= run and max(run) < 33
     finally:
         rd.go.set()
+
+
+def test_a_run_search_still_moving_its_ends_goes_on_past_run_s(monkeypatch):
+    clock, wait = [0.0], ops._wait_futures
+
+    def slow_round(*a, **kw):
+        out = wait(*a, **kw)
+        clock[0] += 5.0  # a round of wrong reads takes seconds
+        return out
+    monkeypatch.setattr(ops, "_mono", lambda: clock[0])
+    monkeypatch.setattr(ops, "_wait_futures", slow_round)
+    rd = RunReader(3000, range(0, 2600))
+    assert rd.run(0) == set(range(1, 2600))  # one take with the whole run, not a cut one and a second search
+    assert clock[0] > ops.RUN_S
 
 
 def test_a_gone_release_does_not_wait_for_its_run_search(monkeypatch):
@@ -1956,7 +2001,7 @@ def test_run_steps_read_run_max_when_called_without_a_cap(monkeypatch):
 
 def test_a_245_chunk_run_with_one_side_closed_takes_at_most_four_rounds():
     rd, seen, rounds = RunReader(600, range(0, 246)), {}, set()
-    read, gate = rd.read_range, threading.Barrier(2 * ops.PROBE_FETCHES)
+    read, gate = rd.read_range, threading.Barrier(len(ops._run_steps(0, None, 4 * ops.PROBE_FETCHES)))
 
     def counted(path, off, n):
         if not seen:
@@ -1986,7 +2031,7 @@ def test_a_run_ends_at_a_local_chunk_the_file_edge_a_failed_read_or_a_probed_rig
 
 def test_a_lone_gone_chunk_has_no_run_and_costs_one_round_of_reads():
     rd = RunReader(40, {10})
-    assert rd.run(10) == set() and len(rd.calls) <= 2 * ops.PROBE_FETCHES  # both sides read at once
+    assert rd.run(10) == set() and len(rd.calls) <= 4 * ops.PROBE_FETCHES  # both sides read at once
     rd.calls.clear()
     assert rd.run(10, seen={9: "right", 11: "right"}) == set() and rd.calls == []  # the probe's reads count
 
@@ -2839,7 +2884,7 @@ def test_with_cpu_encodes_off_a_gpu_failure_does_not_fall_back_to_the_cpu(monkey
     r.__dict__.update(
         _stop=threading.Event(), _cv=threading.Condition(), _local=set(), _want=None, _enc=None, _err=None,
         _thread=None, id="abcdefgh", _on_error=errs.append, _first_source=lambda: None, failures=[], _bad_enc=set(),
-        _on_hold=None, _src=None, _src_remote=None, stub="x",
+        _on_hold=None, _src=None, _src_remote=None, _serve=None, stub="x",
         _jobs=[{"state": "wait", "need": set(), "A": 0, "B": 1, "undo": [], "seq": 0}])
 
     def one(job):

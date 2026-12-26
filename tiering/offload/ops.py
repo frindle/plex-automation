@@ -2911,7 +2911,9 @@ def _dead_run(reader, paths, idx, n_chunks, skip, start, end, chunk_size, digest
     right or unknown ends a run; unread chunks between two wrong reads count as wrong (so at thousands of chunks
     the reads are sparse and a right island in an unread gap is rebuilt too; no test compares this with the
     old fill-driven widening's final A and B). `seen`: verdicts
-    read already (the probe's), and the new ones go in. RUN_S caps it: what is known by then is taken."""
+    read already (the probe's), and the new ones go in. RUN_S caps it: what is known by then is taken, unless
+    the last round finished and still moved an end: then a round in flight may take up to PROBE_S * PROBE_BLIND_X
+    (a second search for the rest read the same ladder again and took 20 s more)."""
     def verdict(c):
         return "end" if not 0 <= c < n_chunks or c in skip else seen.get(c)
 
@@ -2922,10 +2924,11 @@ def _dead_run(reader, paths, idx, n_chunks, skip, start, end, chunk_size, digest
             k += 1
         ends[d], lim[d] = [0, 1 if k == 1 else None], k  # [farthest wrong, nearest not], in chunks from idx; lim: a known end
     cap = {1: RUN_MAX, -1: RUN_MAX}  # how far each side is looked for now: doubled while its last read is wrong
-    pool = ThreadPoolExecutor(max_workers=2 * PROBE_FETCHES, thread_name_prefix="promote-run")
+    pool = ThreadPoolExecutor(max_workers=4 * PROBE_FETCHES, thread_name_prefix="promote-run")
     until = _mono() + RUN_S
+    hard, grew = _mono() + PROBE_S * PROBE_BLIND_X, False
     try:
-        while _mono() < until:
+        while _mono() < (limit := hard if grew else until):
             if tick is not None:
                 tick()  # rounds under 1 s never reach the one below
             for d, e in ends.items():
@@ -2937,14 +2940,15 @@ def _dead_run(reader, paths, idx, n_chunks, skip, start, end, chunk_size, digest
             if not open_:
                 break
             # a closed side hands its slots to the open one: fewer rounds, same pool
-            steps = {d: sorted({min(k, lim[d]) for k in _run_steps(*ends[d], 2 * PROBE_FETCHES // len(open_), cap[d])})
+            steps = {d: sorted({min(k, lim[d]) for k in _run_steps(*ends[d], 4 * PROBE_FETCHES // len(open_), cap[d])})
                      for d in open_}
+            far = sum(e[0] for e in ends.values())
             ask = {idx + d * k for d, ks in steps.items() for k in ks if verdict(idx + d * k) is None}
             futs = {pool.submit(_probe_chunk, reader, paths, start + c * chunk_size,
                                 min(chunk_size, end - (start + c * chunk_size)), digests[c]): c for c in ask}
             out = set(futs)
-            while out and _mono() < until:
-                _done, out = _wait_futures(out, timeout=min(1.0, max(0.0, until - _mono())))
+            while out and _mono() < limit:
+                _done, out = _wait_futures(out, timeout=min(1.0, max(0.0, limit - _mono())))
                 if out and tick is not None:
                     tick()
             for f, c in futs.items():
@@ -2961,6 +2965,7 @@ def _dead_run(reader, paths, idx, n_chunks, skip, start, end, chunk_size, digest
                     else:
                         e[1] = k
                         break
+            grew = not out and sum(e[0] for e in ends.values()) > far
     finally:
         pool.shutdown(wait=False, cancel_futures=True)
     run = {idx + d * j for d, (lo, _hi) in ends.items() for j in range(1, lo + 1)}

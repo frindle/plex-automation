@@ -1873,6 +1873,51 @@ def donor_fit(src, repl, cA, voff, osz, ovs, rv, rep, vo=0, vr=0):
     return out
 
 
+def early_fit(src, repl, cA, A):
+    """donor_fit before the plan runs, from the quick audio alignment find_offset tries first and video_align on it:
+    (key, fit, error, rep) with key (repl, A, voff to 1 ms, our size), the arguments the plan's own call must come to
+    for this answer to stand; None when the audio is not clear in that window (the plan takes its longer ways)."""
+    m = open_layout(src)
+    try:
+        vt = next(t for t in m.tracks.values() if t["type"] == 1)
+    finally:
+        m.f.close()
+    osz = (vt["w"], vt["h"])
+    if cA <= 2.0 + QUICK_ALIGN_S:
+        return None
+    off, conf = align(src, repl, cA - 2.0 - QUICK_ALIGN_S, QUICK_ALIGN_S, fine=True)
+    if conf < QUICK_CONF:
+        return None
+    voff, _margin = video_align(src, repl, cA - 0.5, off, big=osz[0] > GPU_SHRINK_W)
+    if voff is None or abs(voff - off) > 0.25:
+        voff = off
+    first = lambda p: next((x for x in ffprobe_json(p, "-show_streams").get("streams", []) if x.get("codec_type") == "video"), {})  # noqa: E731
+    rep, key = {}, (repl, A, round(voff, 3), osz)
+    try:
+        return key, donor_fit(src, repl, cA, voff, osz, first(src), first(repl), rep), None, rep
+    except Exception as e:  # noqa: BLE001  # the plan raises it where donor_fit's own would surface
+        return key, None, e, rep
+
+
+def fit_beside(a, beside, key, args):
+    """donor_fit(*args) started beside the plan's other steps, or the early_fit livestitch began before the plan when
+    that came to the same key (the future a.fit_pre)"""
+    pre = getattr(a, "fit_pre", None)
+    early = pre.result() if pre is not None else None
+    if early and early[0] == key:
+        return beside(_early_fit, early, args[-1])
+    return beside(donor_fit, *args)
+
+
+def _early_fit(early, rep):
+    _key, fit, err, r = early
+    rep.setdefault("plan_laps", {}).update(r.get("plan_laps", {}))
+    rep.update({k: v for k, v in r.items() if k != "plan_laps"})
+    if err is not None:
+        raise err
+    return fit
+
+
 def fit_11(oa, ra, trios):
     """(our area, donor area) as (w, h, x, y) that lay the donor's picture 1:1 into ours, or None. trios: [(ours, donor,
     donor scaled to ours)] grey pictures of our active size, its active size and ours. The smaller size is kept and only
@@ -7115,7 +7160,8 @@ def _plan(a, rep, work, beside, due):
         voff = off
     rvs = [s for s in rstreams if s.get("codec_type") == "video"]
     rv = rvs[0] if rvs else {}
-    fit = beside(donor_fit, src, repl, cA, voff, (vt["w"], vt["h"]), ovs, rv, rep)
+    fit = fit_beside(a, beside, (repl, A, round(voff, 3), (vt["w"], vt["h"])),
+                     (src, repl, cA, voff, (vt["w"], vt["h"]), ovs, rv, rep))
     # off and voff pair the files' times as ffmpeg's -ss counts them, from each file's start; the original's own (block)
     # times run its start later, so a seek into the donor for one of them takes it off (lab 2891, 2896: 84 ms)
     so = _mkv_start(orig)
