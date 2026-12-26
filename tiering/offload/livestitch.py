@@ -1147,7 +1147,7 @@ class Rescue:
             except Exception as e:  # noqa: BLE001  # the plan then fits it itself
                 log.info("early donor fit of %s not made: %s", self.id[:8], _why(e, 120))
             finally:
-                fut.set_result(res)  # also after a BaseException: the plan never waits on it
+                fut.set_result(res)  # also after a BaseException: the plan waits on it
         for j in jobs:
             threading.Thread(target=go, args=(j["fit_pre"], serve.url, j["t"][0], j["A"]), name=f"fit-{self.id[:8]}",
                              daemon=True).start()

@@ -4445,8 +4445,7 @@ def test_the_video_encoders_settings_of_every_plan_path_carry_the_donors_tags():
         assert d and getattr(d[0].func, "id", "") == "donor_tags"
 
 
-def _early(monkeypatch, voff=2.0, fail=None):
-    from concurrent.futures import Future
+def _early(monkeypatch, voff=2.0):
     monkeypatch.setattr(st, "open_layout", lambda p: SimpleNamespace(tracks={1: {"type": 1, "w": 3840, "h": 2160}}, f=SimpleNamespace(close=lambda: None)))
     monkeypatch.setattr(st, "align", lambda *a, **kw: (voff, 0.9))
     monkeypatch.setattr(st, "video_align", lambda *a, **kw: (voff, 1.0))
@@ -4455,8 +4454,6 @@ def _early(monkeypatch, voff=2.0, fail=None):
 
     def fit(*a):
         calls.append(a[3])
-        if fail:
-            raise fail
         a[-1]["donor"] = {"size": [1, 1]}
         return {"pre_vf": "x"}
     monkeypatch.setattr(st, "donor_fit", fit)
@@ -4477,20 +4474,19 @@ def test_the_early_donor_fit_is_taken_by_the_plan_when_its_alignment_comes_to_th
         assert st.fit_beside(SimpleNamespace(), ex.submit, key, args).result() and calls == [2.0, 2.5, 2.0]
 
 
-def test_a_failed_early_donor_fit_is_not_thrown_again_the_plan_fits_afresh(monkeypatch):
-    pre, calls = _early(monkeypatch, fail=OSError("torn read"))
-    monkeypatch.setattr(st, "donor_fit", lambda *a: calls.append(a[3]) or {"pre_vf": "y"})
+def test_an_early_donor_fit_still_running_is_waited_for_and_one_that_never_ends_is_not(monkeypatch):
+    pre, calls = _early(monkeypatch)
+    late = Future()
     with ThreadPoolExecutor(1) as ex:
         key, args = ("http://r", 7, 2.0, (3840, 2160)), ("o.mkv", "http://r", 100.0, 2.0, (3840, 2160), {}, {}, {})
-        assert st.fit_beside(SimpleNamespace(fit_pre=pre), ex.submit, key, args).result() == {"pre_vf": "y"}
-    assert calls == [2.0, 2.0]
-
-
-def test_an_unfinished_early_donor_fit_is_not_waited_for(monkeypatch):
-    monkeypatch.setattr(st, "donor_fit", lambda *a: {"pre_vf": "own"})
-    with ThreadPoolExecutor(1) as ex:
-        key, args = ("http://r", 7, 2.0, (3840, 2160)), ("o.mkv", "http://r", 100.0, 2.0, (3840, 2160), {}, {}, {})
-        assert st.fit_beside(SimpleNamespace(fit_pre=Future()), ex.submit, key, args).result() == {"pre_vf": "own"}
+        got = st.fit_beside(SimpleNamespace(fit_pre=late), ex.submit, key, args)
+        late.set_result(pre.result())
+        assert got.result() == {"pre_vf": "x"} and calls == [2.0]
+        failed = Future()
+        failed.set_result(None)  # what livestitch leaves of an early fit that failed
+        assert st.fit_beside(SimpleNamespace(fit_pre=failed), ex.submit, key, args).result() and calls == [2.0, 2.0]
+        monkeypatch.setattr(st, "EARLY_FIT_S", 0.05)
+        assert st.fit_beside(SimpleNamespace(fit_pre=Future()), ex.submit, key, args).result() and calls == [2.0, 2.0, 2.0]
 
 
 def test_no_early_donor_fit_when_the_quick_alignment_is_not_clear(monkeypatch):

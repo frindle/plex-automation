@@ -46,6 +46,7 @@ import time
 from collections import Counter
 from array import array
 from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import TimeoutError as FutureTimeout
 from fractions import Fraction
 from itertools import accumulate, islice
 from operator import mul
@@ -1607,6 +1608,7 @@ def frame_shift(o_frames, r_frames, guess, search):
 # and an HDR one is tonemapped for our SDR file. A whole-file swap never gets here with another size.
 HDR_TRC = ("smpte2084", "arib-std-b67")
 DONOR_ASPECT_TOL = 0.01  # active pictures further apart in aspect are framed otherwise (open matte, IMAX)
+EARLY_FIT_S = 20.0       # the plan waits this long for a donor fit begun before it (one took 11 s beside another film)
 DONOR_AREA_S = 20.0      # cropdetect reads the keyframes of this much before the gap (the quick align read it)
 # The framing proof: per frame, both 32x18 grey pictures less their mean and divided by their mean |deviation|,
 # then the mean |difference|. The same picture scores near 0 whatever its grade or contrast; two unrelated
@@ -1875,7 +1877,7 @@ def donor_fit(src, repl, cA, voff, osz, ovs, rv, rep, vo=0, vr=0):
 
 def early_fit(src, repl, cA, A):
     """donor_fit before the plan runs, from the quick audio alignment find_offset tries first and video_align on it:
-    (key, fit, error, rep) with key (repl, A, voff to 1 ms, our size), the arguments the plan's own call must come to
+    (key, fit, rep) with key (repl, A, voff to 1 ms, our size), the arguments the plan's own call must come to
     for this answer to stand; None when the audio is not clear in that window (the plan takes its longer ways)."""
     m = open_layout(src)
     try:
@@ -1893,28 +1895,27 @@ def early_fit(src, repl, cA, A):
         voff = off
     first = lambda p: next((x for x in ffprobe_json(p, "-show_streams").get("streams", []) if x.get("codec_type") == "video"), {})  # noqa: E731
     rep, key = {}, (repl, A, round(voff, 3), osz)
-    try:
-        return key, donor_fit(src, repl, cA, voff, osz, first(src), first(repl), rep), None, rep
-    except Exception as e:  # noqa: BLE001  # the plan raises it where donor_fit's own would surface
-        return key, None, e, rep
+    return key, donor_fit(src, repl, cA, voff, osz, first(src), first(repl), rep), rep
 
 
 def fit_beside(a, beside, key, args):
-    """donor_fit(*args) started beside the plan's other steps, or the early_fit livestitch began before the plan when
-    that came to the same key (the future a.fit_pre)"""
-    pre = getattr(a, "fit_pre", None)
-    early = pre.result() if pre is not None and pre.done() else None  # unfinished: no wait, the plan fits it itself
-    if early and early[0] == key and early[2] is None:  # a failed early fit is run again, not thrown again
-        return beside(_early_fit, early, args[-1])
-    return beside(donor_fit, *args)
+    """donor_fit(*args) started beside the plan's other steps"""
+    return beside(_fit, getattr(a, "fit_pre", None), key, args)
 
 
-def _early_fit(early, rep):
-    _key, fit, err, r = early
-    rep.setdefault("plan_laps", {}).update(r.get("plan_laps", {}))
-    rep.update({k: v for k, v in r.items() if k != "plan_laps"})
-    if err is not None:
-        raise err
+def _fit(pre, key, args):
+    """the early_fit livestitch began before the plan (the future pre) when it came to the same key, else donor_fit(*args).
+    One still running is waited for: a second one beside it would share the GPU and end later."""
+    try:
+        early = pre.result(EARLY_FIT_S) if pre is not None else None
+    except FutureTimeout:
+        early = None
+    if not early or early[0] != key:
+        return donor_fit(*args)
+    _key, fit, r = early
+    rep = args[-1]
+    rep.setdefault("plan_laps", {}).update(r.pop("plan_laps", {}))
+    rep.update(r)
     return fit
 
 
