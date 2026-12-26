@@ -1094,11 +1094,13 @@ TROW = "/torrent/abc"
 
 
 class OnlyTorrent(World):
+    err = "webdav status 404"
+
     def read_range(self, remote_path, offset, length):
         if remote_path == TROW:
             with self.lock:
                 self.by.append((remote_path, offset))
-            raise OSError("webdav status 404")
+            raise OSError(self.err)
         return super().read_range(remote_path, offset, length)
 
 
@@ -1116,7 +1118,7 @@ def test_a_torrent_only_row_nobody_watches_is_filled_from_the_torrent(tmp_path, 
     env, head, hook, rd = torrent_only(tmp_path, monkeypatch)
     r = env.promote(rd, torrent=hook, urgent=lambda: False)
     assert r.ok and r.state == "whole" and env.read_lib() == env.data
-    assert max(collections.Counter(rd.asked(TROW)).values()) == 1  # its 404 is never retried
+    assert rd.asked(TROW) == []  # no reader serves it: never asked, so never retried
 
 
 @pytest.mark.parametrize("kw", [{"live": False}, {"fail_start": True}, None])
@@ -1145,3 +1147,42 @@ def test_a_torrent_only_row_hands_over_to_the_rebuild_by_its_lead_time(tmp_path,
     env.promote(rd, torrent=hook, urgent=lambda: True, want=lambda: head, rescue=fake)
     assert fake.taken is not None
     assert fake.rest is True and fake.warmed  # no copy of the release exists: the whole rest, and the pick starts at once
+
+
+def test_a_torrent_only_row_waited_for_with_no_rebuild_possible_ends_as_a_lost_chunk(tmp_path, monkeypatch):
+    from tiering.offload.tests.test_livestitch import FakeRescue
+
+    class Refuses(FakeRescue):
+        def take(self, idx, rest=False, more=()):
+            return False
+
+    env, head, hook, rd = torrent_only(tmp_path, monkeypatch, live=False)
+    r = env.promote(rd, torrent=hook, urgent=lambda: True, want=lambda: head, rescue=Refuses())
+    assert not r.ok and r.state == "failed"  # not "promoting": the runner moves on to the next copy
+
+
+def test_a_torrent_only_row_warms_the_rebuild_when_a_viewer_joins_late(tmp_path, monkeypatch):
+    from tiering.offload.tests.test_livestitch import FakeRescue
+
+    class Rec(FakeRescue):
+        warmed = False
+        warmed_at_take = None
+
+        def take(self, idx, rest=False, more=()):
+            self.warmed_at_take = self.warmed
+            return super().take(idx, rest, more)
+
+        def warm(self):
+            self.warmed = True
+
+    env, head, hook, rd = torrent_only(tmp_path, monkeypatch, eta=5.0)
+    fake = Rec()
+    env.promote(rd, torrent=hook, urgent=lambda: hook.have is not None, want=lambda: head, rescue=fake)
+    assert fake.taken is not None and fake.warmed_at_take
+
+
+def test_a_torrent_only_row_never_asks_a_reader_whatever_it_answers(tmp_path, monkeypatch):
+    monkeypatch.setattr(OnlyTorrent, "err", "webdav status 503")
+    env, head, hook, rd = torrent_only(tmp_path, monkeypatch)
+    r = env.promote(rd, torrent=hook, urgent=lambda: False)
+    assert r.ok and r.state == "whole" and rd.asked(TROW) == []
