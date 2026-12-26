@@ -638,12 +638,35 @@ def test_a_waiting_stretch_that_reads_a_new_dead_chunk_becomes_one_with_it(stub)
     assert ls.applied(stub.path, ID) == [(5 * KIB, 13 * KIB)]
 
 
-def test_the_chunks_before_a_are_fetched_nearest_first(stub):
+def test_the_chunks_before_a_are_fetched_first_in_order(stub):
     r = _rescue(stub, [])
     try:
         assert r.take(4)
-        assert r.needed() == [3, 2, 1, 0, 6, 7, 8, 9, 10, 11]  # before A downward, then from B up
+        assert r.needed() == [0, 1, 2, 3, 6, 7, 8, 9, 10, 11]  # before A ascending, then from B up
     finally:
+        r.close()
+
+
+def test_a_retry_drops_the_early_fit_and_only_one_runs_at_a_time(stub, monkeypatch):
+    gate, starts = threading.Event(), []
+    monkeypatch.setattr(sx, "early_fit", lambda src, url, cA, A: starts.append(A) or gate.wait(10))
+    r = _rescue(stub, [])
+    try:
+        assert r.take(4)
+        r.seen({0, 1, 2, 3})
+        t = time.monotonic() + 10
+        while not starts and time.monotonic() < t:
+            time.sleep(0.02)
+        r._early()
+        r._early()
+        assert len(starts) == 1  # the running one blocks any other
+        with r._cv:
+            j = r._jobs[0]
+            assert j.get("fit_pre") is not None
+        r._again_state(j)
+        assert "fit_pre" not in j
+    finally:
+        gate.set()
         r.close()
 
 

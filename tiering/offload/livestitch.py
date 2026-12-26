@@ -807,7 +807,7 @@ class Rescue:
                 if j["state"] != "applied":
                     near, b = self._near(j), (j["B"] - self.start) // self.cs
                     for k in j["need"] - self._local:
-                        rank[k] = min(rank.get(k, (3, 0)), (0, -k) if k in near else (1, k) if k >= b else (2, -k))
+                        rank[k] = min(rank.get(k, (3, 0)), (0, k) if k in near else (1, k) if k >= b else (2, -k))
             return sorted(rank, key=rank.get)
 
     def _near(self, job) -> set:
@@ -1130,17 +1130,24 @@ class Rescue:
         the rest: the plan takes its answer when the same arguments come out (stitch.early_fit)."""
         with self._cv:
             serve = self._serve
-            jobs = [j for j in self._jobs if j["state"] == "wait" and "fit_pre" not in j and serve is not None
-                    and not self._near(j) - self._local]
+            if serve is None or any(j.get("fit_pre") is not None and not j["fit_pre"].done() for j in self._jobs):
+                return  # one early fit at a time
+            cand = [j for j in self._jobs if j["state"] == "wait" and "fit_pre" not in j and not self._near(j) - self._local]
+            w = self._want() if self._want else None
+            j = next((j for j in cand if w is not None and j["A"] <= w < j["B"]), cand[0] if cand else None)
+            jobs = [j] if j else []
             for j in jobs:
                 j["fit_pre"] = Future()
 
         def go(fut, url, cA, A):
+            res = None
             try:
-                fut.set_result(sx.early_fit(self.stub, url, cA, A))
+                if not self._stop.is_set():
+                    res = sx.early_fit(self.stub, url, cA, A)
             except Exception as e:  # noqa: BLE001  # the plan then fits it itself
                 log.info("early donor fit of %s not made: %s", self.id[:8], _why(e, 120))
-                fut.set_result(None)
+            finally:
+                fut.set_result(res)  # also after a BaseException: the plan never waits on it
         for j in jobs:
             threading.Thread(target=go, args=(j["fit_pre"], serve.url, j["t"][0], j["A"]), name=f"fit-{self.id[:8]}",
                              daemon=True).start()
@@ -1797,6 +1804,7 @@ class Rescue:
         with self._cv:
             if job["state"] == "planning":
                 job["state"] = "wait"
+            job.pop("fit_pre", None)  # a retry fits afresh: a torn read must not be thrown again
             undo, job["undo"], job["seq"] = job["undo"], [], 0
         if undo:
             with self._writing():

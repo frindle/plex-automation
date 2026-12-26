@@ -1903,8 +1903,8 @@ def fit_beside(a, beside, key, args):
     """donor_fit(*args) started beside the plan's other steps, or the early_fit livestitch began before the plan when
     that came to the same key (the future a.fit_pre)"""
     pre = getattr(a, "fit_pre", None)
-    early = pre.result() if pre is not None else None
-    if early and early[0] == key:
+    early = pre.result() if pre is not None and pre.done() else None  # unfinished: no wait, the plan fits it itself
+    if early and early[0] == key and early[2] is None:  # a failed early fit is run again, not thrown again
         return beside(_early_fit, early, args[-1])
     return beside(donor_fit, *args)
 

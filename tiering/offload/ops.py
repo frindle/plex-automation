@@ -2792,7 +2792,15 @@ def _probe_picks(idx, n_chunks, skip) -> list:
     return picks[:PROBE_CHUNKS]
 
 
+_READS = threading.BoundedSemaphore(4 * PROBE_FETCHES)  # provider reads of all searches and probes together
+
+
 def _probe_chunk(reader, paths, off, n, digest) -> str:
+    with _READS:
+        return _probe_chunk_read(reader, paths, off, n, digest)
+
+
+def _probe_chunk_read(reader, paths, off, n, digest) -> str:
     """One read of a chunk from each copy until one has it, checked against the chunk list and
     never read again: "right", "wrong" (a copy answered with other bytes and none with the right
     ones) or "unknown" (every read failed or came short)."""

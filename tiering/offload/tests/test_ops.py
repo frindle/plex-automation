@@ -713,3 +713,36 @@ def test_offload_raises_when_punch_frees_nothing(env, monkeypatch):
         env.offload()
     assert st.get(env.db, ID)["state"] == "offloading"
     assert os.stat(env.stub).st_blocks * 512 >= len(env.data)
+
+
+def test_provider_reads_of_all_searches_together_stay_under_one_cap(monkeypatch):
+    import threading
+    import time
+    live, top, lock = [0], [0], threading.Lock()
+
+    class R:
+        def read_range(self, path, off, n):
+            with lock:
+                live[0] += 1
+                top[0] = max(top[0], live[0])
+            time.sleep(0.02)
+            with lock:
+                live[0] -= 1
+            return b"x" * n
+    ts = [threading.Thread(target=ops._probe_chunk, args=(R(), ["p"], 0, 4, b"d")) for _ in range(60)]
+    [t.start() for t in ts]
+    [t.join() for t in ts]
+    assert top[0] <= 4 * ops.PROBE_FETCHES
+
+
+def test_the_unknown_rule_ends_a_run_when_a_read_fails():
+    seen = {}
+
+    class R:
+        def read_range(self, path, off, n):
+            if off // 4 == 3:
+                raise OSError("IncompleteRead")
+            return b"\0" * n
+    digests = [b"d"] * 20  # every readable chunk reads wrong
+    run = ops._dead_run(R(), ["p"], 5, 20, set(), 0, 80, 4, digests, seen)
+    assert seen[3] == "unknown" and 3 not in run and {4, 6} <= run

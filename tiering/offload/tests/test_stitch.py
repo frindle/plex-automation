@@ -7,7 +7,7 @@ import struct
 import subprocess
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from fractions import Fraction
 from types import SimpleNamespace
 import sys
@@ -4477,13 +4477,20 @@ def test_the_early_donor_fit_is_taken_by_the_plan_when_its_alignment_comes_to_th
         assert st.fit_beside(SimpleNamespace(), ex.submit, key, args).result() and calls == [2.0, 2.5, 2.0]
 
 
-def test_a_refusal_of_the_early_donor_fit_surfaces_from_the_plan_as_the_same_refusal(monkeypatch):
-    pre, calls = _early(monkeypatch, fail=st.Refuse("framed otherwise"))
+def test_a_failed_early_donor_fit_is_not_thrown_again_the_plan_fits_afresh(monkeypatch):
+    pre, calls = _early(monkeypatch, fail=OSError("torn read"))
+    monkeypatch.setattr(st, "donor_fit", lambda *a: calls.append(a[3]) or {"pre_vf": "y"})
     with ThreadPoolExecutor(1) as ex:
         key, args = ("http://r", 7, 2.0, (3840, 2160)), ("o.mkv", "http://r", 100.0, 2.0, (3840, 2160), {}, {}, {})
-        with pytest.raises(st.Refuse, match="framed otherwise"):
-            st.fit_beside(SimpleNamespace(fit_pre=pre), ex.submit, key, args).result()
-    assert calls == [2.0]
+        assert st.fit_beside(SimpleNamespace(fit_pre=pre), ex.submit, key, args).result() == {"pre_vf": "y"}
+    assert calls == [2.0, 2.0]
+
+
+def test_an_unfinished_early_donor_fit_is_not_waited_for(monkeypatch):
+    monkeypatch.setattr(st, "donor_fit", lambda *a: {"pre_vf": "own"})
+    with ThreadPoolExecutor(1) as ex:
+        key, args = ("http://r", 7, 2.0, (3840, 2160)), ("o.mkv", "http://r", 100.0, 2.0, (3840, 2160), {}, {}, {})
+        assert st.fit_beside(SimpleNamespace(fit_pre=Future()), ex.submit, key, args).result() == {"pre_vf": "own"}
 
 
 def test_no_early_donor_fit_when_the_quick_alignment_is_not_clear(monkeypatch):
