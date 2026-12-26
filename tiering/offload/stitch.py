@@ -5651,6 +5651,10 @@ GPU_TONE = re.compile(r"zscale=tin=[^,]*,format=gbrpf32le,zscale=p=bt709,tonemap
                       r"zscale=t=bt709:m=bt709:r=limited,format=[^,]*")
 
 
+TAG_FLAGS = (("primaries", "color_primaries"), ("trc", "color_trc"), ("space", "colorspace"), ("range", "range"))
+SDR_TAGS = "setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv"
+
+
 def gpu_frames(v) -> bool:
     # scale_vaapi converts some matrix and range pairs wrongly or not at all (12-25 lab): swscale does those
     return v["enc"].endswith("_qsv") and bool(hw_dec()) and not tag_gap(v)[1]
@@ -5672,6 +5676,8 @@ def gpu_video_filter(v, pf):
             m = re.fullmatch(r"pad=(\d+):(\d+):(\d+):(\d+):black", x)
             if m:
                 x = "pad_vaapi=w=%s:h=%s:x=%s:y=%s" % m.groups()
+                if v.get("trc") in HDR_TRC:  # frames tagged PQ or HLG get a zero fill (green); under bt709 it is black
+                    x = ",".join((SDR_TAGS, x, "setparams=" + ":".join("%s=%s" % (f, v[k]) for k, f in TAG_FLAGS if v.get(k) not in (None, "unknown"))))
             elif x in gpu:
                 x = gpu[x]
             elif not (x.startswith("crop=") or x == FREEZE):
@@ -5681,13 +5687,13 @@ def gpu_video_filter(v, pf):
     pre, post = tr(v.get("pre_vf")), tr(v.get("post_vf"))
     w, h = v.get("fit") or (v["w"], v["h"])
     # the tone map is Quick Sync's VPP, last: tonemap_vaapi refuses frames without mastering-display data (lab 2289,
-    # EINVAL); vpp_qsv tone maps them too. Pads before it stay p010 black, which maps to black. vpp_qsv leaves the
+    # EINVAL); vpp_qsv tone maps them too. vpp_qsv leaves the
     # frames tagged PQ (lab 2291): setparams gives them our tags, else the encoder writes PQ and ffmpeg converts on the CPU
     tags = "setparams=color_primaries=%s:color_trc=%s:colorspace=%s:range=%s" % tuple(
         v.get(k) if v.get(k) not in (None, "unknown") else d for k, d in
         (("primaries", "bt709"), ("trc", "bt709"), ("space", "bt709"), ("range", "tv")))
-    # pad_vaapi fills p010 with zeros, and nv12 with zeros while the frames are tagged PQ: bars of grey 69-75 after the
-    # tone map (lab). Behind the tone map and its SDR tags it fills limited-range black, so the post filters run there
+    # pad_vaapi's fill follows the colour tags, not the pixel format: frames tagged PQ get zeros (grey bars of 69-75 after
+    # the tone map, lab). Behind the tone map and its SDR tags it fills limited-range black, so the post filters run there
     qsv = ["hwmap=derive_device=qsv", "format=qsv"]
     head = ["hwupload"] + list(filter(None, tag_gap(v)[:1])) + ["setfield=mode=prog"] * (v.get("fake_il") is not None) + pre + [
         "fps=%s" % v["fps"], "scale_vaapi=w=%d:h=%d:format=%s" % (w, h, "p010" if tone else fmt)]
