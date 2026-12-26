@@ -567,8 +567,20 @@ def test_pick_stream_language_and_fallback():
                {"codec_type": "audio", "codec_name": "eac3", "tags": {"language": "fre"}}]
     assert st.pick_stream(streams, "audio", "fra", set(), "eac3") == (1, "")
     idx, note = st.pick_stream(streams, "audio", "deu", set())
-    assert idx == 0 and "first" in note
+    assert idx == 0 and "no deu" in note
     assert st.pick_stream(streams, "subtitle", "eng", set())[0] is None
+
+
+def test_pick_stream_with_no_language_match_still_takes_the_main_track_of_the_right_kind():
+    # a donor whose tracks carry no language tag, a commentary first: our English main sound is never fed from it
+    def a(ch, comment=False):
+        return {"codec_type": "audio", "codec_name": "ac3", "channels": ch, "disposition": {"comment": int(comment)}}
+    streams = [{"codec_type": "video"}, a(2, True), a(6)]
+    used = set()
+    i, note = st.pick_stream(streams, "audio", "eng", used, "ac3", och=6)
+    assert i == 1 and "eng" in note
+    used.add(i)
+    assert st.pick_stream(streams, "audio", "eng", used, "ac3", och=2, ocomment=True)[0] == 0  # our commentary, theirs
 
 
 def test_pick_stream_takes_the_surround_main_track_not_an_unused_stereo_one():
