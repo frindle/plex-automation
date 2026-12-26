@@ -960,10 +960,13 @@ def _dec_cmd(S, ss, n, fps=None, pad=None, raw=None):
             "-i", S.repl, "-map", "0:v:0", "-an", "-sn", "-dn", "-vf", sx.gpu_video_filter(v, fmt) + ",hwdownload,format=" + fmt,
             "-frames:v", str(n)] + (["-y", "-f", "rawvideo", raw] if raw else ["-pix_fmt", S.v["pix_fmt"], "-strict", "-1", "-f", "yuv4mpegpipe", "-"])
     vf = sx.video_filter(v) + (",pad=%d:%d:%d:%d" % pad if pad else "")
-    # a donor whose matrix or range differs from ours: scale_vaapi would convert it wrongly, so swscale does (the GPU still decodes and encodes)
+    # a donor whose matrix or range differs from ours: scale_vaapi would convert it wrongly; ffmpeg's own scaler converts it to
+    # the -colorspace and -color_range of the output (the GPU still decodes and encodes)
+    tags = [x for f, k in (("-colorspace", "space"), ("-color_range", "range")) if v.get(k) not in (None, "unknown") for x in (f, v[k])
+            ] if sx.tag_gap(v)[1] else []
     raw_fmt = sx.qsv_pix_fmt(S.v["pix_fmt"]) if gpu and raw else S.v["pix_fmt"]
     return ["ffmpeg", "-nostdin", "-v", "error"] + sx.hw_dec() + ["-ss", "%.6f" % max(0.0, ss), "-i", S.repl, "-map", "0:v:0", "-an",
-            "-sn", "-dn", "-vf", vf, "-frames:v", str(n), "-pix_fmt", raw_fmt, "-strict", "-1"] + (
+            "-sn", "-dn", "-vf", vf, "-frames:v", str(n), "-pix_fmt", raw_fmt, "-strict", "-1"] + tags + (
             ["-y", "-f", "rawvideo", raw] if gpu and raw else ["-f", "yuv4mpegpipe", "-"])
 
 
@@ -1261,7 +1264,7 @@ def _nal_plan(repl, rv, v, vfr, vt, cA, voff, rep):
     rc = {"h264": AVC, "hevc": HEVC}.get(rv.get("codec_name"))
     if not rc or rv.get("pix_fmt") != v["pix_fmt"] or (rc, v["pix_fmt"]) not in ((AVC, "yuv420p"), (HEVC, "yuv420p10le")):
         return None, "replacement is %s %s" % (rv.get("codec_name"), rv.get("pix_fmt"))
-    if any(v.get(k) for k in ("pre_vf", "post_vf", "fit")) or v.get("fake_il") is not None:
+    if any(v.get(k) for k in ("pre_vf", "post_vf", "fit")) or v.get("fake_il") is not None or sx.tag_gap(v)[1]:
         return None, "replacement needs a filter"
     if (int(rv.get("width") or 0), int(rv.get("height") or 0)) != (vt["w"], vt["h"]):
         return None, "another size"
@@ -1891,7 +1894,8 @@ def _plan(orig, a, rep, work):
         why = _donor_gpu_why(rv)
         if why:
             raise sx.Refuse(why)
-        sx.gpu_video_filter(v, sx.qsv_pix_fmt(pf))  # Refuse here, not mid-encode, for a donor filter with no GPU form
+        if not sx.tag_gap(v)[1]:  # a donor of another matrix or range is decoded by swscale: no GPU form needed
+            sx.gpu_video_filter(v, sx.qsv_pix_fmt(pf))  # Refuse here, not mid-encode, for a donor filter with no GPU form
     if ovs.get("color_transfer") and rv.get("color_transfer") != ovs.get("color_transfer") and not (
             rep.get("donor") or {}).get("tonemap"):
         rep.setdefault("warnings", []).append("replacement transfer %s differs from the original's %s" % (
