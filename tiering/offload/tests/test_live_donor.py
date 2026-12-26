@@ -225,6 +225,13 @@ def test_an_sdr_donor_for_our_hdr_file_is_refused(tools):
                      {"width": 1920, "height": 1080, "color_transfer": "bt709"}, {})
 
 
+@pytest.mark.parametrize("ours, theirs", (("smpte2084", "arib-std-b67"), ("arib-std-b67", "smpte2084")))
+def test_an_hlg_donor_and_a_pq_file_do_not_mix(tools, ours, theirs):
+    with pytest.raises(st.Refuse, match="another kind of HDR"):
+        st.donor_fit("o", "r", 600.0, 0.0, (3840, 2160), {**OURS, **PQ, "color_transfer": ours},
+                     {"width": 3840, "height": 2160, **PQ, "color_transfer": theirs}, {})
+
+
 def test_an_hdr_donor_of_our_size_for_our_hdr_file_is_not_tonemapped(tools):
     assert st.donor_fit("o", "r", 600.0, 0.0, (3840, 2160), {**OURS, **PQ}, {"width": 3840, "height": 2160, **PQ},
                         {}) == {}

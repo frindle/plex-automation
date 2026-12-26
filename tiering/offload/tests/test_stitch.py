@@ -2750,6 +2750,34 @@ def test_gpu_chain_takes_a_1_to_1_crop_and_pad_of_an_odd_original(monkeypatch):
         assert c[c.index("-vf") + 1] == vf
 
 
+PQ_TAGS = {"color_primaries": "bt2020", "color_transfer": "smpte2084", "color_space": "bt2020nc", "color_range": "tv"}
+
+
+@pytest.mark.parametrize("theirs, more, fill, gpu", (
+    ({}, {}, "", True),
+    ({"color_space": "unknown"}, {}, "setparams=colorspace=bt2020nc,", True),
+    ({"color_space": None, "color_range": None}, {}, "setparams=colorspace=bt2020nc:range=tv,", True),
+    ({"color_range": "pc"}, {}, "", False),  # really another range: swscale converts it
+    ({"color_range": "pc", "color_space": "unknown"}, {}, "setparams=colorspace=bt2020nc,", False),
+    ({"color_space": "bt709"}, {}, "", False),
+    ({"color_range": "pc"}, {"side_data_list": [{"dv_profile": 5}]}, "setparams=colorspace=bt2020nc:range=tv,", True),
+))
+def test_a_donor_of_other_colour_tags_ends_up_with_ours(monkeypatch, theirs, more, fill, gpu):
+    v = dict(TONE_V, enc="hevc_qsv", pix_fmt="yuv420p10le", space="bt2020nc", range="tv",
+             donor=st.donor_tags({**PQ_TAGS, **more}, {**PQ_TAGS, **theirs}))
+    c = gpu_cmd(monkeypatch, v)
+    assert ("-hwaccel_output_format" in c) is gpu and ("-pix_fmt" in c) is not gpu
+    assert c[c.index("-vf") + 1] == (
+        "hwupload," + fill + "fps=24000/1001,scale_vaapi=w=1920:h=1080:format=p010,hwmap=derive_device=qsv,format=qsv" if gpu
+        else fill + "fps=24000/1001,scale=1920:1080:flags=lanczos")
+
+
+def test_donor_tags_leave_an_untagged_original_and_a_tone_map_alone():
+    d = {"space": "bt2020nc", "range": None}
+    assert st.tag_gap(dict(TONE_V, space="unknown", donor=d)) == ("", False) == st.tag_gap(TONE_V)
+    assert st.tag_gap(dict(TONE_V, space="bt709", range="tv", donor=d, pre_vf=st.tonemap_vf(PQ_TAGS, "yuv420p"))) == ("", False)
+
+
 def test_gpu_floors_use_gpu_filters_and_the_freeze_graph(monkeypatch):
     for rung, f in enumerate(("scale_vaapi=w=32:h=-2", st.GPU_FLOOR_SMALL, "drawbox_vaapi=x=0:y=0:w=iw:h=ih:color=black:t=fill")):
         c = gpu_cmd(monkeypatch, st.floor_v(TONE_V, rung))

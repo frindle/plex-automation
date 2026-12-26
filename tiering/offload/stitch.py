@@ -1682,6 +1682,8 @@ def donor_fit(src, repl, cA, voff, osz, ovs, rv, rep, vo=0, vr=0):
         raise Refuse("its picture is Dolby Vision profile %s only: without the RPU its colours are wrong" % dv[0].get("dv_profile"))
     if o_trc in HDR_TRC and r_trc not in HDR_TRC:
         raise Refuse("its picture is not HDR (%s): it cannot fill our %s picture" % (r_trc or "untagged", o_trc))
+    if o_trc in HDR_TRC and r_trc != o_trc:  # PQ against HLG: its samples under our tags show the wrong brightness
+        raise Refuse("its picture is %s, ours %s: another kind of HDR" % (r_trc, o_trc))
     tone = tonemap_vf(rv, ovs.get("pix_fmt") or "yuv420p") if r_trc in HDR_TRC and o_trc not in HDR_TRC else None
     rsz = (int(rv.get("width") or 0), int(rv.get("height") or 0))
     if rsz == tuple(osz) and not tone:
@@ -5392,11 +5394,27 @@ def x265_threads() -> list:
     return ["pools=%d" % max(1, min(X265_POOL, n)), "frame-threads=%d" % X265_FRAME_THREADS]
 
 
+def donor_tags(ovs, rv):
+    """v's "donor": the matrix and range of a replacement's pictures. None of them for a Dolby Vision profile 5 pair: its
+    IPT samples are right only as they are, so they get our tags and never a conversion"""
+    p5 = any(sd.get("dv_profile") == 5 for sd in ovs.get("side_data_list") or [])
+    return {k: None if p5 or rv.get(f) == "unknown" else rv.get(f) for k, f in (("space", "color_space"), ("range", "color_range"))}
+
+
+def tag_gap(v):
+    """(setparams filter, bool): our matrix and range where the donor has none, without which ffmpeg guesses and converts;
+    and whether it has another one than ours. A tone map sets them all"""
+    d = {} if "tonemap" in (v.get("pre_vf") or "") else v.get("donor") or {}
+    gap = [k for k in d if v.get(k) not in (None, "unknown", d[k])]
+    fill = ":".join("%s=%s" % ({"space": "colorspace"}.get(k, k), v[k]) for k in gap if not d[k])
+    return "setparams=" * bool(fill) + fill, any(d[k] for k in gap)
+
+
 def video_filter(v):
     """fps and our picture size; a donor of another size or HDR adds donor_fit's filters around them"""
     w, h = v.get("fit") or (v["w"], v["h"])
     core = "fps=%s,scale=%d:%d:flags=lanczos" % (v["fps"], w, h)
-    return ",".join(x for x in ("setfield=mode=prog" * (v.get("fake_il") is not None), v.get("pre_vf"), core, v.get("post_vf")) if x)
+    return ",".join(x for x in (tag_gap(v)[0], "setfield=mode=prog" * (v.get("fake_il") is not None), v.get("pre_vf"), core, v.get("post_vf")) if x)
 
 
 GPU_FLOOR_SMALL = "scale_vaapi=w=32:h=18"  # the driver refuses below 32 wide in the 12-20 lab; a lab picks the smallest it takes
@@ -5405,7 +5423,8 @@ GPU_TONE = re.compile(r"zscale=tin=[^,]*,format=gbrpf32le,zscale=p=bt709,tonemap
 
 
 def gpu_frames(v) -> bool:
-    return v["enc"].endswith("_qsv") and bool(hw_dec())
+    # scale_vaapi converts some matrix and range pairs wrongly or not at all (12-25 lab): swscale does those
+    return v["enc"].endswith("_qsv") and bool(hw_dec()) and not tag_gap(v)[1]
 
 
 def gpu_video_filter(v, pf):
@@ -5438,7 +5457,7 @@ def gpu_video_filter(v, pf):
     tags = "setparams=color_primaries=%s:color_trc=%s:colorspace=%s:range=%s" % tuple(
         v.get(k) if v.get(k) not in (None, "unknown") else d for k, d in
         (("primaries", "bt709"), ("trc", "bt709"), ("space", "bt709"), ("range", "tv")))
-    return ",".join(["hwupload"] + ["setfield=mode=prog"] * (v.get("fake_il") is not None) + pre + ["fps=%s" % v["fps"], "scale_vaapi=w=%d:h=%d:format=%s" % (w, h, "p010" if tone else fmt)]
+    return ",".join(["hwupload"] + list(filter(None, tag_gap(v)[:1])) + ["setfield=mode=prog"] * (v.get("fake_il") is not None) + pre + ["fps=%s" % v["fps"], "scale_vaapi=w=%d:h=%d:format=%s" % (w, h, "p010" if tone else fmt)]
                     + post + ["hwmap=derive_device=qsv", "format=qsv"] + (["vpp_qsv=format=%s:tonemap=1" % fmt, tags] if tone else []))
 
 
@@ -6770,7 +6789,7 @@ def _plan(a, rep, work, beside, due):
         Fraction(NS, vt["dd"]).limit_denominator(1001) if vt["dd"] else rate_of(ovs.get("r_frame_rate")) or Fraction(24))
     v = dict(enc=enc, w=vt["w"], h=vt["h"], fps=fps, pix_fmt=ovs.get("pix_fmt", "yuv420p"),
              primaries=ovs.get("color_primaries"), trc=ovs.get("color_transfer"), space=ovs.get("color_space"),
-             range=ovs.get("color_range"), hdr=hdr, x264=[], x265=[], preset=getattr(a, "video_preset", None))
+             range=ovs.get("color_range"), donor=donor_tags(ovs, rv), hdr=hdr, x264=[], x265=[], preset=getattr(a, "video_preset", None))
     due.append(fit)
     if mp2:
         from . import mpeg2
@@ -7462,7 +7481,7 @@ def extra_video(t2, k, c):
     rv2 = rvs[vi] if rvs else {}
     hdr2 = {"master": None, "cll": None, "dv": bool(t2.get("dv")), "hdr10plus": False}
     v2 = dict(enc=e2, w=t2["w"], h=t2["h"], fps=fps, pix_fmt=ovs2.get("pix_fmt", "yuv420p"), primaries=ovs2.get("color_primaries"),
-              trc=ovs2.get("color_transfer"), space=ovs2.get("color_space"), range=ovs2.get("color_range"), hdr=hdr2, x264=[],
+              trc=ovs2.get("color_transfer"), space=ovs2.get("color_space"), range=ovs2.get("color_range"), donor=donor_tags(ovs2, rv2), hdr=hdr2, x264=[],
               x265=[], preset=getattr(a, "video_preset", None), vidx=vi)
     r2 = {}
     v2.update(donor_fit(src, repl, cA, voff, (t2["w"], t2["h"]), ovs2, rv2, r2, k, vi))
