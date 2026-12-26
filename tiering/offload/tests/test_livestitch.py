@@ -638,6 +638,24 @@ def test_a_waiting_stretch_that_reads_a_new_dead_chunk_becomes_one_with_it(stub)
     assert ls.applied(stub.path, ID) == [(5 * KIB, 13 * KIB)]
 
 
+def test_a_plan_is_told_the_bytes_up_to_the_other_stretches(stub, monkeypatch):
+    cues, frees = [(100 * k, KIB + 2 * KIB * k) for k in range(7)], {}
+    monkeypatch.setattr(sx, "open_layout", lambda path: SimpleNamespace(vcues=lambda: cues, scale=1e9))
+
+    def plan(a, rep, work):
+        frees[a.at, a.to] = a.free
+        return _plan(a, rep, work)
+    r = _rescue(stub, [])
+    r._plan = plan
+    try:
+        assert r.take(2) and r.take(10)
+        r.seen(set(range(14)) - {2, 10})
+        _wait(r)
+    finally:
+        r.close()
+    assert frees == {(3 * KIB, 5 * KIB): (0, 11 * KIB), (11 * KIB, 13 * KIB): (5 * KIB, float("inf"))}
+
+
 def test_two_stretches_far_apart_are_rebuilt_apart_and_the_first_keeps_the_original_byte(stub, monkeypatch):
     cues = [(100 * k, KIB + 2 * KIB * k) for k in range(7)]  # 100 s apart
     monkeypatch.setattr(sx, "open_layout", lambda path: SimpleNamespace(vcues=lambda: cues, scale=1e9))
@@ -2879,6 +2897,19 @@ def test_a_whole_loss_stretch_whose_tail_seam_cannot_be_joined_ends_at_a_cue_in_
     assert got[3 * KIB:tail_cue] == b"\xaa" * (tail_cue - 3 * KIB) and got[tail_cue + 7] == 0x77
     assert got[tail_cue:tail_cue + 7] == stub.data[tail_cue:tail_cue + 7] and got[tail_cue + 8:] == stub.data[tail_cue + 8:]
     assert _net(stub.fpath)[1] == set()
+
+
+def test_the_sound_frames_voided_after_a_stretch_hold_their_chunk(stub, monkeypatch):
+    monkeypatch.setattr(sx, "lead_voids", lambda buf, base, n, ticks: [(base + t, 0xEC) for t in ticks])
+    r = _rescue(stub, [])
+    try:
+        orig = SimpleNamespace(cue_refs=[], cues_crc=None, seg=0, _read=lambda pos, n: b"x" * n)
+        S = SimpleNamespace(copy_video=True, nxt=(7 * KIB, 7 * KIB + 60), orig=orig,
+                            aud_drop={2: ({5, KIB + 5}, 9 * KIB)}, head_drop={2: ({1}, 4 * KIB, 5 * KIB)})
+        assert r._late(S, {"A": 5 * KIB, "B": 7 * KIB}) == r._middle_chunks(7 * KIB, 9 * KIB) != set()
+        assert [p for p, _b in sx.drop_voids(S)] == [4 * KIB + 1, 7 * KIB + 5, 8 * KIB + 5]
+    finally:
+        r.close()
 
 
 def test_a_patch_in_the_tail_of_a_stretch_widened_into_it_holds_the_last_middle_chunk(stub):

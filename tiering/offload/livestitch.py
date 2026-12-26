@@ -1231,7 +1231,11 @@ class Rescue:
         if not job.get("built"):  # a retry over written pieces keeps their cut; before that it follows the viewer
             want = self._want() if self._want else None
             job["ramp_at"] = want if want is not None and job["A"] <= want < job["B"] else None
-        a = SimpleNamespace(orig=self.stub, repl=self._serve.url, lost=True, synth_lost=False, synth_shift=None,
+        with self._cv:
+            others = [x for x in self._jobs if x is not job]
+            free = (max([x["B"] for x in others if x["B"] <= job["A"]], default=0),
+                    min([x["A"] for x in others if x["A"] >= job["B"]], default=float("inf")))
+        a = SimpleNamespace(free=free, orig=self.stub, repl=self._serve.url, lost=True, synth_lost=False, synth_shift=None,
                             synth_copy=False, t0=None, len=None, at=job["A"], to=job["B"], video_encoder=enc,
                             video_preset=preset, video_unshared=unshared,
                             video_gpus=gpus, out=self.work, subs=subs, ahash=ahash, hdrm=hdrm,
@@ -1480,6 +1484,7 @@ class Rescue:
                 if k >= 0:
                     pos += [S.nxt[0] + k + o for o, _nb in S.bpatch]
             pos += [p for p, _nb in getattr(S, "tvoids", [])]  # a frame copy's voided units, either side of the stretch
+            pos += [p for p, _nb in sx.drop_voids(S, head=False)]  # not those before A: a viewer there would wait for the last piece
             refs = [r for r in S.orig.cue_refs if job["A"] <= S.orig.seg + r["pos"] < job["B"]]
             for r in refs:
                 for at, ln in ((r["pos_at"], r["pos_len"]), (r["rel_at"], r["rel_len"])):

@@ -260,3 +260,35 @@ def test_seam_a_refuses_when_no_start_is_clean_within_the_cap():
     k, why = st.head_search(lambda k: n.append(k) or ["env_facs_q 255 is invalid"], 64)
     assert k is None and len(n) == 65 and "64 frames" in why and "env_facs_q" in why
     assert st.head_search(lambda k: [] if k == 65 else ["e"], 64)[0] is None
+
+
+def _laced(n):
+    b = st.Laced(bytes([n - 1]) + b"o" * 8)
+    b.lace = 0x04
+    return b
+
+
+def test_the_encode_before_a_gap_falls_on_the_frames_of_laced_blocks():
+    f = 1024 / 22050  # 46.44 ms: eight are 371.5 ms, eight whole-ms frames 368
+    fr = [(round(k * 8 * f * 1000), round(k * 8 * f * 1000) / 1000, _laced(8), k * 100, k * 100 + 100) for k in range(60)]
+    lo = round(st.block_end(fr[-1][1], fr[-1][2], f), 3)
+    assert lo == pytest.approx(60 * 8 * f, abs=0.0011) and st.block_end(1.0, b"one frame", f) == 1.0 + f
+    kmax, M = st.head_reach(fr, lo, f, 1000.0, 0)
+    enc = [(lo - M * f + i * f, b"e") for i in range(M + 30)]
+    for k in range(1, kmax + 1):
+        run = st.head_run(fr, enc, fr[-k][1], f)
+        assert run and abs(next(x[0] for x in run if x[1] == b"e") - fr[-k][1]) < 0.002  # the frame of the cut itself
+    late = [e for e in enc if abs(e[0] - fr[-3][1]) > 0.002]
+    assert st.head_run(fr, late, fr[-3][1], f) is None  # a hole of one frame at the join never passes
+
+
+def test_the_join_before_a_gap_keeps_to_the_replacements_sound_and_out_of_another_stretch():
+    f = 1024 / 24000
+    fr = [(k, k * f, b"o", k * 100, k * 100 + 100) for k in range(20)]
+    lo = 20 * f
+    assert st.head_reach(fr, lo, f, 1000.0, 0) == (16, 24)  # a track with few blocks before the gap is tried on those
+    assert st.head_reach(fr, lo, f, 5.5 * f, 0) == (16, 5)  # the encode starts where the replacement does, not before
+    assert st.head_reach(fr, lo, f, 1000.0, 1700) == (3, 11)  # blocks 17, 18, 19 lie after the other stretch
+    assert st.head_reach(fr, lo, f, 1000.0, 2000)[0] == 0
+    with pytest.raises(st.ToolError):
+        st.head_reach(fr, lo, f, -0.1, 0)

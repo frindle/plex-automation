@@ -5092,6 +5092,30 @@ def fdk_seam(t, enc, orig, tmpdir, cap=SEAM_CAP_S):
 HEAD_MAX_FRAMES = 64  # seam A moves at most this many frames before the gap
 
 
+def block_end(sec, data, f):
+    """when the last frame of an audio block at `sec` ends, f seconds a frame: a laced block holds data[0] + 1 of them, and
+    whole ticks per frame are up to 4 ms off over eight"""
+    return sec + (data[0] + 1 if getattr(data, "lace", 0) else 1) * f
+
+
+def head_reach(fr, lo, f, have, free):
+    """(kmax, M): how many of the blocks fr [(tick, seconds, data, cluster start, cluster end)] before a gap at `lo` s the
+    encode may take over, none from a cluster before byte `free` (another rebuilt stretch's), and how many whole frames of
+    f s, so that it stays on the original's grid, it starts before the gap: no more than the `have` s the replacement has"""
+    if have < 0:
+        raise ToolError("the encoded audio would start before the replacement does")
+    kmax = min(HEAD_MAX_FRAMES, len(fr) - 4, sum(x[3] >= free for x in fr))
+    return kmax, min(round((lo - fr[-max(kmax, 1)][1]) / f) + 8, int(have / f))
+
+
+def head_run(fr, enc, cut, f):
+    """the frames [(seconds, data)] around a join at `cut` s for the decoder: the original's blocks fr before it, then the
+    encode's; None when there are too few, or a hole at the join"""
+    pre = [(x[1], x[2]) for x in fr if x[1] < cut - 0.002][-int(1.3 / f):]
+    run = [e for e in enc if e[0] >= cut - 0.002][:int(1.0 / f) + 1]
+    return pre + run if len(pre) >= 4 and len(run) >= 4 and run[0][0] < cut + f / 2 else None
+
+
 def head_search(trial, kmax=HEAD_MAX_FRAMES):
     """(k, why): the first k in 0..kmax for which trial(k) (the decoder's error lines when the encode takes over the last k
     original frames before the gap) is empty. The decoder keeps the original's SBR header and parses our header-less frames
@@ -6938,6 +6962,7 @@ def _plan(a, rep, work, beside, due):
         return (aux_whole(t, [(ts_ - pad, data, du) for tr, ts_, _k, data, du in pk if tr == tn and ts_ - pad >= -0.002], dur, after),
                 canon(t["codec"]) == "A_AAC" and any(x["private"] != t["private"] for x in m2.tracks.values()))
 
+    free = getattr(a, "free", None) or (0, orig.end)  # the bytes around the stretch up to the next rebuilt ones
     aud_drop = {}  # HE-AAC track -> (ticks of the original's frames after B that the encode takes over, file position where the last ends)
 
     def he_splice(t, idx, hi_n):
@@ -6953,6 +6978,9 @@ def _plan(a, rep, work, beside, due):
                 break
         if not frames:
             return
+        ours = sum(f[2] <= free[1] for f in frames)
+        if ours < len(frames):  # the rest lies in another rebuilt stretch: no byte there may be patched
+            cap = min(cap, secs(frames[ours][0] - hi_n))
         base = secs(hi_n) - SEAM_PRE_S - SEAM_SHIFT * 1024 / aac_core(t)[0] - 0.1
         if base + off - so < 0:
             raise ToolError("the encoded audio would start before the replacement does")
@@ -7093,11 +7121,14 @@ def _plan(a, rep, work, beside, due):
                 fr += [(x[1], secs(x[1]), x[3], p_, e_) for x in bl if x[0] == n and x[1] < lo_n]
             if len(fr) >= 40:
                 break
-        else:  # never untried: the first encoded frame may be one the decoder cannot parse there
-            raise ToolError("HE-AAC seam A: only %d blocks before the gap to try the join on" % len(fr))
+        if len(fr) < 8:  # never untried: the first encoded frame may be one the decoder cannot parse there
+            raise OrigRefuse("HE-AAC seam A: only %d blocks before the gap to try the join on" % len(fr))
+        end = tk(block_end(fr[-1][1], fr[-1][2], f))
+        if abs(secs(end - lo_n)) < f / 2:  # the encode's frames fall on the ticks of the blocks it takes over
+            lo_n = end
+            lay[n] = (lo_n, *lay[n][1:])
         fr = fr[-(HEAD_MAX_FRAMES + 40):]
-        kmax = min(HEAD_MAX_FRAMES, len(fr) - 4)
-        M = round((secs(lo_n) - fr[-kmax][1]) / f) + 8  # whole frames, so the encode's stay on the original's grid
+        kmax, M = head_reach(fr, secs(lo_n), f, secs(lo_n) + off - so + adj.get(n, 0.0), free[0])
         ss0 = secs(lo_n) - M * f
         with tempfile.TemporaryDirectory(dir=work) as d:
             pk = fdk_encode(t, repl, idx, ss0 + off - so + adj.get(n, 0.0), M * f + 1.5, stats.get(n, [0, 0])[0] * 8 / gap_s, d, donor_af(t, idx))
@@ -7105,11 +7136,8 @@ def _plan(a, rep, work, beside, due):
 
             def trial(k):
                 cut = secs(lo_n) if k == 0 else fr[-k][1]
-                pre = [(x[1], x[2]) for x in fr if x[1] < cut - 0.002][-int(1.3 / f):]
-                run = [e for e in enc if e[0] >= cut - 0.002][:int(1.0 / f) + 1]
-                if len(pre) < 4 or len(run) < 4:
-                    return ["too few frames to decode"]
-                return aac_pcm(t, pre + run, d)[1]
+                run = head_run(fr, enc, cut, f)
+                return aac_pcm(t, run, d)[1] if run else ["too few frames to decode"]
             k, why = head_search(trial, kmax)
         if k is None:
             raise ToolError(why)
@@ -8306,6 +8334,16 @@ def chunk_play_s(S, c):
         return 0.0
 
 
+def drop_voids(S, head=True):
+    """the byte patches that make Voids of the original's HE-AAC blocks the encoded audio replaces: after B, and with `head` before A"""
+    out = []
+    for n, (ticks, p0, e0) in getattr(S, "head_drop", {}).items() if head else ():
+        out += lead_voids(S.orig._read(p0, e0 - p0), p0, n, sorted(ticks))
+    for n, (ticks, end) in getattr(S, "aud_drop", {}).items():
+        out += lead_voids(S.orig._read(S.nxt[0], end - S.nxt[0]), S.nxt[0], n, sorted(ticks))
+    return out
+
+
 def end_patches(S, index):
     """(byte patches outside [A, B), cue report) once every chunk is built: the picture at B made a broken
     link if leading pictures after it referred into the gap, and the cues inside the gap pointed at the rebuilt
@@ -8325,10 +8363,7 @@ def end_patches(S, index):
         if k < 0:
             raise ToolError("the picture at B was not found in its cluster")
         patches += [(S.nxt[0] + k + o_, nb) for o_, nb in bp]
-    for n, (ticks, p0, e0) in getattr(S, "head_drop", {}).items():  # HE-AAC frames before A that the encoded audio replaces
-        patches += lead_voids(S.orig._read(p0, e0 - p0), p0, n, sorted(ticks))
-    for n, (ticks, end) in getattr(S, "aud_drop", {}).items():  # HE-AAC frames after B that the encoded audio replaces
-        patches += lead_voids(S.orig._read(S.nxt[0], end - S.nxt[0]), S.nxt[0], n, sorted(ticks))
+    patches += drop_voids(S)
     patches += getattr(S, "tvoids", [])
     cpatch, cue_rep = cue_patches(S.orig.cue_refs, S.orig.seg, S.A, S.B, index, S.vtn)
     return patches, cpatch, cue_rep
