@@ -686,15 +686,16 @@ def _test_row(id) -> bool:
 
 # Test only: a row with test-dead stretches that is repaired from PAR2 all the same (the stretches' loss is
 # fake: its upload is not struck, no repair state is kept). Without an entry such a row keeps the old
-# failure path. {"<row id>": true}
+# failure path. {"<row id>": true}. "torrent" instead of true: such a row reads its torrent copy all the same;
+# without it a finished torrent brings the stretch and the test's rebuild never runs (4239b, 12-26).
 TEST_PAR2_FILE = "/state/test-par2.json"
 
 
-def _test_par2(id, path=None) -> bool:
+def _test_par2(id, path=None, want=True) -> bool:
     path = path or os.environ.get("TIERING_TEST_PAR2_FILE") or TEST_PAR2_FILE
     try:
         with open(path) as f:
-            return json.load(f).get(id) is True
+            return json.load(f).get(id) == want
     except (OSError, ValueError, AttributeError):
         return False
 
@@ -1061,7 +1062,8 @@ def load_deps(cfg: Config, short_lived: bool = False) -> Deps:
         if (rh := _repair_hook(db, row, arts, dead, apply)) is not None:
             kw["repair"] = rh
         try:
-            hook = torrent.hook_for(db, cfg.db, row) if apply and _takes(ops.promote, "torrent") else None
+            hook = (torrent.hook_for(db, cfg.db, row) if apply and _takes(ops.promote, "torrent")
+                    and (not dead or _test_par2(row["id"], want="torrent")) else None)
         except Exception as e:  # noqa: BLE001  # the promote goes on without it
             log.warning("promote %s: no torrent copy: %s: %s", row["id"], type(e).__name__, e)
             hook = None
