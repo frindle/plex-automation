@@ -4802,8 +4802,10 @@ def frame_copy(pre, donor, toff, lo, hi, codec, tk, secs, post=None, rate=None):
     if not out:
         raise ToolError("the donor has no frame that decodes alone in the gap")
     if codec == "A_EAC3" and (og := eac3_traits(pre[-1][2])) and any((tr := eac3_traits(x)) and tr[1] != og[1] for _g, x, _du in out):
+        from . import mp4audio  # imports this module
         fixed = [eac3_set_dialnorm(x, og[1]) for _g, x, _du in out]
-        if None not in fixed:  # all or none (a run of two levels is worse than one step): frames with Atmos data keep today's copy
+        # all or none (a run of two levels is worse than one step); Atmos (unknown whether its protection covers the header) keeps today's copy
+        if None not in fixed and not mp4audio.eac3_joc(out[0][1]):
             out = [(g, x, du) for (g, _x, du), x in zip(out, fixed)]
     if err > max(d / 2, 0.001) + secs(1) + 1e-6:  # a stamp rounds by up to a tick
         raise ToolError("the donor's frames sit %.1f ms from the grid, over half a frame (%.1f ms)" % (err * 1000, d * 500))
@@ -4989,9 +4991,10 @@ def eac3_opts(data):
 
 
 def eac3_own(n, nxt, pre):
-    """eac3_opts of track n's own frames: its first packet from the cluster after the gap (nxt, or None), else its last before it
-    (pre() lists the packets there)"""
-    return eac3_opts(next((x[3] for x in nxt[3] if x[0] == n), b"") if nxt else b"") or eac3_opts((pre()[-1:] or [(0, 0, b"")])[0][2])
+    """eac3_opts of track n's own frames: its first packet from the cluster after the gap (nxt, or None), else, when that
+    cluster holds none of the track, its last before it (pre() lists the packets there)"""
+    p = next((x[3] for x in nxt[3] if x[0] == n), None) if nxt else None
+    return eac3_opts(p) if p is not None else eac3_opts((pre()[-1:] or [(0, 0, b"")])[0][2])
 
 
 def _crc16_ac3(b):
@@ -5001,17 +5004,6 @@ def _crc16_ac3(b):
         for _ in range(8):
             c = ((c << 1) ^ 0x8005 if c & 0x8000 else c << 1) & 0xFFFF
     return c
-
-
-def _emdf(f):
-    """whether E-AC-3 frame f holds an EMDF container (sync 5838, then its length): one that ends in the frame's last 64 bytes (the
-    bytes 5838 also turn up in sound data, about one frame in 20)"""
-    p = f.find(b"\x58\x38")
-    while p >= 0:
-        if len(f) - 64 <= p + 4 + int.from_bytes(f[p + 2:p + 4], "big") <= len(f):
-            return True
-        p = f.find(b"\x58\x38", p + 1)
-    return False
 
 
 @functools.lru_cache(maxsize=64)
@@ -5024,20 +5016,29 @@ def _dn_crc(n, x5, x6):
 
 def eac3_set_dialnorm(data, dn):
     """the E-AC-3 packet `data` with the dialnorm of each of its frames set to dn dB, or None when it cannot be told that the
-    result is right: a frame with EMDF/JOC data (Atmos; unknown whether its protection covers the header), a laced block, a
-    dual mono frame (a second dialnorm), or frames that do not tile the packet"""
+    result is right: a laced block, a dual mono frame (a second dialnorm), or frames that do not tile the packet"""
     if getattr(data, "lace", 0):
         return None
     out = []
     for f in audunits.split("A_EAC3", data):
-        if len(f) < 9 or f[:2] != b"\x0b\x77" or audunits._eac3_size(f, 0) != len(f) or not 11 <= f[5] >> 3 <= 16 or _emdf(f) \
-                or not f[4] >> 1 & 7:
+        if len(f) < 9 or f[:2] != b"\x0b\x77" or audunits._eac3_size(f, 0) != len(f) or not 11 <= f[5] >> 3 <= 16 or not f[4] >> 1 & 7:
             return None
         b = bytearray(f)
         b[5], b[6] = b[5] & 0xF8 | -dn >> 2, b[6] & 0x3F | (-dn & 3) << 6
         b[-2:] = (int.from_bytes(f[-2:], "big") ^ _dn_crc(len(f), b[5] ^ f[5], b[6] ^ f[6])).to_bytes(2, "big")
         out.append(bytes(b))
     return b"".join(out)
+
+
+def aud_rate_opts(t, own, opts, bps):
+    """the options that set the rate of the encode of audio track t (opts: its CodecPrivate options, bps: the original's mean rate):
+    the original's own (E-AC-3: eac3_own) or, without them, the rate nearest bps"""
+    cmd = list(own)
+    if t["codec"] not in LOSSLESS and "-q:a" not in opts and "-b:a" not in opts and not own:
+        if fixed_kbps(t):
+            bps = min(fixed_kbps(t), key=lambda k: abs(k * 1000 - bps)) * 1000
+        cmd += ["-b:a", str(int(bps))]
+    return cmd + opts
 
 
 def aux_step_ms(t) -> int:
@@ -7232,6 +7233,8 @@ def _plan(a, rep, work, beside, due):
                 strat[n]["level"] = info
         return level[n]
 
+    own_of = {}  # track -> eac3_own, read once
+
     def aux_cmd(t, idx, ss, dur):
         """ffmpeg's command, less its output, that encodes `dur` seconds of replacement stream idx from `ss`
         as original track t"""
@@ -7250,14 +7253,9 @@ def _plan(a, rep, work, beside, due):
             if af:
                 cmd += ["-af", af]
             # E-AC-3: the size and dialnorm of the original's own frames (the average over both substreams of a 7.1 track is no size)
-            own = eac3_own(t["number"], nxt, lambda: window_packets(orig, cA - 3, cA, want={t["number"]}).get(t["number"], [])) \
-                if t["codec"] == "A_EAC3" else []
-            cmd += own
-            if t["codec"] not in LOSSLESS and "-q:a" not in opts and "-b:a" not in opts and not own:
-                if fixed_kbps(t):
-                    bps = min(fixed_kbps(t), key=lambda k: abs(k * 1000 - bps)) * 1000
-                cmd += ["-b:a", str(int(bps))]
-            cmd += opts + (BLOCK_OPTS.get(t["codec"], []) if long_gap else [])
+            if t["codec"] == "A_EAC3" and t["number"] not in own_of:
+                own_of[t["number"]] = eac3_own(t["number"], nxt, lambda: window_packets(orig, cA - 3, cA, want={t["number"]}).get(t["number"], []))
+            cmd += aud_rate_opts(t, own_of.get(t["number"], []), opts, bps) + (BLOCK_OPTS.get(t["codec"], []) if long_gap else [])
         else:
             cmd += ["-map", "0:s:%d" % idx, "-vn", "-an", "-c:s", TEXT_SUBS[t["codec"]]]
         return cmd

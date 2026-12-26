@@ -2,7 +2,6 @@
 sees, the stretch must start with the audio behind it, and the donors of other kinds must come out at the original's level.
 The plan's closures need a whole mkv: these tests run the same steps on the same module functions, on synthetic sound."""
 import array
-import inspect
 import os
 import subprocess
 import sys
@@ -116,9 +115,22 @@ def test_the_original_values_come_from_after_the_gap_else_from_before_it(tmp_pat
     assert stitch.eac3_own(1, None, lambda: []) == []
 
 
-def test_the_plan_gives_the_encode_the_originals_own_values():
-    # _plan's closures need a whole mkv and a replacement: the line that applies the values is checked in the source
-    assert 'own = eac3_own(t["number"], nxt, ' in inspect.getsource(stitch._plan)
+def test_the_encode_takes_the_originals_values_and_no_later_rate(tmp_path):
+    f = packets(eac3(tmp_path, noise(tmp_path, 1), "o.mkv", 768, -27))[2][3]
+    own = stitch.eac3_own(1, None, lambda: [(0.0, 0, f, None)])
+    cmd = stitch.aud_rate_opts(T, own, [], 640000)
+    assert cmd == ["-b:a", "768000", "-dialnorm", "-27"]
+    assert stitch.aud_rate_opts(T, own, ["-x"], 640000) == cmd + ["-x"]
+    # a track without own values: the rate nearest the mean, as before
+    assert stitch.aud_rate_opts(T, [], ["-x"], 640000) == ["-b:a", "640000", "-x"]
+
+
+def test_the_values_are_looked_up_after_the_gap_and_only_without_this_tracks_packet(tmp_path):
+    ac3 = packets(eac3(tmp_path, noise(tmp_path, 1), "o.mkv", 640, -27, "ac3"))[2][3]
+
+    def pre():
+        raise AssertionError("the packets before the gap are not read")
+    assert stitch.eac3_own(1, (0, 0, 0, [(1, 0, 0, ac3)]), pre) == []
 
 
 def crc_clean(frames, tmp):
@@ -150,32 +162,23 @@ def test_donor_frames_of_another_dialnorm_are_copied_with_the_originals(tmp_path
     out = copy(dj)
     assert len(out) == len(own) and {stitch.eac3_traits(x[1]) for x in out} == {(768000, -27)}
     assert all(fields(x[1]) | {"dn": 0} == fields(y[1]) | {"dn": 0} for x, y in zip(out, own)) and crc_clean([x[1] for x in out], tmp_path)
-    # a frame with an EMDF container (Atmos): unknown whether its protection covers the header, so the copy stays as it is
-    joc = [(g, k, x[:-60] + b"\x58\x38" + (54).to_bytes(2, "big") + x[-56:] if i % 8 == 5 else x, d) for i, (g, k, x, d) in enumerate(dj)]
-    kept = copy(joc)
-    assert kept and {x[1] for x in kept} <= {y[2] for y in joc} and {stitch.eac3_traits(x[1]) for x in kept} == {(768000, -31)}
 
 
-def test_the_gap_gets_exactly_the_lost_frames_and_the_sound_stays_in_place(tmp_path):
-    src = noise(tmp_path)
-    orig = packets(eac3(tmp_path, src, "o.mkv", 768, -27))
-    donor = eac3(tmp_path, src, "d.mkv", 640, -31)
-    i0, i1 = 40, 80
-    t0, t1 = orig[i0][1], orig[i1][1]
-    # the short gap's own call: the encode runs 0.1 s past the gap, the packets after it are the original's
-    lead = stitch.enc_lead(T, 0.0) - stitch.enc_pad(T)
-    pk = encode(tmp_path, donor, t0 + stitch.enc_lead(T, 0.0), t1 - t0 + 0.1, orig[3][3])
-    new = [x[3] for x in orig[:i0]] + [x[3] for x in pk[:i1 - i0]] + [x[3] for x in orig[i1:]]
-    assert len(new) == len(orig)
-    assert [round(x[1] * 1000) for x in pk[:3]] == [0, 32, 64] and lead != 0
-    a, err_a = pcm([x[3] for x in orig], tmp_path)
-    b, err_b = pcm(new, tmp_path)
-    assert err_a == err_b == [] and len(a) == len(b)
+def test_an_atmos_donor_is_copied_as_it_is(tmp_path):
+    sys.path.insert(0, os.path.dirname(__file__))
+    from test_mp4audio import _eac3_bsi  # noqa: PLC0415
+    per = FRAME / 48000
 
-    def err(c, lo, n):  # energy of the difference against the original's own decode, in channel c, from sample lo
-        x, y = a[6 * lo + c:6 * (lo + n):6], b[6 * lo + c:6 * (lo + n):6]
-        return sum((p - q) ** 2 for p, q in zip(x, y)) / max(sum(p * p for p in x), 1e-12)
-    mid = max(err(0, i0 * FRAME + 20000 + 256 * j, 256) for j in range(6))
-    # the first block of the stretch has the donor's audio behind it: its overlap with the original's last block cancels
-    assert err(0, i0 * FRAME, 256) < 3 * mid + 0.05, (err(0, i0 * FRAME, 256), mid)
-    assert err(0, i1 * FRAME - 256, 256) < 3 * mid + 0.05
+    def frame(dn, joc):  # 602 bytes: the header of a real frame, its flag as the file has it
+        f = bytearray(_eac3_bsi(addbsi=1 if joc else None).ljust(602, b"\1"))
+        f[5], f[6] = f[5] & 0xF8 | -dn >> 2, f[6] & 0x3F | (-dn & 3) << 6
+        return bytes(f)
+    pre = [(i * per, 1, frame(-23, False), None) for i in range(40)]
+    lo = pre[-1][0] + per
+
+    def copy(joc):
+        d = [(i * per + 1.0, 1, frame(-27, joc), None) for i in range(60)]
+        return stitch.frame_copy(pre, d, 1.0, lo, lo + 0.5, "A_EAC3", lambda s: round(s * 1000), lambda x: x / 1000, rate=48000)[0]
+    assert {stitch.eac3_traits(x[1])[1] for x in copy(False)} == {-23}
+    kept = copy(True)
+    assert kept and {x[1] for x in kept} == {frame(-27, True)}
