@@ -21,6 +21,8 @@ import logging
 import math
 import os
 import re
+import shutil
+import subprocess
 import threading
 import time
 import urllib.parse
@@ -34,6 +36,7 @@ log = logging.getLogger("tiering.offload")
 
 TORRENT_CFG_FILE = "/state/torrent.json"
 MAX_FETCH = 10 * 1024 * 1024
+MIN_SEEDERS = 15  # a torrent that may be the only exact copy of an offloaded file
 PIECE_CAP = 64  # pieces verified per held range: bounds the reads of one candidate
 GIB = 1024**3
 _PIECE_DONE = 3  # Deluge's per-piece state for a finished piece
@@ -60,6 +63,7 @@ class Cfg:
     label: str = "tiering"
     min_verified: int = 4
     max_candidates: int = 3
+    offload: bool = False  # a movie whose only exact copy is a torrent may be offloaded
 
 
 def load_cfg(path=None) -> Cfg | None:
@@ -141,6 +145,7 @@ class Meta:
     total: int
     info_hash: str
     single: bool
+    v2: bool = False  # v2 or hybrid: its layout is not what this parser reads
 
 
 def _part(b):
@@ -177,7 +182,8 @@ def parse_torrent(raw: bytes) -> Meta:
             raise ValueError("piece count does not match the size")
     except (KeyError, TypeError, AttributeError) as ex:
         raise ValueError(f"malformed torrent: {type(ex).__name__} {ex}") from None
-    return Meta(name, pl, pieces, files, off, hashlib.sha1(raw[s:e]).hexdigest(), single)
+    return Meta(name, pl, pieces, files, off, hashlib.sha1(raw[s:e]).hexdigest(), single,
+                b"meta version" in info or b"file tree" in info)
 
 
 # --- Jackett ---------------------------------------------------------------------------------
@@ -319,6 +325,74 @@ def find_twin(cfg, row, read_local, have, *, search=None, fetch=None):
         except (OSError, ValueError) as e:
             log.info("torrent twin %s: candidate %r skipped (%s)", row["id"], r.title, e)
     log.info("torrent twin %s: none of %d candidates verified", row["id"], len(cands))
+    return None
+
+
+class Stop(Exception):
+    """The whole-file read was told to stop: no verdict."""
+
+
+def _read_n(src, n):
+    data = src.read(n)
+    if len(data) != n:
+        raise OSError("short local read")
+    return data
+
+
+def _whole(meta, f, path, stop):
+    """Read the file once; every piece wholly inside it is hashed. (sha256, pieces, lead, trail),
+    or None when a piece is wrong. A piece shared with a neighbour file is not checked: lead and
+    trail are the bytes of the file before the first and after the last piece it owns."""
+    pl, end = meta.piece_length, f.offset + f.length
+    first = -(-f.offset // pl)
+    last = end // pl if end < meta.total else len(meta.pieces) // 20  # the short last piece is wholly ours
+    lead = min(first * pl - f.offset, f.length)
+    trail = end - min(last * pl, meta.total) if last > first else f.length - lead
+    cmd = (["ionice", "-c", "3"] if shutil.which("ionice") else []) + ["cat", "--", path]
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE)  # idle disk class: Plex and the arrs come first
+    sha, ok = hashlib.sha256(), 0
+    try:
+        sha.update(_read_n(proc.stdout, lead))
+        for i in range(first, last):
+            if stop and stop():
+                raise Stop()
+            data = _read_n(proc.stdout, min((i + 1) * pl, meta.total) - i * pl)
+            sha.update(data)
+            if hashlib.sha1(data).digest() != meta.pieces[i * 20:i * 20 + 20]:
+                return None
+            ok += 1
+        sha.update(_read_n(proc.stdout, trail))
+        if proc.stdout.read(1):
+            raise OSError("local file longer than the torrent's")
+    finally:
+        proc.kill()
+        proc.wait()
+    return sha.hexdigest(), ok, lead, trail
+
+
+def find_whole(cfg, row, path, take, *, stop=None, search=None, fetch=None):
+    """The twin of a file that has no Usenet copy, or None. Every piece wholly inside the file is
+    hashed in one read (a wrong piece or a read error: the candidate is not usable) and the sha256
+    comes from that same read. OSError: the search could not be asked, or the read budget is spent."""
+    search_fn, fetch_fn = search or globals()["search"], fetch or fetch_torrent
+    cands = [r for r in _candidates(cfg, row, search_fn) if (r.seeders or 0) >= MIN_SEEDERS]
+    if cands and not take():
+        raise OSError("whole-file read budget spent")
+    for r in cands[:cfg.max_candidates]:
+        try:
+            raw = fetch_fn(cfg, r.link)
+            meta = parse_torrent(raw)
+            for idx, f in enumerate(meta.files):
+                if f.length != row["size"] or meta.v2:
+                    continue
+                got = _whole(meta, f, path, stop)
+                if got and got[1] >= cfg.min_verified:
+                    twin = _accept(cfg, row, r, raw, meta, idx, got[1])
+                    return {**twin, "sha256": got[0], "lead": got[2], "trail": got[3]}
+        except Stop:
+            raise
+        except (OSError, ValueError) as e:
+            log.info("torrent whole %s: candidate %r skipped (%s)", row["id"], r.title, e)
     return None
 
 
