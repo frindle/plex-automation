@@ -4693,7 +4693,7 @@ def thd_running_check(path, run, tail):
     major sync unit `tail[-1]` after the units `run` (the original's from its last major sync to the gap) and `tail[:-1]` (which
     start on a major sync): the check byte of that last unit made to differ from it, a decoder's warning names its own value,
     each substream's from a decode of its own presentation (-downmix). A decoder that warns of none holds 0, proved by one more
-    decode with another byte: a decode that never compares the byte is a ToolError, not a silent 0"""
+    decode with another byte: a decode that never compares the byte is a ToolError (None for a substream before the last), not a silent 0"""
     us = list(tail)
     if len(us) > 1:
         us[0] = thd_restart(us[0], None, 0x5A)  # a warning of its own is not the last one's
@@ -4714,6 +4714,8 @@ def thd_running_check(path, run, tail):
             return int(m[-1], 16)
         if (m := held(down, 0x5A)) and m[-1] == b"00":
             return 0
+        if i != last:  # one presentation unread leaves its own byte as it is, not the last one's too
+            return None
         raise ToolError("the decoder did not compare the check byte of the unit")
     return [one(i) if c is not None and (i == last or i < len(THD_DOWNMIX)) else None for i, c in enumerate(have)]
 
@@ -7303,9 +7305,10 @@ def _plan(a, rep, work, beside, due):
             buf = orig._read(nxt[0], nxt[1] - nxt[0])
             at = buf.find(post[-1][2])
             if at >= 0 and len(post[-1][2]) > 32:
+                m0 = max(j for j, x in enumerate(us) if frame_sync(t["codec"], x))  # the byte covers no more: a long gap is not decoded whole
                 try:
                     with tempfile.TemporaryDirectory(dir=work) as td:
-                        fixed = thd_restart(post[-1][2], None, thd_running_check(os.path.join(td, "chk.thd"), [], us + [post[-1][2]]))
+                        fixed = thd_restart(post[-1][2], None, thd_running_check(os.path.join(td, "chk.thd"), [], us[m0:] + [post[-1][2]]))
                     tvoids.extend((nxt[0] + at + k, fixed[k]) for k in range(len(fixed)) if fixed[k] != post[-1][2][k])
                 except ToolError as e:  # a decoder only warns of the wrong byte: the stretch still plays
                     s["notes"].append("TrueHD: the original's next major sync keeps its check byte (%s)" % e)

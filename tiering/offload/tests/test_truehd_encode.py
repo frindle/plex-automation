@@ -587,3 +587,11 @@ def test_every_presentation_of_a_joined_track_plays_with_no_lossless_check_warni
     assert stitch.thd_restart(wrong, None, last) != stitch.thd_restart(wrong, None, held)
     got = {name: decode_all(tmp_path, us[:16] + [stitch.thd_restart(wrong, None, last)] + us[17:], down) for name, down in DOWN.items()}
     assert got["full"] == (0, []) and got["stereo"][1] and (kind == "5.1" or got["5.1"][1])
+
+
+def test_a_presentation_the_decoder_does_not_compare_keeps_its_byte_and_the_others_get_theirs(synthetic, tmp_path, monkeypatch):
+    real = stitch.audio_run
+    monkeypatch.setattr(stitch, "audio_run", lambda cmd, **k: subprocess.CompletedProcess(cmd, 0, b"", b"") if "stereo" in cmd else real(cmd, **k))
+    us = synthetic[0]
+    held = stitch.thd_running_check(str(tmp_path / "c.thd"), [], us[:17])
+    assert held == [None, stitch.thd_check(us[16])[1]]
