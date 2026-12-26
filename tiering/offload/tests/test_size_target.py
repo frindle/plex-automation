@@ -127,7 +127,7 @@ def test_a_file_that_still_plays_never_takes_a_release_over_the_limit(tmp_path, 
     def score(row, indexers, own, stop_at=1, verify=None, fit=None):
         no = fit.accept(None, _sized(gb)) if fit and fit.accept else None
         return {"candidate": None if no else {"title": "New", "nzb": _sized(gb), "resolution": 2160}, "note": no}
-    w.deps.score, w.deps.fit = score, lambda accept=None: q.Fit(accept=accept)
+    w.deps.score, w.deps.fit = score, q.Fit
     w.deps.ids_of = lambda raw: frozenset({"u"}) if raw.startswith(b"<") else frozenset(raw.decode().split(","))
     res = w.sub.choose(w.db, w.row, w.deps, apply=apply)
     assert res["ok"] is ok, res
