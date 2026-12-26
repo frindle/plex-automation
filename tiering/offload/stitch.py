@@ -4801,6 +4801,8 @@ def frame_copy(pre, donor, toff, lo, hi, codec, tk, secs, post=None, rate=None):
                 raise ToolError("the donor's frames end before the gap does")
     if not out:
         raise ToolError("the donor has no frame that decodes alone in the gap")
+    if codec == "A_EAC3" and (og := eac3_traits(pre[-1][2])) and (dn := eac3_traits(out[0][1])) and og[1] != dn[1]:
+        raise ToolError("the donor's frames carry dialnorm %d dB, the original's %d dB: a receiver plays them at another loudness" % (dn[1], og[1]))
     if err > max(d / 2, 0.001) + secs(1) + 1e-6:  # a stamp rounds by up to a tick
         raise ToolError("the donor's frames sit %.1f ms from the grid, over half a frame (%.1f ms)" % (err * 1000, d * 500))
     return out, err, d
@@ -4966,6 +4968,21 @@ def enc_ch(t) -> int:
     """the channels an encode makes: AC-3, E-AC-3 and DTS cores take 5.1 at most (a 7.1 original gets its 5.1 in the
     independent substream; the encoders write no dependent substream or extension)"""
     return min(t["ch"], 6) if t["codec"] in ("A_AC3", "A_EAC3", "A_DTS") else t["ch"]
+
+
+def eac3_traits(data):
+    """(bit/s, dialnorm in dB) of the independent frame the E-AC-3 packet `data` opens with, or None: a receiver plays a frame
+    of another dialnorm at another loudness (the decoder in ffmpeg ignores it), and a frame of another size is no continuation"""
+    f = audunits.split("A_EAC3", data, getattr(data, "lace", 0))[0] if data[:2] == b"\x0b\x77" else b""
+    if len(f) < 7 or f[2] >> 6 or f[4] >> 6 == 3:
+        return None
+    return int(len(f) * 8 * (48000, 44100, 32000)[f[4] >> 6] / (256 * (1, 2, 3, 6)[f[4] >> 4 & 3])), -(f[5] << 2 & 28 | f[6] >> 6 or 31)
+
+
+def eac3_opts(data):
+    """ffmpeg's options that make E-AC-3 frames of the size and dialnorm of the independent frame of packet `data`"""
+    tr = eac3_traits(data)
+    return ["-b:a", str(tr[0]), "-dialnorm", str(tr[1])] if tr else []
 
 
 def aux_step_ms(t) -> int:
@@ -7177,7 +7194,10 @@ def _plan(a, rep, work, beside, due):
             cmd += m
             if af:
                 cmd += ["-af", af]
-            if t["codec"] not in LOSSLESS and "-q:a" not in opts and "-b:a" not in opts:
+            # E-AC-3: the size and dialnorm of the original's own frames (the average over both substreams of a 7.1 track is no size)
+            own = eac3_opts(next((x[3] for x in nxt[3] if x[0] == t["number"]), b"")) if t["codec"] == "A_EAC3" and nxt else []
+            cmd += own
+            if t["codec"] not in LOSSLESS and "-q:a" not in opts and "-b:a" not in opts and not own:
                 if fixed_kbps(t):
                     bps = min(fixed_kbps(t), key=lambda k: abs(k * 1000 - bps)) * 1000
                 cmd += ["-b:a", str(int(bps))]
