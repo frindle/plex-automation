@@ -32,11 +32,14 @@ stream reads in M, default 64), E2E_SECOND_ROLE (a pick.json role whose row M ma
 E2E_WINDOW_S (how long W samples the runner, default 120), E2E_ATTACH_S (how long W waits for another
 scenario's play of the try row before it starts its own, default 0: set it when W runs beside S).
 """
+import array
 import collections
 import contextlib
 import hashlib
 import http.client
 import json
+import math
+import operator
 import os
 import re
 import signal
@@ -1632,6 +1635,63 @@ def _decode_errors(path, start_s, length_s, original=None):
     return len(lines), (mask_paths(lines[0])[:160] if lines else "")
 
 
+def _picture_like(path, original, t):
+    """(mean, worst second) of the luma SSIM of 5 s of `path` at `t` against the same show times of `original`. A picture
+    shown at a wrong time is compared with its neighbour, so it costs here too. GPU decode of both files."""
+    dec = ["-hwaccel", "vaapi", "-hwaccel_device", _qsv_dev(), "-hwaccel_output_format", "vaapi", "-ss", f"{t:.3f}", "-t", "5", "-i"]
+    r = subprocess.run(["sh", "-c", "ulimit -t 240 && exec nice -n 19 \"$@\"", "sh", "ffmpeg", "-nostdin", "-v", "error", *dec, path,
+                        *dec, original, "-an", "-sn", "-lavfi", "[0:v:0]hwdownload,format=nv12|p010le[a];"
+                        "[1:v:0]hwdownload,format=nv12|p010le[b];[a][b]ssim=stats_file=-", "-f", "null", "-"],
+                       capture_output=True, text=True, timeout=600)
+    y = [float(v) for v in re.findall(r"\bY:([0-9.]+)", r.stdout)]
+    if r.returncode or len(y) < 48:
+        raise OSError(f"rc={r.returncode}, {len(y)} pictures: " + (r.stderr.strip().splitlines() or [""])[-1][:120])
+    return sum(y) / len(y), min(sum(y[k:k + 24]) / 24 for k in range(0, len(y) - 23, 24))
+
+
+def _pcm(path, t, rate=8000):
+    r = subprocess.run(["nice", "-n", "19", "ffmpeg", "-nostdin", "-v", "error", "-ss", f"{t:.3f}", "-t", "5", "-i", path, "-map", "0:a:0",
+                        "-ac", "1", "-ar", str(rate), "-f", "s16le", "-"], capture_output=True, timeout=600)
+    return array.array("h", r.stdout[:len(r.stdout) // 2 * 2])
+
+
+def _sound_like(a, b, rate=8000, n=400):
+    """(likeness, ms that `a` is late, level difference in dB) of the samples `a` against `b`, looked for up to n samples
+    (50 ms) either way; None when either is too short or too quiet to tell."""
+    m = min(len(a), len(b))
+    a, mid = a[:m], b[n:m - n]
+    ea, eb = math.sqrt(sum(v * v for v in a) / max(1, m)), math.sqrt(sum(v * v for v in mid) / max(1, len(mid)))
+    if m < 4 * rate or min(ea, eb) < 20:
+        return None
+
+    def like(k):
+        w = a[n + k:m - n + k]
+        return sum(map(operator.mul, w, mid)) / (eb * math.sqrt(len(mid)) * math.sqrt(sum(v * v for v in w)) or 1)
+    k = max(range(-n, n + 1), key=like)
+    return like(k), 1000 * k / rate, 20 * math.log10(ea / eb)
+
+
+def _likeness(scn, path, from_s, to_s, original):
+    """Records how close the refilled stretch from_s..to_s of `path` is to `original` (the file before the offload): at both
+    ends and at three places inside. Fails only what no other release explains: another picture (mean SSIM under 0.9; real
+    other releases gave 0.937 and up, the same film 1 s apart 0.65) or sound over 40 ms off. No original: nothing to do."""
+    if not (original and os.path.isfile(original)):
+        return
+    span = max(0.0, to_s - from_s)
+    for name, t in (("before", from_s - 15), ("start", from_s - 2), ("inside", from_s + span * 0.25), ("inside", from_s + span * 0.5),
+                    ("inside", from_s + span * 0.75), ("end", to_s - 3)):
+        t = max(0.0, t)
+        try:
+            mean, worst = _picture_like(path, original, t)
+            snd = _sound_like(_pcm(path, t), _pcm(original, t))
+        except (OSError, subprocess.TimeoutExpired) as e:
+            check(scn, False, mask_paths(f"{name} at {t:.0f}s: not compared with the original: {type(e).__name__}: {e}")[:220])
+            continue
+        off = bool(snd) and snd[0] >= 0.5 and abs(snd[1]) > 40
+        check(scn, mean >= 0.9 and not off, f"{name} at {t:.0f}s against the original: picture SSIM {mean:.4f}, worst second {worst:.4f}; sound "
+              + (f"likeness {snd[0]:.3f}, shift {snd[1]:+.1f} ms, level {snd[2]:+.1f} dB" if snd else "too quiet to tell"))
+
+
 def _dead_span(id):
     """(first byte, end) of the stretches the runner's test-dead file lists for the row; (0, 0) when none."""
     try:
@@ -1650,7 +1710,7 @@ def sc_l():
     (longest wait a viewer may see after the start, default 5), E2E_L_DIRECT (1: stream copy, the
     default; 0: a re-encode), E2E_L_WHOLE_S (how long to wait for the row to be whole after, default
     2400), E2E_L_ORIGINAL (a copy of the file before the offload: the seam's decode may give only the
-    errors that its own does too), E2E_L_SOURCE (torrent: the row's verified torrent copy must bring the
+    errors that its own does too, and the stretch is compared with it: picture and sound), E2E_L_SOURCE (torrent: the row's verified torrent copy must bring the
     stretch, so the torrent starts, no rebuild runs and the file is byte-identical to the release after).
     Then the alerts, the row's events and a full decode of the seam."""
     scn = "L"
@@ -1824,6 +1884,7 @@ def sc_l():
     n, first = _decode_errors(r["lib_path"], from_s - 20, (to_s - from_s) + 40, os.environ.get("E2E_L_ORIGINAL"))
     check(scn, n == 0, f"a full decode of the seam ({from_s - 20:.0f}s to {to_s + 20:.0f}s) is clean "
           f"({'not run: ' + first if n is None else str(n) + ' error line(s)'}{': ' + first if n else ''})")
+    _likeness(scn, r["lib_path"], from_s, to_s, os.environ.get("E2E_L_ORIGINAL"))
     _end(scn, id, t0, ev0)
 
 
@@ -1946,6 +2007,7 @@ def sc_ld():
     nerr, first = _decode_errors(r["lib_path"], from_s - 20, (to_s - from_s) + 40, os.environ.get("E2E_L_ORIGINAL"))
     check(scn, nerr == 0, f"a full decode of the stretch ({from_s - 20:.0f}s to {to_s + 20:.0f}s) is clean "
           f"({'not run: ' + first if nerr is None else str(nerr) + ' error line(s)'}{': ' + first if nerr else ''})")
+    _likeness(scn, r["lib_path"], from_s, to_s, os.environ.get("E2E_L_ORIGINAL"))
     if keep and n == size:  # the copy a device would have, not only the server's file
         nerr, first = _decode_errors(keep, from_s - 20, (to_s - from_s) + 40, os.environ.get("E2E_L_ORIGINAL"))
         check(scn, nerr == 0, f"a full decode of the same stretch of the downloaded copy is clean "

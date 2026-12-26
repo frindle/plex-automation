@@ -1,8 +1,10 @@
 """Unit test of the harness's Plex client and session parsing against a fake server (sandbox or CI only)."""
+import array
 import http.server
 import json
 import os
 import sys
+import tempfile
 import threading
 import unittest
 
@@ -358,6 +360,38 @@ class LtSourceBytes(unittest.TestCase):
             t.join(10)
         self.assertEqual(blocks, {})
         self.assertIn("200", errs[0])
+
+    def test_a_refilled_stretch_is_compared_with_the_original(self):
+        import random
+        from unittest import mock
+        import plex_e2e as e
+        rnd = random.Random(1)
+        orig = array.array("h", (rnd.randint(-9000, 9000) for _ in range(40000)))
+        late = array.array("h", [0] * 80) + orig[:-80]  # 80 samples at 8 kHz = 10 ms late
+        like, ms, db = e._sound_like(late, orig, n=120)
+        self.assertGreater(like, 0.99)
+        self.assertEqual(ms, 10.0)
+        self.assertLess(abs(db), 0.1)
+        self.assertIsNone(e._sound_like(array.array("h", [0] * 40000), orig, n=120))
+        self.assertIsNone(e._sound_like(orig[:100], orig, n=120))
+
+        def run(pic, snd):
+            said = []
+            with tempfile.NamedTemporaryFile() as f, mock.patch.object(e, "_picture_like", pic), mock.patch.object(e, "_pcm", lambda p, t: None), \
+                    mock.patch.object(e, "_sound_like", lambda a, b: snd), mock.patch.object(e, "say", lambda k, scn, x: said.append(k)):
+                e._likeness("L", "/x", 100, 200, f.name)
+                e._likeness("L", "/x", 100, 200, "/gone")  # no original: says nothing
+            return said
+
+        def broken(*a):
+            raise OSError("rc=1")
+        good = lambda *a: (0.95, 0.94)
+        self.assertEqual(run(good, (0.97, 2.0, 0.1)), ["PASS"] * 6)
+        self.assertEqual(run(good, None), ["PASS"] * 6)            # a quiet scene is no fault
+        self.assertEqual(run(good, (0.97, 45.0, 0.1)), ["FAIL"] * 6)
+        self.assertEqual(run(lambda *a: (0.65, 0.6), (0.97, 2.0, 0.1)), ["FAIL"] * 6)
+        self.assertEqual(run(broken, None), ["FAIL"] * 6)          # not compared is never a pass
+
 
 if __name__ == "__main__":
     unittest.main()
