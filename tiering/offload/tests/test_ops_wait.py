@@ -477,7 +477,8 @@ def test_watched_wide_fill_starts_at_the_want_and_lists_every_chunk(big):
     r = env.promote(reader, urgent=lambda: True, want=lambda: HEAD + 30 * CS)
     assert r.ok
     first = sorted(o for o, _ in reader.calls[:6])
-    assert first == [HEAD + i * CS for i in range(30, 36)], "the first wave is at the want"
+    # a quick thread may note its second chunk before a slow one notes its first
+    assert first[0] == HEAD + 30 * CS and first[-1] < HEAD + 40 * CS, "the first wave is at the want"
 
 
 def test_watched_wide_mismatch_fails_the_row_with_a_failed_line(big):
