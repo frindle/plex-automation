@@ -1879,8 +1879,11 @@ def early_fit(src, repl, cA, A):
     """donor_fit before the plan runs, from the quick audio alignment find_offset tries first and video_align on it:
     (key, fit, rep) with key (repl, A, voff to 1 ms, our size), the arguments the plan's own call must come to
     for this answer to stand; None when the audio is not clear in that window (the plan takes its longer ways)."""
+    from . import avistitch, mp4stitch
     m = open_layout(src)
     try:
+        if isinstance(m, (mp4stitch.Mp4Layout, avistitch.AviLayout)):
+            return None  # an MP4 or AVI plan never takes it
         vt = next(t for t in m.tracks.values() if t["type"] == 1)
     finally:
         m.f.close()
@@ -1895,7 +1898,10 @@ def early_fit(src, repl, cA, A):
         voff = off
     first = lambda p: next((x for x in ffprobe_json(p, "-show_streams").get("streams", []) if x.get("codec_type") == "video"), {})  # noqa: E731
     rep, key = {}, (repl, A, round(voff, 3), osz)
-    return key, donor_fit(src, repl, cA, voff, osz, first(src), first(repl), rep), rep
+    try:
+        return key, donor_fit(src, repl, cA, voff, osz, first(src), first(repl), rep), rep
+    except Refuse as e:  # a judgement about the donor: the plan refuses the same way (not a read error or abort)
+        return key, e, rep
 
 
 def fit_beside(a, beside, key, args):
@@ -1913,6 +1919,8 @@ def _fit(pre, key, args):
     if not early or early[0] != key:
         return donor_fit(*args)
     _key, fit, r = early
+    if isinstance(fit, Refuse):
+        raise fit
     rep = args[-1]
     rep.setdefault("plan_laps", {}).update(r.pop("plan_laps", {}))
     rep.update(r)

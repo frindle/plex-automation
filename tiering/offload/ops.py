@@ -2793,11 +2793,16 @@ def _probe_picks(idx, n_chunks, skip) -> list:
 
 
 _READS = threading.BoundedSemaphore(4 * PROBE_FETCHES)  # provider reads of all searches and probes together
+_READ_SLOT_S = 2.0  # no slot by then (hung reads hold theirs): read anyway, a probe must not stay unknown for them
 
 
 def _probe_chunk(reader, paths, off, n, digest) -> str:
-    with _READS:
+    held = _READS.acquire(timeout=_READ_SLOT_S)
+    try:
         return _probe_chunk_read(reader, paths, off, n, digest)
+    finally:
+        if held:
+            _READS.release()
 
 
 def _probe_chunk_read(reader, paths, off, n, digest) -> str:
@@ -2957,26 +2962,31 @@ def _dead_run(reader, paths, idx, n_chunks, skip, start, end, chunk_size, digest
             out = set(futs)
             while out and _mono() < limit:
                 _done, out = _wait_futures(out, timeout=min(1.0, max(0.0, limit - _mono())))
+                if grew and len(out) * 2 <= len(futs):  # most answered: a hung read holds the hand-over 5 s more
+                    limit = min(limit, max(until, _mono() + 5.0))
                 if out and tick is not None:
                     tick()
             for f, c in futs.items():
                 if f.done():
                     seen[c] = f.result() if f.exception() is None else "unknown"
             for d, ks in steps.items():
-                e = ends[d]
+                e, near = ends[d], None  # near: the first unknown chunk after the last wrong one
                 for k in ks:
                     v = verdict(idx + d * k)
-                    if v is None:
-                        break  # still out at RUN_S: nothing past it is known
                     if v == "wrong":
-                        e[0] = max(e[0], k)
+                        e[0], near = max(e[0], k), None  # a proven wrong one further out: unknown ones before it do not end the side
+                    elif v is None or v == "unknown":
+                        if v and near is None:  # still out (None): nothing is told, the side stays open
+                            near = k
                     else:
-                        e[1] = k
+                        near = near or k
                         break
+                if near:
+                    e[1] = near
             grew = not out and sum(e[0] for e in ends.values()) > far
     finally:
         pool.shutdown(wait=False, cancel_futures=True)
-    run = {idx + d * j for d, (lo, _hi) in ends.items() for j in range(1, lo + 1)}
+    run = {c for d, (lo, _hi) in ends.items() for j in range(1, lo + 1) if seen.get(c := idx + d * j) != "unknown"}
     if run:
         log.warning("chunks %d to %d around a gone one read wrong from every copy: rebuilt with it",
                     idx - ends[-1][0], idx + ends[1][0])

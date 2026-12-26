@@ -4493,3 +4493,33 @@ def test_no_early_donor_fit_when_the_quick_alignment_is_not_clear(monkeypatch):
     monkeypatch.setattr(st, "open_layout", lambda p: SimpleNamespace(tracks={1: {"type": 1, "w": 1, "h": 1}}, f=SimpleNamespace(close=lambda: None)))
     monkeypatch.setattr(st, "align", lambda *a, **kw: (0.0, 0.2))
     assert st.early_fit("o.mkv", "http://r", 100.0, 7) is None
+
+
+def test_no_early_donor_fit_for_a_container_whose_plan_never_takes_it(monkeypatch):
+    from tiering.offload import avistitch, mp4stitch
+    for cls in (mp4stitch.Mp4Layout, avistitch.AviLayout):
+        lay = cls.__new__(cls)
+        lay.f = SimpleNamespace(close=lambda: None)
+        monkeypatch.setattr(st, "open_layout", lambda p, lay=lay: lay)
+        monkeypatch.setattr(st, "align", lambda *a, **kw: pytest.fail("aligned"))
+        assert st.early_fit("o.mp4", "http://r", 100.0, 7) is None
+
+
+def test_an_early_fit_that_refuses_the_donor_hands_the_refusal_to_the_plan_but_a_read_error_does_not(monkeypatch):
+    pre, _calls = _early(monkeypatch)
+
+    def refuse(*a):
+        raise st.Refuse("its picture is not HDR")
+    monkeypatch.setattr(st, "donor_fit", refuse)
+    f = Future()
+    f.set_result(st.early_fit("o.mkv", "http://r", 100.0, 7))
+    key, args = ("http://r", 7, 2.0, (3840, 2160)), ("o.mkv", "http://r", 100.0, 2.0, (3840, 2160), {}, {}, {})
+    with ThreadPoolExecutor(1) as ex:
+        with pytest.raises(st.Refuse, match="its picture is not HDR"):
+            st.fit_beside(SimpleNamespace(fit_pre=f), ex.submit, key, args).result()
+
+    def torn(*a):
+        raise OSError("read failed")
+    monkeypatch.setattr(st, "donor_fit", torn)
+    with pytest.raises(OSError):
+        st.early_fit("o.mkv", "http://r", 100.0, 7)  # reaches livestitch's go(): the plan fits afresh

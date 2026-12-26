@@ -625,6 +625,23 @@ def test_a_dead_chunk_in_what_a_waiting_stretch_reads_widens_it_and_the_bytes_be
     assert sorted(_net(stub.fpath)[0]) == [KIB + k * KIB for k in range(3, 8)]
 
 
+def test_needed_answers_when_the_cues_are_not_loaded_yet(stub):
+    r = _rescue(stub, [])
+    try:
+        assert r.take(4)
+        want = r.needed()
+        r._cues = None  # a promote resumed from a record
+        assert r.needed() == want and r._cues is not None
+        r._cues = None
+
+        def boom():
+            raise OSError("unreadable")
+        r._vcues = boom
+        assert sorted(r.needed()) == sorted(want)  # no near-first order, but an answer
+    finally:
+        r.close()
+
+
 def test_a_waiting_stretch_that_reads_a_new_dead_chunk_becomes_one_with_it(stub):
     r = _rescue(stub, [])
     try:
@@ -674,6 +691,57 @@ def test_a_retry_drops_the_early_fit_and_only_one_runs_at_a_time(stub, monkeypat
         assert "fit_pre" not in j
     finally:
         gate.set()
+        r.close()
+
+
+def _early_started(r, starts):
+    t = time.monotonic() + 10
+    while not starts and time.monotonic() < t:
+        time.sleep(0.02)
+    assert starts
+
+
+def test_a_stretch_cut_again_or_widened_keeps_the_early_fit_it_began_at_the_same_a(stub, monkeypatch):
+    gate, starts = threading.Event(), []
+    monkeypatch.setattr(sx, "early_fit", lambda src, url, cA, A: starts.append(A) or gate.wait(10))
+    r = _rescue(stub, [])
+    try:
+        assert r.take(4)
+        r.seen({0, 1, 2, 3})
+        _early_started(r, starts)
+        with r._cv:
+            fit = r._jobs[0]["fit_pre"]
+        with r._cv:
+            j = r._jobs[0]
+            j["state"] = "planning"
+        assert r._widen(j)  # ends at the next cue: a new job from the same A
+        with r._cv:
+            assert r._jobs[0] is not j and r._jobs[0]["B"] > j["B"] and r._jobs[0]["fit_pre"] is fit
+        assert r.take(11)  # and cut again around a new dead chunk: one stretch from the same A
+        with r._cv:
+            assert len(r._jobs) == 1 and r._jobs[0]["A"] == 5 * KIB and r._jobs[0]["fit_pre"] is fit
+        r._early()
+        time.sleep(0.1)
+        assert starts == [5 * KIB]  # no second fit beside the first
+    finally:
+        gate.set()
+        r.close()
+
+
+def test_no_early_fit_when_all_the_stretch_needs_is_local_already(stub, monkeypatch):
+    starts = []
+    monkeypatch.setattr(sx, "early_fit", lambda src, url, cA, A: starts.append(A))
+    r = _rescue(stub, [])
+    try:
+        assert r.take(4)
+        with r._cv:
+            j = r._jobs[0]
+            j["state"] = "wait"
+            r._local = frozenset(range(14))  # not told: the worker stays where it is
+        r._early()
+        time.sleep(0.1)
+        assert starts == [] and "fit_pre" not in j
+    finally:
         r.close()
 
 
@@ -1957,12 +2025,16 @@ def _old_dead_run(reader, paths, idx, n_chunks, skip, start, end, chunk_size, di
     (400, range(100, 141), 120, (), ()),  # both sides open
     (400, range(50, 52), 50, (), ()),  # one chunk
     (700, range(0, 513), 0, (), ()),  # to exactly RUN_MAX
-    (600, range(0, 300), 0, (), (16,)),  # unknown on a ladder step
     (600, range(0, 300), 0, (), range(41, 600)),  # unknown past the span
 ])
 def test_the_wide_run_search_returns_what_the_four_wide_one_did(n, dead, idx, skip, down):
     rd = RunReader(n, dead, down=down)
     assert rd.run(idx, skip=skip) == _old_dead_run(rd, ["/r/a"], idx, n, set(skip), 0, n * KIB, KIB, rd.digests, {})
+
+
+def test_a_failed_read_does_not_end_a_side_with_wrong_chunks_further_out():
+    rd = RunReader(600, range(0, 300), down={16})
+    assert rd.run(0) == set(range(1, 300)) - {16}  # it is not counted, what lies past it is
 
 
 @pytest.mark.parametrize("n,dead,idx", [
@@ -2050,7 +2122,7 @@ def test_the_lost_run_around_a_gone_chunk_is_found_each_way_in_a_few_reads():
 
 
 def test_a_run_ends_at_a_local_chunk_the_file_edge_a_failed_read_or_a_probed_right_one():
-    rd = RunReader(40, range(40), down={14})
+    rd = RunReader(40, set(range(15)) | {19, 20, 21}, down={14})  # nothing wrong past the failed read
     assert rd.run(10, skip={5}) == {6, 7, 8, 9, 11, 12, 13}
     assert 5 not in rd.calls
     assert rd.run(1, skip={5}) == {0, 2, 3, 4}

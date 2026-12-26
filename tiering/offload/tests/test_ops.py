@@ -765,3 +765,51 @@ def test_a_run_search_that_still_grows_goes_on_past_its_time_and_one_that_stands
         sizes.append(len(ops._dead_run(R(dead), ["p"], 5, 400, set(), 0, 1600, 4, [b"d"] * 400, {},
                                        tick=lambda: now.__setitem__(0, now[0] + ops.RUN_S * 0.6))))
     assert sizes == [394, 0]
+
+
+def test_an_unknown_chunk_does_not_end_a_side_when_a_wrong_one_lies_further_out():
+    seen = {}
+
+    class R:
+        def read_range(self, path, off, n):
+            if off // 4 == 3:
+                raise OSError("IncompleteRead")
+            return b"\0" * n
+    run = ops._dead_run(R(), ["p"], 5, 20, set(), 0, 80, 4, [b"d"] * 20, seen)
+    assert seen[3] == "unknown" and 3 not in run and {0, 1, 2, 4, 6} <= run  # never counted as read wrong
+
+
+def test_a_probe_reads_anyway_when_hung_reads_hold_every_slot(monkeypatch):
+    import threading
+    slots = threading.BoundedSemaphore(1)
+    slots.acquire()  # a hung read of another search
+    monkeypatch.setattr(ops, "_READS", slots)
+    monkeypatch.setattr(ops, "_READ_SLOT_S", 0.05)
+
+    class R:
+        def read_range(self, path, off, n):
+            return b"\0" * n
+    assert ops._probe_chunk(R(), ["p"], 0, 4, b"d") == "wrong"
+    assert not slots.acquire(blocking=False)  # the slot it never held is still the hung read's
+
+
+def test_one_hung_read_after_growth_does_not_hold_the_hand_over_to_the_hard_limit(monkeypatch):
+    import itertools
+    import threading
+    now, ev, calls = [0.0], threading.Event(), itertools.count(1)
+    real_wait = ops._wait_futures
+    monkeypatch.setattr(ops, "_mono", lambda: now[0])
+    monkeypatch.setattr(ops, "_wait_futures", lambda fs, timeout: real_wait(fs, timeout=0.02))
+
+    class R:
+        def read_range(self, path, off, n):
+            if next(calls) == 4 * ops.PROBE_FETCHES + 1:  # the first read of the second round never answers
+                ev.wait(30)
+                raise OSError("hung")
+            return b"\0" * n
+    try:
+        run = ops._dead_run(R(), ["p"], 500, 1000, set(), 0, 4000, 4, [b"d"] * 1000, {},
+                            tick=lambda: now.__setitem__(0, now[0] + 6.0))
+    finally:
+        ev.set()
+    assert now[0] < ops.PROBE_S * ops.PROBE_BLIND_X and len(run) > 100

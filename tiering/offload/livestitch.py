@@ -111,6 +111,13 @@ WORK_MARGIN = 2 << 30  # free space the rebuild's own files (ffmpeg's pieces) ne
 STATE = "state.json"
 
 
+def _carry_fit(new, olds) -> None:
+    """a stretch cut again or widened keeps the early donor fit it began: the fit does not depend on B"""
+    for j in olds:
+        if "fit_pre" in j and j["A"] == new["A"]:
+            new["fit_pre"] = j["fit_pre"]
+
+
 class RescueError(Exception):
     pass
 
@@ -702,6 +709,7 @@ class Rescue:
                     return False
             if not group and sum(j["state"] != "applied" for j in self._jobs) >= MAX_JOBS:  # done ones take no slot
                 return False
+            _carry_fit(new, group)
             self._jobs = [j for j in self._jobs if not _among(j, group)] + [new]
             tell, self._told = not self._told and self._on_take is not None, True
             if len(new["dead"]) > 1:
@@ -801,6 +809,10 @@ class Rescue:
     def needed(self) -> list:
         """the chunks just before A (nearest first) come first: the early donor fit and the plan's first reads use them;
         then those from B up, then the far look-back"""
+        try:
+            self._vcues()  # a promote resumed from a record has none yet; read outside the lock
+        except Exception:
+            pass  # unreadable: the order just loses its near-first part
         with self._cv:
             rank = {}
             for j in self._jobs:
@@ -813,7 +825,7 @@ class Rescue:
     def _near(self, job) -> set:
         """the chunks of the original that the donor fit reads: the FIT_BEFORE_S before A (under _cv)"""
         s = self._scale / 1e9
-        lo = next((p for t, p in reversed(self._cues) if t * s <= job["t"][0] - FIT_BEFORE_S), 0)
+        lo = next((p for t, p in reversed(self._cues or ()) if t * s <= job["t"][0] - FIT_BEFORE_S), 0)
         return self._middle_chunks(lo, job["A"]) - job["interior"]
 
     def seen(self, done) -> None:
@@ -1062,6 +1074,7 @@ class Rescue:
                 for j in more:
                     dead |= j["dead"]
             new["dead"], new["tb0"] = dead, tb0
+            _carry_fit(new, [job])
             self._jobs = [j for j in self._jobs if j is not job and not _among(j, group)] + [new]
             log.info("live stitch of %s: the picture at %d cannot be joined; the stretch ends at %d", self.id[:8],
                      job["B"], new["B"])
@@ -1132,7 +1145,8 @@ class Rescue:
             serve = self._serve
             if serve is None or any(j.get("fit_pre") is not None and not j["fit_pre"].done() for j in self._jobs):
                 return  # one early fit at a time
-            cand = [j for j in self._jobs if j["state"] == "wait" and "fit_pre" not in j and not self._near(j) - self._local]
+            cand = [j for j in self._jobs if j["state"] == "wait" and "fit_pre" not in j and j["need"] - self._local
+                    and not self._near(j) - self._local]
             w = self._want() if self._want else None
             j = next((j for j in cand if w is not None and j["A"] <= w < j["B"]), cand[0] if cand else None)
             jobs = [j] if j else []
