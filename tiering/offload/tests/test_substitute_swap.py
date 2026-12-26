@@ -222,12 +222,14 @@ def test_a_pick_with_fewer_subtitles_is_dropped_before_any_change(tmp_path, monk
 
 
 
-@pytest.mark.parametrize("donor, kept, ok", [(True, True, True), (True, False, False), (False, True, False)])
+@pytest.mark.parametrize("donor, kept, state, ok", [
+    (True, True, "offloaded", True), (True, False, "offloaded", False), (False, True, "offloaded", False),
+    (True, False, "whole", True), (True, False, "offloading", True), (False, False, "whole", False)])  # not offloaded yet: its offload keeps them
 def test_a_donor_with_fewer_subtitles_is_taken_only_when_our_kept_subtitles_cover_the_rebuild(
-        tmp_path, monkeypatch, donor, kept, ok):
+        tmp_path, monkeypatch, donor, kept, state, ok):
     # a live rebuild puts our own kept subtitle packets back (subkeep), so a donor's subtitles do not matter
     w = TS.world(tmp_path, monkeypatch, found=None)  # only the planned alternative exists
-    row = {**w.row, "head_len": 1, "sha256": "ab" * 32}
+    row = {**w.row, "head_len": 1, "sha256": "ab" * 32, "state": state}
     calls = []
 
     def probe(data):

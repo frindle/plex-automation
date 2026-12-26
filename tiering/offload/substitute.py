@@ -504,8 +504,9 @@ def _other_res(named: int, ours: int) -> bool:
 
 
 def _subs_kept(row, d: Deps, mine) -> bool:
-    return bool(d.donor and mine is not None and subkeep.covers_subs(
-        row.get("stub_path"), row["id"], row.get("sha256"), len(mine.get("subs") or [])))
+    # a row not offloaded yet is asked about for its offload, which keeps its subtitle packets itself
+    return bool(d.donor and mine is not None and (row.get("state") in ("whole", "offloading") or subkeep.covers_subs(
+        row.get("stub_path"), row["id"], row.get("sha256"), len(mine.get("subs") or []))))
 
 
 class _WrongBytes(Exception):
