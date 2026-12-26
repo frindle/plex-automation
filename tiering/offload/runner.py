@@ -32,6 +32,7 @@ import threading
 import time
 import traceback
 from collections import deque
+import dataclasses
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -1200,9 +1201,9 @@ def load_deps(cfg: Config, short_lived: bool = False) -> Deps:
 
     prove_backup = None
     if not os.environ.get("TIERING_QUALIFY_FACTORY"):
-        def prove_backup(db, row, path):
+        def prove_backup(db, row, path, donor=False):
             from . import substitute as sub
-            return sub.prove_backup(db, row, wiring.substitute_deps(cfg), path)
+            return sub.prove_backup(db, row, dataclasses.replace(wiring.substitute_deps(cfg), donor=donor), path)
 
     hash_resume = None
     if not os.environ.get("TIERING_QUALIFY_FACTORY"):
@@ -3281,10 +3282,13 @@ class Runner:
             db = self._open()
             try:
                 found = [id for id, title in torrent.scan(db, cfg).items() if title]
+                low = [id for id, n in torrent.check_seeders(db, cfg).items() if n < torrent.SEEDERS_MIN]
             finally:
                 db.close()
             if found:
                 log.info("torrent copies found for %s", ", ".join(found))
+            if low:
+                log.warning("few torrent seeders: %s is to be brought back whole", ", ".join(low))
         except Exception as e:  # noqa: BLE001  # the next hour asks again
             log.warning("torrent scan: %s", type(e).__name__)
 
@@ -5049,6 +5053,8 @@ class Runner:
             seq = int(e.get("seq") or 0)
             if kind == "weekly_flag" and seq > self.flag_seq:
                 self.flagged.add(id)
+            elif kind == "torrent_seeders_unknown" and seq > self.ops_seq and self.cfg.apply:
+                self._alert(kind, id, **(e.get("detail") or {}))  # once per spell: the event is the dedupe
             elif kind in ALERT_EVENTS and seq > self.ops_seq:
                 self._once(kind, id, **(e.get("detail") or {}))
                 if kind == "promote_short_remote":
@@ -6171,7 +6177,8 @@ class Runner:
             # qualify reads the file, so it gets the disk path; the DB row keeps the share path
             with self.mu:
                 self.own_read.add(id)
-            q = self.deps.qualify({**row, "lib_path": disk})
+            from . import substitute as sub
+            q = self.deps.qualify({**row, "lib_path": disk, "bad_sources": st.kv_get(db, f"{sub.BAD_KEY}:{id}")})
             read = int(getattr(q, "read_bytes", 0) or 0)
             if read:  # a whole-upload read (a download) counts against the night's cap, whatever the verdict
                 with self.mu:
@@ -6193,6 +6200,22 @@ class Runner:
                     self._alert("remote_read_fault", id, first_bad=hs.get("first_bad"),
                                 read_faults=hs.get("read_faults", 0))
                 return
+            twin = ((getattr(q, "steps", None) or {}).get("torrent") or {}).get("twin")
+            if twin:  # the other release must be one today's live rebuild accepts: proven like a backup, or no offload
+                path2 = q.fields["nzb_path2"]
+                try:
+                    pb = self.deps.prove_backup(db, {**row, **q.fields}, path2, donor=True)
+                except Exception as e:  # noqa: BLE001  # no answer: not tonight
+                    log.info("demote %s skipped: its second source could not be proven (%s)", id, type(e).__name__)
+                    return
+                if not pb["ok"]:
+                    why = pb.get("why") or "no proof"
+                    if not pb.get("durable") and why.startswith(sub.UNREAD):  # no answer either
+                        log.info("demote %s skipped: its second source could not be proven (%s)", id, why)
+                        return
+                    sub._mark_bad(db, id, path2)  # the next search picks another
+                    twin, q = None, dataclasses.replace(q, ok=False, reasons=["no_exact_nzb"], steps={
+                        "torrent": {"ok": False, "why": f"second source: {why}"}})
             if not q.ok:
                 log.info("demote %s skipped: qualify failed: %s%s", id, ",".join(q.reasons),
                          _struck_words(q))
@@ -6253,6 +6276,8 @@ class Runner:
             if not st.update_if(db, id, "whole", **fields):
                 log.info("demote %s dropped: row changed during qualify", id)
                 return
+            if twin:  # a row with no NZB of its own: ops refuses to punch it without this twin
+                torrent.set_twin(db, id, twin)
             hs = (getattr(q, "steps", None) or {}).get("hash") or {}
             if hs.get("path"):  # which proof ran (par2, par2-rar, full) and why a fallback: the morning report counts them
                 st.log_event(db, id, "qualify", {k: hs[k] for k in ("path", "why") if k in hs})

@@ -141,6 +141,8 @@ UNPROBEABLE = "its first bytes cannot be probed"
 DURABLE_REFUSALS = tuple(f"it cannot be imported or read (ImportFailed: {w})"
                          for w in ("passworded", "rar_unreadable", "no_media")) + ("another cut:", "another format class", UNPROBEABLE)
 
+UNREAD = ("it cannot be imported or read", "a stretch cannot be read")  # not durable: a question not answered
+
 
 def _local_open(lib, d: Deps) -> bool:
     """True when something has the local original open, or that cannot be told (the swap waits).
@@ -567,7 +569,7 @@ def _choose(db, row, d: Deps, apply=True, avoid=frozenset(), only=None, late=Non
         own = d.ids_of(d.read_nzb(row["nzb_path"])) if row.get("nzb_path") else None
     except Exception as e:  # noqa: BLE001  # unreadable archive: nothing can be proved disjoint
         return _fail(f"the row's own NZB cannot be read ({type(e).__name__})")
-    if not own and not local:
+    if not own and not local and not ops.torrent_row(row):  # a torrent has no message-ids
         return _fail("the row's own NZB has no message-ids to compare with")
     own = own or ()
     why: dict = {}

@@ -1,5 +1,6 @@
 import calendar
 import os
+import types
 
 import pytest
 
@@ -304,3 +305,73 @@ def test_a_dead_second_provider_is_reported_and_holds_nothing_up(tmp_path, monke
         assert order == ["handed on", "asked"] and info["finished"]
     finally:
         e.close()
+
+
+def torrent_only(env, k=0):
+    """Row k as a movie whose only exact copy is a torrent: its alternative is the restore path."""
+    row = env.state.rows[f"{k:016x}"]
+    n = env.names[k]
+    alt = nz.archive_nzb(make_nzb([f"alt-{n}@t"]), str(env.tmp / "arch"), f"{n}.2020.1080p.WEB-DL-ALT")
+    row.update(nzb_path=None, remote_path="/torrent/abc", nzb_path2=alt, last_stat_ok_ts=None)
+    return row
+
+
+def test_a_torrent_only_row_is_checked_by_its_backups_alone(env, monkeypatch):
+    row = torrent_only(env)
+    row["restore_score"] = None
+    env.no_topup()
+    picked = []
+    monkeypatch.setattr(weekly, "_pick_chunk", lambda r, *a: picked.append(r["id"]))
+    promote = env.run(reader=object(), manifest_dir=str(env.tmp))
+    assert {r["title"] for r in promote} == {"Charlie"}  # not Alpha
+    assert row["restore_score"] == 1  # its backup was STATed and is live
+    assert row["id"] not in picked  # the read-back would read /torrent/ from the reader
+    t = env.text()
+    assert "no complete STAT" not in t  # it has no NZB of its own to STAT: not a missing check
+    assert "Files OK: 3." in t and "Files that could not be checked: 0." in t
+    assert "3 files without a chunk list yet." in t  # not 4: it has no chunk list to wait for
+
+
+def test_a_torrent_only_row_whose_backup_died_gets_a_new_one_in_the_archive_folder(env):
+    row = torrent_only(env)
+    row.update(nzb_path2=None, restore_score=None)
+    env.no_topup()
+    env.run(archive_dir=str(env.tmp / "arch"))
+    assert row["nzb_path2"] and "restore_TypeError" not in env.text()
+
+
+def test_a_torrent_only_row_that_never_gets_an_answer_leaves_the_front_of_the_queue(env, monkeypatch):
+    row = torrent_only(env)
+    env.no_topup()
+    real = weekly.stat_status
+    monkeypatch.setattr(weekly, "stat_status", lambda p, *a: "unchecked" if p == row["nzb_path2"] else real(p, *a))
+    for _ in range(weekly.UNANSWERED_NIGHTS):
+        assert row.get("last_check_ts") is None
+        env.run()
+    assert row["last_check_ts"] == DAY15
+    assert row["last_stat_ok_ts"] is None  # released, not confirmed
+
+
+def test_a_torrent_only_row_with_a_live_backup_counts_as_confirmed(env):
+    row = torrent_only(env)
+    env.no_topup()
+    env.run()
+    assert row["last_stat_ok_ts"] == DAY15
+
+
+def test_the_nightly_run_gets_the_archive_folder(monkeypatch, tmp_path):
+    from tiering.offload import wiring
+    seen, c = {}, types.SimpleNamespace(archive=str(tmp_path), stat_primary=None, stat_secondary=None, indexers=[], report="", reader=None)
+    monkeypatch.setattr(wiring, "clients", lambda e: c)
+    monkeypatch.setattr(weekly, "run_weekly", lambda db, **kw: seen.update(kw))
+    wiring.weekly_from_env({})(None)
+    assert seen["archive_dir"] == str(tmp_path)
+
+
+def test_a_torrent_only_row_whose_backups_could_not_be_asked_is_not_checked(env):
+    row = torrent_only(env)
+    env.no_topup()
+    env.prim.refuse_auth = True
+    env.run()
+    assert row.get("last_check_ts") is None  # first in line again tomorrow, as a Usenet row is
+    assert "no complete STAT" in env.text()

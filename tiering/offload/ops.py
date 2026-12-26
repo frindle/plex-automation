@@ -34,7 +34,7 @@ from typing import Callable, NamedTuple, Protocol
 
 import blake3
 
-from . import livestitch, paths, subkeep
+from . import livestitch, paths, subkeep, torrent
 from . import state as st
 
 log = logging.getLogger("tiering.offload")
@@ -1194,7 +1194,9 @@ def _offload(db, row, stub_root, manifest_dir, tierfs_mount, apply, open_check,
     resume = state == "offloading" and step >= 1
 
     if not cur.get("nzb_path"):
-        return Result(False, state, step, "row has no nzb_path (the byte-identical release's NZB)")
+        reason = _torrent_refusal(db, id, cur)
+        if reason:
+            return Result(False, state, step, reason)
     if not cur.get("sha256"):
         return Result(False, state, step, "offload needs the sha256 that qualify wrote")
     if apply:
@@ -1220,6 +1222,9 @@ def _offload(db, row, stub_root, manifest_dir, tierfs_mount, apply, open_check,
         for k, v in (("size", lst.st_size), ("mtime_ns", lst.st_mtime_ns)):
             if cur.get(k) is not None and cur[k] != v:
                 return Result(False, state, step, f"{k} differs from recorded value; file changed")
+        reason = _torrent_refusal(db, id, {**cur, "size": lst.st_size}, lay.head_len, lst.st_size - lay.tail_len)
+        if reason:
+            return Result(False, state, step, reason)
         if not apply:
             log.info("dry run: would offload %s (%s): hash, link stub %s, chunk list, manifest, "
                      "exchange symlink -> %s, punch [%d, %d)", id, lib, stub, target,
@@ -1546,6 +1551,23 @@ def _punch_released(used: int, size: int, head_len: int, tail_len: int,
     return used <= size - punched + slack
 
 
+def _torrent_refusal(db, id, cur, lo=None, hi=None) -> str:
+    """"" or why a row with no NZB of its own may not be offloaded: its exact copy is a torrent whose
+    verified pieces (the twin's lead and trail are the bytes they leave out) cover every byte of
+    [lo, hi) in a file whose sha256 is the row's."""
+    if cur.get("nzb_path"):
+        return ""
+    tw = torrent.twin_of(db, id)
+    if not (isinstance(tw, dict) and cur.get("sha256") and tw.get("sha256") == cur["sha256"]):
+        return "row has no nzb_path and no verified torrent twin of this file (sha256)"
+    lead, trail = tw.get("lead"), tw.get("trail")
+    if not (isinstance(lead, int) and isinstance(trail, int) and 0 <= lead and 0 <= trail):
+        return "torrent twin has no verified span; not offloading"
+    if lo is not None and (lo < lead or hi > cur["size"] - trail):
+        return "the cut reaches bytes no torrent piece verified; not offloading"
+    return ""
+
+
 def _punch_and_verify(db, id, cur, stub) -> str:
     """Returns "" on success or a refusal reason (nothing punched)."""
     size, head_len, tail_len = cur["size"], cur["head_len"], cur["tail_len"]
@@ -1557,6 +1579,9 @@ def _punch_and_verify(db, id, cur, stub) -> str:
         if fs.st_nlink != 1:
             return f"stub has {fs.st_nlink} links (a live name still points at it); not punching"
         lo, hi = punch_range(cur)
+        reason = _torrent_refusal(db, id, cur, lo, hi)
+        if reason:
+            return reason
         # written since it was hashed (a process that held L open over the swap): the bytes the
         # punch would drop are no longer the ones the remote holds. A punch that was cut short
         # before the mtime was put back has the range released already, and goes on.
@@ -1952,7 +1977,7 @@ def _promote(db, id, reader, apply, chunk, manifest_dir, after_step, path_map=No
         rp = repair if repair is not None and not row.get("twin_remote_path") else None
         try:
             _fill_middle(reader, row, stub, lib, chunk_size, chunk_digests, fpath, want, _retry_budget(),
-                         urgent, pause, rescue, gone_known=_articles_gone(db, id, row), torrent=torrent,
+                         urgent, pause, rescue, gone_known=_articles_gone(db, id, row) or torrent_row(row), torrent=torrent,
                          repair=rp, stop=stop)
             if rp is not None and rp.bad:
                 res = _repair_chunks(db, id, rp, row, stub, fpath, chunk_size, chunk_digests, step)
@@ -2461,6 +2486,11 @@ def _is_torrent(path) -> bool:
     return isinstance(path, str) and path.startswith(TORRENT_PREFIX)
 
 
+def torrent_row(row) -> bool:
+    """A row whose only exact copy is a torrent: its remote_path is `/torrent/<info hash>`, which no reader serves."""
+    return str(row.get("remote_path") or "").startswith("/torrent/")
+
+
 def _not_yet(e) -> bool:
     """The torrent copy has not got these bytes yet (torrent.NotYet; not imported: torrent.py stands alone)."""
     return bool(getattr(e, "not_yet", False))
@@ -2589,6 +2619,10 @@ def _fetch_from(reader, remote_path, off, n, digest, retry_s, abort=None,
     while True:
         if abort is not None and abort.is_set():
             raise _Aborted()
+        if remote_path.startswith("/torrent/"):  # no reader has it: nothing to ask or wait for
+            gone = ChunkMismatch(off)
+            gone.absent = True
+            raise gone
         try:
             data = reader.read_range(remote_path, off, n)
             if len(data) != n:
@@ -3123,7 +3157,7 @@ def _fill_middle(reader, row, stub, lib, chunk_size, digests, fpath, want, retry
         parked: set = set()  # in done, but unwritten: the repair writes them (not local for a torrent or a rescue)
         unlisted: set = set()  # verified and written, not in the fill file yet (a rescue is watching)
         last_wait = 0.0
-        gone = False  # the release is gone (_probe_gone said so once): a stretch for all the rest
+        gone = torrent_row(row)  # the release is gone (_probe_gone said so once): a stretch for all the rest
         absent_at: dict = {}  # chunk -> when the copy first said "no such file" for it, since a chunk last read right (_rest_gone)
         srv: dict = {}  # "out": the copy's server failed for FIVE_XX_CAP_S on a chunk, and gave none right since (_fetch_from)
         probe_after = 0.0  # no probe before this (_mono()): the last one found the release there
@@ -3172,6 +3206,8 @@ def _fill_middle(reader, row, stub, lib, chunk_size, digests, fpath, want, retry
             tor_start(off)
             if not tor_usable() or (resc is not None and idx in resc.owned()):
                 return False
+            if resc is not None and hot and torrent_row(row) and getattr(resc, "warm", None) is not None:
+                resc.warm()  # returns at once: the pick takes a minute, the rebuild needs it at the hand-over
             if resc is None or not hot or last_want is None:
                 return True  # nobody watches, or no rebuild to hand it to: the torrent is the copy left
             eta = torrent.eta(off, n)
@@ -3190,6 +3226,8 @@ def _fill_middle(reader, row, stub, lib, chunk_size, digests, fpath, want, retry
                 left = off / bps - pos - TORRENT_VIEWER_LAG_S
             else:
                 left = (off - last_want) / bps + TORRENT_SLACK_S  # seconds before the reader reaches it
+            if torrent_row(row):
+                left -= livestitch.LIVE_LEAD_S  # the rebuild needs its lead, and it is the only other copy
             if (TORRENT_UNKNOWN_ETA_S if eta is None else eta) <= left:
                 return True
             if idx not in tor_told:
@@ -3523,6 +3561,8 @@ def _fill_middle(reader, row, stub, lib, chunk_size, digests, fpath, want, retry
                         if tor_usable():
                             tor_wait.add(idx)  # no rebuild for it: the torrent copy is the one left
                             continue
+                        if torrent_row(row) and not (hot or (urgent is not None and urgent())):  # no hook, or a stalled torrent: the copy may come back, not a bad chunk
+                            raise TimeoutError("the torrent copy has not brought the chunk") from e
                         if (repair is not None and isinstance(e, ChunkMismatch)
                                 and (resc is None or not resc.owned()) and repair.park(off, e.data)):
                             done.add(idx)

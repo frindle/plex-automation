@@ -21,6 +21,8 @@ import logging
 import math
 import os
 import re
+import shutil
+import subprocess
 import threading
 import time
 import urllib.parse
@@ -34,6 +36,8 @@ log = logging.getLogger("tiering.offload")
 
 TORRENT_CFG_FILE = "/state/torrent.json"
 MAX_FETCH = 10 * 1024 * 1024
+MIN_SEEDERS = 15  # a torrent that may be the only exact copy of an offloaded file
+MAX_WHOLE_READS = 2  # whole-file reads of our file for one row in one qualify
 PIECE_CAP = 64  # pieces verified per held range: bounds the reads of one candidate
 GIB = 1024**3
 _PIECE_DONE = 3  # Deluge's per-piece state for a finished piece
@@ -60,6 +64,7 @@ class Cfg:
     label: str = "tiering"
     min_verified: int = 4
     max_candidates: int = 3
+    offload: bool = False  # a movie whose only exact copy is a torrent may be offloaded
 
 
 def load_cfg(path=None) -> Cfg | None:
@@ -141,6 +146,7 @@ class Meta:
     total: int
     info_hash: str
     single: bool
+    v2: bool = False  # v2 or hybrid: its layout is not what this parser reads
 
 
 def _part(b):
@@ -177,7 +183,8 @@ def parse_torrent(raw: bytes) -> Meta:
             raise ValueError("piece count does not match the size")
     except (KeyError, TypeError, AttributeError) as ex:
         raise ValueError(f"malformed torrent: {type(ex).__name__} {ex}") from None
-    return Meta(name, pl, pieces, files, off, hashlib.sha1(raw[s:e]).hexdigest(), single)
+    return Meta(name, pl, pieces, files, off, hashlib.sha1(raw[s:e]).hexdigest(), single,
+                b"meta version" in info or b"file tree" in info)
 
 
 # --- Jackett ---------------------------------------------------------------------------------
@@ -187,8 +194,9 @@ class Result:
     title: str
     size: int
     link: str
-    seeders: int
+    seeders: int | None  # None: the indexer gave no count, which is not 0
     indexer: str
+    info_hash: str = ""
 
 
 _search_lock = threading.Lock()
@@ -211,11 +219,18 @@ def _api_key(cfg):
         return json.load(f)["APIKey"]
 
 
+class Refused(OSError):
+    """The server's answer is no: asking again gives the same."""
+
+
 def _fetch(get, url):
     try:
         return (get or _default_get)(url, 30)
     except Exception as e:  # the url holds the API key: say only what failed
-        raise OSError(f"jackett request failed: {type(e).__name__}") from None
+        code = getattr(e, "code", 0) or 0
+        # 3xx is a magnet link: urllib follows every other redirect
+        kind = Refused if 300 <= code < 500 and code not in (408, 429) else OSError
+        raise kind(f"jackett request failed: {type(e).__name__} {code or ''}") from None
 
 
 def search(cfg, query, *, get=None) -> list:
@@ -237,17 +252,19 @@ def search(cfg, query, *, get=None) -> list:
         attrs = {a.get("name"): a.get("value") for a in it if a.tag.endswith("}attr")}
         try:
             size = int(it.findtext("size") or attrs.get("size") or 0)
-            seeders = int(attrs.get("seeders") or 0)
+            seeders = int(attrs["seeders"]) if attrs.get("seeders") else None
         except ValueError:
             continue
         link = it.findtext("link")
         if link:
             out.append(Result(it.findtext("title") or "", size, link, seeders,
-                              it.findtext("jackettindexer") or ""))
+                              it.findtext("jackettindexer") or "", (attrs.get("infohash") or "").lower()))
     return out
 
 
 def fetch_torrent(cfg, link, *, get=None) -> bytes:
+    if link.startswith("magnet:"):
+        raise Refused("a magnet link")
     data = _fetch(get, link)
     if len(data) > MAX_FETCH:
         raise ValueError("torrent too large")
@@ -298,7 +315,7 @@ def _candidates(cfg, row, search_fn):
         q = _title_year(name)
         hi = min(size * 1.5, cap)
         exact = [r for r in (search_fn(cfg, q) if q else []) if size <= r.size <= hi]
-    return sorted(exact, key=lambda r: (_norm(r.title) != _norm(name), -r.seeders))
+    return sorted(exact, key=lambda r: (_norm(r.title) != _norm(name), -(r.seeders or 0)))
 
 
 def find_twin(cfg, row, read_local, have, *, search=None, fetch=None):
@@ -322,6 +339,86 @@ def find_twin(cfg, row, read_local, have, *, search=None, fetch=None):
     return None
 
 
+class Stop(Exception):
+    """The whole-file read was told to stop: no verdict."""
+
+
+def _read_n(src, n):
+    data = src.read(n)
+    if len(data) != n:
+        raise OSError("short local read")
+    return data
+
+
+def _whole(meta, f, path, stop):
+    """Read the file once; every piece wholly inside it is hashed. (sha256, pieces, lead, trail),
+    or None when a piece is wrong. A piece shared with a neighbour file is not checked: lead and
+    trail are the bytes of the file before the first and after the last piece it owns."""
+    pl, end = meta.piece_length, f.offset + f.length
+    first = -(-f.offset // pl)
+    last = end // pl if end < meta.total else len(meta.pieces) // 20  # the short last piece is wholly ours
+    lead = min(first * pl - f.offset, f.length)
+    trail = end - min(last * pl, meta.total) if last > first else f.length - lead
+    cmd = (["ionice", "-c", "3"] if shutil.which("ionice") else []) + ["cat", "--", path]
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE)  # idle disk class: Plex and the arrs come first
+    sha, ok = hashlib.sha256(), 0
+    try:
+        sha.update(_read_n(proc.stdout, lead))
+        for i in range(first, last):
+            if stop and stop():
+                raise Stop()
+            data = _read_n(proc.stdout, min((i + 1) * pl, meta.total) - i * pl)
+            sha.update(data)
+            if hashlib.sha1(data).digest() != meta.pieces[i * 20:i * 20 + 20]:
+                return None
+            ok += 1
+        sha.update(_read_n(proc.stdout, trail))
+        if proc.stdout.read(1):
+            raise OSError("local file longer than the torrent's")
+    finally:
+        proc.kill()
+        proc.wait()
+    return sha.hexdigest(), ok, lead, trail
+
+
+def find_whole(cfg, row, path, take, *, stop=None, search=None, fetch=None):
+    """The twin of a file that has no Usenet copy, or None. Every piece wholly inside the file is
+    hashed in one read (a wrong piece or a read error: the candidate is not usable) and the sha256
+    comes from that same read. OSError: the search could not be asked, or the read budget is spent."""
+    search_fn, fetch_fn = search or globals()["search"], fetch or fetch_torrent
+    cands = [r for r in _candidates(cfg, row, search_fn) if (r.seeders or 0) >= MIN_SEEDERS]
+    reads, unasked = 0, None
+    for r in cands[:cfg.max_candidates]:
+        try:
+            raw = fetch_fn(cfg, r.link)
+            meta = parse_torrent(raw)
+        except (ValueError, Refused) as e:
+            log.info("torrent whole %s: candidate %r skipped (%s)", row["id"], r.title, e)
+            continue
+        except OSError as e:  # a question not asked, not a wrong candidate: the others are still looked at
+            unasked = e
+            continue
+        for idx, f in enumerate(meta.files):
+            if f.length != row["size"] or meta.v2:
+                continue
+            if reads == MAX_WHOLE_READS:
+                return None
+            if not take():  # one slot per read; a candidate that is not read takes none
+                raise OSError("whole-file read budget spent")
+            reads += 1
+            try:
+                got = _whole(meta, f, path, stop)
+            except OSError as e:
+                log.info("torrent whole %s: candidate %r skipped (%s)", row["id"], r.title, e)
+                break
+            if got and got[1] >= cfg.min_verified:
+                twin = _accept(cfg, row, r, raw, meta, idx, got[1])
+                return {**twin, "sha256": got[0], "lead": got[2], "trail": got[3]}
+    if unasked:
+        raise unasked
+    return None
+
+
 def _accept(cfg, row, r, raw, meta, idx, ok):
     os.makedirs(cfg.torrent_dir, exist_ok=True)
     path = os.path.join(cfg.torrent_dir, f"{meta.info_hash}.torrent")
@@ -334,7 +431,7 @@ def _accept(cfg, row, r, raw, meta, idx, ok):
     return {"info_hash": meta.info_hash, "name": meta.name, "file_index": idx,
             "file_offset": f.offset, "file_path": list(f.path), "file_length": f.length,
             "piece_length": meta.piece_length, "num_pieces": len(meta.pieces) // 20,
-            "total": meta.total, "title": r.title, "indexer": r.indexer, "seeders": r.seeders,
+            "total": meta.total, "title": r.title, "indexer": r.indexer, "seeders": r.seeders, "listed_size": r.size,
             "verified": ok, "torrent_file": path, "multi": not meta.single}
 
 
@@ -580,6 +677,12 @@ def ensure_started(db, cfg, row_id, twin, deluge, read_local, have) -> bool:
             # started for this row before, or never by this row (the owner's own torrent, another
             # row's file of one pack): read from it; without a started key the janitor never removes it
             return True
+        if str((st.get(db, row_id) or {}).get("remote_path") or "").startswith("/torrent/"):
+            # the torrent is this row's only exact copy: it needs the whole torrent and the rest of the fill
+            need = twin["total"] + max(0, twin["file_length"] - sum(hi - lo for lo, hi in have))
+            if shutil.disk_usage(cfg.save_dir_local).free < need:
+                log.warning("torrent start for %s: not enough free space (%d bytes needed)", row_id, need)
+                return False
         seed_file(cfg, twin, read_local, have)
         with open(twin["torrent_file"], "rb") as f:
             raw = f.read()
@@ -764,6 +867,69 @@ def scan(db, cfg, ids=None, limit=10, now=None, **kw) -> dict:
         # run. When it answered for none (it is down), nothing is stored and the next run asks again.
         for i in unasked:
             mark_no_twin(db, i)
+    return out
+
+
+SEEDERS_MIN = 10  # fewer than this and the movie is brought back whole
+SEEDERS_DAY_S = 86400.0
+SEEDERS_EVERY_S = 20 * 3600.0  # due again after 20 h: a few failed runs still leave every row an answer a day
+SEEDERS_ALERT_S = 3 * 86400.0
+
+
+def check_seeders(db, cfg, now=None, *, get=None) -> dict:
+    """The daily seeder count of rows whose only exact copy is a torrent (no NZB, a /torrent/ remote
+    path). A row is asked about once its last answer is a day old, oldest try first, a day's worth
+    spread over the hourly runs. Only the same torrent counts (its info hash, or without one the
+    same title, indexer and size). No answer (search failed, torrent not listed, no count) keeps the
+    last one and asks again later; 3 days without any raise one alert. Under SEEDERS_MIN: a
+    weekly_flag event, one row at a time. Nothing is removed. Returns {row id: seeders}."""
+    if cfg.offload is not True:
+        return {}
+    now = time.time() if now is None else now
+    only = lambda r: not r.get("nzb_path") and (r.get("remote_path") or "").startswith("/torrent/")  # noqa: E731
+    offl, prom = st.list_files(db, "offloaded"), st.list_files(db, "promoting")
+    for k in st.kv_list(db, "torrent:seeders:"):  # a row that is whole again starts fresh when offloaded again
+        if k not in {str(r["id"]) for r in offl + prom}:
+            st.kv_del(db, f"torrent:seeders:{k}")
+    rows = [r for r in offl if only(r) and twin_of(db, r["id"])]
+    seen = {r["id"]: st.kv_get(db, f"torrent:seeders:{r['id']}") or {"since": now} for r in rows}
+    save = lambda r: st.kv_set(db, f"torrent:seeders:{r['id']}", seen[r["id"]])  # noqa: E731
+    queued = set(st.kv_get(db, "flagged", [])) | {str(e["id"]) for e in st.events(
+        db, after_seq=st.kv_get(db, "weekly_flag_cursor", 0)) if e["kind"] == "weekly_flag"}
+    busy = any(only(r) for r in prom) or any(str(r["id"]) in queued for r in rows)
+    due = sorted((r for r in rows if now - seen[r["id"]].get("ok_ts", 0) >= SEEDERS_EVERY_S),
+                 key=lambda r: seen[r["id"]].get("tried_ts", 0))
+    out = {}
+    for r in due[:-(-len(rows) // 15) + 1]:  # all of them in 15 hourly runs: room for the searches a failed run loses
+        d, twin = seen[r["id"]], twin_of(db, r["id"])
+        d["tried_ts"] = now - SEEDERS_DAY_S / 2  # a failed search stays ahead of the rows asked today
+        try:
+            hits = [x for x in search(cfg, twin.get("title") or r["release_name"], get=get)
+                    if (x.info_hash == twin["info_hash"].lower() if x.info_hash else
+                        (x.title, x.indexer, x.size) == (twin.get("title"), twin.get("indexer"), twin.get("listed_size")))]
+        except OSError as e:
+            log.info("torrent seeders %s: search failed (%s)", r["id"], e)
+            save(r)
+            break  # the indexer is down: the next run asks again
+        d["tried_ts"] = now
+        known = [x.seeders for x in hits if x.seeders is not None]
+        if known:
+            d.update(seeders=max(known), ok_ts=now, alerted=False)
+            out[r["id"]] = d["seeders"]
+        save(r)
+    low = [(seen[r["id"]]["seeders"], r) for r in rows if seen[r["id"]].get("seeders", SEEDERS_MIN) < SEEDERS_MIN]
+    if low and not busy:  # decided from the stored counts, so a row found low while another was busy is next
+        st.log_event(db, min(low, key=lambda x: x[0])[1]["id"], "weekly_flag", {"reasons": ["torrent seeders"]})
+    quiet = {i: now - (d.get("ok_ts") or d["since"]) for i, d in ((r["id"], seen[r["id"]]) for r in rows)}
+    if any(t >= SEEDERS_ALERT_S and not seen[i].get("alerted") for i, t in quiet.items()):
+        # an outage silences the rows over one day: those a day behind the first belong to the same alert
+        spell = [i for i, t in quiet.items() if t >= SEEDERS_ALERT_S - SEEDERS_DAY_S]
+        st.log_event(db, max(spell, key=quiet.get), "torrent_seeders_unknown",
+                     {"days": SEEDERS_ALERT_S // 86400, "rows": len(spell)})
+        for i in spell:
+            seen[i]["alerted"] = True
+    for r in rows:
+        save(r)
     return out
 
 

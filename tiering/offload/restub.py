@@ -220,6 +220,9 @@ def inspect(row, *, manifest_dir, tierfs_mount, stub_roots, path_map) -> dict:
         if p.startswith("!"):
             out["reason"] = p[1:]
             return out
+    if sp and ops.torrent_row(row):  # a damaged stub is rebuilt from remote bytes, and none can serve them
+        out["reason"] = "the only exact copy is a torrent; a promote restores it, no stub is rebuilt from it"
+        return out
     sources = [man["remote_path"]]
     if row.get("twin_remote_path") and row["twin_remote_path"] not in sources:
         sources.append(row["twin_remote_path"])

@@ -1957,6 +1957,30 @@ def test_the_hourly_torrent_search_runs_beside_the_pass_and_never_twice(w, monke
     assert len(calls) == 2
 
 
+def test_the_hourly_torrent_run_also_checks_the_seeders(w, monkeypatch):
+    rn, got = runner, []
+    cfg = object()
+    monkeypatch.setattr(rn.torrent, "load_cfg", lambda: cfg)
+    monkeypatch.setattr(rn.torrent, "janitor", lambda db, cfg: [])
+    monkeypatch.setattr(rn.torrent, "scan", lambda db, cfg: {})
+    monkeypatch.setattr(rn.torrent, "check_seeders", lambda db, c: got.append((db, c)) or {})
+    conn = type("C", (), {"close": lambda s: None})()
+    monkeypatch.setattr(w.runner, "_open", lambda: conn)
+    w.runner._torrent_janitor(None, 10_000.0)
+    w.runner._torrent_scan_t.join(5)
+    assert got == [(conn, cfg)]
+
+
+def test_a_second_silence_of_the_seeder_check_alerts_again(tmp_path, monkeypatch):
+    w = World(tmp_path, monkeypatch)
+    w.state.evlog.append(("a", "torrent_seeders_unknown", {"days": 3, "rows": 5}))
+    w.run()
+    w.state.evlog.append(("a", "torrent_seeders_unknown", {"days": 3, "rows": 1}))
+    w.run()
+    got = [(a["kind"], a["id"]) for a in map(json.loads, open(w.cfg.alerts))]
+    assert got == [("torrent_seeders_unknown", "a")] * 2
+
+
 def test_a_failing_torrent_search_is_asked_again_and_the_janitor_still_runs(w, monkeypatch, caplog):
     rn = runner
     ran = []

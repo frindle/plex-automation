@@ -74,6 +74,7 @@ from .usenet_read import CannotTell, UsenetFile
 from . import par2 as par2_mod
 from . import probe as probe_mod
 from . import rar_peek
+from . import torrent
 
 _ERRORS = (AltMountError, NewznabError, NntpUnavailable, OSError, ParseError,
            EOFError, zlib.error, ValueError)
@@ -1594,6 +1595,12 @@ def qualify(row: dict, *, reader, importer, indexers, stat_primary, stat_seconda
                        stat_primary=stat_primary, stat_secondary=stat_secondary,
                        archive_dir=archive_dir, clock=clock, reads=reads, uses_path=uses_path,
                        par2=par2, full_read=full_read, stop=stop, fields=fields)
+        if res.reasons == ["no_exact_nzb"]:
+            guess = res.fields.get("remote_path")  # an import the refuted guess left behind
+            res = _torrent_only(row, res, indexers=indexers, stat_primary=stat_primary,
+                                stat_secondary=stat_secondary, archive_dir=archive_dir, reads=reads, stop=stop)
+            if res.ok:
+                _drop_import(importer, guess, uses_path)
         if not res.ok:  # fields["remote_path"] is only set once our own import succeeded
             _drop_import(importer, res.fields.get("remote_path"), uses_path)
         _log_timings(row, res, laps, subs)
@@ -1606,6 +1613,49 @@ def qualify(row: dict, *, reader, importer, indexers, stat_primary, stat_seconda
             fn = getattr(indexers, "note_attempt", None)
             if fn:
                 fn(release_name_of(row), "keep")
+
+
+def _torrent_only(row: dict, res: QualifyResult, *, indexers, stat_primary, stat_secondary,
+                  archive_dir: str, reads, stop) -> QualifyResult:
+    """A file with no exact NZB that a well-seeded torrent has piece for piece (torrent.find_whole)
+    and another Usenet release can rebuild from: ok, with the torrent as its exact copy. Anything
+    else (setting off, no torrent, no other release) leaves `res`; a question that could not be
+    asked is torrent_unsure."""
+    cfg = torrent.load_cfg()
+    if not (cfg and cfg.offload):
+        return res
+
+    def no(reason, **info):
+        return QualifyResult(False, [reason], res.fields, {**res.steps, "torrent": {"ok": False, **info}}, res.read_bytes)
+    try:
+        twin = torrent.find_whole(cfg, row, str(row.get("lib_path") or ""), reads.take if reads else lambda: True, stop=stop)
+    except torrent.Stop:
+        return no("stopped")
+    except (IndexersUnavailable, *_ERRORS) as e:
+        return no("torrent_unsure", error=type(e).__name__)
+    if not twin:
+        return res
+    ident, providers = identity(row), present((("secondary", stat_secondary), ("primary", stat_primary)))
+    try:
+        bad = " ".join(row.get("bad_sources") or ())  # archive paths, named by the sha256 of the NZB
+        sc = score_with_packs(row, indexers, frozenset(), stop_at=1, fit=Fit(donor=True),
+                              verify=lambda raw: hashlib.sha256(raw).hexdigest() not in bad and _stat_ok(raw, providers, archive_dir, {}),
+                              found=_search(indexers, ident, _enough_for(row, ident)),
+                              pack_search=lambda: _search_packs(indexers, ident))
+        cand = sc.get("candidate")
+        path2 = archive_nzb(cand["nzb"], archive_dir, cand["title"]) if sc["count"] >= 1 and cand else None
+    except (IndexersUnavailable, *_ERRORS) as e:
+        return no("torrent_unsure", error=type(e).__name__)
+    if sc["partial"] or (sc["unsure"] and not path2):
+        return no("torrent_unsure", why="restore path")
+    if not path2:
+        return res
+    now = time.time()
+    return QualifyResult(True, [], {
+        "sha256": twin["sha256"], "nzb_path": None, "remote_path": f"/torrent/{twin['info_hash']}", "nzb_path2": path2,
+        "restore_score": sc["count"], "restore_note": sc["note"], "last_check_ts": now, "last_stat_ok_ts": now,
+        "twin_nzb_path": None, "twin_remote_path": None,
+    }, {"torrent": {"ok": True, "twin": twin}}, int(row.get("size") or 0))
 
 
 def _log_timings(row, res, laps, subs=None) -> None:
