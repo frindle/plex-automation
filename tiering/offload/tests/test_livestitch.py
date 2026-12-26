@@ -628,6 +628,8 @@ def test_a_dead_chunk_in_what_a_waiting_stretch_reads_widens_it_and_the_bytes_be
 def test_needed_answers_when_the_cues_are_not_loaded_yet(stub):
     r = _rescue(stub, [])
     try:
+        r._cues = None
+        assert r.needed() == [] and r._cues is None  # nothing lost: the file is not opened
         assert r.take(4)
         want = r.needed()
         r._cues = None  # a promote resumed from a record

@@ -810,7 +810,8 @@ class Rescue:
         """the chunks just before A (nearest first) come first: the early donor fit and the plan's first reads use them;
         then those from B up, then the far look-back"""
         try:
-            self._vcues()  # a promote resumed from a record has none yet; read outside the lock
+            if self._jobs:  # asked on every pass of the fill, mostly with nothing lost
+                self._vcues()  # a promote resumed from a record has none yet; read outside the lock
         except Exception:
             pass  # unreadable: the order just loses its near-first part
         with self._cv:
