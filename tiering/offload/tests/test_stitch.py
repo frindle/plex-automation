@@ -403,7 +403,7 @@ def test_cues_that_stop_early_are_walked_from_the_cluster_headers(tmp_path):
     p = str(tmp_path / "f.mkv")
     make_mkv(p, n_clusters=40, cue_idx=range(5), dur=80000.0)  # cues cover 0-8 s of an 80 s file
     assert st.rebuild_blockers(p) is None
-    assert len(st.MkvLayout(p).vcues()) == 40  # the same walk, remembered by this process
+    assert len(st.MkvLayout(p).vcues()) == 5  # a layout takes the kept record only, never a walk's memory
 
 
 def test_a_cue_gap_is_walked_too(tmp_path):

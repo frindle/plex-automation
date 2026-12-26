@@ -1206,7 +1206,6 @@ def _offload(db, row, stub_root, manifest_dir, tierfs_mount, apply, open_check,
         if reason:
             return Result(False, state, step, reason)
 
-    plan = None  # what step 3 needs of the file; a resumed run makes it again from the stub
     if not resume:
         # ---- step 1: preconditions; the full read is step 3's
         reason = _check_fresh(cur, lib, stub_root, manifest_dir)
@@ -1227,7 +1226,7 @@ def _offload(db, row, stub_root, manifest_dir, tierfs_mount, apply, open_check,
             return Result(True, state, step, "dry run", dry_run=True)
         # Step 1 reads nothing in full: it checks every precondition (cut, kind, blockers) and
         # records the inode it will link. The one full read is step 3's, of the linked stub.
-        plan, why = _offload_plan(lib, lst.st_size, lay.head_len, lay.tail_len)
+        _, why = _offload_plan(lib, lst.st_size, lay.head_len, lay.tail_len)
         if why:
             return Result(False, state, step, why)
         facts = {
@@ -1290,12 +1289,17 @@ def _offload(db, row, stub_root, manifest_dir, tierfs_mount, apply, open_check,
     if step < 3:
         # One read, of the linked stub, checked against the sha256 qualify wrote (the tie to the
         # Usenet release); the chunk list, head/tail hashes and kept subtitles come from that same read.
-        if plan is None:  # resumed at step 1 or 2: nothing stands in for the read, or the cut
-            plan, why = _offload_plan(stub, size, head_len, tail_len)
-            if why:
-                return _abort_offload(db, id, why, lib, stub, manifest_dir, step, to_whole=True)
-        cut = plan["cut"]
         subkeep.remove(stub, id)  # one an earlier cycle left; this read writes a fresh one or none
+        from . import stitch
+        if why := stitch.keep_cues(stub, stop):  # before the cut and the punch: a punched stub cannot be walked
+            if stop is not None and stop():
+                raise Stopping()
+            return _abort_offload(db, id, why, lib, stub, manifest_dir, step, to_whole=True)
+        # the plan of step 1 knew no kept cues; its cut must come from the index the rebuild will have
+        plan, why = _offload_plan(stub, size, head_len, tail_len)
+        if why:
+            return _abort_offload(db, id, why, lib, stub, manifest_dir, step, to_whole=True)
+        cut = plan["cut"]
         tap, why = _offload_tap(plan, stub, id)
         if why:
             return _abort_offload(db, id, why, lib, stub, manifest_dir, step, to_whole=True)
@@ -1328,9 +1332,6 @@ def _offload(db, row, stub_root, manifest_dir, tierfs_mount, apply, open_check,
             sb3 = seams_b3(stub, size, head_len, tail_len, *cut) if cut else None
         except (OpsError, OSError) as e:
             return _abort_offload(db, id, str(e), lib, stub, manifest_dir, step, to_whole=True)
-        from . import stitch
-        if why := stitch.keep_cues(stub):  # before the punch: a punched stub cannot be walked
-            return _abort_offload(db, id, why, lib, stub, manifest_dir, step, to_whole=True)
         mtime_ns = sc["mtime_ns"]  # the mtime the read started from (it was checked unchanged at its end)
         # the row's facts first: a manifest must never outlive the head, tail and cut it was made with
         if not st.update_if(db, id, "offloading", head_b3=sc["head_b3"], tail_b3=sc["tail_b3"],
