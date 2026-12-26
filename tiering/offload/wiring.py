@@ -150,7 +150,7 @@ def weekly_from_env(env=None):
         c = clients(e)
         return weekly.run_weekly(db, stat_primary=c.stat_primary, stat_secondary=c.stat_secondary,
                                  indexers=c.indexers, report_path=c.report, reader=c.reader,
-                                 manifest_dir=e.get("TIERFS_MANIFESTS") or None,
+                                 manifest_dir=e.get("TIERFS_MANIFESTS") or None, archive_dir=c.archive,
                                  is_test=_mod("runner")._test_row, **kw)
     return run
 

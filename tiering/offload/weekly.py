@@ -123,9 +123,9 @@ def _stopped_in(seconds: float, stop) -> bool:
     return stop is not None and bool(stop())
 
 
-def _archive_dir(row: dict) -> str:
-    """Where this row's NZBs are archived: beside its own, or beside its restore NZB when a torrent is its copy."""
-    return os.path.dirname(row.get("nzb_path") or row["nzb_path2"])
+def _archive_dir(row: dict, default: str | None) -> str:
+    """Where this row's NZBs are archived: beside its own; a torrent-only row's backup may be dead (None), so `default`."""
+    return os.path.dirname(row.get("nzb_path") or row.get("nzb_path2") or "") or default
 
 
 def _pick_chunk(row: dict, manifest_dir, rng, at=None) -> tuple[int, int, int] | None:
@@ -148,7 +148,7 @@ def run_weekly(db, *, stat_primary, stat_secondary, indexers, report_path: str,
                state=None, reader=None, manifest_dir=None, now: float | None = None,
                alert=None, on_promote=None, budget_s: float | None = None, clock=time.time,
                summary: dict | None = None, lost_hook=None, only=None, on_trouble=None,
-               stop=None, is_test=None, rng=random) -> list[dict]:
+               stop=None, is_test=None, rng=random, archive_dir: str | None = None) -> list[dict]:
     """The nightly check of tonight's share of the rows (see the module text). ``budget_s``: stop
     starting rows once this many seconds have passed (rows are taken oldest check first, so the
     rows of the share not reached go first the next night). ``summary`` (a dict) is filled with
@@ -397,6 +397,14 @@ def run_weekly(db, *, stat_primary, stat_secondary, indexers, report_path: str,
                         continue
                     keep.append(e)
                 n2_dead = bool(gone)
+                if tor:  # its backups are its only STAT: a night they could not be asked is no check, as for a Usenet row
+                    if unch:
+                        write(r, last_check_ts=row.get("last_check_ts"))
+                        last_ok = row.get("last_stat_ok_ts")
+                        if last_ok is None or now - float(last_ok) > STALE_DAYS * 86400:
+                            raise_alert(row, f"no complete STAT check in over {STALE_DAYS} days")
+                    elif ok_n:
+                        write(r, last_stat_ok_ts=now)
                 if ok_n:
                     sc = {"count": max(1, int(prev or 0)), "unsure": False, "partial": False,
                           "note": "restore path OK: stored alternative, all segments present"}
@@ -406,14 +414,14 @@ def run_weekly(db, *, stat_primary, stat_secondary, indexers, report_path: str,
                 else:
                     # no usable stored candidate: search, verify by grab, message-id and STAT
                     def verify(raw: bytes):
-                        v = stat_nzb_bytes(raw, providers, _archive_dir(row), dead)
+                        v = stat_nzb_bytes(raw, providers, _archive_dir(row, archive_dir), dead)
                         return True if v == "ok" else (False if v == "missing" else None)
 
                     sc = score_with_packs(row, indexers, exclude, stop_at=1, verify=verify)
                     cand = sc.get("candidate")
                     if cand:
                         keep = [backups.new_entry(
-                            archive_nzb(cand["nzb"], _archive_dir(row), cand["title"]), cand["nzb"],
+                            archive_nzb(cand["nzb"], _archive_dir(row, archive_dir), cand["title"]), cand["nzb"],
                             {"title": cand["title"], "resolution": cand["resolution"]}, seen=now)]
                 if sc["count"] or not sc["unsure"]:  # an unchecked 0 changes nothing, as before
                     first = backups.merge(db, row, keep, gone, state, was_dead)
@@ -557,13 +565,13 @@ def run_weekly(db, *, stat_primary, stat_secondary, indexers, report_path: str,
             def verify(raw: bytes):
                 if over():
                     return None
-                v = stat_nzb_bytes(raw, providers, _archive_dir(row), dead)
+                v = stat_nzb_bytes(raw, providers, _archive_dir(row, archive_dir), dead)
                 return True if v == "ok" else (False if v == "missing" else None)
             return score_with_packs(row, indexers, exclude, stop_at=need, verify=verify)
 
         try:
             backups.fill(db, [r["row"] for r in res.values() if not r["moved"]], search=search_more,
-                         archive=lambda row, raw, title: archive_nzb(raw, _archive_dir(row), title),
+                         archive=lambda row, raw, title: archive_nzb(raw, _archive_dir(row, archive_dir), title),
                          stop=stop, now=now, s=state, day=backups.day_budget(indexers),
                          spent=lambda: (getattr(indexers, "grabs", 0), getattr(indexers, "searches", 0)))
         except Exception as e:  # noqa: BLE001  # a top-up never fails the night

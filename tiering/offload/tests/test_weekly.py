@@ -328,3 +328,21 @@ def test_a_torrent_only_row_is_checked_by_its_backups_alone(env, monkeypatch):
     t = env.text()
     assert "no complete STAT" not in t  # it has no NZB of its own to STAT: not a missing check
     assert "Files OK: 3." in t and "Files that could not be checked: 0." in t
+    assert "3 files without a chunk list yet." in t  # not 4: it has no chunk list to wait for
+
+
+def test_a_torrent_only_row_whose_backup_died_gets_a_new_one_in_the_archive_folder(env):
+    row = torrent_only(env)
+    row.update(nzb_path2=None, restore_score=None)
+    env.no_topup()
+    env.run(archive_dir=str(env.tmp / "arch"))
+    assert row["nzb_path2"] and "restore_TypeError" not in env.text()
+
+
+def test_a_torrent_only_row_whose_backups_could_not_be_asked_is_not_checked(env):
+    row = torrent_only(env)
+    env.no_topup()
+    env.prim.refuse_auth = True
+    env.run()
+    assert row.get("last_check_ts") is None  # first in line again tomorrow, as a Usenet row is
+    assert "no complete STAT" in env.text()

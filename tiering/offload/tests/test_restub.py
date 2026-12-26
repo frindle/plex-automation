@@ -458,3 +458,16 @@ def test_a_torrent_only_row_is_refused_with_its_reason_and_nothing_is_read(env):
     s = run(env, rd)
     assert not s["rebuilt"] and rd.calls == []
     assert "torrent" in json.dumps(s)
+
+
+@pytest.mark.parametrize("lost", ["nothing", "lib"])
+def test_a_torrent_only_row_with_an_intact_stub_is_not_refused_and_gets_its_link_back(env, lost):  # noqa: F811
+    offloaded(env)
+    assert st.update_if(env.db, ID, "offloaded", remote_path="/torrent/abc")
+    if lost == "lib":
+        os.unlink(env.lib)
+    rd = FakeReader(env.data)
+    s = run(env, rd)
+    assert not s["refused"] and rd.calls == []
+    assert s["rebuilt"] == ([ID] if lost == "lib" else [])
+    assert os.readlink(env.lib) == env.entry

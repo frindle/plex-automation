@@ -2615,16 +2615,16 @@ def _fetch_from(reader, remote_path, off, n, digest, retry_s, abort=None,
     while True:
         if abort is not None and abort.is_set():
             raise _Aborted()
+        if remote_path.startswith("/torrent/"):  # no reader has it: nothing to ask or wait for
+            gone = ChunkMismatch(off)
+            gone.absent = True
+            raise gone
         try:
             data = reader.read_range(remote_path, off, n)
             if len(data) != n:
                 raise ShortRead(off, n, len(data))
         except Exception as e:
             now = _mono()
-            if remote_path.startswith("/torrent/") and _absent(e):  # no reader has it: nothing to wait for
-                gone = ChunkMismatch(off)
-                gone.absent = True
-                raise gone from e
             if five_since is None and _five(e):
                 five_since = now  # a timeout after it does not start it over: a failing server gives both
             if deadline is None:
@@ -3202,6 +3202,8 @@ def _fill_middle(reader, row, stub, lib, chunk_size, digests, fpath, want, retry
             tor_start(off)
             if not tor_usable() or (resc is not None and idx in resc.owned()):
                 return False
+            if resc is not None and hot and torrent_row(row) and getattr(resc, "warm", None) is not None:
+                resc.warm()  # returns at once: the pick takes a minute, the rebuild needs it at the hand-over
             if resc is None or not hot or last_want is None:
                 return True  # nobody watches, or no rebuild to hand it to: the torrent is the copy left
             eta = torrent.eta(off, n)
@@ -3555,7 +3557,7 @@ def _fill_middle(reader, row, stub, lib, chunk_size, digests, fpath, want, retry
                         if tor_usable():
                             tor_wait.add(idx)  # no rebuild for it: the torrent copy is the one left
                             continue
-                        if torrent_row(row):  # no hook, or a stalled torrent: the copy may come back, not a bad chunk
+                        if torrent_row(row) and not (hot or (urgent is not None and urgent())):  # no hook, or a stalled torrent: the copy may come back, not a bad chunk
                             raise TimeoutError("the torrent copy has not brought the chunk") from e
                         if (repair is not None and isinstance(e, ChunkMismatch)
                                 and (resc is None or not resc.owned()) and repair.park(off, e.data)):
