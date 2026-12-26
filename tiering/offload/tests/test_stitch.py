@@ -583,6 +583,28 @@ def test_pick_stream_with_no_language_match_still_takes_the_main_track_of_the_ri
     assert st.pick_stream(streams, "audio", "eng", used, "ac3", och=2, ocomment=True)[0] == 0  # our commentary, theirs
 
 
+def _snd(codec, ch, lang=None):
+    return {"codec_type": "audio", "codec_name": codec, "channels": ch, "tags": {"language": lang} if lang else {}}
+
+
+@pytest.mark.parametrize("lang, donor, ours, want", [
+    # a track of ours with no language tag never lands on a foreign donor track while an English one exists
+    ("und", [_snd("truehd", 8, "eng"), _snd("ac3", 6, "fra")], [("truehd", 8, False), ("ac3", 6, False)], [0, 0]),
+    ("und", [_snd("truehd", 6, "eng"), _snd("truehd", 6, "ita")], [("ac3", 6, False), ("truehd", 6, True)], [0, 0]),
+    ("und", [_snd("ac3", 6, "eng"), _snd("truehd", 6, "ita")], [("ac3", 6, False), ("truehd", 6, True)], [0, 0]),
+    # an untagged donor: ties stay with its first track, not an unused track of unknown content
+    ("eng", [_snd("truehd", 8), _snd("ac3", 2), _snd("ac3", 6)], [("truehd", 8, True), ("ac3", 6, False)], [0, 0]),
+])
+def test_pick_stream_without_a_language_match_prefers_english_and_the_first_track(lang, donor, ours, want):
+    streams = [{"codec_type": "video"}] + donor
+    used, got = set(), []
+    for codec, ch, lossless in ours:
+        i, _ = st.pick_stream(streams, "audio", lang, used, codec, och=ch, olossless=lossless)
+        used.add(i)
+        got.append(i)
+    assert got == want
+
+
 def test_pick_stream_takes_the_surround_main_track_not_an_unused_stereo_one():
     # the release of row 1e5babf2 (job 1144): FLAC stereo, DTS-HD MA 5.1, two AC-3 commentaries.
     # Ours: DTS-HD MA 5.1 then an E-AC3 5.1 copy of the same mix, then a commentary.
