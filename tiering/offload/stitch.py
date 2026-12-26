@@ -799,6 +799,8 @@ def keep_cues(stub, stop=None):
             f.flush()
             os.fsync(f.fileno())
         os.replace(tmp, cues_path(stub))
+        from . import ops
+        ops._fsync_dir(os.path.dirname(stub) or ".")
     except (Unsupported, OSError) as e:
         return "video cues not kept: %s" % type(e).__name__
     finally:
@@ -5546,7 +5548,7 @@ def _vc1(why):
     return why
 
 
-def rebuild_blockers(path):
+def rebuild_blockers(path, walk=True):
     """Why a live rebuild could not fill a lost stretch of this file, or None when it can: the
     offload keeps such a file local."""
     from . import avistitch, mp4stitch
@@ -5602,24 +5604,27 @@ def rebuild_blockers(path):
                 return why
         if any((x["dv"] or (0,))[0] == 7 for x in vt[1:]):
             return "Dolby Vision profile 7 on a further video track"
+        # the checks below sample the file by its cue list: walk an index that stops early first (keep_cues keeps it)
+        gap, at, last, dur = cue_hole(m)
+        if gap > CUE_HOLE_MAX_S:
+            if not walk:  # the format watch runs on the runner's main pass: a short index is no format, asked again later
+                return "unreadable (index stops early, not walked)"
+            try:
+                from . import substitute
+                if m.walk_cues(substitute.STOP.is_set):
+                    gap, at, last, dur = cue_hole(m)
+            except (Unsupported, OSError) as e:
+                if isinstance(e, OSError) or substitute.STOP.is_set():  # temporary, not a final refusal
+                    return "unreadable (%s)" % type(e).__name__
+        if gap > CUE_HOLE_MAX_S:
+            return f"video cues stop at {last:.0f} s of {dur:.0f} s" if at == last and dur > 0 and gap == dur - last \
+                else f"video cue gap of {gap:.0f} s at {at:.0f} s"
         if vt[0]["codec"] == "V_MPEGH/ISO/HEVC" and (vt[0]["dv"] or (0,))[0] == 7 and dv7_layers(m, vt[0])[1]:
             return "Dolby Vision profile 7 with a full enhancement layer (FEL): its residual cannot be rebuilt on the GPU"
         if vt[0]["codec"] == "V_MPEGH/ISO/HEVC" and (why := hevc_il_blocker(m, vt[0])):  # ilprobe reads the first video track
             return why
         if why := av1_blockers(m, vt[0]) if vt[0]["codec"] == "V_AV1" else vp9_blockers(m, vt[0]) if vt[0]["codec"] == "V_VP9" else None:
             return why
-        # a rebuild needs a video cue on each side of the lost stretch; an index that stops early is walked last (keep_cues keeps it)
-        gap, at, last, dur = cue_hole(m)
-        if gap > CUE_HOLE_MAX_S:
-            try:
-                from . import substitute
-                if m.walk_cues(substitute.STOP.is_set):
-                    gap, at, last, dur = cue_hole(m)
-            except (Unsupported, OSError):
-                pass  # unread: the hole stays and refuses
-        if gap > CUE_HOLE_MAX_S:
-            return f"video cues stop at {last:.0f} s of {dur:.0f} s" if at == last and dur > 0 and gap == dur - last \
-                else f"video cue gap of {gap:.0f} s at {at:.0f} s"
         return None
     finally:
         m.f.close()

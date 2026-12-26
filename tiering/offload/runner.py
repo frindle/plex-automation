@@ -4065,7 +4065,7 @@ class Runner:
         try:
             fmtwatch.run(db, self.state, self.state.list_files(db),
                          lambda r: f[0] if len(f := self._find_disk(r)) == 1 else None,
-                         self.deps.rebuild_blockers, self._alert, self.cfg.apply)
+                         lambda p: self.deps.rebuild_blockers(p, walk=False), self._alert, self.cfg.apply)
         except Exception as e:  # noqa: BLE001  # a watcher must never stop the pass
             log.warning("format watch failed: %s", type(e).__name__)
 
@@ -6121,6 +6121,8 @@ class Runner:
             if why:
                 # offloaded, a lost stretch of it could not be rebuilt seamlessly: it stays local
                 log.info("demote %s skipped: not rebuildable: %s", id, why)
+                if self.stop.is_set():  # a stop ended its walk: not a try tonight
+                    self._untry(n, id)
                 return
             seen = self.damaged.get(str(id))
             if seen is not None:

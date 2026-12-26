@@ -1,6 +1,7 @@
 """A file whose Matroska index stops early: the missing video cues are walked and kept (fsynced) beside the stub before the
 cut is computed and the middle punched, on a first run and on a resume alike; a hole still there refuses the offload."""
 import errno
+import json
 import http.server
 import os
 import shutil
@@ -14,9 +15,11 @@ sys.path.insert(0, os.path.join(HERE, "..", "..", ".."))
 import pytest  # noqa: E402
 from test_hdrkeep import _probe_unknown, _setup, needs_punch  # noqa: E402
 from test_ops import Crash  # noqa: E402
+from test_dv7 import EL, MEL, SLICE, _dv_track, _fel  # noqa: E402
 from test_stitch import _track, make_mkv  # noqa: E402
 from test_subkeep import make_mkv as make_big  # noqa: E402
-from tiering.offload import ops, subkeep, substitute  # noqa: E402
+from test_runner import World  # noqa: E402
+from tiering.offload import fmtwatch, ops, subkeep, substitute  # noqa: E402
 from tiering.offload import state as st  # noqa: E402
 from tiering.offload import stitch as sx  # noqa: E402
 
@@ -79,8 +82,8 @@ def test_a_header_refusal_comes_before_the_walk_and_the_walk_is_once_per_file(tm
     n = walks(monkeypatch)
     av1 = str(tmp_path / "v.mkv")
     make_mkv(av1, n_clusters=40, cue_idx=range(5), dur=80000.0,
-             tracks_body=_track(1, 1, "V_AV1", w=640, h=360) + _track(2, 2, "A_OPUS", ch=2))
-    assert sx.rebuild_blockers(av1) == "AV1 key frame cannot be read" and not n
+             tracks_body=_track(1, 1, "V_VP8", w=640, h=360) + _track(2, 2, "A_OPUS", ch=2))
+    assert sx.rebuild_blockers(av1) == "video codec V_VP8" and not n
     p = short_index(tmp_path)
     assert sx.rebuild_blockers(p) is None and sx.rebuild_blockers(p) is None and sx.keep_cues(p) is None
     assert len(n) == 1
@@ -90,7 +93,7 @@ def test_a_stop_ends_the_walk_and_a_failed_walk_is_not_remembered(tmp_path, monk
     p = short_index(tmp_path)
     substitute.STOP.set()
     try:
-        assert sx.rebuild_blockers(p) == "video cues stop at 8 s of 80 s"
+        assert sx.rebuild_blockers(p) == "unreadable (Unsupported)"  # temporary: fmtwatch asks again
     finally:
         substitute.STOP.clear()
     assert sx.rebuild_blockers(p) is None
@@ -108,7 +111,7 @@ def test_a_read_error_in_the_walk_refuses_and_keeps_nothing(tmp_path, monkeypatc
         raise OSError(errno.EIO, "boom")
     monkeypatch.setattr(sx.MkvLayout, "_key_cues", eio)
     assert sx.keep_cues(p) == "video cues not kept: OSError" and not os.path.exists(sx.cues_path(p))
-    assert sx.rebuild_blockers(p) == "video cues stop at 8 s of 80 s"
+    assert sx.rebuild_blockers(p) == "unreadable (OSError)"
 
 
 def test_a_stub_that_cannot_be_opened_refuses(tmp_path):
@@ -199,3 +202,88 @@ def test_a_walk_that_fails_leaves_the_file_whole(tmp_path, monkeypatch):
         assert not os.path.exists(sx.cues_path(e.stub))
     finally:
         e.db.close()
+
+
+def test_the_checks_that_sample_the_cue_list_see_the_whole_list(tmp_path, monkeypatch):
+    """an empty enhancement layer in the indexed head, a full one after it: refused only with the index completed"""
+    monkeypatch.setenv("TIERING_CPU_ENCODE", "1")
+    p = str(tmp_path / "p7.mkv")
+    head, rest = sx.length_prefixed([SLICE, MEL], 4), sx.length_prefixed([SLICE, EL, _fel()], 4)
+    make_mkv(p, n_clusters=40, cue_idx=range(5), dur=80000.0, vdata=lambda i: head if i < 5 else rest,
+             tracks_body=_dv_track(1, "V_MPEGH/ISO/HEVC", 7, 6, b"dvcC") + _track(2, 2, "A_EAC3", ch=6))
+    assert "FEL" in sx.rebuild_blockers(p)
+
+
+def test_the_format_watch_never_walks_a_file_and_stores_no_answer_for_it(tmp_path, monkeypatch):
+    n = walks(monkeypatch)
+    w = World(tmp_path, monkeypatch)
+    w.runner.deps.rebuild_blockers = sx.rebuild_blockers
+    w.row("a", 1, w.movie(1))
+    w.runner._format_pass(None)  # seeds
+    p = w.movie(2)
+    make_mkv(p, n_clusters=40, cue_idx=range(5), dur=80000.0)
+    w.row("b", 2, p)
+    w.runner._format_pass(None)
+    assert not n and not os.path.exists(w.cfg.alerts) and "b" not in w.state.kv[fmtwatch.IDS]
+
+
+def test_a_stop_in_the_demote_check_is_not_a_try_tonight(tmp_path, monkeypatch):
+    w = World(tmp_path, monkeypatch)
+    w.row("m", 1, w.movie(1))
+    w.runner.deps.rebuild_blockers = lambda p, walk=True: (w.runner.stop.set(), "unreadable (Unsupported)")[1]
+    w.run()
+    assert w.ops("demote") == []
+    assert "m" not in json.load(open(w.runner._night_file())).get("tried", [])
+
+
+def test_a_walk_syncs_the_directory_after_the_replace(tmp_path, monkeypatch):
+    p = short_index(tmp_path)
+    seen = []
+    monkeypatch.setattr(ops, "_fsync_dir", lambda d: seen.append((d, os.path.exists(sx.cues_path(p)))))
+    assert sx.keep_cues(p) is None
+    assert seen == [(str(tmp_path), True)]
+
+
+@needs_punch
+def test_a_plan_is_made_again_only_for_a_resume_or_a_kept_record(tmp_path, monkeypatch):
+    plans = []
+    real = ops._offload_plan
+    monkeypatch.setattr(ops, "_offload_plan", lambda *a: plans.append(a[0]) or real(*a))
+    e, _starts = _env(tmp_path, monkeypatch)
+    try:
+        assert e.offload().ok
+        assert len(plans) == 2  # a record was kept: the cut comes from it
+    finally:
+        e.db.close()
+    del plans[:]
+    e = _setup(tmp_path / "b", make_big([1_000_000] * 70, subs=False)[0]) if (tmp_path / "b").mkdir() is None else None
+    try:
+        assert e.offload().ok
+        assert len(plans) == 1  # a full index: step 1's plan serves
+    finally:
+        e.db.close()
+
+
+@needs_punch
+def test_a_stop_in_the_step_3_walk_resumes_and_a_stop_passes_the_walk_its_stop(tmp_path, monkeypatch):
+    e, _starts = _env(tmp_path, monkeypatch)
+    try:
+        n = walks(monkeypatch)
+        r = e.offload(stop=lambda: bool(n))  # the stop comes once the walk has begun
+        assert not r.ok and r.reason == ops.STOPPED and not os.path.exists(sx.cues_path(e.stub))
+        assert st.get(e.db, e.row["id"])["state"] == "offloading"
+        assert e.offload().ok
+    finally:
+        e.db.close()
+
+
+def test_the_orphan_clean_up_removes_the_kept_cues(tmp_path, monkeypatch):
+    import test_runner_orphans as O
+    w = World(tmp_path, monkeypatch)
+    w.holders = []
+    w.runner.deps.open_holders = lambda p: []
+    _lib, stub, _man = O.make_orphan(w, "o1", 1, age_days=8)
+    open(sx.cues_path(stub), "w").close()
+    open(sx.cues_path(stub) + ".tmp", "w").close()
+    w.run()
+    assert not os.path.exists(stub) and not os.path.exists(sx.cues_path(stub)) and not os.path.exists(sx.cues_path(stub) + ".tmp")

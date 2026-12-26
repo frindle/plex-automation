@@ -1206,6 +1206,7 @@ def _offload(db, row, stub_root, manifest_dir, tierfs_mount, apply, open_check,
         if reason:
             return Result(False, state, step, reason)
 
+    plan = None  # what step 3 needs of the file; a resumed run makes it again from the stub
     if not resume:
         # ---- step 1: preconditions; the full read is step 3's
         reason = _check_fresh(cur, lib, stub_root, manifest_dir)
@@ -1226,7 +1227,7 @@ def _offload(db, row, stub_root, manifest_dir, tierfs_mount, apply, open_check,
             return Result(True, state, step, "dry run", dry_run=True)
         # Step 1 reads nothing in full: it checks every precondition (cut, kind, blockers) and
         # records the inode it will link. The one full read is step 3's, of the linked stub.
-        _, why = _offload_plan(lib, lst.st_size, lay.head_len, lay.tail_len)
+        plan, why = _offload_plan(lib, lst.st_size, lay.head_len, lay.tail_len)
         if why:
             return Result(False, state, step, why)
         facts = {
@@ -1295,10 +1296,10 @@ def _offload(db, row, stub_root, manifest_dir, tierfs_mount, apply, open_check,
             if stop is not None and stop():
                 raise Stopping()
             return _abort_offload(db, id, why, lib, stub, manifest_dir, step, to_whole=True)
-        # the plan of step 1 knew no kept cues; its cut must come from the index the rebuild will have
-        plan, why = _offload_plan(stub, size, head_len, tail_len)
-        if why:
-            return _abort_offload(db, id, why, lib, stub, manifest_dir, step, to_whole=True)
+        if plan is None or os.path.exists(stitch.cues_path(stub)):  # a resume, or the cut must come from the kept cues
+            plan, why = _offload_plan(stub, size, head_len, tail_len)
+            if why:
+                return _abort_offload(db, id, why, lib, stub, manifest_dir, step, to_whole=True)
         cut = plan["cut"]
         tap, why = _offload_tap(plan, stub, id)
         if why:

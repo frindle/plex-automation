@@ -123,7 +123,7 @@ def make_mkv(path, n_clusters=4, tracks_body=DEFAULT_TRACKS, cues=True, vdata=No
     ebml = st.element(st.EBML_HDR, st.element(0x4282, b"matroska"))
     info = st.element(st.INFO, st.element(st.TSCALE, st.uint(1000000)) + st.element(st.DURATION, struct.pack(">d", dur)))
     tracks = st.element(st.TRACKS, tracks_body)
-    clusters = [st.cluster_bytes(i * 2000, [st.block_bytes(1, 0, True, vdata or b"k%d" % i), st.block_bytes(2, 10, False, b"a")])
+    clusters = [st.cluster_bytes(i * 2000, [st.block_bytes(1, 0, True, (vdata(i) if callable(vdata) else vdata) or b"k%d" % i), st.block_bytes(2, 10, False, b"a")])
                 for i in range(n_clusters)]
     # SeekHead and Cues have fixed sizes, so positions can be computed with placeholders
     def seek(eid, pos):
