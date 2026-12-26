@@ -952,16 +952,19 @@ def _dec_cmd(S, ss, n, fps=None, pad=None, raw=None):
     """raw: the pictures as the GPU hands them (NV12 or P010) into that file, with no colour-format conversion in ffmpeg
     and no pipe; else a y4m stream on stdout"""
     v = dict(S.v, fps=fps) if fps else S.v  # a copy: S.v is shared by the GOPs encoding side by side
-    if getattr(S, "gpu", False):  # decode, scale and tone map on the GPU: only the finished pictures cross to memory
+    gpu = getattr(S, "gpu", False)
+    if gpu and not sx.tag_gap(v)[1]:  # decode, scale and tone map on the GPU: only the finished pictures cross to memory
         fmt = sx.qsv_pix_fmt(S.v["pix_fmt"])
         return ["ffmpeg", "-nostdin", "-v", "error"] + sx.qsv_device_args(True) + [
             "-hwaccel", "vaapi", "-hwaccel_device", "va", "-hwaccel_output_format", "vaapi", "-ss", "%.6f" % max(0.0, ss),
             "-i", S.repl, "-map", "0:v:0", "-an", "-sn", "-dn", "-vf", sx.gpu_video_filter(v, fmt) + ",hwdownload,format=" + fmt,
             "-frames:v", str(n)] + (["-y", "-f", "rawvideo", raw] if raw else ["-pix_fmt", S.v["pix_fmt"], "-strict", "-1", "-f", "yuv4mpegpipe", "-"])
     vf = sx.video_filter(v) + (",pad=%d:%d:%d:%d" % pad if pad else "")
+    # a donor whose matrix or range differs from ours: scale_vaapi would convert it wrongly, so swscale does (the GPU still decodes and encodes)
+    raw_fmt = sx.qsv_pix_fmt(S.v["pix_fmt"]) if gpu and raw else S.v["pix_fmt"]
     return ["ffmpeg", "-nostdin", "-v", "error"] + sx.hw_dec() + ["-ss", "%.6f" % max(0.0, ss), "-i", S.repl, "-map", "0:v:0", "-an",
-            "-sn", "-dn", "-vf", vf, "-frames:v", str(n), "-pix_fmt", S.v["pix_fmt"], "-strict", "-1",
-            "-f", "yuv4mpegpipe", "-"]
+            "-sn", "-dn", "-vf", vf, "-frames:v", str(n), "-pix_fmt", raw_fmt, "-strict", "-1"] + (
+            ["-y", "-f", "rawvideo", raw] if gpu and raw else ["-f", "yuv4mpegpipe", "-"])
 
 
 def _blur(buf, w, h):
@@ -1881,7 +1884,7 @@ def _plan(orig, a, rep, work):
     fps = sx.std_fps(sx.mean_period(orig.cts[ia:ib], orig.scale)) or sx.rate_of(ovs.get("r_frame_rate")) or Fraction(24)
     v = dict(enc="x265" if codec == HEVC else "x264", w=vt["w"], h=vt["h"], fps=fps, pix_fmt=pf,
              primaries=ovs.get("color_primaries"), trc=ovs.get("color_transfer"), space=ovs.get("color_space"),
-             range=ovs.get("color_range"), sar=ovs.get("sample_aspect_ratio"), hdr=sx.hdr_meta(src), x264=[], x265=[], preset=None)
+             range=ovs.get("color_range"), donor=sx.donor_tags(ovs, rv), sar=ovs.get("sample_aspect_ratio"), hdr=sx.hdr_meta(src), x264=[], x265=[], preset=None)
     v.update(sx.donor_fit(src, repl, cA, voff, (vt["w"], vt["h"]), ovs, rv, rep))
     if gpu:
         v["enc"] = "hevc_qsv" if codec == HEVC else "h264_qsv"

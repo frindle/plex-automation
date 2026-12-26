@@ -728,6 +728,24 @@ def test_quick_sync_decode_stays_on_the_gpu_until_the_finished_picture(monkeypat
     assert r[-4:] == ["-y", "-f", "rawvideo", "g.raw"] and "-pix_fmt" not in r and "yuv4mpegpipe" not in r
 
 
+@pytest.mark.parametrize("gpu", [True, False])
+def test_a_donor_with_missing_equal_or_other_colour_tags_in_the_decode_command(monkeypatch, gpu):
+    monkeypatch.setattr(st, "intel_node", lambda: "/dev/dri/renderD128")
+    v = {"enc": "hevc_qsv", "w": 1280, "h": 720, "fps": Fraction(24), "pix_fmt": "yuv420p", "space": "bt709", "range": "tv"}
+    vf = lambda donor, raw=None: (lambda c: (c[c.index("-vf") + 1], c))(m4._dec_cmd(  # noqa: E731
+        SimpleNamespace(gpu=gpu, v=dict(v, donor=donor), repl="r.mkv"), 12.0, 48, raw=raw))
+    same = vf({"space": "bt709", "range": "tv"})[0]
+    assert "setparams" not in same and ("scale_vaapi" in same) is gpu  # equal tags: as before
+    miss = vf({"space": None, "range": "tv"})[0]
+    assert miss.startswith(("hwupload," if gpu else "") + "setparams=colorspace=bt709") and ("scale_vaapi" in miss) is gpu  # ours go on, no conversion
+    f, c = vf({"space": "bt601", "range": "tv"})
+    assert "scale_vaapi" not in f and "lanczos" in f and "hwdownload" not in f  # swscale converts; still no CPU encode
+    f, c = vf({"space": "bt601", "range": "tv"}, raw="g.raw")
+    if gpu:  # the spool still gets the GPU encoder's raw format
+        assert c[-4:] == ["-y", "-f", "rawvideo", "g.raw"] and c[c.index("-pix_fmt") + 1] == "nv12"
+    assert "libx264" not in c and "libx265" not in c
+
+
 def test_spool_decode_must_fill_the_file_with_whole_pictures(tmp_path):
     raw = tmp_path / "r"
     cmd = lambda n: ["python3", "-c", "open(%r, 'wb').write(b'x' * %d)" % (str(raw), n)]  # noqa: E731
