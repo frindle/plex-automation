@@ -1157,7 +1157,10 @@ class Rescue:
             res = None
             try:
                 if not self._stop.is_set():
+                    t0 = time.monotonic()
                     res = sx.early_fit(self.stub, url, cA, A)
+                    if res and isinstance(res[1], sx.Refuse) and (self._cut_since(t0) or self._cut_since(t0, "holed")):
+                        res = None  # refused over a cut read: the plan fits afresh
             except Exception as e:  # noqa: BLE001  # the plan then fits it itself
                 log.info("early donor fit of %s not made: %s", self.id[:8], _why(e, 120))
             finally:

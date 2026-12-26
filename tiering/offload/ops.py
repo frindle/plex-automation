@@ -2960,10 +2960,12 @@ def _dead_run(reader, paths, idx, n_chunks, skip, start, end, chunk_size, digest
             futs = {pool.submit(_probe_chunk, reader, paths, start + c * chunk_size,
                                 min(chunk_size, end - (start + c * chunk_size)), digests[c]): c for c in ask}
             out = set(futs)
+            if grew:  # a hung read holds the hand-over 5 s past the last answer, whatever the round's width
+                limit = min(hard, max(until, _mono() + 5.0))
             while out and _mono() < limit:
                 _done, out = _wait_futures(out, timeout=min(1.0, max(0.0, limit - _mono())))
-                if grew and len(out) * 2 <= len(futs):  # most answered: a hung read holds the hand-over 5 s more
-                    limit = min(limit, max(until, _mono() + 5.0))
+                if grew and _done:
+                    limit = min(hard, max(until, _mono() + 5.0))
                 if out and tick is not None:
                     tick()
             for f, c in futs.items():

@@ -768,6 +768,36 @@ def test_the_donor_fit_starts_when_the_chunks_before_a_are_here_and_the_plan_get
     assert calls == [(20.0, 5 * KIB)] and got == [("early",)]
 
 
+@pytest.mark.parametrize("cut", [True, False])
+def test_an_early_fit_refused_over_a_cut_read_is_not_handed_to_the_plan(stub, monkeypatch, cut):
+    got = []
+    refusal = sx.Refuse("its framing cannot be proved")
+
+    def early(src, url, cA, A):
+        if cut:
+            r._serve.pieces.bad[0] = time.monotonic()
+        return ("key", refusal, {})
+    monkeypatch.setattr(sx, "early_fit", early)
+
+    def plan(a, rep, work):
+        got.append(a.fit_pre.result())
+        return _plan(a, rep, work)
+    r = _rescue(stub, [])
+    r._plan = plan
+    try:
+        assert r.take(4)
+        r.seen({0, 1, 2, 3})
+        t = time.monotonic() + 10
+        while not r._jobs[0].get("fit_pre") and time.monotonic() < t:
+            time.sleep(0.02)
+        r._jobs[0]["fit_pre"].result(10)
+        r.seen(set(range(14)) - {4, 5})
+        _wait(r)
+    finally:
+        r.close()
+    assert got == [None if cut else ("key", refusal, {})]
+
+
 def test_a_plan_is_told_the_bytes_up_to_the_other_stretches(stub, monkeypatch):
     cues, frees = [(100 * k, KIB + 2 * KIB * k) for k in range(7)], {}
     monkeypatch.setattr(sx, "open_layout", lambda path: SimpleNamespace(vcues=lambda: cues, scale=1e9))

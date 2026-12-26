@@ -813,3 +813,26 @@ def test_one_hung_read_after_growth_does_not_hold_the_hand_over_to_the_hard_limi
     finally:
         ev.set()
     assert now[0] < ops.PROBE_S * ops.PROBE_BLIND_X and len(run) > 100
+
+
+@pytest.mark.parametrize("wrong,hung", [({6, 7}, {8}), ({6, 7, 8, 9}, {10, 11})])
+def test_hung_reads_of_a_small_grown_round_do_not_hold_the_hand_over_to_the_hard_limit(monkeypatch, wrong, hung):
+    import threading
+    now, ev = [0.0], threading.Event()
+    real_wait = ops._wait_futures
+    monkeypatch.setattr(ops, "_mono", lambda: now[0])
+    monkeypatch.setattr(ops, "_wait_futures", lambda fs, timeout: real_wait(fs, timeout=0.02))
+
+    class R:
+        def read_range(self, path, off, n):
+            c = off // 4
+            if c in hung:
+                ev.wait(30)
+                raise OSError("hung")
+            return b"\0" * n if c in wrong else b"r" * n
+    try:
+        ops._dead_run(R(), ["p"], 5, 20, set(), 0, 80, 4, [ops.blake3.blake3(b"r" * 4).digest()] * 20, {},
+                      tick=lambda: now.__setitem__(0, now[0] + 6.0))
+    finally:
+        ev.set()
+    assert now[0] < ops.PROBE_S * ops.PROBE_BLIND_X
