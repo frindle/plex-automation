@@ -1720,9 +1720,10 @@ def test_a_single_encode_chunk_encodes_each_run_at_its_own_rate(tmp_path, monkey
     assert [x["rate"] for x in per] == [asked[0][0], asked[0][0], asked[1][0]]
 
 
-def _fill_chunk(tmp_path, monkeypatch, enc, size_at, n=3, tight=None, extra=None):
+def _fill_chunk(tmp_path, monkeypatch, enc, size_at, n=3, tight=None, extra=None, builds=1):
     """build_chunk of n 100 kB intervals with equal rooms (one run, unless tight splits them); size_at(encode
-    number, interval) is a frame's size there. Returns (bps of each encode asked, per-interval report)"""
+    number, interval) is a frame's size there. Returns (bps of each encode asked, per-interval report);
+    builds: so many pieces in a row, all alike"""
     from fractions import Fraction
     from types import SimpleNamespace
     asked = []
@@ -1739,7 +1740,7 @@ def _fill_chunk(tmp_path, monkeypatch, enc, size_at, n=3, tight=None, extra=None
         placed_v=[], v={"enc": enc}, repl="r", tmp=lambda name: str(tmp_path / name),
         timed=lambda c: asked.append(c[1]), v_start=lambda k: k / 25, ps_est=0, fb=0, pid=None,
         secs=lambda t: t / 1000, tight=tight or [100_000] * n, **(extra or {}))
-    return asked, st.build_chunk(S, 0)[2]
+    return asked, [st.build_chunk(S, 0)[2] for _ in range(builds)][-1]
 
 
 def test_a_thin_quick_sync_run_is_encoded_again_richer_and_the_intervals_that_fit_take_it(tmp_path, monkeypatch):
@@ -3959,6 +3960,28 @@ def test_live_refill_estimates_with_the_previous_groups_wall_not_the_base_encode
     # by the base's wall, but not by the last group's 6 s
     asked = _live_refill([700, 900, 700], [1.0, 1.0, 6.0], deadline=10.0)
     assert len(asked) == 3
+
+
+def test_a_live_piece_starts_at_the_rate_the_piece_before_ended_at(tmp_path, monkeypatch):
+    # piece 1 fills half its room, then 90% at 1.8 times the rate; piece 2 starts there and needs one encode
+    late = {"refill_deadline": -1e9}  # past: round 0 only
+    asked, per = _fill_chunk(tmp_path, monkeypatch, "hevc_qsv", lambda ne, k: 2000 if ne == 1 else 3600, extra=late, builds=2)
+    assert asked == pytest.approx([asked[0], 1.8 * asked[0], 1.8 * asked[0]])
+    assert [(x["retries"], x["rate"]) for x in per] == [(0, int(asked[2]))] * 3
+
+
+def test_a_carried_rate_that_overflows_an_interval_is_lowered_for_the_next_piece(tmp_path, monkeypatch):
+    # piece 2 (encode 3) is a quarter over its room at interval 1: that one is encoded alone again (4), piece 3 starts lower
+    late = {"refill_deadline": -1e9}
+    asked, per = _fill_chunk(tmp_path, monkeypatch, "hevc_qsv", lambda ne, k: 2000 if ne == 1 else (
+        5000 if (ne, k) == (3, 1) else 3600), extra=late, builds=3)
+    assert len(asked) == 5 and asked[3] < 0.85 * asked[2] and asked[4] == pytest.approx(1.8 * 0.92 / 1.25 * asked[0], rel=0.02)
+    assert [x["retries"] for x in per] == [0, 0, 0]
+
+
+def test_only_a_live_piece_starts_at_a_carried_rate(tmp_path, monkeypatch):
+    first = _fill_chunk(tmp_path, monkeypatch, "hevc_qsv", lambda ne, k: 3900)[0]
+    assert _fill_chunk(tmp_path, monkeypatch, "hevc_qsv", lambda ne, k: 3900, extra={"carry": 1.8}, builds=2)[0] == first * 2
 
 
 def test_build_chunk_hands_refill_the_deadline_and_the_base_encode_wall(tmp_path, monkeypatch):

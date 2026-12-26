@@ -8645,16 +8645,24 @@ def build_chunk(S, c):
                 if [allv[j][0] for j in starts] != want:
                     raise ToolError("encoder keyframes at %s, cues at %s" % ([allv[j][0] for j in starts][:5], want[:5]))
                 return {a + j: allv[starts[j]:starts[j + 1] if j + 1 < len(starts) else None] for j in range(b - a)}
+            thin = str(S.v.get("enc")).endswith("_qsv") and not has_x  # Quick Sync lands under the rate it is asked for
+            live, base = thin and getattr(S, "refill_deadline", None) is not None, bps
+            if live:  # a viewer waits: start at the rate that filled the run before, so fewer intervals are encoded twice
+                bps, maxr = bps * getattr(S, "carry", 1.0), maxr * getattr(S, "carry", 1.0)
             t_base = time.monotonic()
             vpk.update(run_encode(a, b, bps, maxr, "video_%d_%d.mkv" % (c, a)))
             rate.update({i: bps for i in range(a, b)})
-            if str(S.v.get("enc")).endswith("_qsv") and not has_x:
+            if thin:
                 rooms = [room_bytes(ivs, i, S.aux_by[i], S.kidx, S.N, S.ps_est, S.pid, S.fb)[1] for i in range(a, b)]
                 filled |= refill(
                     a, b, bps, maxr, rooms, vpk, rate,
                     lambda x, y, r_, m_: run_encode(x, y, r_, m_, "videof_%d_%d.mkv" % (c, x)),
                     lambda i, v2: bool(interval_blob(ivs[i]["t"], vtn, v2, S.aux_by[i], ivs[i]["end_pos"] - ivs[i]["pos"])[0]),
                     deadline=getattr(S, "refill_deadline", None), last=time.monotonic() - t_base)
+                if live:  # the fullest interval sets it: one over its room is encoded alone again
+                    S.carry = max(1.0, min([LIVE0_STEP] + [
+                        rate[i] / float(base) * LIVE0_TARGET * r_ / max(sum(len(d_) for _t, _k, d_ in vpk[i]), 1)
+                        for i, r_ in zip(range(a, b), rooms) if r_ > 0]))
     parts, per = [], []
     for i in range(i0, i1):
         iv = ivs[i]
