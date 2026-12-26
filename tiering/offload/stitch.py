@@ -8098,7 +8098,8 @@ def add_meta(data: bytes, n: int, meta, hevc: bool = True, strip: bool = False) 
     sei, rpu = [m for m in meta if typ(m) != 62], [m for m in meta if typ(m) == 62]
     nals = [y for x in split_nals(data, n) if (y := drop_a53(x, hevc) if strip else x) is not None]
     # the encoder writes the donor frame's mastering display / light level at its keyframes: ours (the original's) replace them
-    if hevc and (st := {t for m in sei for t, _p in sei_msgs(m, True)} & {137, 144}):
+    if hevc and any(t in (137, 144) for m in sei for t, _p in sei_msgs(m, True)):
+        st = {137, 144}  # ours has one kind only when the original has no other: the donor's must not take its place
         nals = [x if not (ms := sei_msgs(x, True)) or not any(t in st for t, _p in ms) else
                 sei_nal(keep, x[:2]) if (keep := [(t, p) for t, p in ms if t not in st]) else None for x in nals]
         nals = [x for x in nals if x is not None]
