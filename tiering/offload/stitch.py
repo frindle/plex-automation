@@ -4300,16 +4300,16 @@ def thd_restart_checksum(b, bits):
 
 
 def thd_restart(data, out_timing=None, lossless=None):
-    """a major sync unit with every restart header's output timing (samples, wrapping) set where given, and the lossless check byte
-    of the last substream with a restart header (the one a decoder compares), their checksums and each substream's trailing parity and checksum redone.
-    Every length stays: a header is written over itself"""
+    """a major sync unit with every restart header's output timing (samples, wrapping) set where given, and the lossless check
+    byte of each substream with a restart header (each presentation has one a decoder compares: stereo, 5.1, the whole):
+    `lossless` is one byte for them all, or a list of one per substream (None: as it is). Checksums and each substream's
+    trailing parity and checksum redone. Every length stays: a header is written over itself"""
     try:
         subs = thd_substreams(data, data[4 + 16] >> 4)
     except IndexError:
         raise ToolError("a major sync unit is cut short") from None
     out = bytearray(data)
-    last = max((i for i, (a, e, _c) in enumerate(subs) if thd_has_restart(data[a:e])), default=None)
-    if last is None:
+    if not any(thd_has_restart(data[a:e]) for a, e, _c in subs):
         raise ToolError("a major sync unit has no restart header")
     for i, (a, e, chk) in enumerate(subs):
         s = bytearray(data[a:e])
@@ -4318,9 +4318,8 @@ def thd_restart(data, out_timing=None, lossless=None):
         v = int.from_bytes(s[:32], "big")
         if out_timing is not None:
             v = v & ~(0xFFFF << 224) | (out_timing & 0xFFFF) << 224
-        # shortcut: only the last substream's byte is set; a decode of the 5.1 or stereo presentation warns at each join, per substream when that is heard
-        if lossless is not None and i == last:
-            v = v & ~(0xFF << 157) | lossless << 157
+        if lossless is not None and (b := lossless if isinstance(lossless, int) else lossless[i] if i < len(lossless) else None) is not None:
+            v = v & ~(0xFF << 157) | b << 157
         k = 115 + 6 * ((v >> 212 & 15) + 1)  # the bit of the header's checksum: after the channel assignments
         v = v & ~(0xFF << 256 - k - 8) | thd_restart_checksum(v.to_bytes(32, "big"), k - 2) << 256 - k - 8
         s[:32] = v.to_bytes(32, "big")
@@ -4385,13 +4384,14 @@ def thd_whole(us, n):
 
 
 def thd_check(data):
-    """the lossless check byte a decoder compares in a major sync unit (the one thd_restart sets), None when it has none to read"""
+    """the lossless check byte of each substream in a major sync unit (None for one with no restart header; None for all when it has
+    no restart header or is cut short): one per presentation a decoder compares"""
     try:
         subs = [data[a:e] for a, e, _c in thd_substreams(data, data[4 + 16] >> 4)]
     except IndexError:
         return None
-    s = next((s for s in reversed(subs) if thd_has_restart(s)), None)
-    return None if s is None else int.from_bytes(s[:32], "big") >> 157 & 0xFF
+    c = [int.from_bytes(s[:32], "big") >> 157 & 0xFF if thd_has_restart(s) else None for s in subs]
+    return c if any(x is not None for x in c) else None
 
 
 def thd_group(kept, key, us, at):
@@ -4587,9 +4587,12 @@ def thd_units(pk, cnt, ch, sync):
     return us
 
 
-def aux_map(t, idx, af, bits, rate, ch):
+def aux_map(t, idx, af, thd):
     """(ffmpeg's input mapping and encoder options that encode donor stream idx as audio track t, the -af left to add): TrueHD 7.1
-    is two encodes (thd8_merge), a 5.1 one and a 4.0 one with the back pair in channels 2-3; bits: the significant bits of a TrueHD one"""
+    is two encodes (thd8_merge), a 5.1 one and a 4.0 one with the back pair in channels 2-3; thd: the TrueHD tracks' runs
+    (thd_track's), whose bits are the significant bits of the encode"""
+    rate, ch = enc_rate(t), enc_ch(t)
+    bits = thd[t["number"]]["bits"] if t["codec"] == "A_TRUEHD" else None
     if t["codec"] == "A_TRUEHD" and ch == 8:
         return ["-filter_complex_threads", "1", "-filter_complex", thd8_graph(idx, af, rate, bits), "-map", "[a]", "-map", "[b]", "-vn", "-sn",
                 "-c:a", audio_enc(t)], None
@@ -4612,6 +4615,30 @@ def aux_whole(t, pk, dur, after):
     if t["type"] == 2 and end < dur - AUX_SHORT_S and any(tr == t["number"] for tr, _t in after):
         raise ToolError("the encode of audio track %d ends %.1f s into the %.1f s asked for" % (t["number"], end, dur))
     return pk
+
+
+def thd_finish(t, g, pk, j0, cnt):
+    """units j0 .. j0+cnt-1 of track t's run g (thd_track's) from the packets pk of its encode: each with the input timing the
+    original's units continue, the major syncs with the output timing and the first one's check bytes (g["lc"]) as well"""
+    us = thd_units(pk, cnt, t["ch"], g.get("sync"))
+    us = [truehd_retime(x, g["tm"](1 + j0 + i)) for i, x in enumerate(us)]
+    for i, x in enumerate(us):
+        if frame_sync(t["codec"], x):  # output timing runs on from the original's; the first major's check bytes are the original's running ones
+            us[i] = thd_restart(x, g["om"](1 + j0 + i) if g["om"] else None, g["lc"] if j0 + i == 0 else None)
+    return us
+
+
+def thd_open(t, pre, g, work, make, notes):
+    """g's sync (the original's last major sync unit before the gap, for 7.1) and its first major sync's check bytes: the decoder
+    compares each restart header's with the XOR of the samples of its presentation decoded since the last one. make(j0, cnt,
+    bits): the units of the encode. A failed probe is no reason to stop the rebuild (the sync's ToolError is a Refuse)"""
+    mj, g["sync"] = thd_sync(t["ch"], pre)
+    if mj is not None:
+        try:  # a decoder only warns of a wrong byte
+            with tempfile.TemporaryDirectory(dir=work) as td:
+                g["lc"] = thd_running_check(os.path.join(td, "chk.thd"), [x[2] for x in pre[mj:]], [make(0, THD_FIRST_UNITS, THD_BITS[0])[0]])
+        except ToolError as e:
+            notes.append("TrueHD: the first major sync keeps the encoder's check byte (%s)" % e)
 
 
 def thd_fit(make, budget):
@@ -4658,26 +4685,37 @@ def truehd_grid(pre, post, g0, d):
     return n_b, lambda j: truehd_timing(pre[len(pre) - 1 + j][2]) if j <= 0 else (p_in + (j * span + last // 2) // last) & 0xFFFF, out
 
 
+THD_DOWNMIX = ("stereo", "5.1(side)")  # what a decoder is asked for to play substream 0 and 1 of a unit; its last substream plays whole
+
+
 def thd_running_check(path, run, tail):
-    """the lossless check byte a decoder holds when it reaches the major sync unit `tail[-1]` after the units `run` (the original's
-    from its last major sync to the gap) and `tail[:-1]` (which start on a major sync): the check byte of that last unit made
-    to differ from it, a decoder's warning names its own value. A decoder that warns of none holds 0, proved by one more decode
-    with another byte: a decode that never compares the byte is a ToolError, not a silent 0"""
+    """the lossless check bytes, one per substream with a restart header (None for the others), a decoder holds when it reaches the
+    major sync unit `tail[-1]` after the units `run` (the original's from its last major sync to the gap) and `tail[:-1]` (which
+    start on a major sync): the check byte of that last unit made to differ from it, a decoder's warning names its own value,
+    each substream's from a decode of its own presentation (-downmix). A decoder that warns of none holds 0, proved by one more
+    decode with another byte: a decode that never compares the byte is a ToolError, not a silent 0"""
     us = list(tail)
     if len(us) > 1:
         us[0] = thd_restart(us[0], None, 0x5A)  # a warning of its own is not the last one's
+    thd_restart(us[-1])  # a ToolError when it has no restart header
+    have = thd_check(us[-1])
+    last = max(i for i, c in enumerate(have) if c is not None)
 
-    def held(stored):
+    def held(down, stored):
         us[-1] = thd_restart(us[-1], None, stored)
         with open(path, "wb") as f:
             f.write(b"".join(run) + b"".join(us))
-        r = audio_run(["ffmpeg", "-nostdin", "-v", "warning", "-f", "truehd", "-i", path, "-map", "0:a:0", "-vn", "-f", "null", "-"], timeout=300)
+        r = audio_run(["ffmpeg", "-nostdin", "-v", "warning", *down, "-f", "truehd", "-i", path, "-map", "0:a:0", "-vn", "-f", "null", "-"], timeout=300)
         return re.findall(rb"expected %02x, calculated ([0-9a-f]{2})" % stored, r.stderr)
-    if m := held(0):
-        return int(m[-1], 16)
-    if (m := held(0x5A)) and m[-1] == b"00":
-        return 0
-    raise ToolError("the decoder did not compare the check byte of the unit")
+
+    def one(i):
+        down = [] if i == last else ["-downmix", THD_DOWNMIX[i]]
+        if m := held(down, 0):
+            return int(m[-1], 16)
+        if (m := held(down, 0x5A)) and m[-1] == b"00":
+            return 0
+        raise ToolError("the decoder did not compare the check byte of the unit")
+    return [one(i) if c is not None and (i == last or i < len(THD_DOWNMIX)) else None for i, c in enumerate(have)]
 
 
 def thd_seam_checks(path, before, run, after):
@@ -7114,7 +7152,7 @@ def _plan(a, rep, work, beside, due):
             bps = stats.get(t["number"], [0, 0])[0] * 8 / gap_s
             opts = enc_opts(t)[0] or []
             af = donor_af(t, idx)
-            m, af = aux_map(t, idx, af, thd[t["number"]]["bits"] if t["codec"] == "A_TRUEHD" else None, enc_rate(t), enc_ch(t))
+            m, af = aux_map(t, idx, af, thd)
             cmd += m
             if af:
                 cmd += ["-af", af]
@@ -7201,12 +7239,7 @@ def _plan(a, rep, work, beside, due):
             m2.f.close()
         finally:
             _rm_quiet(out)
-        us = thd_units(pk, cnt, t["ch"], g.get("sync"))
-        us = [truehd_retime(x, g["tm"](1 + j0 + i)) for i, x in enumerate(us)]
-        for i, x in enumerate(us):
-            if frame_sync(t["codec"], x):  # output timing runs on from the original's; the first major's check byte is the original's running one
-                us[i] = thd_restart(x, g["om"](1 + j0 + i) if g["om"] else None, g["lc"] if j0 + i == 0 else None)
-        return us
+        return thd_finish(t, g, pk, j0, cnt)
 
     def thd_block(t, idx, ss, dur):
         """a long gap's block for aux_block: [(seconds from ss, unit, seconds long)] of the units from the grid unit at or
@@ -7249,13 +7282,7 @@ def _plan(a, rep, work, beside, due):
         if N < 1:
             raise ToolError("no unit of the original is lost")
         thd[n] = g = dict(g1=g0 + d, d=d, tm=tm, om=om, lc=None, N=N, bits=THD_BITS[0])
-        mj, g["sync"] = thd_sync(t["ch"], pre)
-        if mj is not None:  # the decoder compares each restart header's check byte with the XOR of the samples it decoded since the last one
-            try:  # a decoder only warns of a wrong byte, and a failed lookup is no reason to stop the rebuild (thd_track's ToolError is a Refuse)
-                with tempfile.TemporaryDirectory(dir=work) as td:
-                    g["lc"] = thd_running_check(os.path.join(td, "chk.thd"), [x[2] for x in pre[mj:]], [thd_make(t, idx, 0, THD_FIRST_UNITS, THD_BITS[0])[0]])
-            except ToolError as e:
-                s["notes"].append("TrueHD: the first major sync keeps the encoder's check byte (%s)" % e)
+        thd_open(t, pre, g, work, lambda *a: thd_make(t, idx, *a), s["notes"])
         tv = seam_voids(orig._read(nxt[0], nxt[1] - nxt[0]), nxt[0], n, first=len(post) - 1)
         per_unit = stats.get(n, [0, 0])[0] / max(gap_s / d, 1)  # bytes the original's units took, a unit on average
         if long_gap:

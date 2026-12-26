@@ -250,15 +250,15 @@ def test_thd_stamp_same_tick_from_any_block():
         assert ticks == {round((g1 + j * d) * 1000)}
 
 
-T8 = {"codec": "A_TRUEHD", "ch": 8, "rate": 48000}
+T8 = {"number": 1, "codec": "A_TRUEHD", "ch": 8, "rate": 48000}
 # 7.1: the 5.1 encode's substreams 0-1 and the second one of a 4.0 encode (the back pair) as substream 2, merged unit by unit
 AMP = [.30, .25, .20, .15, .10, .08, .06, .04]  # a level of its own for every channel: a swap shows
 
 
-def encode8(tmp, src, ss, n, bits, af=None, rate=48000):
+def encode8(tmp, src, ss, n, bits, af=None):
     """what thd_make does for 7.1: the 5.1 encode's n whole units and the 4.0 encode's; skips when this ffmpeg writes 5.1 as one substream"""
     out = str(tmp / "e8.mka")
-    ff("-ss", "%.6f" % ss, "-t", "%.6f" % ((n + 2) * D), "-i", str(src), "-strict", "-2", *stitch.aux_map(T8, 0, af, bits, rate, 8)[0], out)
+    ff("-ss", "%.6f" % ss, "-t", "%.6f" % ((n + 2) * D), "-i", str(src), "-strict", "-2", *stitch.aux_map(T8, 0, af, {1: {"bits": bits}})[0], out)
     m, pk = stitch.read_stream(out)
     m.f.close()
     two = [[x[3] for x in pk if x[0] == k] for k in sorted({x[0] for x in pk})]
@@ -435,12 +435,16 @@ def test_units_that_cannot_be_split_or_merged_or_exceed_the_peak_are_refused(syn
 
 
 def test_the_graph_and_the_filter_follow_the_layout_of_the_track():
-    m, af = stitch.aux_map(T8, 2, "volume=2", 24, 48000, 8)
-    assert af is None and m[m.index("-filter_complex") + 1] == stitch.thd8_graph(2, "volume=2", 48000, 24) and m.count("-map") == 2
-    t6 = {"codec": "A_TRUEHD", "ch": 6, "rate": 48000}
-    m, af = stitch.aux_map(t6, 3, "volume=2", 16, 48000, 6)
+    bits = lambda b: {1: {"bits": b}}  # noqa: E731
+    m, af = stitch.aux_map(T8, 2, "volume=2", bits(16))  # what thd_track's aux_cmd asks for: the layout, the rate and the bits come from the track and its run
+    assert af is None and m[m.index("-filter_complex") + 1] == stitch.thd8_graph(2, "volume=2", 48000, 16) and m.count("-map") == 2
+    assert m[m.index("-filter_complex") + 1] != stitch.thd8_graph(2, "volume=2", 48000, 24)
+    assert "aformat=sample_rates=96000:" in stitch.aux_map({**T8, "rate": 96000}, 2, None, bits(24))[0][3]
+    t6 = {"number": 1, "codec": "A_TRUEHD", "ch": 6, "rate": 48000}
+    m, af = stitch.aux_map(t6, 3, "volume=2", bits(16))
     assert "-filter_complex" not in m and m[m.index("-map") + 1] == "0:a:3" and m[m.index("-ac") + 1] == "6"
-    assert af == "volume=2," + stitch.thd_quant(16, 6) and stitch.aux_map(t6, 3, None, 24, 48000, 6)[1] == "aformat=sample_fmts=s32p"
+    assert af == "volume=2," + stitch.thd_quant(16, 6) and stitch.aux_map(t6, 3, None, bits(24))[1] == "aformat=sample_fmts=s32p"
+    assert stitch.aux_map({**t6, "codec": "A_AC3"}, 3, "volume=2", {})[1] == "volume=2"  # no run, no bits: another codec
 
 
 def sync_unit(ch_word):
@@ -467,12 +471,12 @@ def test_the_gate_refuses_the_layouts_and_rates_the_rebuild_refuses():
 @pytest.mark.parametrize("ch", [6, 8])
 def test_the_probe_of_the_first_joins_check_byte_starts_on_a_major_sync(tmp_path, ch):
     """thd_track probes with THD_FIRST_UNITS units: an encode of fewer has no major sync before its end"""
-    t = {"codec": "A_TRUEHD", "ch": ch, "rate": 48000}
+    t = {"number": 1, "codec": "A_TRUEHD", "ch": ch, "rate": 48000}
     src = tones(tmp_path, "p8.mka", "7.1", AMP, 2, ["pcm_s32le"]) if ch == 8 else donor(tmp_path, "ac3", 2)
 
     def units(cnt):
         out = str(tmp_path / "probe.mka")
-        m, af = stitch.aux_map(t, 0, None, 24, 48000, ch)
+        m, af = stitch.aux_map(t, 0, None, {1: {"bits": 24}})
         ff("-t", "%.6f" % ((cnt + 2) * D), "-i", str(src), "-strict", "-2", *m, *(["-af", af] if af else []), "-f", "matroska", out)
         mk, pk = stitch.read_stream(out)
         mk.f.close()
@@ -488,3 +492,98 @@ def test_the_probe_of_the_first_joins_check_byte_starts_on_a_major_sync(tmp_path
     assert major(first[0])
     with pytest.raises(stitch.ToolError):
         units(1)
+
+
+def plain71(e5):
+    """the stored 5.1 encode's first unit as the original's sync unit announcing plain 7.1"""
+    return e5[0][:11] + b"\x4f" + e5[0][12:]
+
+
+def run8(e5, e4, tmp_path):
+    """(thd_track's state for a 7.1 track, the 18 stored units merged as thd_make gives them: encoder units with no check byte of ours, timing from 1000)"""
+    t = {**T8, "bits": 24}
+    g = dict(sync=plain71(e5), tm=lambda j: (1000 + 40 * j) & 0xFFFF, om=lambda j: (500 + 40 * j) & 0xFFFF, lc=[0x11, 0x22, 0x33], bits=24)
+    return t, g, pk_of(e5, 1) + pk_of(e4, 2)
+
+
+def test_the_units_of_a_7_1_encode_are_merged_with_the_originals_sync_and_start_where_the_original_left_off(synthetic, tmp_path):
+    e5, e4, _ref = synthetic
+    t, g, pk = run8(e5, e4, tmp_path)
+    us = stitch.thd_finish(t, g, pk, 0, 18)
+    assert len(us) == 18 and all(x[20] >> 4 == 3 for x in us if major(x)) and major(us[0]) and major(us[16])
+    assert us[0][4:30] != e5[0][4:30] and us[0][10:12] == plain71(e5)[10:12]  # the 7.1 sync made from the original's, not the encode's
+    assert [stitch.truehd_timing(x) for x in us] == [g["tm"](1 + i) & 0xFFFF for i in range(18)]
+    assert [stitch.thd_out_timing(us[i]) for i in (0, 16)] == [g["om"](1), g["om"](17)]
+    assert stitch.thd_check(us[0]) == [0x11, 0x22, 0x33] and stitch.thd_check(us[16]) == stitch.thd_check(
+        stitch.thd_units(pk, 18, 8, plain71(e5))[16])  # the first unit of the run only takes the running bytes
+    assert stitch.thd_finish(t, g, pk, 16, 2)[0] != us[0] and stitch.thd_check(stitch.thd_finish(t, g, pk, 16, 2)[0]) != [0x11, 0x22, 0x33]
+    with pytest.raises(stitch.ToolError):
+        stitch.thd_finish({**t, "ch": 8}, {**g, "sync": None}, pk_of(e5, 1), 0, 18)  # 7.1 from one encode
+
+
+def test_thd_open_takes_the_sync_and_probes_the_first_joins_bytes_of_each_presentation_from_a_whole_group_7_1(synthetic, tmp_path):
+    e5, e4, _ref = synthetic
+    t, g, pk = run8(e5, e4, tmp_path)
+    made = []
+
+    def make(j0, cnt, bits):
+        made.append((j0, cnt, bits))
+        return stitch.thd_finish(t, g, pk, j0, cnt)
+    orig = stitch.thd_units(pk, 18, 8, plain71(e5))
+    pre = [(i / 1200, 0, x, None) for i, x in enumerate(orig[:17])]
+    g.update(sync=None, lc=None)
+    notes = []
+    stitch.thd_open(t, pre, g, str(tmp_path), make, notes)
+    assert notes == [] and g["sync"] == orig[16] and made == [(0, stitch.THD_FIRST_UNITS, stitch.THD_BITS[0])]
+    assert len(g["lc"]) == 3 and all(isinstance(x, int) for x in g["lc"])
+    with pytest.raises(stitch.ToolError):  # no major sync of the original here to make the 7.1 one from
+        stitch.thd_open(t, pre[1:16], g, str(tmp_path), make, notes)
+
+
+def test_thd_open_probes_a_5_1_first_join_from_a_whole_group_not_one_unit(tmp_path):
+    t = {"number": 1, "codec": "A_TRUEHD", "ch": 6, "rate": 48000, "bits": 24}
+    src, orig = donor(tmp_path, "ac3", 3), original(tmp_path, "o51", "5.1", 3)
+    g = dict(tm=lambda j: (40 * j) & 0xFFFF, om=None, lc=None, bits=24)
+
+    def make(j0, cnt, bits):  # thd_make: a real encode of the donor of cnt units, the packets the units are cut from
+        out = str(tmp_path / "probe.mka")
+        m, af = stitch.aux_map(t, 0, None, {1: {"bits": bits}})
+        ff("-t", "%.6f" % ((cnt + 2) * D), "-i", str(src), "-strict", "-2", *m, *(["-af", af] if af else []), "-f", "matroska", out)
+        mk, pk = stitch.read_stream(out)
+        mk.f.close()
+        return stitch.thd_finish(t, g, pk, j0, cnt)
+    notes = []
+    stitch.thd_open(t, [(i / 1200, 0, x, None) for i, x in enumerate(orig[:20])], g, str(tmp_path), make, notes)
+    assert notes == [] and isinstance(g["lc"], list) and len(g["lc"]) == orig[0][20] >> 4 and g["sync"] == orig[16]
+
+
+DOWN = {"full": [], "5.1": ["-downmix", "5.1(side)"], "stereo": ["-downmix", "stereo"]}
+
+
+def decode_all(tmp, us, down):
+    """(returncode, messages) of a decode of the units as one presentation, every message an error"""
+    f = tmp / "dm.thd"
+    f.write_bytes(b"".join(us))
+    r = subprocess.run(["ffmpeg", "-nostdin", "-v", "warning", "-xerror", "-err_detect", "explode", *down, "-f", "truehd", "-i", str(f), "-f", "null", "-"],
+                       capture_output=True)
+    return r.returncode, [x for x in r.stderr.decode(errors="replace").splitlines() if x.strip()]
+
+
+@pytest.mark.parametrize("kind", ["5.1", "7.1"])
+def test_every_presentation_of_a_joined_track_plays_with_no_lossless_check_warning(synthetic, tmp_path, kind):
+    """the check byte of every substream with a restart header is set, not the last one's only: the 5.1 and stereo presentations compare their own"""
+    e5, e4, _ref = synthetic
+    us = e5 if kind == "5.1" else stitch.thd_units(pk_of(e5, 1) + pk_of(e4, 2), 18, 8, plain71(e5))
+    n = us[0][20] >> 4
+    assert n == (2 if kind == "5.1" else 3)
+    wrong = stitch.thd_restart(us[16], None, 0)  # the donor's units hold no byte of the original's
+    held = stitch.thd_running_check(str(tmp_path / "c.thd"), [], us[:16] + [wrong])
+    assert len(held) == n and held == stitch.thd_check(us[16]) and len(set(held)) > 1
+    for name, down in DOWN.items():
+        assert decode_all(tmp_path, us, down) == (0, []), name
+        assert decode_all(tmp_path, us[:16] + [wrong] + us[17:], down)[1], name  # every presentation says so before
+        assert decode_all(tmp_path, us[:16] + [stitch.thd_restart(wrong, None, held)] + us[17:], down) == (0, []), name
+    last = [None] * (n - 1) + held[-1:]  # what only the last substream's byte gave
+    assert stitch.thd_restart(wrong, None, last) != stitch.thd_restart(wrong, None, held)
+    got = {name: decode_all(tmp_path, us[:16] + [stitch.thd_restart(wrong, None, last)] + us[17:], down) for name, down in DOWN.items()}
+    assert got["full"] == (0, []) and got["stereo"][1] and (kind == "5.1" or got["5.1"][1])
