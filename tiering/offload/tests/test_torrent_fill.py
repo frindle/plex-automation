@@ -1065,11 +1065,15 @@ def places(tmp_path, monkeypatch):
     rd.up.set()  # the hung fetch threads end
 
 
-def _wants(*offs, waiting):
-    """The newest wanted offset as tierfs sends it: each viewer's once, in order, then one of the `waiting`
-    viewers' again and again (a read that waits repeats its want every 2 s; here 20 ms)."""
-    q, t0 = list(offs), time.monotonic()
-    return lambda: q.pop(0) if q else waiting[int((time.monotonic() - t0) / 0.02) % len(waiting)]
+def _wants(rd, wants, waiting):
+    """The newest wanted offset as tierfs sends it: each viewer's once, in order, then again and again one of the
+    `waiting` viewers' whose chunk has not come (a read that waits repeats its want every 2 s; here 20 ms)."""
+    q, t0 = list(wants), time.monotonic()
+
+    def want():
+        left = [k for k in waiting if (TPATH, k) not in rd.log] or waiting
+        return rd.head + CS * (q.pop(0) if q else left[int((time.monotonic() - t0) / 0.02) % len(left)])
+    return want
 
 
 @pytest.mark.parametrize("wants, until", [((3, 10), {3, 10}),  # two viewers
@@ -1079,6 +1083,6 @@ def test_viewers_in_a_hung_usenet_all_get_the_torrent(places, wants, until):
     """A read that waits repeats its want, so the newest want goes round between the viewers."""
     env, head, rd = places
     rd.until = until
-    r = env.promote(rd, torrent=rd.hook, urgent=lambda: True, want=_wants(*(head + k * CS for k in wants), waiting=[head + k * CS for k in sorted(until)]))
+    r = env.promote(rd, torrent=rd.hook, urgent=lambda: True, want=_wants(rd, wants, sorted(until)))
     assert r.ok and env.read_lib() == env.data
     assert rd.by_torrent  # every chunk came from the torrent while every Usenet read still hung

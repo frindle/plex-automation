@@ -2899,17 +2899,39 @@ def test_a_whole_loss_stretch_whose_tail_seam_cannot_be_joined_ends_at_a_cue_in_
     assert _net(stub.fpath)[1] == set()
 
 
-def test_the_sound_frames_voided_after_a_stretch_hold_their_chunk(stub, monkeypatch):
+def test_the_sound_frames_after_a_stretch_are_voided_before_its_first_piece(stub, monkeypatch):
+    # held until the last patches, their chunk would keep a viewer who jumps there waiting for the whole build
+    monkeypatch.setattr(ls, "RETRY_PAUSES", (0.01, 0.01))
     monkeypatch.setattr(sx, "lead_voids", lambda buf, base, n, ticks: [(base + t, 0xEC) for t in ticks])
-    r = _rescue(stub, [])
+    at, now, plans, builds = 7 * KIB + 5, lambda: open(stub.path, "rb").read()[7 * KIB + 5], [], []  # beside the stretch [3, 7) KiB
+    with open(stub.fpath, "w") as f:
+        f.write(f"{_off(6)}\n")  # the fill listed the chunk before the rebuild
+
+    def plan(a, rep, work):
+        plans.append((a.to, now()))
+        S = _plan(a, rep, work)
+        S.nxt, S.aud_drop = (a.to, a.to + 60), {2: ({at - a.to}, a.to + 60)}
+        S.orig._read = lambda pos, n: b"x" * n
+        S.copy_video, S.orig.cue_refs, S.orig.seg = True, [], 0
+        return S
+
+    def build(S, c):
+        builds.append((now(), ls.undo(stub.path, ID), _avail(stub.fpath, _off(6))))
+        if len(builds) == 1:
+            raise OSError("a read of the replacement failed")
+        return _build(S, c)
+    r = _rescue(stub, [], build=build)
+    r._plan = plan
     try:
-        orig = SimpleNamespace(cue_refs=[], cues_crc=None, seg=0, _read=lambda pos, n: b"x" * n)
-        S = SimpleNamespace(copy_video=True, nxt=(7 * KIB, 7 * KIB + 60), orig=orig,
-                            aud_drop={2: ({5, KIB + 5}, 9 * KIB)}, head_drop={2: ({1}, 4 * KIB, 5 * KIB)})
-        assert r._late(S, {"A": 5 * KIB, "B": 7 * KIB}) == r._middle_chunks(7 * KIB, 9 * KIB) != set()
-        assert [p for p, _b in sx.drop_voids(S)] == [4 * KIB + 1, 7 * KIB + 5, 8 * KIB + 5]
+        assert r.take(4)
+        r.seen(set(range(14)) - {4})
+        _wait(r)
     finally:
         r.close()
+    was = stub.data[at]
+    assert plans == [(7 * KIB, was)] * 2  # the second try plans on the original's bytes
+    assert builds == [(0xEC, [(at, was)], True)] * 3
+    assert ls.undo(stub.path, ID) == [(at, was), (PATCH_AT, stub.data[PATCH_AT])] and now() == 0xEC
 
 
 def test_a_patch_in_the_tail_of_a_stretch_widened_into_it_holds_the_last_middle_chunk(stub):

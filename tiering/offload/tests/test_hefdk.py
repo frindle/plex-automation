@@ -287,7 +287,7 @@ def test_the_join_before_a_gap_keeps_to_the_replacements_sound_and_out_of_anothe
     fr = [(k, k * f, b"o", k * 100, k * 100 + 100) for k in range(20)]
     lo = 20 * f
     assert st.head_reach(fr, lo, f, 1000.0, 0) == (16, 24)  # a track with few blocks before the gap is tried on those
-    assert st.head_reach(fr, lo, f, 5.5 * f, 0) == (16, 5)  # the encode starts where the replacement does, not before
+    assert st.head_reach(fr, lo, f, 5.6 * f, 0) == (16, 5)  # the encode starts where the replacement does, not before
     assert st.head_reach(fr, lo, f, 1000.0, 1700) == (3, 11)  # blocks 17, 18, 19 lie after the other stretch
     assert st.head_reach(fr, lo, f, 1000.0, 2000)[0] == 0
     with pytest.raises(st.ToolError):

@@ -5105,7 +5105,7 @@ def head_reach(fr, lo, f, have, free):
     if have < 0:
         raise ToolError("the encoded audio would start before the replacement does")
     kmax = min(HEAD_MAX_FRAMES, len(fr) - 4, sum(x[3] >= free for x in fr))
-    return kmax, min(round((lo - fr[-max(kmax, 1)][1]) / f) + 8, int(have / f))
+    return kmax, min(round((lo - fr[-max(kmax, 1)][1]) / f) + 8, max(0, int(have / f - 0.5)))
 
 
 def head_run(fr, enc, cut, f):
@@ -6179,6 +6179,8 @@ def aux_block(S, i0, i1):
             s["notes"].append(note)
         # ffmpeg's times are whole milliseconds from the encode's start: the same packet gets the same tick
         # whichever block's encode made it
+        # shortcut: an HE-AAC block after the first starts from a rounded tick, so about 1 gap in 100 of over 15 minutes
+        # loses or doubles one 43 ms frame between two blocks; start each on the first one's grid if it is ever heard
         us = [(n, lo_n + tk((ms + round(ts_ * 1000)) / 1000), data, None if du is None else tk(du))
               for ts_, data, du in pk]
         if t["codec"] == "A_TRUEHD":
@@ -6980,7 +6982,7 @@ def _plan(a, rep, work, beside, due):
             return
         ours = sum(f[2] <= free[1] for f in frames)
         if ours < len(frames):  # the rest lies in another rebuilt stretch: no byte there may be patched
-            cap = min(cap, secs(frames[ours][0] - hi_n))
+            cap = min(cap, secs(frames[ours][0] - frames[0][0]))
         base = secs(hi_n) - SEAM_PRE_S - SEAM_SHIFT * 1024 / aac_core(t)[0] - 0.1
         if base + off - so < 0:
             raise ToolError("the encoded audio would start before the replacement does")

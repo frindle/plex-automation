@@ -1278,6 +1278,7 @@ class Rescue:
             self._save(remote)
             self._open(stale)
             self._hold(job["chunks"] | late)
+        self._void_after(S, job, remote)
         # 3. the chunks, the one a viewer waits at first. Pieces an earlier try wrote stay: each lies
         # between two of the original's cues (the same ones whatever the release or encoder), so the
         # rest joins them, and a viewer who read them reads on without a seam
@@ -1350,10 +1351,7 @@ class Rescue:
         finally:
             os.close(fd)
         crc = S.orig.cues_crc if cpatch else None
-        with self._cv:
-            for p, _b in patches + cpatch:
-                if any(x is not job and x["A"] <= p < x["B"] for x in self._jobs):
-                    raise RescueError("a byte to patch lies in another rebuilt stretch")
+        self._own(job, patches + cpatch)
         # every patched byte, and the whole cues body the new CRC covers, must be the original's
         # (local) first, or a later fill of its chunk would undo the patch
         spots = {k for p, _ in patches + cpatch for k in self._middle_chunks(p, p + 1)}
@@ -1363,14 +1361,10 @@ class Rescue:
         # the bytes under every patch, kept before the patch: the checks of the file read the stub
         # with these put back (the earliest stretch's where two patched one byte: the original)
         at = sorted({p for p, _ in patches + cpatch} | (set(range(crc[0], crc[1])) if crc else set()))
-        undo = []
-        with open(self.stub, "rb") as f:
-            for p in at:
-                f.seek(p)
-                undo.append([p, f.read(1)[0]])
+        undo = self._bytes_at(at)
         with self._writing():
-            with self._cv:
-                job["undo"], job["seq"] = undo, 1 + max(x["seq"] for x in self._jobs)
+            with self._cv:  # those of _void_after stay; no other stretch patched since (one at a time)
+                job["undo"], job["seq"] = job["undo"] + undo, 1 + max(x["seq"] for x in self._jobs)
             self._save(remote)
             sx.write_patches(self.stub, patches + cpatch)
             if crc:
@@ -1473,6 +1467,38 @@ class Rescue:
                     return c
         return todo[0]
 
+    def _own(self, job, patches) -> None:
+        with self._cv:
+            for p, _b in patches:
+                if any(x is not job and x["A"] <= p < x["B"] for x in self._jobs):
+                    raise RescueError("a byte to patch lies in another rebuilt stretch")
+
+    def _bytes_at(self, at) -> list:
+        """[[position, byte]] of the stub now"""
+        out = []
+        with open(self.stub, "rb") as f:
+            for p in at:
+                f.seek(p)
+                out.append([p, f.read(1)[0]])
+        return out
+
+    def _void_after(self, S, job, remote) -> None:
+        """The original's sound frames after B that the encoded sound replaces become Voids before the first
+        piece, not with the last patches: those chunks would be held from a viewer there for the whole build."""
+        voids = sx.drop_voids(S, head=False)
+        if not voids:
+            return
+        self._own(job, voids)
+        self._wait_local(job, {k for p, _b in voids for k in self._middle_chunks(p, p + 1)})
+        undo = self._bytes_at(sorted(p for p, _b in voids))
+        with self._writing():
+            with self._cv:
+                job["undo"], job["seq"] = undo, 1 + max(x["seq"] for x in self._jobs)
+            self._save(remote)
+            sx.write_patches(self.stub, voids)
+            _fsync_path(self.stub)
+        S.aud_drop = {}  # end_patches leaves them alone
+
     def _late(self, S, job) -> set:
         """the chunks the patches after the last piece land in: the picture at B and the cues (and
         the CRC over them). They stay held until the patches are written."""
@@ -1484,7 +1510,6 @@ class Rescue:
                 if k >= 0:
                     pos += [S.nxt[0] + k + o for o, _nb in S.bpatch]
             pos += [p for p, _nb in getattr(S, "tvoids", [])]  # a frame copy's voided units, either side of the stretch
-            pos += [p for p, _nb in sx.drop_voids(S, head=False)]  # not those before A: a viewer there would wait for the last piece
             refs = [r for r in S.orig.cue_refs if job["A"] <= S.orig.seg + r["pos"] < job["B"]]
             for r in refs:
                 for at, ln in ((r["pos_at"], r["pos_len"]), (r["rel_at"], r["rel_len"])):
