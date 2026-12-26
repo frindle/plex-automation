@@ -289,7 +289,7 @@ class _Pieces:
         self.have: set[int] = set()
         self.kept = 0
         self.nokeep = False  # the disk refused a write: serve straight from the release
-        self.holed = False  # a piece still came back short or zero-filled at its last try: the release misses data
+        self.holed = {}  # piece -> when it still came back short or zero-filled at its last try: the release misses data
         self.bad: dict[int, float] = {}  # piece -> when it last came back cut: not read ahead for SERVE_BAD_S
         self.lock = threading.Lock()
         self.busy: dict[int, list] = {}  # piece -> [Event, its bytes or None] while one thread fetches it
@@ -334,7 +334,8 @@ class _Pieces:
             if data or pause is None or self._gone.wait(pause):
                 break
         if data == b"" and pause is None:
-            self.holed = True
+            with self.lock:
+                self.holed[k] = time.monotonic()
         return self._keep(k, data or None)
 
     def stats(self):
@@ -368,6 +369,7 @@ class _Pieces:
                 self.bad[k] = time.monotonic()
                 return None
             self.bad.pop(k, None)
+            self.holed.pop(k, None)
             keep = room and not self.nokeep and k not in self.have and self.kept + n <= SERVE_KEEP
             if keep:
                 self.kept += n
@@ -626,6 +628,7 @@ class Rescue:
         self._stop = threading.Event()
         self._thread = None
         self._serve = None
+        self._t0 = 0.0  # when the current try of a stretch or piece began (_holed)
         self._src = None  # (reader, remote)
         self._src_remote = None
         self._tried: list = []  # the releases (remote paths) given up on for this file
@@ -1132,6 +1135,7 @@ class Rescue:
                                  self.id[:8], job.get("need0", -1), job.get("need_missing0", -1), time.monotonic() - job.get("born", time.monotonic()))
                     if job["state"] == "wait":
                         job["state"] = "planning"  # take() widens it no more
+                self._t0 = time.monotonic()
                 try:
                     self._one(job)
                 except _GpuGaveUp as e:
@@ -1427,7 +1431,7 @@ class Rescue:
         """piece c; an encode that fails is tried again a little later (Plex may hold all of the
         shared GPU's encode sessions for a moment; a read of the replacement may have failed), and
         a GPU that still fails hands the stretch to the CPU encoder"""
-        t0 = time.monotonic()
+        t0 = self._t0 = time.monotonic()
         for i in range(GPU_TRIES):
             try:
                 return self._build(S, c)
@@ -1448,17 +1452,16 @@ class Rescue:
         raise AssertionError("unreachable")
 
     def _holed(self) -> bool:
-        """whether the release in use misses data (_Pieces.holed)"""
-        serve = self._serve
-        return serve is not None and serve.pieces.holed
+        """whether the release in use turned out to miss data during this try (_Pieces.holed)"""
+        return self._cut_since(self._t0, "holed")
 
-    def _cut_since(self, t0) -> bool:
+    def _cut_since(self, t0, what="bad") -> bool:
         """whether a read of the release came back cut or zero-filled since t0 (_Pieces._keep)"""
         serve = self._serve
         if serve is None:
             return False
         with serve.pieces.lock:
-            return any(t >= t0 for t in serve.pieces.bad.values())
+            return any(t >= t0 for t in getattr(serve.pieces, what).values())
 
     def _next(self, S, job, todo) -> int:
         """the piece to build next: the first one still to build at or after where a viewer last

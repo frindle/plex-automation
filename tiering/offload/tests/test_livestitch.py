@@ -3364,7 +3364,7 @@ def test_an_encode_that_failed_while_a_read_of_the_release_came_back_cut_is_not_
             bad[3] = time.monotonic()
         raise sx.ToolError("encoder produced 10 frames, expected 48")
     r = _rescue(stub, [], build=build)
-    r._serve = SimpleNamespace(pieces=SimpleNamespace(lock=threading.Lock(), bad=bad, holed=False))
+    r._serve = SimpleNamespace(pieces=SimpleNamespace(lock=threading.Lock(), bad=bad, holed={}))
     cut = True
     with pytest.raises(sx.ToolError) as ei:
         r._build_piece(None, 0, "hevc_qsv")
@@ -3372,6 +3372,41 @@ def test_an_encode_that_failed_while_a_read_of_the_release_came_back_cut_is_not_
     cut = False  # the cut read was before this piece's tries: the GPU's fault as before
     with pytest.raises(ls._GpuGaveUp):
         r._build_piece(None, 0, "hevc_qsv")
+
+
+def test_missing_data_seen_before_a_try_does_not_blame_the_release_for_a_later_encode_fault(stub, monkeypatch):
+    # the read-ahead may have met the hole minutes ago, in a part this piece never reads
+    monkeypatch.setattr(ls, "GPU_WAIT_S", 0.0)
+    calls, holed = [], {3: time.monotonic()}
+
+    def build(S, c):
+        calls.append(c)
+        if now:
+            holed[4] = time.monotonic()
+        raise sx.ToolError("encoder produced 10 frames, expected 48")
+    r = _rescue(stub, [], build=build)
+    r._serve = SimpleNamespace(pieces=SimpleNamespace(lock=threading.Lock(), bad={}, holed=holed))
+    now = False
+    with pytest.raises(ls._GpuGaveUp):
+        r._build_piece(None, 0, "hevc_qsv")
+    assert len(calls) == ls.GPU_TRIES and not r._holed()
+    now = True  # met during this try: the same release would only hand the same hole again
+    with pytest.raises(sx.ToolError):
+        r._build_piece(None, 0, "hevc_qsv")
+    assert len(calls) == ls.GPU_TRIES + 1 and r._holed()
+
+
+def test_a_piece_that_reads_whole_later_no_longer_counts_as_missing(tmp_path, monkeypatch):
+    monkeypatch.setattr(ls, "FETCH_PAUSES", (0.0, 0.0))
+    data, short = os.urandom(1000), [3]
+
+    class Reader:
+        def read_range(self, remote, off, n):
+            short[0] -= 1
+            return data[off:off + n - (short[0] >= 0)]
+    p = ls._Pieces(Reader(), "/r/x.mkv", len(data), str(tmp_path / "c"), None)
+    assert p.piece(0) is None and list(p.holed) == [0]
+    assert p.piece(0) == data and not p.holed and not p.bad
 
 
 def test_a_donor_that_hands_bad_data_goes_to_the_next_release_without_a_retry_on_it(stub, monkeypatch):
