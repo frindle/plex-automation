@@ -4489,6 +4489,79 @@ def test_an_early_donor_fit_still_running_is_waited_for_and_one_that_never_ends_
         assert st.fit_beside(SimpleNamespace(fit_pre=Future()), ex.submit, key, args).result() and calls == [2.0, 2.0, 2.0]
 
 
+def _keyed_future(key=None):
+    f = Future()
+    f.key, f.keyed = key, threading.Event()
+    if key:
+        f.keyed.set()
+    return f
+
+
+def test_a_matching_early_fit_is_waited_for_past_the_wait_for_a_key_and_donor_fit_runs_once(monkeypatch):
+    pre, calls = _early(monkeypatch)
+    done = pre.result()
+    live = _keyed_future(done[0])  # the key is out, the fit is not done
+    monkeypatch.setattr(st, "EARLY_FIT_S", 0.05)  # past this, the old wait gave up and fitted again
+    threading.Timer(0.3, live.set_result, (done,)).start()
+    with ThreadPoolExecutor(1) as ex:
+        key, args = done[0], ("o.mkv", "http://r", 100.0, 2.0, (3840, 2160), {}, {}, {})
+        assert st.fit_beside(SimpleNamespace(fit_pre=live), ex.submit, key, args).result() == {"pre_vf": "x"}
+        assert calls == [2.0]  # the one call is the early fit's
+
+
+def test_an_early_fit_of_another_key_does_not_hold_the_plan_and_a_failed_one_releases_it(monkeypatch):
+    pre, calls = _early(monkeypatch)
+    key, args = pre.result()[0], ("o.mkv", "http://r", 100.0, 2.0, (3840, 2160), {}, {}, {})
+    del calls[:]
+    other = _keyed_future(key[:2] + (9.0,) + key[3:])  # never finishes: the plan must not wait for it
+    unknown = _keyed_future()  # no key within EARLY_FIT_S
+    monkeypatch.setattr(st, "EARLY_FIT_S", 0.05)
+    failed = _keyed_future()
+    failed.keyed.set()  # what livestitch does when the early fit ends with no key, or a stop
+    failed.set_result(None)
+    with ThreadPoolExecutor(1) as ex:
+        for pre_ in (other, unknown, failed):
+            assert st.fit_beside(SimpleNamespace(fit_pre=pre_), ex.submit, key, args).result() == {"pre_vf": "x"}
+    assert calls == [2.0] * 3
+
+
+def test_early_fit_publishes_its_key_before_donor_fit_runs(monkeypatch):
+    seen = []
+    _early(monkeypatch)
+    pre = _keyed_future()
+    monkeypatch.setattr(st, "donor_fit", lambda *a: seen.append((pre.keyed.is_set(), pre.key)) or {})
+    res = st.early_fit("o.mkv", "http://r", 100.0, 7, pre)
+    assert seen == [(True, res[0])] and res[0][1] == 7
+
+
+def test_the_other_track_blocks_of_a_live_ramp_start_short_from_the_viewers_chunk():
+    chunks = [dict(i0=i, i1=i + 1) for i in range(100)]
+    cd = [10.0] * 100
+    plain = st.aux_ranges(chunks, cd, None)
+    assert plain[0] == (0, 30) and all(b - a == 30 for a, b in plain[:2])
+    ramped = st.aux_ranges(chunks, cd, 30)  # the viewer waits at interval (chunk) 30
+    assert ramped[:7] == [(0, 30), (30, 31), (31, 32), (32, 35), (35, 41), (41, 53), (53, 83)]
+    assert [b - a for a, b in ramped[:6]] == [30, 1, 1, 3, 6, 12]  # 300 s before it, then 4, 8, 24, 60, 120 s, then 300
+    assert st.aux_ranges(chunks, cd, 0)[:3] == [(0, 1), (1, 2), (2, 5)]
+
+
+@pytest.mark.parametrize("codec,rate,frame", [("A_AC3", 48000, 1536), ("A_AAC", 44100, 1024)])
+def test_short_blocks_of_a_ramp_give_the_packets_of_one_block(tmp_path, monkeypatch, codec, rate, frame):
+    S, _encs, _reads = _long_gap(tmp_path, monkeypatch, codec, rate, frame, blocks=((0, 1), (1, 2), (2, 6)))
+    parts = [st.aux_block(S, *b) for b in ((0, 1), (1, 2), (2, 6))]
+    assert [iv for p in parts for iv in p] == st.aux_block(S, 0, 6)
+
+
+def test_aux_seconds_are_counted_where_a_block_is_made(monkeypatch):
+    S = SimpleNamespace(aux_blocks=[(0, 2, 0, 1)], aux_of=[0], aux_have=[], aux_by=[None, None], ivs=[0, 0], kidx=[0, 1], N=2,
+                        ps_est=0, pid=None, fb=0, clock={})
+    monkeypatch.setattr(st, "aux_block", lambda S, i0, i1: [[], []])
+    monkeypatch.setattr(st, "balance_aux", lambda *a, **k: 0)
+    st.aux_fill(S, 0)
+    st.aux_fill(S, 0)  # held: no second block
+    assert S.clock["aux_wall"] >= 0 and set(S.clock) == {"aux_wall"}
+
+
 def test_no_early_donor_fit_when_the_quick_alignment_is_not_clear(monkeypatch):
     monkeypatch.setattr(st, "open_layout", lambda p: SimpleNamespace(tracks={1: {"type": 1, "w": 1, "h": 1}}, f=SimpleNamespace(close=lambda: None)))
     monkeypatch.setattr(st, "align", lambda *a, **kw: (0.0, 0.2))

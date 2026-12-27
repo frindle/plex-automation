@@ -1180,6 +1180,7 @@ class Rescue:
             jobs = [j] if j else []
             for j in jobs:
                 j["fit_pre"] = Future()
+                j["fit_pre"].key, j["fit_pre"].keyed = None, threading.Event()  # the plan waits for the key, then the end
 
         def go(fut, url, cA, A):
             res = None
@@ -1187,13 +1188,14 @@ class Rescue:
                 if not self._stop.is_set():
                     t0 = time.monotonic()
                     log.info("early donor fit of %s starts at %d", self.id[:8], A)
-                    res = sx.early_fit(self.stub, url, cA, A)
+                    res = sx.early_fit(self.stub, url, cA, A, fut)
                     log.info("early donor fit of %s ends after %.1f s", self.id[:8], time.monotonic() - t0)
                     if res and isinstance(res[1], sx.Refuse) and (self._cut_since(t0) or self._cut_since(t0, "holed")):
                         res = None  # refused over a cut read: the plan fits afresh
             except Exception as e:  # noqa: BLE001  # the plan then fits it itself
                 log.info("early donor fit of %s not made: %s", self.id[:8], _why(e, 120))
             finally:
+                fut.keyed.set()  # also with no key: the plan then fits at once
                 fut.set_result(res)  # also after a BaseException: the plan waits on it
         for j in jobs:
             threading.Thread(target=go, args=(j["fit_pre"], serve.url, j["t"][0], j["A"]), name=f"fit-{self.id[:8]}",
@@ -1403,6 +1405,8 @@ class Rescue:
             while todo:
                 c = self._next(S, job, todo)
                 todo.remove(c)
+                if not times:  # the first piece: the fill's backlog is flushed beside its build, so its own sync carries little else
+                    threading.Thread(target=_presync, args=(self.stub,), name=f"presync-{self.id[:8]}", daemon=True).start()
                 if lead is None or lead[2] != job.get("at"):
                     lead = (time.monotonic(), 0.0, job.get("at"))
                 play = sx.chunk_play_s(S, c)
@@ -1413,6 +1417,7 @@ class Rescue:
                     log.info("live stitch of %s: %d of %d pieces built, %.0f s of %.0f s in %.0f s of work%s", self.id[:8],
                              done, len(S.chunks), S.gap_s * done / len(S.chunks), S.gap_s, t_log - t0, _gop_text(gop, getattr(S, "fr_r", 24)))
                 t_p, enc0 = time.monotonic(), (getattr(S, "clock", None) or {}).get("enc_wall", 0.0)
+                aux0 = (getattr(S, "clock", None) or {}).get("aux_wall", 0.0)
                 src0 = self._src_stats()
                 pos, blob, per = self._build_piece(S, c, enc)
                 t_b = time.monotonic()
@@ -1440,8 +1445,9 @@ class Rescue:
                     job["holds"] = 0
                     t_w = time.monotonic()
                     self._list(job, written)  # the bytes are on disk: now the chunks they complete
-                log.info("live stitch of %s: piece %d: build %.1f s (encodes %.1f s), write+list %.1f s (lock %.1f s, pwrite %.1f s, fdatasync %.1f s, list %.1f s), %.1f s, %d bytes",
+                log.info("live stitch of %s: piece %d: build %.1f s (encodes %.1f s, aux %.1f s), write+list %.1f s (lock %.1f s, pwrite %.1f s, fdatasync %.1f s, list %.1f s), %.1f s, %d bytes",
                          self.id[:8], c, t_b - t_p, (getattr(S, "clock", None) or {}).get("enc_wall", 0.0) - enc0,
+                         (getattr(S, "clock", None) or {}).get("aux_wall", 0.0) - aux0,
                          time.monotonic() - t_b, t_k - t_l, t_s - t_k, t_y - t_s, time.monotonic() - t_w,
                          time.monotonic() - t_p, len(blob))
                 index += _index(S, blob, pos)
@@ -1973,3 +1979,10 @@ def _fsync_path(path):
         os.fdatasync(fd)
     finally:
         os.close(fd)
+
+
+def _presync(path):
+    try:
+        _fsync_path(path)
+    except OSError as e:  # the piece's own sync, on its own descriptor, reports a failing disk
+        log.info("sync of %s before the first piece failed: %s", os.path.basename(path), _why(e, 80))

@@ -79,6 +79,7 @@ QUICK_ALIGN_S = 20.0     # the audio match tries this much before the gap first 
 QUICK_CONF = 0.6         # ... and keeps it only this clear and confirmed after the gap
 AUX_BLOCK_S = 900.0      # a longer gap gets the other tracks' packets and each chunk's rate as its pieces are built
 AUX_PIECE_S = 300.0      # ... in blocks of whole video chunks, each about this long
+AUX_RAMP_S = (4.0, 8.0, 24.0, 60.0, 120.0)  # a live ramp's first blocks are short: the viewer's first piece waits for its block
 AUX_KEEP = 2             # blocks kept in memory at once
 PRE_ROLL_S = 2.0         # the encode of a block starts this long before it: the encoder has settled by its first packet
 # libx265 sizes its thread pool from libnuma, which a container without CAP_SYS_NICE may not ask (Docker's
@@ -1608,6 +1609,7 @@ def frame_shift(o_frames, r_frames, guess, search):
 # and an HDR one is tonemapped for our SDR file. A whole-file swap never gets here with another size.
 HDR_TRC = ("smpte2084", "arib-std-b67")
 DONOR_ASPECT_TOL = 0.01  # active pictures further apart in aspect are framed otherwise (open matte, IMAX)
+AREA_STEP = 6            # a 4K file's second area pass searches every 6th frame (4 a second), all decoded on the GPU
 EARLY_FIT_S = 20.0       # the plan waits this long for a donor fit begun before it (one took 11 s beside another film)
 DONOR_AREA_S = 20.0      # cropdetect reads the keyframes of this much before the gap (the quick align read it)
 # The framing proof: per frame, both 32x18 grey pictures less their mean and divided by their mean |deviation|,
@@ -1646,19 +1648,25 @@ def side_by_side(*fs, most=None):
         return [x.result() for x in [ex.submit(f) for f in fs]]
 
 
-def active_area(path, start, dur, w, h, keys=True, vi=0):
+def active_area(path, start, dur, w, h, keys=True, vi=0, step=1):
     """(w, h, x, y) of the picture inside its black bars, from cropdetect over the keyframes (every frame
     with keys=False) in [start, start+dur): the largest area any of them shows (a dark scene alone looks
-    barred). None when cropdetect says nothing: more frames could still show an area."""
+    barred). None when cropdetect says nothing: more frames could still show an area.
+    step: of 4K frames, all are decoded on the GPU but only every step-th is downloaded and searched; no crop line
+    from that reads every frame as before."""
+    gpu = step > 1 and not keys and w > GPU_SHRINK_W and bool(hw_dec())
     # -max_error_rate 1: the decoder reads on past the window, and when that runs into a lost stretch the stub reads
     # as zeros (an MP4's index hands each zeroed sample to it, an error each) ffmpeg failed the call on its error
     # rate, keyframes alone being few (smoke 1900). The frames in the window are what count
     # a non-zero exit is accepted when crop lines were read: VA-API fails the packet straddling the zeroed stretch (EIO), fatal in ffmpeg 7
     r = run(["ffmpeg", "-nostdin", "-v", "info", "-nostats", "-max_error_rate", "1"] + (["-skip_frame", "nokey"] if keys else []) +
-            hw_dec() + ["-ss", "%.3f" % max(0.0, start), "-t", "%.3f" % dur, "-i", path,
-             "-map", "0:v:%d" % vi, "-an", "-sn", "-dn", "-vf", "cropdetect=limit=0.094:round=2:skip=0:reset=0",
+            hw_dec() + (["-hwaccel_output_format", "vaapi"] if gpu else []) + ["-ss", "%.3f" % max(0.0, start), "-t", "%.3f" % dur, "-i", path,
+             "-map", "0:v:%d" % vi, "-an", "-sn", "-dn", "-vf",
+             ("select='not(mod(n,%d))',hwdownload,format=nv12|p010le," % step if gpu else "") + "cropdetect=limit=0.094:round=2:skip=0:reset=0",
              "-f", "null", "-"], check=False)
     m = re.findall(rb"crop=(\d+):(\d+):(\d+):(\d+)", r.stderr)
+    if gpu and not m:
+        return active_area(path, start, dur, w, h, keys, vi)
     if r.returncode:
         if not m:
             raise ToolError("ffmpeg failed: " + err_text(r.stderr))
@@ -1672,6 +1680,14 @@ def active_area(path, start, dur, w, h, keys=True, vi=0):
     if cw > w or ch > h:
         return (w, h, 0, 0)
     return (cw, ch, cx - cx % 2, cy - cy % 2)
+
+
+def grow_area(a, b):
+    """the smallest (w, h, x, y) that holds both areas; the other when one is None"""
+    if a is None or b is None:
+        return a or b
+    x0, y0, x1, y1 = min(a[2], b[2]), min(a[3], b[3]), max(a[2] + a[0], b[2] + b[0]), max(a[3] + a[1], b[3] + b[1])
+    return (x1 - x0, y1 - y0, x0, y0)
 
 
 def cut_to(oa, o_sar, ra, r_sar):
@@ -1816,8 +1832,10 @@ def donor_fit(src, repl, cA, voff, osz, ovs, rv, rep, vo=0, vr=0):
     # two encodes' keyframes are different frames, and a dark one looks barred: every frame of a file whose keyframes
     # show less than its whole frame (more frames can only grow an area, never one that is whole)
     if cut_to(fill(oa, osz), _sar(ovs), fill(ra, rsz), _sar(rv)) != fill(ra, rsz):
-        oa, ra = side_by_side(lambda: oa if whole(oa, osz) else active_area(src, t0, span, *osz, keys=False, vi=vo),
-                              lambda: ra if whole(ra, rsz) else active_area(repl, t0 + voff, span, *rsz, keys=False, vi=vr))
+        t_all, k0, k1 = time.monotonic(), oa, ra
+        oa, ra = side_by_side(lambda: oa if whole(oa, osz) else grow_area(oa, active_area(src, t0, span, *osz, keys=False, vi=vo, step=AREA_STEP)),
+                              lambda: ra if whole(ra, rsz) else grow_area(ra, active_area(repl, t0 + voff, span, *rsz, keys=False, vi=vr, step=AREA_STEP)))
+        log.info("donor area: keyframes %s / %s, every %dth frame of 4K %s / %s, %.1f s", k0, k1, AREA_STEP, oa, ra, time.monotonic() - t_all)
     oa, ra = fill(oa, osz), fill(ra, rsz)
     ra0, ra = ra, cut_to(oa, _sar(ovs), ra, _sar(rv))
     laps["fit_area"] = round(time.monotonic() - began, 1)
@@ -1875,10 +1893,11 @@ def donor_fit(src, repl, cA, voff, osz, ovs, rv, rep, vo=0, vr=0):
     return out
 
 
-def early_fit(src, repl, cA, A):
+def early_fit(src, repl, cA, A, pre=None):
     """donor_fit before the plan runs, from the quick audio alignment find_offset tries first and video_align on it:
     (key, fit, rep) with key (repl, A, voff to 1 ms, our size), the arguments the plan's own call must come to
-    for this answer to stand; None when the audio is not clear in that window (the plan takes its longer ways)."""
+    for this answer to stand; None when the audio is not clear in that window (the plan takes its longer ways).
+    pre: the future livestitch gives the plan; its key is published before donor_fit, so the plan knows whether to wait."""
     from . import avistitch, mp4stitch
     m = open_layout(src)
     try:
@@ -1898,6 +1917,9 @@ def early_fit(src, repl, cA, A):
         voff = off
     first = lambda p: next((x for x in ffprobe_json(p, "-show_streams").get("streams", []) if x.get("codec_type") == "video"), {})  # noqa: E731
     rep, key = {}, (repl, A, round(voff, 3), osz)
+    if pre is not None:
+        pre.key = key
+        pre.keyed.set()
     try:
         return key, donor_fit(src, repl, cA, voff, osz, first(src), first(repl), rep), rep
     except Refuse as e:  # a judgement about the donor: the plan refuses the same way (not a read error or abort)
@@ -1911,11 +1933,19 @@ def fit_beside(a, beside, key, args):
 
 def _fit(pre, key, args):
     """the early_fit livestitch began before the plan (the future pre) when it came to the same key, else donor_fit(*args).
-    One still running is waited for: a second one beside it would share the GPU and end later."""
+    One with that key is waited for to its end: a second one beside it would share the GPU and end later. A key not
+    known after EARLY_FIT_S, or another one, is no reason to wait."""
+    early, why, keyed = None, "none", getattr(pre, "keyed", None)
     try:
-        early = pre.result(EARLY_FIT_S) if pre is not None else None
+        if keyed is not None:
+            keyed.wait(EARLY_FIT_S)
+        if pre is not None:
+            why = "timeout" if keyed is not None and pre.key is None and not pre.done() else "other key"
+            if keyed is None or pre.done() or pre.key == key:
+                early = pre.result(EARLY_FIT_S if keyed is None else None)
     except FutureTimeout:
-        early = None
+        why = "timeout"
+    log.info("early donor fit %s", "adopted" if early and early[0] == key else "not adopted: " + why)
     if not early or early[0] != key:
         return donor_fit(*args)
     _key, fit, r = early
@@ -5899,6 +5929,12 @@ def chunk_ranges(durs, chunk_s, ramp=(), ramp_from=0):
     return out
 
 
+def aux_ranges(chunks, cd, ramp_i):
+    """the chunk ranges of a long gap's other-track blocks: AUX_PIECE_S long, but from the chunk with interval ramp_i on
+    (a live ramp: None without one) they start on AUX_RAMP_S, so the viewer's first piece waits for a short block"""
+    return chunk_ranges(cd, AUX_PIECE_S, AUX_RAMP_S if ramp_i is not None else (), next((c for c, ch in enumerate(chunks) if ch["i1"] > (ramp_i or 0)), 0))
+
+
 def ramp_start(ivs, at):
     """index of the cue interval that holds byte `at` (where the viewer waits); 0 without one"""
     return next((n for n, iv in enumerate(ivs) if at is not None and iv["end_pos"] > at), 0)
@@ -6758,11 +6794,14 @@ def aux_fill(S, c):
         S.aux_have.remove(b)
     else:
         i0, i1 = S.aux_blocks[b][:2]
+        t0 = time.time()
         S.aux_by[i0:i1] = by = aux_block(S, i0, i1)
         # a long gap's packets are known only now (the plan balanced a short gap's): move some next door where an
         # interval has no room for a picture (12-14, 1464: 1678 bytes for 1 s of 1080p left by its audio)
         # shortcut: within this block only, so an interval at a block's edge borrows from one side
         balance_aux(S.ivs[i0:i1], by, S.kidx[i0:i1], S.kidx[i1] if i1 < len(S.kidx) else S.N, S.ps_est, S.pid, fb=S.fb)
+        if getattr(S, "clock", None) is not None:
+            S.clock["aux_wall"] = S.clock.get("aux_wall", 0.0) + time.time() - t0  # the piece line shows what a block cost
     S.aux_have.append(b)
     if not getattr(S, "aux_keep", False):
         for old in S.aux_have[:-AUX_KEEP]:
@@ -7957,7 +7996,8 @@ def _plan(a, rep, work, beside, due):
     aux_blocks = aux_of = None
     if long_gap:
         cd = [secs(ivs[ch["i1"] - 1]["end_t"] - ivs[ch["i0"]]["t"]) for ch in chunks]
-        aux_blocks = [(chunks[c0]["i0"], chunks[c1 - 1]["i1"], c0, c1) for c0, c1 in chunk_ranges(cd, AUX_PIECE_S)]
+        aux_blocks = [(chunks[c0]["i0"], chunks[c1 - 1]["i1"], c0, c1)
+                      for c0, c1 in aux_ranges(chunks, cd, ramp_start(ivs, getattr(a, "ramp_at", None)) if ramp else None)]
         aux_of = [b for b, x in enumerate(aux_blocks) for _c in range(x[2], x[3])]
     lap("rest")
     rep["video_target"]["chunks"] = len(chunks)

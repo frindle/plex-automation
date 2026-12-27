@@ -353,7 +353,7 @@ def test_our_picture_and_the_donors_are_read_side_by_side(tools, monkeypatch):
     # a viewer waits for the plan: each pair of reads must overlap (one after the other breaks the barrier)
     gate = threading.Barrier(2, timeout=5)
     pic = {"o": frames(1, t0=596.5), "r": frames(1, t0=598.0)}
-    monkeypatch.setattr(st, "active_area", lambda path, s, d, w, h, keys=True, vi=0: (
+    monkeypatch.setattr(st, "active_area", lambda path, s, d, w, h, keys=True, vi=0, **_: (
         gate.wait(), (1920, 1080, 0, 0) if not keys else (1800, 1080, 60, 0) if path == "o" else (1920, 800, 0, 140))[1])  # the keyframes disagree: every frame of both is read too
     monkeypatch.setattr(st, "grey_frames", lambda path, s, d, vf="", vi=0, **_: (gate.wait(), pic[path])[1])
     assert st.donor_fit("o", "r", 600.0, 1.5, (1920, 1080), OURS, {"width": 1920, "height": 1088}, {})
@@ -444,7 +444,7 @@ def test_a_missing_filter_refuses_the_release(monkeypatch):
 
 def _area_calls(monkeypatch, area):
     calls = []
-    monkeypatch.setattr(st, "active_area", lambda path, s, d, w, h, keys=True, vi=0: calls.append((path, keys)) or area(path, keys, w, h))
+    monkeypatch.setattr(st, "active_area", lambda path, s, d, w, h, keys=True, vi=0, **_: calls.append((path, keys)) or area(path, keys, w, h))
     return calls
 
 
@@ -472,3 +472,48 @@ def test_active_area_is_none_when_cropdetect_says_nothing_and_whole_when_it_over
     monkeypatch.setattr(st, "run", lambda c, **k: subprocess.CompletedProcess(c, 0, b"", out.pop(0)))
     out[:] = [b"", b"crop=0:0:0:0", b"crop=4000:2000:0:0", b"crop=1800:1080:61:0"]
     assert [st.active_area("f", 0, 5, 1920, 1080) for _ in range(4)] == [None, None, (1920, 1080, 0, 0), (1800, 1080, 60, 0)]
+
+
+def _crop_runs(monkeypatch, outs):
+    cmds = []
+
+    def run(c, **k):
+        cmds.append(c)
+        return subprocess.CompletedProcess(c, 0, b"", outs.pop(0))
+    monkeypatch.setattr(st, "run", run)
+    monkeypatch.setattr(st, "hw_dec", lambda: ["-hwaccel", "vaapi", "-hwaccel_device", "d"])
+    return cmds
+
+
+def test_a_4k_second_pass_decodes_on_the_gpu_and_searches_every_sixth_frame(monkeypatch):
+    cmds = _crop_runs(monkeypatch, [b"crop=3840:2080:0:40"])
+    assert st.active_area("f", 0, 20, 3840, 2160, keys=False, step=6) == (3840, 2080, 0, 40)
+    c = cmds[0]
+    assert c[c.index("-hwaccel_output_format") + 1] == "vaapi" and "-skip_frame" not in c
+    assert c[c.index("-vf") + 1].startswith("select='not(mod(n,6))',hwdownload,format=nv12|p010le,cropdetect")
+
+
+def test_a_second_pass_with_no_crop_line_reads_every_frame_as_before(monkeypatch):
+    cmds = _crop_runs(monkeypatch, [b"", b"crop=3840:2000:0:80"])
+    assert st.active_area("f", 0, 20, 3840, 2160, keys=False, step=6) == (3840, 2000, 0, 80)
+    assert "-hwaccel_output_format" not in cmds[1] and cmds[1][cmds[1].index("-vf") + 1].startswith("cropdetect")
+
+
+def test_a_1080p_second_pass_keeps_its_command_whatever_the_step(monkeypatch):
+    cmds = _crop_runs(monkeypatch, [b"crop=1920:800:0:140"] * 2)
+    st.active_area("f", 0, 20, 1920, 1080, keys=False, step=6)
+    st.active_area("f", 0, 20, 1920, 1080, keys=False)
+    assert cmds[0] == cmds[1] and "select" not in " ".join(cmds[0])
+
+
+def test_the_second_pass_area_grows_the_keyframe_area_and_runs_with_the_step(tools, monkeypatch):
+    assert st.grow_area((1800, 1000, 60, 40), (1920, 800, 0, 140)) == (1920, 1000, 0, 40)
+    assert st.grow_area(None, (2, 2, 0, 0)) == (2, 2, 0, 0) and st.grow_area((2, 2, 0, 0), None) == (2, 2, 0, 0)
+    tools["grey"].update(o=frames(1, t0=596.5), r=frames(1, t0=598.0, gain=0.8, lift=12))
+    steps = []
+    # ours: dark keyframes (a bar too wide), a bright later frame fills the frame
+    monkeypatch.setattr(st, "active_area", lambda path, s, d, w, h, keys=True, vi=0, step=1: steps.append((path, keys, step)) or (
+        (1800, 1080, 60, 0) if keys and path == "o" else (w, h, 0, 0)))
+    rep = {}
+    st.donor_fit("o", "r", 600.0, 1.5, (1920, 1080), OURS, {"width": 1280, "height": 720}, rep)
+    assert ("o", False, st.AREA_STEP) in steps and rep["donor"]["area"][1] == [1920, 1080, 0, 0]

@@ -817,7 +817,7 @@ def test_the_chunks_before_a_are_fetched_first_in_order(stub):
 
 def test_a_retry_drops_the_early_fit_and_only_one_runs_at_a_time(stub, monkeypatch):
     gate, starts = threading.Event(), []
-    monkeypatch.setattr(sx, "early_fit", lambda src, url, cA, A: starts.append(A) or gate.wait(10))
+    monkeypatch.setattr(sx, "early_fit", lambda src, url, cA, A, pre=None: starts.append(A) or gate.wait(10))
     r = _rescue(stub, [])
     try:
         assert r.take(4)
@@ -851,7 +851,7 @@ def _early_started(r, starts):
 
 def test_a_stretch_cut_again_or_widened_keeps_the_early_fit_it_began_at_the_same_a(stub, monkeypatch):
     gate, starts = threading.Event(), []
-    monkeypatch.setattr(sx, "early_fit", lambda src, url, cA, A: starts.append(A) or gate.wait(10))
+    monkeypatch.setattr(sx, "early_fit", lambda src, url, cA, A, pre=None: starts.append(A) or gate.wait(10))
     r = _rescue(stub, [])
     try:
         assert r.take(4)
@@ -878,7 +878,7 @@ def test_a_stretch_cut_again_or_widened_keeps_the_early_fit_it_began_at_the_same
 
 def test_no_early_fit_when_all_the_stretch_needs_is_local_already(stub, monkeypatch):
     starts = []
-    monkeypatch.setattr(sx, "early_fit", lambda src, url, cA, A: starts.append(A))
+    monkeypatch.setattr(sx, "early_fit", lambda src, url, cA, A, pre=None: starts.append(A))
     r = _rescue(stub, [])
     try:
         assert r.take(4)
@@ -895,7 +895,7 @@ def test_no_early_fit_when_all_the_stretch_needs_is_local_already(stub, monkeypa
 
 def test_the_donor_fit_starts_when_the_chunks_before_a_are_here_and_the_plan_gets_it(stub, monkeypatch):
     calls, got = [], []
-    monkeypatch.setattr(sx, "early_fit", lambda src, url, cA, A: calls.append((cA, A)) or ("early",))
+    monkeypatch.setattr(sx, "early_fit", lambda src, url, cA, A, pre=None: calls.append((cA, A)) or ("early",))
 
     def plan(a, rep, work):
         got.append(a.fit_pre.result())
@@ -921,7 +921,7 @@ def test_an_early_fit_refused_over_a_cut_read_is_not_handed_to_the_plan(stub, mo
     got = []
     refusal = sx.Refuse("its framing cannot be proved")
 
-    def early(src, url, cA, A):
+    def early(src, url, cA, A, pre=None):
         if cut:
             r._serve.pieces.bad[0] = time.monotonic()
         return ("key", refusal, {})
@@ -2249,7 +2249,7 @@ def test_a_failing_report_of_the_lower_side_does_not_stop_the_run_search():
 
 def test_the_search_hands_over_a_and_the_fit_starts_before_the_stretch_is_taken(stub, monkeypatch):
     gate, starts = threading.Event(), []
-    monkeypatch.setattr(sx, "early_fit", lambda src, url, cA, A: starts.append(A) or gate.wait(10))
+    monkeypatch.setattr(sx, "early_fit", lambda src, url, cA, A, pre=None: starts.append(A) or gate.wait(10))
     r = _rescue(stub, [])
     try:
         r.fit_ahead(4)  # nothing is taken: no job, nothing held
@@ -2273,7 +2273,7 @@ def test_the_search_hands_over_a_and_the_fit_starts_before_the_stretch_is_taken(
 
 def test_a_stretch_taken_at_another_a_than_the_one_handed_over_is_fitted_afresh(stub, monkeypatch):
     gate, starts = threading.Event(), []
-    monkeypatch.setattr(sx, "early_fit", lambda src, url, cA, A: starts.append(A) or gate.wait(10))
+    monkeypatch.setattr(sx, "early_fit", lambda src, url, cA, A, pre=None: starts.append(A) or gate.wait(10))
     r = _rescue(stub, [])
     try:
         r.fit_ahead(4)
@@ -2949,6 +2949,40 @@ def test_the_rebuild_logs_plan_laps_the_need_wait_and_each_piece(stub, caplog):
     assert any("piece 0: build" in m and "bytes" in m for m in msgs)
     assert any("piece 0:" in m and "lock " in m and "pwrite " in m and "fdatasync " in m for m in msgs)
     assert any("stretch ready" in m and "waited" in m and "on syncs" in m for m in msgs)
+
+
+def _synced_threads(stub, monkeypatch, fail_helper=False):
+    """the thread names of every fdatasync of the stub's rebuild; the helper's can fail"""
+    real, calls = os.fdatasync, []
+
+    def sync(fd):
+        name = threading.current_thread().name
+        calls.append(name)
+        if fail_helper and name.startswith("presync"):
+            raise OSError(5, "disk")
+        return real(fd)
+    monkeypatch.setattr(ls.os, "fdatasync", sync)
+    r = _rescue(stub, [])
+    try:
+        assert r.take(4)
+        r.seen(set(range(14)) - {4})
+        _wait(r)
+    finally:
+        r.close()
+    return calls
+
+
+def test_the_first_piece_starts_one_helper_sync_of_the_stub(stub, monkeypatch):
+    calls = _synced_threads(stub, monkeypatch)
+    assert [c for c in calls if c.startswith("presync")] != [] and len([c for c in calls if c.startswith("presync")]) == 1
+
+
+def test_a_failed_helper_sync_lists_nothing_and_the_pieces_own_sync_still_runs(stub, monkeypatch, caplog):
+    caplog.set_level("INFO", logger="tiering.livestitch")
+    calls = _synced_threads(stub, monkeypatch, fail_helper=True)
+    assert any(c.startswith("presync") for c in calls) and any(not c.startswith("presync") for c in calls)
+    assert any("piece 0:" in x.getMessage() and "aux " in x.getMessage() for x in caplog.records)
+    assert any("before the first piece failed" in x.getMessage() for x in caplog.records)
 
 
 # ---- the early pick (warm): at the second wrong read of a watched chunk, before any stretch
