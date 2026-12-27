@@ -195,7 +195,9 @@ def test_damaged_chunk_list_reported(env):  # noqa: F811
     offloaded(env)
     os.unlink(env.stub)
     with open(env.chunks, "r+b") as f:
-        f.write(b"\xff")
+        b = f.read(1)[0]
+        f.seek(0)
+        f.write(bytes([b ^ 0xFF]))
     assert ID in run(env)["no_manifest"]
 
 

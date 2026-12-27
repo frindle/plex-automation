@@ -3750,6 +3750,8 @@ class Runner:
             except OSError as e:
                 log.error("orphan %s: cannot remove %s: %s", id, os.path.basename(m),
                           type(e).__name__)
+        from . import livestitch
+        livestitch.drop(stub, id)  # a rebuild killed half way leaves gigabytes, now on the state SSD
         self._orphan_nzbs(db, row)
         # the path belongs to the file at L now (restored, or an arr's upgrade): register may take it
         cols = set(getattr(self.state, "COLUMNS", None) or FALLBACK_COLUMNS)

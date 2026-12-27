@@ -294,5 +294,8 @@ def test_the_orphan_clean_up_removes_the_kept_cues(tmp_path, monkeypatch):
     _lib, stub, _man = O.make_orphan(w, "o1", 1, age_days=8)
     open(sx.cues_path(stub), "w").close()
     open(sx.cues_path(stub) + ".tmp", "w").close()
+    work = os.path.join(os.path.dirname(stub), ".stitch-" + os.path.splitext(os.path.basename(stub))[0])
+    os.makedirs(work)  # a rebuild killed half way
     w.run()
     assert not os.path.exists(stub) and not os.path.exists(sx.cues_path(stub)) and not os.path.exists(sx.cues_path(stub) + ".tmp")
+    assert not os.path.exists(work)
