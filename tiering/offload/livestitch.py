@@ -103,7 +103,7 @@ SERVE_PIECE = 4 << 20
 SERVE_AHEAD = 8  # pieces read at once ahead of the reader
 SERVE_KEEP = 16 << 30  # most bytes of the replacement kept on disk during one rebuild
 SLOW_READ_S = 5.0  # a read of one piece of the release slower than this is counted
-SLOW_PIECE_S = 20.0  # a piece slower than this and than twice the usual says why in the log
+SLOW_PIECE_S = 8.0  # a piece slower than this and than twice the usual says why in the log
 SERVE_BAD_S = 60.0  # a piece that came back cut is not read ahead again for this long
 ZERO_RUN = bytes(64 * 1024)  # AltMount zero-fills a segment it could not fetch
 FETCH_PAUSES = (1.0, 3.0)  # a piece that came back cut or zero-filled is read again after each of these
@@ -1575,6 +1575,9 @@ class Rescue:
             s1 = self._src_stats()
             if src0 and s1:
                 msg += ", source: waited %.1f s, %d slow reads, longest so far %.1f s" % (s1[0] - src0[0], s1[1] - src0[1], s1[2])
+            st = getattr(S, "steps", None)
+            if st:
+                msg += ", steps: " + ", ".join("+%.1f %s" % (at - st[0][0], what) for at, what in st[:60])
             log.info("%s", msg)
         except Exception:  # noqa: BLE001  # timing never fails a rebuild
             pass

@@ -8869,6 +8869,11 @@ def vpackets(S, path, slots):
     return [(nt, key, pre + data if key else data) for nt, (_t, key, data) in zip(new_t, vs)]
 
 
+def _step(S, what):
+    """what the piece being built turns to now: a slow piece's log line lists them (livestitch._slow_piece)"""
+    S.__dict__.setdefault("steps", []).append((time.time(), what))
+
+
 def build_chunk(S, c):
     """(file offset, bytes, per-interval report) of chunk c: its video encoded (or copied) and every cue
     interval in it packed into exactly the original's bytes"""
@@ -8880,7 +8885,10 @@ def build_chunk(S, c):
         return avistitch.build_chunk(S, c)
     ch, ivs, vtn = S.chunks[c], S.ivs, S.vtn
     i0, i1 = ch["i0"], ch["i1"]
+    S.steps = []
+    _step(S, "sound")
     blk = aux_fill(S, c) if getattr(S, "aux_blocks", None) else None
+    _step(S, "rates")
     # each interval's rate from its room: a long gap's around this block's packets, a short gap's from the plan
     tight = getattr(S, "tight", None) and S.tight[i0:i1] or None
     if blk is not None:
@@ -8903,11 +8911,15 @@ def build_chunk(S, c):
                 xs = [xk - k0] if xk is not None and k0 <= xk < k1 else []  # the IDR the I's frame_num needs
                 out = S.tmp(name)
                 try:
+                    _step(S, "encode %s" % name)
                     S.timed(video_cmd(S.v, S.repl, S.v_start(k0), (k1 - k0) / float(S.fps) + 1.0, bps_, maxr_, maxr_,
                                       sorted([S.kidx[i] - k0 for i in range(a, b)] + xs), out, frames=k1 - k0))
+                    _step(S, "read %s" % name)
                     allv = vpackets(S, out, S.target[k0:k1])
                 finally:  # a failed encode's part of a file too: the work dir's free space is what the rebuild runs on
+                    _step(S, "delete %s" % name)
                     _rm_quiet(out)
+                    _step(S, "end %s" % name)
                 starts = [j for j, p in enumerate(allv) if p[1] and not (xs and p[0] == S.target[xk])]
                 want = [S.target[S.kidx[i]] for i in range(a, b)]
                 if [allv[j][0] for j in starts] != want:
@@ -8935,6 +8947,7 @@ def build_chunk(S, c):
                     if ends:
                         S.carry = max(1.0, min(ends + [LIVE0_STEP]))
     parts, per = [], []
+    _step(S, "pack")
     for i in range(i0, i1):
         iv = ivs[i]
         avail = iv["end_pos"] - iv["pos"]
@@ -8974,6 +8987,7 @@ def build_chunk(S, c):
                 v, br = S.v, br * min(0.85, 0.9 * room_v / vbytes)
             one = S.tmp("iv_%d.mkv" % i)
             xk = getattr(S, "xkey", None)
+            _step(S, "again %d" % i)
             try:
                 S.timed(video_cmd(v, S.repl, S.v_start(k0), dur_i + 1.0, br, br * 1.1, br * 0.5,
                                   [xk - k0] if xk is not None and k0 < xk < k1 else [], one, frames=k1 - k0))

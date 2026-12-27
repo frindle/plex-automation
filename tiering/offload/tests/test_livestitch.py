@@ -3867,6 +3867,7 @@ def test_a_piece_much_slower_than_usual_logs_where_its_time_went(stub, caplog, m
         n.append(c)
         S.piece_times = dict(pilot=0.0, runs=0.2, audio=0.1, join=0.0, shm=1, disk=2,
                              slowest=dict(gop=3, frames=48, passes=2, frozen=0, dropped=0, dec_s=1.0, enc_s=2.0, wall_s=3.0))
+        S.steps = [(5.0, "sound"), (7.5, "pack")]
         time.sleep(0.3 if len(n) == 2 else 0)
         return _build(S, c)
     r = _rescue(stub, [], build=build)
@@ -3878,6 +3879,7 @@ def test_a_piece_much_slower_than_usual_logs_where_its_time_went(stub, caplog, m
         r.close()
     slow = [x.getMessage() for x in caplog.records if " slow:" in x.getMessage()]
     assert len(slow) == 1 and "piece %d slow:" % n[1] in slow[0] and "spools shm 1 disk 2" in slow[0] and "slowest GOP 3: 48 frames" in slow[0]
+    assert slow[0].endswith("steps: +0.0 sound, +2.5 pack")
 
 
 def test_a_normal_piece_logs_no_slow_line(stub, caplog):
