@@ -161,7 +161,7 @@ def work_dir(stub, id) -> str:
     if found:
         return max(found)[1]
     try:
-        return new if shutil.disk_usage(os.path.dirname(base)).free - SSD_RESERVE >= WORK_MARGIN else old
+        return new if shutil.disk_usage(os.path.dirname(base)).free - SSD_RESERVE >= WORK_MARGIN + SERVE_KEEP else old
     except OSError:
         return old
 

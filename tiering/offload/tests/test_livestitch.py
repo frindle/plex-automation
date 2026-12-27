@@ -4350,7 +4350,7 @@ def test_a_record_beside_the_stub_is_found_where_it_lies_whatever_the_room(stub,
 
 
 def test_too_little_room_on_the_ssd_puts_the_folder_beside_the_stub(stub, ssd, monkeypatch):
-    free = [ls.SSD_RESERVE + ls.WORK_MARGIN - 1]
+    free = [ls.SSD_RESERVE + ls.WORK_MARGIN + ls.SERVE_KEEP - 1]  # room for the cache too
     monkeypatch.setattr(ls.shutil, "disk_usage", lambda p: SimpleNamespace(free=free[0]))
     assert ls.work_dir(stub.path, ID).endswith(f".stitch-{ID}")
     free[0] += 1
