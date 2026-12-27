@@ -2974,15 +2974,16 @@ def _synced_threads(stub, monkeypatch, fail_helper=False):
 
 def test_the_first_piece_starts_one_helper_sync_of_the_stub(stub, monkeypatch):
     calls = _synced_threads(stub, monkeypatch)
-    assert [c for c in calls if c.startswith("presync")] != [] and len([c for c in calls if c.startswith("presync")]) == 1
+    assert _until(lambda: any(c.startswith("presync") for c in calls))  # a daemon thread: wait for it, with a limit
+    assert len([c for c in calls if c.startswith("presync")]) == 1
 
 
 def test_a_failed_helper_sync_lists_nothing_and_the_pieces_own_sync_still_runs(stub, monkeypatch, caplog):
     caplog.set_level("INFO", logger="tiering.livestitch")
     calls = _synced_threads(stub, monkeypatch, fail_helper=True)
-    assert any(c.startswith("presync") for c in calls) and any(not c.startswith("presync") for c in calls)
+    assert _until(lambda: any(c.startswith("presync") for c in calls) and any(not c.startswith("presync") for c in calls))
     assert any("piece 0:" in x.getMessage() and "aux " in x.getMessage() for x in caplog.records)
-    assert any("before the first piece failed" in x.getMessage() for x in caplog.records)
+    assert _until(lambda: any("before the first piece failed" in x.getMessage() for x in caplog.records))
 
 
 # ---- the early pick (warm): at the second wrong read of a watched chunk, before any stretch

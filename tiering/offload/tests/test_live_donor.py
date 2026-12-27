@@ -490,13 +490,20 @@ def test_a_4k_second_pass_decodes_on_the_gpu_and_searches_every_sixth_frame(monk
     assert st.active_area("f", 0, 20, 3840, 2160, keys=False, step=6) == (3840, 2080, 0, 40)
     c = cmds[0]
     assert c[c.index("-hwaccel_output_format") + 1] == "vaapi" and "-skip_frame" not in c
-    assert c[c.index("-vf") + 1].startswith("select='not(mod(n,6))',hwdownload,format=nv12|p010le,cropdetect")
+    assert c[c.index("-vf") + 1].startswith("select='not(mod(n,6))',hwdownload,format=nv12|p010le,format=yuv420p,cropdetect")
 
 
 def test_a_second_pass_with_no_crop_line_reads_every_frame_as_before(monkeypatch):
     cmds = _crop_runs(monkeypatch, [b"", b"crop=3840:2000:0:80"])
     assert st.active_area("f", 0, 20, 3840, 2160, keys=False, step=6) == (3840, 2000, 0, 80)
     assert "-hwaccel_output_format" not in cmds[1] and cmds[1][cmds[1].index("-vf") + 1].startswith("cropdetect")
+
+
+def test_a_gpu_pass_with_no_crop_line_logs_why_it_fell_back(monkeypatch, caplog):
+    _crop_runs(monkeypatch, [b"Impossible to convert between the formats", b"crop=3840:2000:0:80"])
+    with caplog.at_level("INFO"):
+        st.active_area("f", 0, 20, 3840, 2160, keys=False, step=6)
+    assert "Impossible to convert" in caplog.text
 
 
 def test_a_1080p_second_pass_keeps_its_command_whatever_the_step(monkeypatch):
@@ -517,3 +524,16 @@ def test_the_second_pass_area_grows_the_keyframe_area_and_runs_with_the_step(too
     rep = {}
     st.donor_fit("o", "r", 600.0, 1.5, (1920, 1080), OURS, {"width": 1280, "height": 720}, rep)
     assert ("o", False, st.AREA_STEP) in steps and rep["donor"]["area"][1] == [1920, 1080, 0, 0]
+
+
+def test_a_sampled_4k_pass_that_stays_barred_while_the_areas_disagree_reads_every_frame(tools, monkeypatch):
+    tools["grey"].update(o=frames(1, t0=596.5), r=frames(1, t0=598.0, gain=0.8, lift=12))
+    monkeypatch.setattr(st, "hw_dec", lambda: ["-hwaccel", "vaapi"])
+    steps = []
+    # ours 4K: keyframes and every 6th frame miss a short bright moment, only the every-frame pass sees the whole picture
+    monkeypatch.setattr(st, "active_area", lambda path, s, d, w, h, keys=True, vi=0, step=1: steps.append((path, keys, step)) or (
+        (w, h, 0, 0) if path == "r" or step == 1 and not keys else (3840, 1600, 0, 280)))
+    ovs = dict(OURS, width=3840, height=2160)
+    rep = {}
+    st.donor_fit("o", "r", 600.0, 1.5, (3840, 2160), ovs, {"width": 1920, "height": 1080}, rep)
+    assert ("o", False, 1) in steps and rep["donor"]["area"][1] == [3840, 2160, 0, 0]

@@ -1610,6 +1610,7 @@ def frame_shift(o_frames, r_frames, guess, search):
 HDR_TRC = ("smpte2084", "arib-std-b67")
 DONOR_ASPECT_TOL = 0.01  # active pictures further apart in aspect are framed otherwise (open matte, IMAX)
 AREA_STEP = 6            # a 4K file's second area pass searches every 6th frame (4 a second), all decoded on the GPU
+EARLY_FIT_WAIT_S = 60.0  # the plan waits this long for an early fit whose key matches, then fits itself
 EARLY_FIT_S = 20.0       # the plan waits this long for a donor fit begun before it (one took 11 s beside another film)
 DONOR_AREA_S = 20.0      # cropdetect reads the keyframes of this much before the gap (the quick align read it)
 # The framing proof: per frame, both 32x18 grey pictures less their mean and divided by their mean |deviation|,
@@ -1662,10 +1663,11 @@ def active_area(path, start, dur, w, h, keys=True, vi=0, step=1):
     r = run(["ffmpeg", "-nostdin", "-v", "info", "-nostats", "-max_error_rate", "1"] + (["-skip_frame", "nokey"] if keys else []) +
             hw_dec() + (["-hwaccel_output_format", "vaapi"] if gpu else []) + ["-ss", "%.3f" % max(0.0, start), "-t", "%.3f" % dur, "-i", path,
              "-map", "0:v:%d" % vi, "-an", "-sn", "-dn", "-vf",
-             ("select='not(mod(n,%d))',hwdownload,format=nv12|p010le," % step if gpu else "") + "cropdetect=limit=0.094:round=2:skip=0:reset=0",
+             ("select='not(mod(n,%d))',hwdownload,format=nv12|p010le,format=yuv420p," % step if gpu else "") + "cropdetect=limit=0.094:round=2:skip=0:reset=0",
              "-f", "null", "-"], check=False)
     m = re.findall(rb"crop=(\d+):(\d+):(\d+):(\d+)", r.stderr)
     if gpu and not m:
+        log.info("cropdetect: GPU pass gave no crop line, every frame instead: %s", err_text(r.stderr)[-200:])
         return active_area(path, start, dur, w, h, keys, vi)
     if r.returncode:
         if not m:
@@ -1829,13 +1831,23 @@ def donor_fit(src, repl, cA, voff, osz, ovs, rv, rep, vo=0, vr=0):
     oa, ra = side_by_side(lambda: active_area(src, t0, span, *osz, vi=vo), lambda: active_area(repl, t0 + voff, span, *rsz, vi=vr))
     whole = lambda a, sz: a is not None and a[:2] == tuple(sz)  # noqa: E731
     fill = lambda a, sz: a or (*sz, 0, 0)  # noqa: E731
-    # two encodes' keyframes are different frames, and a dark one looks barred: every frame of a file whose keyframes
-    # show less than its whole frame (more frames can only grow an area, never one that is whole)
-    if cut_to(fill(oa, osz), _sar(ovs), fill(ra, rsz), _sar(rv)) != fill(ra, rsz):
-        t_all, k0, k1 = time.monotonic(), oa, ra
+    # two encodes' keyframes are different frames, and a dark one looks barred: more frames of a file whose keyframes
+    # show less than its whole frame (more frames can only grow an area, never one that is whole). A 4K file's pass is
+    # sampled and can miss a short bright moment: when the areas still disagree after it, a 4K side that is not whole
+    # is read at every frame, as before
+    disagree = lambda: cut_to(fill(oa, osz), _sar(ovs), fill(ra, rsz), _sar(rv)) != fill(ra, rsz)  # noqa: E731
+    if disagree():
+        t_all, k0, k1, full = time.monotonic(), oa, ra, []
         oa, ra = side_by_side(lambda: oa if whole(oa, osz) else grow_area(oa, active_area(src, t0, span, *osz, keys=False, vi=vo, step=AREA_STEP)),
                               lambda: ra if whole(ra, rsz) else grow_area(ra, active_area(repl, t0 + voff, span, *rsz, keys=False, vi=vr, step=AREA_STEP)))
-        log.info("donor area: keyframes %s / %s, every %dth frame of 4K %s / %s, %.1f s", k0, k1, AREA_STEP, oa, ra, time.monotonic() - t_all)
+        sampled = [sz[0] > GPU_SHRINK_W and bool(hw_dec()) for sz in (osz, rsz)]
+        if disagree() and any(sm and not whole(a_, sz) for sm, a_, sz in zip(sampled, (oa, ra), (osz, rsz))):
+            full = [sm and not whole(a_, sz) for sm, a_, sz in zip(sampled, (oa, ra), (osz, rsz))]
+            oa, ra = side_by_side(lambda: grow_area(oa, active_area(src, t0, span, *osz, keys=False, vi=vo)) if full[0] else oa,
+                                  lambda: grow_area(ra, active_area(repl, t0 + voff, span, *rsz, keys=False, vi=vr)) if full[1] else ra)
+        log.info("donor area: keyframes %s / %s, then %s %s / %s, %.1f s", k0, k1,
+                 "every frame of the 4K side after every %dth" % AREA_STEP if any(full) else ("every %dth frame of 4K" % AREA_STEP if any(sampled) else "every frame"),
+                 oa, ra, time.monotonic() - t_all)
     oa, ra = fill(oa, osz), fill(ra, rsz)
     ra0, ra = ra, cut_to(oa, _sar(ovs), ra, _sar(rv))
     laps["fit_area"] = round(time.monotonic() - began, 1)
@@ -1935,17 +1947,21 @@ def _fit(pre, key, args):
     """the early_fit livestitch began before the plan (the future pre) when it came to the same key, else donor_fit(*args).
     One with that key is waited for to its end: a second one beside it would share the GPU and end later. A key not
     known after EARLY_FIT_S, or another one, is no reason to wait."""
-    early, why, keyed = None, "none", getattr(pre, "keyed", None)
+    early, why, keyed = None, None, getattr(pre, "keyed", None)
     try:
         if keyed is not None:
             keyed.wait(EARLY_FIT_S)
         if pre is not None:
-            why = "timeout" if keyed is not None and pre.key is None and not pre.done() else "other key"
             if keyed is None or pre.done() or pre.key == key:
-                early = pre.result(EARLY_FIT_S if keyed is None else None)
+                # a limit of its own: one hung GPU decode must not hold the plan for RUN_S per ffmpeg
+                early = pre.result(EARLY_FIT_S if keyed is None else EARLY_FIT_WAIT_S)
+                why = "failed or no result" if not early else None
+            else:
+                why = "no key" if pre.key is None else "other key"
     except FutureTimeout:
         why = "timeout"
-    log.info("early donor fit %s", "adopted" if early and early[0] == key else "not adopted: " + why)
+    if pre is not None:
+        log.info("early donor fit %s", "adopted" if early and early[0] == key else "not adopted: %s" % (why or "other key"))
     if not early or early[0] != key:
         return donor_fit(*args)
     _key, fit, r = early
@@ -6767,6 +6783,7 @@ def aux_block(S, i0, i1):
         # ffmpeg's times are whole milliseconds from the encode's start: the same packet gets the same tick
         # whichever block's encode made it
         # shortcut: an HE-AAC block after the first starts from a rounded tick, so about 1 gap in 100 of over 15 minutes
+        # (estimated for 300 s blocks; the start ramp adds up to 5 block edges per gap, about twice as many for 20 min)
         # loses or doubles one 43 ms frame between two blocks; start each on the first one's grid if it is ever heard
         us = [(n, lo_n + tk((ms + round(ts_ * 1000)) / 1000), data, None if du is None else tk(du))
               for ts_, data, du in pk]
@@ -6793,13 +6810,27 @@ def aux_fill(S, c):
     if b in S.aux_have:
         S.aux_have.remove(b)
     else:
-        i0, i1 = S.aux_blocks[b][:2]
         t0 = time.time()
-        S.aux_by[i0:i1] = by = aux_block(S, i0, i1)
-        # a long gap's packets are known only now (the plan balanced a short gap's): move some next door where an
-        # interval has no room for a picture (12-14, 1464: 1678 bytes for 1 s of 1080p left by its audio)
-        # shortcut: within this block only, so an interval at a block's edge borrows from one side
-        balance_aux(S.ivs[i0:i1], by, S.kidx[i0:i1], S.kidx[i1] if i1 < len(S.kidx) else S.N, S.ps_est, S.pid, fb=S.fb)
+        seen = S.__dict__.setdefault("aux_seen", set())
+        while True:
+            i0, i1 = S.aux_blocks[b][:2]
+            S.aux_by[i0:i1] = by = aux_block(S, i0, i1)
+            # a long gap's packets are known only now (the plan balanced a short gap's): move some next door where an
+            # interval has no room for a picture (12-14, 1464: 1678 bytes for 1 s of 1080p left by its audio)
+            kx, nn = S.kidx[i0:i1], S.kidx[i1] if i1 < len(S.kidx) else S.N
+            balance_aux(S.ivs[i0:i1], by, kx, nn, S.ps_est, S.pid, fb=S.fb)
+            nb = S.aux_blocks[b + 1] if b + 1 < len(S.aux_blocks) else None
+            # an interval still short of room has no neighbour inside this block to borrow from (a ramp block can be one
+            # chunk): the next block, when none has been made, joins it and the two are balanced as one
+            # shortcut: a next block made first (a viewer who seeked) stays apart, its edge tight as a 300 s block's was
+            if not nb or nb[0] != i1 or nb[2] == nb[3] or b + 1 in seen or all(
+                    room_bytes(S.ivs, i, by[i - i0], S.kidx, S.N, S.ps_est, S.pid, S.fb)[1] >= ROOM_MIN for i in range(i0, i1)):
+                break
+            S.aux_by[i0:i1] = [[] for _ in range(i0, i1)]
+            S.aux_blocks[b], S.aux_blocks[b + 1] = (i0, nb[1], S.aux_blocks[b][2], nb[3]), (nb[1], nb[1], nb[3], nb[3])
+            for c in range(nb[2], nb[3]):
+                S.aux_of[c] = b
+        seen.add(b)
         if getattr(S, "clock", None) is not None:
             S.clock["aux_wall"] = S.clock.get("aux_wall", 0.0) + time.time() - t0  # the piece line shows what a block cost
     S.aux_have.append(b)

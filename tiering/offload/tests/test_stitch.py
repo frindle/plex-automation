@@ -2558,6 +2558,7 @@ def test_a_block_is_made_once_and_the_two_used_last_are_kept(monkeypatch):
         return [[("x", i)] for i in range(i0, i1)]
     monkeypatch.setattr(st, "aux_block", aux_block)
     monkeypatch.setattr(st, "balance_aux", lambda *a, **k: 0)
+    monkeypatch.setattr(st, "room_bytes", lambda *a, **k: (0, st.ROOM_MIN))
     monkeypatch.setattr(st, "AUX_KEEP", 2)
     S = SimpleNamespace(aux_blocks=[(0, 2, 0, 1), (2, 4, 1, 2), (4, 6, 2, 3)], aux_of=[0, 1, 2], aux_have=[],
                         aux_by=[[] for _ in range(6)], ivs=[None] * 6, kidx=[0] * 6, N=0, ps_est=0, pid=None, fb=0)
@@ -2593,6 +2594,17 @@ def test_a_long_gap_built_piece_by_piece_in_any_order_is_the_gap_built_from_one_
     for *_, tr, t in st.block_index(blob, 5000):
         by.setdefault(tr, []).append(t)
     assert by == {1: [100000 + 1000 * k for k in range(60)], 2: _enc_ticks(48000, 1536), 3: COPY_TICKS, 5: [131000]}
+
+
+def test_a_one_chunk_block_with_no_room_takes_the_next_block_in_and_balances_as_one(tmp_path, monkeypatch):
+    S, _encs, _reads = _long_gap(tmp_path, monkeypatch, blocks=((0, 1), (1, 6)))
+    pos = 5000
+    for iv, size in zip(S.ivs, [5_000] + [40_000] * 5):
+        iv["pos"], iv["end_pos"] = pos, pos + size
+        pos += size
+    st.aux_fill(S, 0)
+    assert S.aux_blocks[0] == (0, 6, 0, 6) and S.aux_of == [0] * 6 and S.aux_blocks[1][2] == S.aux_blocks[1][3]
+    assert st.room_bytes(S.ivs, 0, S.aux_by[0], S.kidx, S.N, S.ps_est, S.pid)[1] >= st.ROOM_MIN
 
 
 @pytest.mark.parametrize("small", [(1,), (3, 4)])  # inside a chunk; two in a row from a chunk's start on
@@ -4523,6 +4535,33 @@ def test_an_early_fit_of_another_key_does_not_hold_the_plan_and_a_failed_one_rel
         for pre_ in (other, unknown, failed):
             assert st.fit_beside(SimpleNamespace(fit_pre=pre_), ex.submit, key, args).result() == {"pre_vf": "x"}
     assert calls == [2.0] * 3
+
+
+def test_a_matching_early_fit_that_hangs_is_given_up_after_its_own_limit(monkeypatch):
+    pre, calls = _early(monkeypatch)
+    key, args = pre.result()[0], ("o.mkv", "http://r", 100.0, 2.0, (3840, 2160), {}, {}, {})
+    del calls[:]
+    monkeypatch.setattr(st, "EARLY_FIT_WAIT_S", 0.05)
+    hung = _keyed_future(key)  # the key is out, the fit never ends
+    with ThreadPoolExecutor(1) as ex:
+        assert st.fit_beside(SimpleNamespace(fit_pre=hung), ex.submit, key, args).result() == {"pre_vf": "x"}
+    assert calls == [2.0]
+
+
+def test_the_early_fit_log_names_the_true_reason(monkeypatch, caplog):
+    pre, calls = _early(monkeypatch)
+    key, args = pre.result()[0], ("o.mkv", "http://r", 100.0, 2.0, (3840, 2160), {}, {}, {})
+    monkeypatch.setattr(st, "EARLY_FIT_S", 0.05)
+    failed = _keyed_future(key)
+    failed.set_result(None)
+    with caplog.at_level("INFO"):
+        st._fit(failed, key, args)
+        assert "not adopted: failed" in caplog.text
+        caplog.clear()
+        st._fit(None, key, args)
+        assert "early donor fit" not in caplog.text
+        st._fit(_keyed_future(), key, args)
+        assert "not adopted: no key" in caplog.text
 
 
 def test_early_fit_publishes_its_key_before_donor_fit_runs(monkeypatch):
