@@ -99,6 +99,16 @@ def test_lossless_codecs(line, lossless):
     assert f["audio_tracks"][0]["lossless"] is lossless
 
 
+@pytest.mark.parametrize("line,objects", [
+    ("eac3 (Dolby Digital Plus + Dolby Atmos), 48000 Hz, 5.1(side), fltp, 1024 kb/s", True),
+    ("truehd (Dolby TrueHD + Dolby Atmos), 48000 Hz, 7.1, s32 (24 bit)", True),
+    ("dts (dca) (DTS-HD MA + DTS:X), 48000 Hz, 7.1, s32p (24 bit)", True),
+    ("eac3, 48000 Hz, 5.1(side), fltp", False), ("dts (dca) (DTS-HD MA), 48000 Hz, 7.1, s32p", False)])
+def test_atmos_and_dtsx_are_seen(line, objects):
+    f = probe.parse(f"  Stream #0:1(eng): Audio: {line}\n")
+    assert f["audio_tracks"][0]["objects"] is objects
+
+
 DV_P8 = """Input #0, matroska,webm, from 'pipe:0':
   Duration: 00:54:22.55, start: 0.000000, bitrate: N/A
   Stream #0:0: Video: hevc (Main 10), yuv420p10le(tv, bt2020nc/bt2020/smpte2084), 3840x2160, 23.98 fps (default)

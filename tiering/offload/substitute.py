@@ -256,6 +256,17 @@ def audio_covered(own: list, new: list) -> str | None:
     return None
 
 
+def objects_kept(own: dict, new: dict) -> str | None:
+    """None when `new` has Atmos or DTS:X sound in every language ours has it in (`english_bar`: only
+    English counts beside an English main sound). Asked only for a file that still plays whole, which
+    simply stays; a viewer of a damaged one gets plain sound rather than nothing."""
+    have = {t.get("lang") for t in _tracks(new) if t.get("objects")}
+    for t in _tracks(english_bar(own)):
+        if t.get("objects") and not (t.get("lang") in have or t.get("lang") is None and have):
+            return "it lacks the Atmos or DTS:X sound ours has"
+    return None
+
+
 def picture_size_kept(own: dict, new: dict) -> str | None:
     """None unless the file's real size says a noticeably smaller picture than ours, in H.264
     terms (`qualify.PICTURE_MIN_FRAC`; HEVC and AV1 count double). It holds for a season pack's
@@ -618,6 +629,8 @@ def _choose(db, row, d: Deps, apply=True, avoid=frozenset(), only=None, late=Non
         if no is None and not d.donor:
             own_path = row.get("lib_path") or row.get("stub_path") or row.get("remote_path")
             no = class_kept(mine, new, os.path.splitext(own_path or "")[1], os.path.splitext(remote)[1])
+            if no is None and local:
+                no = objects_kept(mine, new)
         if no is not None:
             _refuse_import(db, d, job)
         if no is None:

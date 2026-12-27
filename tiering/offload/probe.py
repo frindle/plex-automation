@@ -8,7 +8,7 @@ its first megabytes. A container that keeps its index at the end (some MP4s) can
 way: the result then has no play time, and the caller treats that as "cannot be proved".
 
 `parse` is the text reader on its own: {"duration_s": float | None, "audio": [language, ...],
-"audio_tracks": [{"lang", "codec", "channels", "lossless", "commentary"}, ...], "subs": [language, ...],
+"audio_tracks": [{"lang", "codec", "channels", "lossless", "commentary", "objects"}, ...], "subs": [language, ...],
 "subs_forced": [language, ...] (the subtitle tracks flagged forced: ffmpeg's "(forced)" flag or a title with
 "forced"; ours translate the foreign-language parts), "width": int | None, "height": int | None, "res": int | None, "bit_depth": int | None (8, 10, 12 from the first picture stream's pixel format), "cc": bool | None (A53 closed captions in the picture stream), "interlaced": bool | None (field order in the pixel format), "vstreams": int | None (picture streams that are not cover art)}. `res` is the resolution class
 (2160, 1080, 720, 480, 360) from the width and the height together, so a cropped scope picture
@@ -85,7 +85,7 @@ def _audio_track(lang, rest) -> dict:
     lossless = codec in _LOSSLESS or codec.startswith("pcm_") or "dts-hd ma" in low
     return {"lang": language(lang), "codec": codec or None,
             "channels": channel_count(lay.group(1)) if lay else None, "lossless": lossless,
-            "commentary": "(comment)" in low}
+            "commentary": "(comment)" in low, "objects": "atmos" in low or "dts:x" in low}
 
 
 def hdr_layers(video: str) -> list:

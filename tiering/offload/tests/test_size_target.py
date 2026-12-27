@@ -134,6 +134,34 @@ def test_a_file_that_still_plays_never_takes_a_release_over_the_limit(tmp_path, 
     assert ok or (w.sub.OVER_LIMIT in res["reason"] and w.importer.calls == [])
 
 
+def _sound(*spec):
+    return {"audio": [lg for lg, _ in spec], "audio_tracks": [
+        {"lang": lg, "codec": "eac3", "channels": 6, "lossless": False, "commentary": False, "objects": ob}
+        for lg, ob in spec]}
+
+
+@pytest.mark.parametrize("own,new,ok", [
+    ([("eng", True)], [("eng", False)], False), ([("eng", True)], [("eng", True)], True),
+    ([("eng", True)], [("fra", True), ("eng", False)], False), ([("eng", False)], [("eng", False)], True),
+    ([("eng", True), ("fra", True)], [("eng", True), ("fra", False)], True),  # only English counts beside English
+    ([(None, True)], [("eng", True)], True)])
+def test_atmos_is_kept_in_the_language_that_has_it(tmp_path, monkeypatch, own, new, ok):
+    w = over_world(tmp_path, monkeypatch)
+    assert (w.sub.objects_kept(_sound(*own), _sound(*new)) is None) is ok
+
+
+@pytest.mark.parametrize("state,donor,ok", [("whole", False, False), ("offloaded", False, True), ("whole", True, True)])
+def test_only_a_file_that_still_plays_insists_on_atmos(tmp_path, monkeypatch, state, donor, ok):
+    w = over_world(tmp_path, monkeypatch, bytes_=19 * GB, found=None)
+    w.row = {**w.row, "state": state}
+    w.deps.probe, w.deps.donor = (lambda head: _sound(("eng", False))), donor
+    monkeypatch.setattr(w.sub, "own_facts", lambda *a, **k: _sound(("eng", True)))
+    for f in ("same_cut", "class_kept"):
+        monkeypatch.setattr(w.sub, f, lambda *a, **k: None)
+    res = w.sub.choose(w.db, w.row, w.deps)
+    assert res["ok"] is ok and (ok or "Atmos" in str(res)), res
+
+
 @pytest.mark.parametrize("stat", ["ok", "missing"])
 def test_the_result_names_what_the_search_and_the_late_stored_pick_dropped(tmp_path, monkeypatch, stat):
     w = over_world(tmp_path, monkeypatch)
