@@ -7698,6 +7698,10 @@ def _plan(a, rep, work, beside, due):
         if cnt < 1:
             return []
         us = thd_make(t, idx, j0, cnt, g["bits"])
+        if "last" in g and j0 + cnt == g["N"]:  # the last block ends on the group the plan made (the original's check byte was set to it)
+            k = len(us) - len(g["last"])
+            c = thd_check(us[k])
+            us[k:] = [g["last"][0] if c is None else thd_restart(g["last"][0], None, c)] + g["last"][1:]
         ms = round((ss - off - lo_s) * 1000)  # aux_block's block start, whole milliseconds
         return [(thd_stamp(g["g1"] - lo_s, j0 + i, g["d"], ms), x, g["d"]) for i, x in enumerate(us)]
 
@@ -7747,11 +7751,19 @@ def _plan(a, rep, work, beside, due):
             us, bits = thd_fit(make, per_unit * cnt * len(pts) if per_unit else None)
             g["bits"] = bits
             est = max(sum(map(len, us)) / (len(us) * d), stats.get(n, [0, 0])[0] / gap_s)
+            g["bps"] = est
+            # the gap's last group is made here: a donor whose sound ends inside it refuses in the plan, not in the last block, and
+            # its units (kept for that block) give the original's next major sync its check byte now
+            jl = (N - 1) // THD_MAJOR_UNITS * THD_MAJOR_UNITS
+            j2 = max(0, jl - 1200)  # from a second before: an encode of a few units alone comes out silent
+            g["last"] = thd_make(t, idx, j2, N - j2, bits)[jl - j2:]
+            g["seal"] = thd_seal(t, g["last"])
+            tvoids.extend(g["seal"])
             aux_enc.append((t, idx))
             blk = True
         else:
             bits, blk = thd_put(t, idx), False
-        lo_, hi_ = tk(g["g1"]), tk(g["g1"] + (N - 1) * d) + 1
+        lo_, hi_ = tk(g["g1"]), tk(g["g1"] + (N - 1) * d) + 2  # a block rounds from the gap start: a half-ms tie can land one tick late
         lay[n] = (min(lo_n, lo_), max(hi_n, hi_), (lay.get(n) or (0, 0, ivt))[2])
         tvoids.extend(tv)
         thd_note(s, bits, N, post, len(tv), blk)
@@ -7765,26 +7777,35 @@ def _plan(a, rep, work, beside, due):
         if bits < THD_BITS[0]:
             s["notes"].append("TrueHD encode kept to the bytes the original's units took: %d of 24 significant bits, dithered" % bits)
 
+    def thd_seal(t, tail):
+        """the Void patches that set the check byte of the original's major sync after the stretch (it carries the byte of the samples
+        it had before) to ours: tail, our units from the stretch's last major sync on"""
+        n = t["number"]
+        post = thd_ctx[n][0]
+        buf = orig._read(nxt[0], nxt[1] - nxt[0])
+        at = buf.find(post[-1][2])
+        if at < 0 or len(post[-1][2]) <= 32:
+            return []
+        try:
+            with tempfile.TemporaryDirectory(dir=work) as td:
+                fixed = thd_restart(post[-1][2], None, thd_running_check(os.path.join(td, "chk.thd"), [], tail + [post[-1][2]]))
+            return [(nxt[0] + at + k, fixed[k]) for k in range(len(fixed)) if fixed[k] != post[-1][2][k]]
+        except ToolError as e:  # a decoder only warns of the wrong byte: the stretch still plays
+            strat[n]["notes"].append("TrueHD: the original's next major sync keeps its check byte (%s)" % e)
+            return []
+
     def thd_put(t, idx):
         """track t's whole gap encoded now (thd_track's run), its units into aux, the check byte of the original's next major sync
         set to ours (a Void patch). Returns the significant bits"""
-        n, s = t["number"], strat[t["number"]]
-        g, (post, per_unit, _nv) = thd[n], thd_ctx[n]
+        n = t["number"]
+        g, (_post, per_unit, _nv) = thd[n], thd_ctx[n]
         N, d = g["N"], g["d"]
         us, bits = thd_fit(lambda b: thd_make(t, idx, 0, N, b), per_unit * N if per_unit else None)
         for j, x in enumerate(us):
             aux.append((n, tk(g["g1"] + j * d), x, tk(d)))
-        # the original's major sync after the stretch carries the check byte of the samples it had before: set it to ours, in place
-        buf = orig._read(nxt[0], nxt[1] - nxt[0])
-        at = buf.find(post[-1][2])
-        if at >= 0 and len(post[-1][2]) > 32:
-            m0 = max(j for j, x in enumerate(us) if frame_sync(t["codec"], x))  # the byte covers no more: a long gap is not decoded whole
-            try:
-                with tempfile.TemporaryDirectory(dir=work) as td:
-                    fixed = thd_restart(post[-1][2], None, thd_running_check(os.path.join(td, "chk.thd"), [], us[m0:] + [post[-1][2]]))
-                tvoids.extend((nxt[0] + at + k, fixed[k]) for k in range(len(fixed)) if fixed[k] != post[-1][2][k])
-            except ToolError as e:  # a decoder only warns of the wrong byte: the stretch still plays
-                s["notes"].append("TrueHD: the original's next major sync keeps its check byte (%s)" % e)
+        for x in g.pop("seal", ()):  # the blocks' patch: this encode's is the one that stays
+            tvoids.remove(x)
+        tvoids.extend(thd_seal(t, us[max(j for j, x in enumerate(us) if frame_sync(t["codec"], x)):]))  # the byte covers no more: a long gap is not decoded whole
         return bits
 
     head_enc = {}   # HE-AAC track -> (ss of the first block, seconds the encode runs before the gap start, ticks voided)
@@ -8080,9 +8101,30 @@ def _plan(a, rep, work, beside, due):
         if hevc and enc != "libx265" and (note := own_note(orig, vcues, vtn, A, nal_len)) not in keep_ps:
             keep_ps += note  # rebuilt key frames carry the same side data as the original's
         ps_est += len(keep_ps)
-        if blocks and not long_gap and any(  # the trials' sound and the made packets must fit each interval, else all is made whole
-                room_left(room_bytes(ivs, i, aux_by[i], kidx, N, ps_est, pid, fb)[1], est_bps, secs(iv["end_t"] - iv["t"]))
-                < ROOM_MIN for i, iv in enumerate(ivs)):
+        def thd_real(iv):  # bytes a second of the TrueHD blocks' units in interval iv, made now (the probes' average may overrate a quiet one)
+            r = 0.0
+            for t, idx in aux_enc:
+                g = thd.get(t["number"])
+                if g:
+                    a0 = max(0, int((secs(iv["t"]) - g["g1"]) / g["d"]))
+                    b0 = min(g["N"], math.ceil((secs(iv["end_t"]) - g["g1"]) / g["d"]))
+                    j0 = a0 // THD_MAJOR_UNITS * THD_MAJOR_UNITS
+                    if b0 > a0:
+                        r += sum(map(len, thd_make(t, idx, j0, b0 - j0, g["bits"])[a0 - j0:])) / secs(iv["end_t"] - iv["t"])
+            return r
+
+        def too_full(i, iv):
+            sec, room = secs(iv["end_t"] - iv["t"]), room_bytes(ivs, i, aux_by[i], kidx, N, ps_est, pid, fb)[1]
+            if room_left(room, est_bps, sec) >= ROOM_MIN:
+                return False
+            own = sum(thd[t["number"]]["bps"] for t, _i in aux_enc if t["number"] in thd)
+            if not own:
+                return True
+            real = room_left(room, est_bps - own + thd_real(iv), sec)  # only the TrueHD estimate failed it: look at its real bytes
+            if real < ROOM_MIN:
+                rep.setdefault("warnings", []).append("interval %d: %d bytes of room left for its picture after the sound: all sound is made whole" % (i, real))
+            return real < ROOM_MIN
+        if blocks and not long_gap and any(too_full(i, iv) for i, iv in enumerate(ivs)):  # the sound and the made packets must fit each interval, else all is made whole
             n0 = len(aux)
             for t, idx in aux_enc:
                 put_whole(t, idx, *(lay.get(t["number"]) or (ivt[0], end_t))[:2])

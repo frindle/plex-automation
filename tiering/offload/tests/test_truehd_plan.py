@@ -190,9 +190,9 @@ def _flat(by, n=None):
     return sorted((x[0], x[1], x[2]) for iv in by for x in iv if n in (None, x[0]))
 
 
-def _blocks_setup(tmp_path, monkeypatch):
+def _blocks_setup(tmp_path, monkeypatch, skew=0, cut=()):
     monkeypatch.setattr(st, "frame_donor_ok", lambda *a, **k: False)  # the AC-3 is encoded, not copied as frames
-    orig, donor = files(tmp_path, monkeypatch, FIVE_ONE % 1, ac3=True, delay=0.5)
+    orig, donor = files(tmp_path, monkeypatch, FIVE_ONE % 1, ac3=True, delay=0.5, skew=skew, cut=cut)
     with monkeypatch.context() as m:
         whole, _log, rep = plan(tmp_path, m, orig, donor)  # no viewer ramp: all of it is made in the plan
     assert whole is not None and whole.aux_blocks is None and not whole.aux_enc, rep
@@ -214,10 +214,10 @@ def test_a_short_gap_with_a_ramp_makes_its_plain_sound_as_blocks_and_keeps_a_tru
     assert all(abs(a[0] - b[0]) <= 1 for a, b in zip(got, want))  # the same packets at the same times
 
 
-def _thd_blocks(tmp_path, monkeypatch):
+def _thd_blocks(tmp_path, monkeypatch, skew=0):
     """(ramped plan with probes short enough for the 3 s gap to be blocks, the same plan with no ramp (all whole), the TrueHD track's number, log)"""
     monkeypatch.setattr(st, "THD_PROBE_UNITS", 480)
-    orig, donor, whole = _blocks_setup(tmp_path, monkeypatch)
+    orig, donor, whole = _blocks_setup(tmp_path, monkeypatch, skew)
     S, log, rep = plan(tmp_path, monkeypatch, orig, donor)
     assert S is not None, rep
     assert _numbers(S)["A_TRUEHD"] in [t["number"] for t, _i in S.aux_enc], "the TrueHD track is not made in blocks"
@@ -259,10 +259,11 @@ def test_blocks_that_overfill_an_interval_encode_the_truehd_whole_through_its_ow
     assert not any("blocks made as played" in x for x in S.strat[thd]["notes"]) and len([x for x in S.strat[thd]["notes"] if x.startswith("TrueHD encode of")]) == 1
 
 
-def test_a_short_gaps_truehd_blocks_in_any_order_join_into_the_whole_encodes_units_with_its_input_timing(av1_ffmpeg, tmp_path, monkeypatch):  # noqa: F811
+@pytest.mark.parametrize("skew", [0, 0.003])  # the original's sound 3 ms after its video: the last unit's tick lies on a half-ms tie
+def test_a_short_gaps_truehd_blocks_in_any_order_join_into_the_whole_encodes_units_with_its_input_timing(av1_ffmpeg, tmp_path, monkeypatch, skew):  # noqa: F811
     monkeypatch.setattr(st, "PRE_ROLL_S", 0.25)
     monkeypatch.setattr(st, "aux_step_ms", lambda t: 1)
-    S, whole, thd, _log, _f = _thd_blocks(tmp_path, monkeypatch)
+    S, whole, thd, _log, _f = _thd_blocks(tmp_path, monkeypatch, skew)
     n_iv = len(S.ivt)
     assert n_iv >= 3
     got = []
@@ -427,3 +428,32 @@ def test_the_first_copied_dts_frame_is_kept_when_the_gap_s_edge_was_worked_out_a
     assert S.strat[2]["strategy"] == "frames", S.strat[2]
     ts = [t for t, _d in aux_of(S, 2)]
     assert abs(ts[0] - edge[0]) <= 1 and all(10 <= b - a <= 11 for a, b in zip(ts, ts[1:])), ts[:4]
+
+
+def test_the_blocks_set_the_originals_next_sync_the_check_byte_the_whole_path_does(av1_ffmpeg, tmp_path, monkeypatch):  # noqa: F811
+    S, whole, thd, _log, _f = _thd_blocks(tmp_path, monkeypatch)
+    assert whole.tvoids and sorted(x[0] for x in S.tvoids) == sorted(x[0] for x in whole.tvoids)  # the same bytes patched (the byte's value follows the dither)
+
+
+def test_a_donor_whose_sound_ends_in_the_last_third_of_a_blocks_gap_is_refused_in_the_plan(av1_ffmpeg, tmp_path, monkeypatch):  # noqa: F811
+    monkeypatch.setattr(st, "THD_PROBE_UNITS", 480)
+    monkeypatch.setattr(st, "frame_donor_ok", lambda *a, **k: False)
+    orig, donor = files(tmp_path, monkeypatch, FIVE_ONE % 1, delay=0.5, cut=("-t", "16"))  # its sound ends about 2.85 s into the 3 s gap, after the last probe
+    monkeypatch.setattr(st, "live_ramp", lambda a, vt: st.LIVE_RAMP_S)
+    S, _log, rep = plan(tmp_path, monkeypatch, orig, donor)
+    assert S is None and "(A_TRUEHD) cannot be encoded" in rep["result"], rep
+
+
+def test_a_quiet_interval_does_not_send_the_truehd_blocks_back_to_the_whole_encode(av1_ffmpeg, tmp_path, monkeypatch):  # noqa: F811
+    seen = []
+    real = st.room_left
+    monkeypatch.setattr(st, "room_left", lambda room, est, secs: seen.append(est) or real(room, est, secs))
+    real_plan, real_run = st.plan, st.audio_run
+    S, _whole, thd, _log, (orig, donor) = _thd_blocks(tmp_path, monkeypatch)
+    monkeypatch.setattr(st, "plan", real_plan)  # plan() wraps them again
+    monkeypatch.setattr(st, "audio_run", real_run)
+    avg = seen[0]  # the estimate the first plan charged every interval
+    monkeypatch.setattr(st, "room_left", lambda room, est, secs: st.ROOM_MIN - 1 if est == avg else st.ROOM_MIN)  # the average fails, the real bytes fit
+    S, _log, rep = plan(tmp_path, monkeypatch, orig, donor)
+    assert S is not None and thd in [t["number"] for t, _i in S.aux_enc] and S.aux_blocks, rep
+
