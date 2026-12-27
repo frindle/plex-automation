@@ -559,7 +559,8 @@ class _GpuGaveUp(Exception):
 _DEVICE = re.compile(r"(?i)device failed|no capable device|OpenEncodeSession|out of memory|cannot allocate|"
                      r"temporarily unavailable|no such device|device or resource busy|too many (?:open )?(?:encode )?sessions")
 _BAD_DATA = re.compile(r"(?i)invalid data found|error while decoding|moov atom not found|truncated|corrupt|"
-                       r"frames still bigger than their slots")  # the last: every encode of these pictures ends the same
+                       r"frames still bigger than their slots|"
+                       r"the donor's track \d+ fails in its block")  # the last: every encode of these pictures ends the same
 
 
 def _blame(e) -> str:
@@ -1372,11 +1373,15 @@ class Rescue:
             S.refill_deadline = time.monotonic() + sx.chunk_play_s(S, c0) - LIVE_LEAD_S  # as the loop sets it for a piece
 
             def early_piece():
+                t = time.monotonic()
                 try:
                     box["got"] = self._build_piece(S, c0, enc)
                 except BaseException as e:  # noqa: BLE001  # raised where the loop takes it, as a build there would
                     box["err"] = e
-            first = (c0, threading.Thread(target=early_piece, name=f"first-{self.id[:8]}", daemon=True), box, time.monotonic())
+                box["took"] = time.monotonic() - t
+            clk = getattr(S, "clock", None) or {}  # the counters and the clock as the build starts: its line reports from here
+            first = (c0, threading.Thread(target=early_piece, name=f"first-{self.id[:8]}", daemon=True), box, time.monotonic(),
+                     (clk.get("enc_wall", 0.0), clk.get("aux_wall", 0.0), self._src_stats()))
             first[1].start()
             threading.Thread(target=_presync, args=(self.stub,), name=f"presync-{self.id[:8]}", daemon=True).start()
         # 2. the record first: from here on the stub holds rebuilt bytes. The chunks of the stretch, and
@@ -1403,32 +1408,33 @@ class Rescue:
             raise
         log.info("live stitch of %s: record: edges+late %.1f s, lock %.1f s, save %.1f s, hold %.1f s, void %.1f s", self.id[:8],
                  t_r - t_e, t_k - t_r, t_s - t_k, t_h - t_s, time.monotonic() - t_h)
-        # 3. the chunks, the one a viewer waits at first. Pieces an earlier try wrote stay: each lies
-        # between two of the original's cues (the same ones whatever the release or encoder), so the
-        # rest joins them, and a viewer who read them reads on without a seam
-        if job.get("built_n") != len(S.chunks):  # never expected: the cut of the stretch moved
-            job["built"], job["built_n"] = {}, len(S.chunks)
-        if not job["built"]:
-            job["built_copy"] = getattr(S, "copy_video", False)  # how the pieces this try writes are made (see the plan's video_copy)
-        elif job["built_copy"] is False and getattr(S, "copy_video", False):  # never expected: the plan was told to encode
-            raise sx.Refuse("the pieces written are encoded and this release's plan copies the picture")
-        built = job["built"]  # piece index -> (position, length) of what an earlier try wrote
-        index, written = [], []
-        if built:
-            with open(self.stub, "rb") as f:
-                for pos, n in sorted(built.values()):
-                    f.seek(pos)
-                    index += _index(S, f.read(n), pos)
-                    written.append((pos, pos + n))
-            with self._writing():
-                self._list(job, written)  # the step above held them again: readers have them back
-        todo = [c for c in range(len(S.chunks)) if c not in built]
-        fd = os.open(self.stub, os.O_WRONLY)
-        t_log = time.monotonic()
-        gop = {"gops": 0, "passes": 0, "gop_s": 0.0, "dec_s": 0.0, "enc_s": 0.0, "frames": 0}  # an mp4's per-GOP timings
-        times, src0 = [], self._src_stats()  # this stretch's piece build seconds; the source's counters at the piece's start
-        lead = None  # (t0, play built, the job's "at" it started for): the viewer's lead on the picture built
+        fd = None
         try:
+            # 3. the chunks, the one a viewer waits at first. Pieces an earlier try wrote stay: each lies
+            # between two of the original's cues (the same ones whatever the release or encoder), so the
+            # rest joins them, and a viewer who read them reads on without a seam
+            if job.get("built_n") != len(S.chunks):  # never expected: the cut of the stretch moved
+                job["built"], job["built_n"] = {}, len(S.chunks)
+            if not job["built"]:
+                job["built_copy"] = getattr(S, "copy_video", False)  # how the pieces this try writes are made (see the plan's video_copy)
+            elif job["built_copy"] is False and getattr(S, "copy_video", False):  # never expected: the plan was told to encode
+                raise sx.Refuse("the pieces written are encoded and this release's plan copies the picture")
+            built = job["built"]  # piece index -> (position, length) of what an earlier try wrote
+            index, written = [], []
+            if built:
+                with open(self.stub, "rb") as f:
+                    for pos, n in sorted(built.values()):
+                        f.seek(pos)
+                        index += _index(S, f.read(n), pos)
+                        written.append((pos, pos + n))
+                with self._writing():
+                    self._list(job, written)  # the step above held them again: readers have them back
+            todo = [c for c in range(len(S.chunks)) if c not in built]
+            fd = os.open(self.stub, os.O_WRONLY)
+            t_log = time.monotonic()
+            gop = {"gops": 0, "passes": 0, "gop_s": 0.0, "dec_s": 0.0, "enc_s": 0.0, "frames": 0}  # an mp4's per-GOP timings
+            times, src0 = [], self._src_stats()  # this stretch's piece build seconds; the source's counters at the piece's start
+            lead = None  # (t0, play built, the job's "at" it started for): the viewer's lead on the picture built
             while todo:
                 c = self._next(S, job, todo)
                 todo.remove(c)
@@ -1443,19 +1449,31 @@ class Rescue:
                     done = len(S.chunks) - len(todo) - 1
                     log.info("live stitch of %s: %d of %d pieces built, %.0f s of %.0f s in %.0f s of work%s", self.id[:8],
                              done, len(S.chunks), S.gap_s * done / len(S.chunks), S.gap_s, t_log - t0, _gop_text(gop, getattr(S, "fr_r", 24)))
+                wait = 0.0
+                if first and first[0] != c:
+                    t_j = time.monotonic()
+                    first[1].join()  # one build at a time: nothing on S is locked; the first piece keeps its result for its turn
+                    wait = time.monotonic() - t_j
                 t_p, enc0 = time.monotonic(), (getattr(S, "clock", None) or {}).get("enc_wall", 0.0)
                 aux0 = (getattr(S, "clock", None) or {}).get("aux_wall", 0.0)
                 src0 = self._src_stats()
+                took = None
                 if first and first[0] == c:  # built beside the record
+                    t_p, (enc0, aux0, src0) = first[3], first[4]
+                    t_j = time.monotonic()
                     first[1].join()
+                    wait = time.monotonic() - t_j
+                    took = first[2].get("took")
                     if "err" in first[2]:
                         raise first[2]["err"]
                     (pos, blob, per), first = first[2]["got"], None
                 else:
                     pos, blob, per = self._build_piece(S, c, enc)
                 t_b = time.monotonic()
-                self._slow_piece(S, c, t_b - t_p, times, src0)
-                times.append(t_b - t_p)
+                if took is None:
+                    took = t_b - t_p
+                self._slow_piece(S, c, took, times, src0)
+                times.append(took)
                 lead = (lead[0], lead[1] + play, lead[2])
                 log.info("live stitch of %s: piece %d lead %.1f s", self.id[:8], c, lead[0] + lead[1] - t_b)
                 for r in per if isinstance(per, list) else ():
@@ -1478,9 +1496,9 @@ class Rescue:
                     job["holds"] = 0
                     t_w = time.monotonic()
                     self._list(job, written)  # the bytes are on disk: now the chunks they complete
-                log.info("live stitch of %s: piece %d: build %.1f s (encodes %.1f s, aux %.1f s), write+list %.1f s (lock %.1f s, pwrite %.1f s, fdatasync %.1f s, list %.1f s), %.1f s, %d bytes",
-                         self.id[:8], c, t_b - t_p, (getattr(S, "clock", None) or {}).get("enc_wall", 0.0) - enc0,
-                         (getattr(S, "clock", None) or {}).get("aux_wall", 0.0) - aux0,
+                log.info("live stitch of %s: piece %d: build %.1f s (encodes %.1f s, aux %.1f s, waited %.1f s at the join), write+list %.1f s (lock %.1f s, pwrite %.1f s, fdatasync %.1f s, list %.1f s), %.1f s, %d bytes",
+                         self.id[:8], c, took, (getattr(S, "clock", None) or {}).get("enc_wall", 0.0) - enc0,
+                         (getattr(S, "clock", None) or {}).get("aux_wall", 0.0) - aux0, wait,
                          time.monotonic() - t_b, t_k - t_l, t_s - t_k, t_y - t_s, time.monotonic() - t_w,
                          time.monotonic() - t_p, len(blob))
                 index += _index(S, blob, pos)
@@ -1490,7 +1508,8 @@ class Rescue:
         finally:
             if first:
                 first[1].join()  # a stop or failure before its turn: no build runs on
-            os.close(fd)
+            if fd is not None:
+                os.close(fd)
         crc = S.orig.cues_crc if cpatch else None
         self._own(job, patches + cpatch)
         # every patched byte, and the whole cues body the new CRC covers, must be the original's

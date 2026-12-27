@@ -3478,6 +3478,30 @@ def test_a_record_that_fails_joins_the_piece_built_beside_it_and_writes_nothing(
     assert open(stub.path, "rb").read()[5 * KIB:7 * KIB] == b"\xaa" * (2 * KIB)
 
 
+def test_the_piece_built_beside_a_slow_record_logs_its_own_build_seconds(stub, monkeypatch, caplog):
+    caplog.set_level("INFO", logger="tiering.livestitch")
+    save = ls.Rescue._save
+
+    def slow_save(self, *a):
+        time.sleep(0.6)  # the record outlasts the build: the loop reaches the piece when it is done
+        return save(self, *a)
+
+    def build(S, c):
+        if c == 0:
+            time.sleep(0.5)
+        return _build(S, c)
+    monkeypatch.setattr(ls.Rescue, "_save", slow_save)
+    r = _rescue(stub, [], build=build)
+    try:
+        assert r.take(4)
+        r.seen(set(range(14)) - {4})
+        _wait(r)
+    finally:
+        r.close()
+    line = next(x.getMessage() for x in caplog.records if "piece 0: build" in x.getMessage())
+    assert float(line.split("piece 0: build ")[1].split(" s")[0]) >= 0.4 and "waited" in line
+
+
 def test_a_viewer_elsewhere_gets_his_piece_first_and_the_one_built_beside_the_record_keeps_its_turn(stub, monkeypatch):
     nxt, builds, order = ls.Rescue._next, [], []
 
@@ -3485,9 +3509,27 @@ def test_a_viewer_elsewhere_gets_his_piece_first_and_the_one_built_beside_the_re
         order.append(len(todo))
         return {1: 1, 2: 0}.get(len(order), nxt(self, S, job, todo))
 
+    now, peak, lock, at_save = [0], [0], threading.Lock(), []
+
     def build(S, c):
         builds.append(c)
-        return _build(S, c)
+        with lock:
+            now[0] += 1
+            peak[0] = max(peak[0], now[0])
+        try:
+            if c == 1:
+                time.sleep(0.6)  # still building when the loop reaches piece 0
+            return _build(S, c)
+        finally:
+            with lock:
+                now[0] -= 1
+    save = ls.Rescue._save
+
+    def save_(self, *a):
+        time.sleep(0.2)
+        at_save.append(list(builds))
+        return save(self, *a)
+    monkeypatch.setattr(ls.Rescue, "_save", save_)
     monkeypatch.setattr(ls.Rescue, "_next", pick)
     r = _rescue(stub, [], build=build)
     try:
@@ -3497,6 +3539,8 @@ def test_a_viewer_elsewhere_gets_his_piece_first_and_the_one_built_beside_the_re
     finally:
         r.close()
     assert sorted(builds) == [0, 1] and builds.count(1) == 1  # nothing built twice
+    assert peak[0] == 1  # one build at a time: nothing on the plan is locked
+    assert at_save and at_save[0] == [1]  # piece 1 was started before the record was saved
     assert open(stub.path, "rb").read()[5 * KIB:7 * KIB] == b"\xaa" * (2 * KIB)
 
 

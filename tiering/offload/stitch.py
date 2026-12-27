@@ -4861,6 +4861,29 @@ def aux_whole(t, pk, dur, after):
     return pk
 
 
+def aux_trial_spans(gl):
+    """(start, seconds) of the trial encodes plan() runs for a sound track made in blocks, in a gap of gl seconds: its
+    start, and (a gap over 3 s) its end, where a track that ends inside the gap shows (aux_whole) before a piece is written"""
+    return ((0.0, 1.0), (gl - 2.0, 2.0)) if gl > 3.0 else ((0.0, 1.0),)
+
+
+def aux_est_bps(pk, own_bps):
+    """bytes a second of a sound track's trial packets pk, or the original track's own rate when that is higher
+    (a variable-rate codec's first second may be quiet)"""
+    return max(sum(len(x[1]) for x in pk), own_bps)
+
+
+def room_left(room, est_bps, secs):
+    """the picture's bytes of an interval of `secs` seconds that has `room` after the trials' sound is counted in"""
+    return room - est_bps * secs
+
+
+def text_asis(t, idx, rtr):
+    """whether text track t is taken from replacement stream idx as it is (same format), not through ffmpeg"""
+    rt = [x for x in rtr if x["type"] == t["type"]]
+    return t["type"] == 17 and idx < len(rt) and rt[idx]["codec"] == t["codec"] and not rt[idx].get("enc")
+
+
 def thd_finish(t, g, pk, j0, cnt):
     """units j0 .. j0+cnt-1 of track t's run g (thd_track's) from the packets pk of its encode: each with the input timing the
     original's units continue, the major syncs with the output timing and the first one's check bytes (g["lc"]) as well"""
@@ -6785,8 +6808,8 @@ def aux_block(S, i0, i1):
         try:
             pk, differs = S.aux_make(t, idx, secs(lo_n) + S.off + ms / 1000, secs(hi_b - lo_n) - ms / 1000 + over, out)
         except ToolError as e:
-            if n in S.aux_made or t["type"] == 2:  # plan()'s 1 s trial passed: this block's encode failed, not the track
-                raise
+            if n in S.aux_made or t["type"] == 2:  # plan()'s trials passed: this block's encode failed, not the track
+                raise ToolError("the donor's track %d fails in its block: %s" % (n, e)) from e  # the donor's fault: the next release
             s["strategy"] = "none"
             S.rep.setdefault("unmatched", []).append(
                 {"track": n, "codec": t["codec"], "lang": t["lang"], "why": [str(e)[:200]]})
@@ -6820,7 +6843,7 @@ def aux_block(S, i0, i1):
 
 
 def aux_fill(S, c):
-    """long gap: the block of chunk c is in S.aux_by, made now when it is not there. The AUX_KEEP blocks
+    """long gap, or short with a live ramp: the block of chunk c is in S.aux_by, made now when it is not there. The AUX_KEEP blocks
     used last stay (S.aux_have, oldest first): a viewer who seeks leaves a block half built and comes
     back to it. Returns the block's index."""
     b = S.aux_of[c]
@@ -7103,7 +7126,7 @@ def plan(a, rep, work):
     """decide everything the chunks of one rebuild share (alignment, per-track strategy, the other tracks'
     packets, the video's byte room and rate per chunk); no video is encoded here.
 
-    A gap longer than AUX_BLOCK_S is not read or encoded here at all: its first piece must not wait for
+    A gap longer than AUX_BLOCK_S (or a short one with a live ramp: `fast` below) is not read or encoded here at all: its first piece must not wait for
     work that grows with the gap. The other tracks' packets are made block by block and each chunk's rate
     with its block, when build_chunk first needs them (aux_block). Its picture is encoded: a copy needs
     every keyframe of the gap checked against the cues before the first piece."""
@@ -7462,7 +7485,7 @@ def _plan(a, rep, work, beside, due):
         if orig.tracks[n]["type"] != 1:
             aux += pk
     unmatched = []
-    aux_enc = []  # long gap: (track, replacement stream) of the tracks encoded block by block
+    aux_enc = []  # a long gap, or a short one with a live ramp: (track, replacement stream) of the tracks encoded block by block
     # each encoded sound track's own offset, when its pair of streams is not the first pair `off` was measured on
     adj, oaud = {}, [t["number"] for t in otr if t["type"] == 2]
     for t in otr:
@@ -7589,7 +7612,7 @@ def _plan(a, rep, work, beside, due):
         if t["codec"] == "A_TRUEHD" and t["number"] in thd:
             return thd_block(t, idx, ss, dur), False
         rt = [x for x in rtr if x["type"] == t["type"]]
-        if t["type"] == 17 and idx < len(rt) and rt[idx]["codec"] == t["codec"] and not rt[idx].get("enc"):
+        if text_asis(t, idx, rtr):
             # as they are: ffmpeg reads on to the track's next line, past the window, with few lines the rest of the film
             # shortcut: other text formats still go through ffmpeg, until a release with one is seen to be slow
             lo = ss + adj.get(t["number"], 0.0) - so + _mkv_start(rm)
@@ -7805,7 +7828,7 @@ def _plan(a, rep, work, beside, due):
             unmatched.append({"track": n, "codec": t["codec"], "lang": t["lang"], "why": [str(e)[:200]]})
 
     # a short gap with a viewer waiting on a ramp: its plain sound and text are made as blocks too, as a long gap's are
-    # (copies, frames, TrueHD and HE-AAC stay whole: bit depth, edges and reservoir differ between blocks)
+    # (copies, frames, TrueHD, HE-AAC, MP3 and text of another format stay whole: bit depth, edges and reservoir differ between blocks)
     fast = bool(ramp) and not long_gap and strat[vtn]["strategy"] != "copy" and sum(x["type"] == 1 for x in otr) == 1
     est_bps = 0  # bytes per second the 1 s trials of the block tracks made
     for t in otr:
@@ -7840,11 +7863,16 @@ def _plan(a, rep, work, beside, due):
             except ToolError as e:  # left out, the gap would play silent (lab 2891)
                 raise Refuse("audio track %d (%s): %s" % (n, t["codec"], str(e)[:900]))
             hi_n = lay[n][1]
-        if long_gap or fast and (t["type"] == 17 or not fdk_profile(t) and t["codec"] != "A_MPEG/L3"):
+        if long_gap or fast and (text_asis(t, idx, rtr) if t["type"] == 17 else not fdk_profile(t) and t["codec"] != "A_MPEG/L3"):
             if t["type"] == 2:  # its blocks are made as the viewer reaches them: an encode that fails, fails here, not as silence then
-                try:
-                    pk, _d = aux_make(t, idx, secs(lo_n) + off, 1.0, out)  # the encoder its blocks use (fdkaac for HE-AAC)
-                    est_bps += sum(len(x[1]) for x in pk)
+                gl = secs(hi_n - lo_n)
+                try:  # the start and (a gap over 3 s) the end of the gap: a track that ends inside it refuses here, not as a block later
+                    for st, d in aux_trial_spans(gl):
+                        pk, _d = aux_make(t, idx, secs(lo_n) + off + st, d, out)  # the encoder its blocks use (fdkaac for HE-AAC)
+                        if st == 0.0:  # a variable-rate codec: the original's own rate counts when higher
+                            est_bps += aux_est_bps(pk, stats.get(n, [0, 0])[0] / gap_s)
+                        elif not pk:
+                            raise ToolError("the encode of audio track %d ends before the end of the gap" % n)
                 except ToolError as e:
                     raise Refuse("audio track %d (%s) cannot be encoded: %s" % (n, t["codec"], str(e)[:200]))
                 finally:
@@ -8028,8 +8056,8 @@ def _plan(a, rep, work, beside, due):
             keep_ps += note  # rebuilt key frames carry the same side data as the original's
         ps_est += len(keep_ps)
         if blocks and not long_gap and any(  # the trials' sound and the made packets must fit each interval, else all is made whole
-                room_bytes(ivs, i, aux_by[i], kidx, N, ps_est, pid, fb)[0] + est_bps * secs(iv["end_t"] - iv["t"])
-                > iv["end_pos"] - iv["pos"] for i, iv in enumerate(ivs)):
+                room_left(room_bytes(ivs, i, aux_by[i], kidx, N, ps_est, pid, fb)[1], est_bps, secs(iv["end_t"] - iv["t"]))
+                < ROOM_MIN for i, iv in enumerate(ivs)):
             n0 = len(aux)
             for t, idx in aux_enc:
                 put_whole(t, idx, *(lay.get(t["number"]) or (ivt[0], end_t))[:2])
@@ -8082,7 +8110,7 @@ def _plan(a, rep, work, beside, due):
         aud_drop=aud_drop, head_drop=head_drop, drop_lead=dropped if vt["codec"] in ("V_MPEG4/ISO/AVC", "V_MPEG2") else [],  # HEVC RASL stay: the BLA at B skips them
         sps_shared=sps_shared, tvoids=tvoids, meta=meta, fb=fb, rpus=rpus, cc=cc, xpatch=xpatch, xkey=xkey,
         copy_video=strat[vtn]["strategy"] == "copy",
-        # a long gap: what aux_block and build_chunk make the other tracks' packets and the rates from
+        # a long gap, or a short one with a live ramp: what aux_block and build_chunk make the other tracks' packets and the rates from
         aux_blocks=aux_blocks, aux_of=aux_of, aux_have=[], aux_done=set(), aux_made=set(), aux_enc=aux_enc, thd_edges={},
         ahash=getattr(a, "ahash", None), otracks=orig.tracks, aux_cmd=aux_cmd, aux_make=aux_make, lay=lay, tol=tol, edge=edge, rm=rm, rmap=rmap, toffs=toffs, off=off, kept_by=kept_by, ps_est=ps_est)
 

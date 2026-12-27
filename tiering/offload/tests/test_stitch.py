@@ -4696,3 +4696,30 @@ def test_an_early_fit_that_refuses_the_donor_hands_the_refusal_to_the_plan_but_a
     monkeypatch.setattr(st, "donor_fit", torn)
     with pytest.raises(OSError):
         st.early_fit("o.mkv", "http://r", 100.0, 7)  # reaches livestitch's go(): the plan fits afresh
+
+
+def test_a_block_track_is_tried_at_the_end_of_the_gap_too_and_judged_by_its_highest_rate():
+    assert st.aux_trial_spans(2.5) == ((0.0, 1.0),) and st.aux_trial_spans(362.0) == ((0.0, 1.0), (360.0, 2.0))
+    pk = [(0.0, b"x" * 100, None)] * 3
+    assert st.aux_est_bps(pk, 50.0) == 300 and st.aux_est_bps(pk, 900.0) == 900  # a quiet first second of a variable-rate codec
+    # the sound alone fitting is not enough: the picture keeps ROOM_MIN bytes
+    assert st.room_left(10_000, 1000, 5.0) >= st.ROOM_MIN and st.room_left(6_000, 1000, 5.0) < st.ROOM_MIN
+
+
+def test_only_text_in_the_donors_own_format_is_made_in_blocks_of_a_short_gap():
+    rtr = [{"type": 17, "codec": "S_TEXT/UTF8"}, {"type": 17, "codec": "S_TEXT/UTF8", "enc": 1}]
+    t = {"type": 17, "codec": "S_TEXT/ASS"}
+    assert not st.text_asis(t, 0, rtr) and not st.text_asis(dict(t, codec="S_TEXT/UTF8"), 1, rtr)
+    assert st.text_asis(dict(t, codec="S_TEXT/UTF8"), 0, rtr) and not st.text_asis({"type": 2, "codec": "A_AC3"}, 0, rtr)
+
+
+def test_a_block_whose_sound_fails_is_the_donors_fault_not_the_gpus(tmp_path, monkeypatch):
+    from tiering.offload import livestitch as ls
+    S, _encs, _reads = _long_gap(tmp_path, monkeypatch)
+
+    def bad(t, idx, ss, dur, out):
+        raise st.ToolError("the encode of audio track 2 ends 3.0 s into the 10.0 s asked for")
+    S.aux_make = bad
+    with pytest.raises(st.ToolError) as ei:
+        st.aux_block(S, 3, 6)
+    assert ls._blame(ei.value) == "donor"
