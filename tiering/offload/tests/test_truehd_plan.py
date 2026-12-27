@@ -200,7 +200,7 @@ def _blocks_setup(tmp_path, monkeypatch):
     return orig, donor, whole
 
 
-def test_a_short_gap_with_a_ramp_makes_its_plain_sound_as_blocks_and_keeps_the_truehd_whole(av1_ffmpeg, tmp_path, monkeypatch):  # noqa: F811
+def test_a_short_gap_with_a_ramp_makes_its_plain_sound_as_blocks_and_keeps_a_truehd_gap_of_under_three_probes_whole(av1_ffmpeg, tmp_path, monkeypatch):  # noqa: F811
     orig, donor, whole = _blocks_setup(tmp_path, monkeypatch)
     S, _log, rep = plan(tmp_path, monkeypatch, orig, donor)
     assert S is not None, rep
@@ -212,6 +212,68 @@ def test_a_short_gap_with_a_ramp_makes_its_plain_sound_as_blocks_and_keeps_the_t
     want = [(x[1], x[2]) for x in _flat(whole.aux_by, ac3)]
     assert len(got) == len(want) > 0 and [d for _t, d in got] == [d for _t, d in want]
     assert all(abs(a[0] - b[0]) <= 1 for a, b in zip(got, want))  # the same packets at the same times
+
+
+def _thd_blocks(tmp_path, monkeypatch):
+    """(ramped plan with probes short enough for the 3 s gap to be blocks, the same plan with no ramp (all whole), the TrueHD track's number, log)"""
+    monkeypatch.setattr(st, "THD_PROBE_UNITS", 480)
+    orig, donor, whole = _blocks_setup(tmp_path, monkeypatch)
+    S, log, rep = plan(tmp_path, monkeypatch, orig, donor)
+    assert S is not None, rep
+    assert _numbers(S)["A_TRUEHD"] in [t["number"] for t, _i in S.aux_enc], "the TrueHD track is not made in blocks"
+    return S, whole, _numbers(S)["A_TRUEHD"], log, (orig, donor)
+
+
+def test_a_short_truehd_gap_with_a_ramp_goes_to_blocks_and_without_one_stays_whole(av1_ffmpeg, tmp_path, monkeypatch):  # noqa: F811
+    S, whole, thd, _log, _f = _thd_blocks(tmp_path, monkeypatch)
+    assert thd in [t["number"] for t, _i in S.aux_enc] and S.aux_blocks and not _flat(S.kept_by, thd) and not _flat(S.aux_by, thd)
+    assert any("blocks made as played" in x for x in S.strat[thd]["notes"])
+    assert not whole.aux_enc and _flat(whole.aux_by, thd)
+    assert not any("blocks made as played" in x for x in whole.strat[thd]["notes"])
+
+
+def test_the_room_check_counts_the_truehd_probes_bytes(av1_ffmpeg, tmp_path, monkeypatch):  # noqa: F811
+    seen = []
+    real = st.room_left
+    monkeypatch.setattr(st, "room_left", lambda room, est, secs: seen.append(est) or real(room, est, secs))
+    S, _whole, thd, log, _f = _thd_blocks(tmp_path, monkeypatch)
+    _budget, (us, _bits) = next(x[1:] for x in log if x[0] == "thd_fit")
+    assert seen and min(seen) >= sum(map(len, us)) / (len(us) / 1200)
+
+
+def test_blocks_that_overfill_an_interval_encode_the_truehd_whole_through_its_own_path(av1_ffmpeg, tmp_path, monkeypatch):  # noqa: F811
+    monkeypatch.setattr(st, "THD_PROBE_UNITS", 480)
+    orig, donor, whole = _blocks_setup(tmp_path, monkeypatch)
+    real, calls = st.room_bytes, []
+
+    def room(*a, **k):
+        r = real(*a, **k)
+        return (r[0], r[1] - 10 ** 9) if not calls and not calls.append(1) else r
+    monkeypatch.setattr(st, "room_bytes", room)
+    S, log, rep = plan(tmp_path, monkeypatch, orig, donor)
+    assert S is not None, rep
+    thd = _numbers(S)["A_TRUEHD"]
+    assert [x[0] for x in log].count("thd_fit") == 2  # the probes first, then the whole encode
+    assert S.aux_blocks is None and not S.aux_enc and len(_flat(S.aux_by, thd)) > 0
+    assert _flat(S.aux_by, thd) == _flat(whole.aux_by, thd) and sorted(S.tvoids) == sorted(whole.tvoids)  # units, check byte and voids as a plan without a ramp makes them
+    assert not any("blocks made as played" in x for x in S.strat[thd]["notes"]) and len([x for x in S.strat[thd]["notes"] if x.startswith("TrueHD encode of")]) == 1
+
+
+def test_a_short_gaps_truehd_blocks_in_any_order_join_into_the_whole_encodes_units_with_its_input_timing(av1_ffmpeg, tmp_path, monkeypatch):  # noqa: F811
+    monkeypatch.setattr(st, "PRE_ROLL_S", 0.25)
+    monkeypatch.setattr(st, "aux_step_ms", lambda t: 1)
+    S, whole, thd, _log, _f = _thd_blocks(tmp_path, monkeypatch)
+    n_iv = len(S.ivt)
+    assert n_iv >= 3
+    got = []
+    for k in reversed(range(n_iv)):  # the piece the viewer waits for first is not the first
+        got += [x for iv in st.aux_block(S, k, k + 1) for x in iv if x[0] == thd]
+    got.sort(key=lambda x: x[1])
+    want = sorted((x for iv in whole.aux_by for x in iv if x[0] == thd), key=lambda x: x[1])  # units of a tick keep their order (_flat sorts them by bytes)
+    assert len(got) == len(want) > 0  # no unit lost or doubled (their sizes differ with the bit depth and dither of each encode)
+    assert all(abs(a[1] - b[1]) <= 1 for a, b in zip(got, want))  # in order, on the original's grid
+    assert [x[2][2:4] for x in got] == [x[2][2:4] for x in want]  # each unit's input timing continues the one before
+    assert major(got[0][2]) and all(major(x[2]) for x in got[::16])  # syncs every 16 units, from the first
 
 
 def test_blocks_whose_sound_and_made_packets_overfill_an_interval_are_made_whole_as_before(av1_ffmpeg, tmp_path, monkeypatch):  # noqa: F811

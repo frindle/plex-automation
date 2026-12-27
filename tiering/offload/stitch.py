@@ -7701,13 +7701,16 @@ def _plan(a, rep, work, beside, due):
         ms = round((ss - off - lo_s) * 1000)  # aux_block's block start, whole milliseconds
         return [(thd_stamp(g["g1"] - lo_s, j0 + i, g["d"], ms), x, g["d"]) for i, x in enumerate(us)]
 
+    thd_ctx = {}  # TrueHD track -> (the original's units at B up to its next major sync, bytes a unit took, units voided)
+
     def thd_track(t, idx, lo_n, hi_n):
         """a TrueHD track rebuilt from whatever donor there is: its audio encoded to TrueHD in the original's layout and rate (the
         donor filter up- or downmixes), cut to whole access units on the original's own grid, the first a major sync at the
         gap's first unit, each with the input timing the original's continue. The original resumes at its next major sync (a
         decoder needs the state a sync gives; the units before it, in the cluster at B, become Voids), so the run ends on the unit
-        before it. A short gap is encoded here, at the first of THD_BITS that fits the bytes the original's units took; a long
-        gap's bit depth is chosen from encodes spread over it and its blocks are made as the viewer reaches them (thd_block)."""
+        before it. A short gap is encoded here (thd_put), at the first of THD_BITS that fits the bytes the original's units took;
+        a long gap's, or a short one's with a live ramp (`fast`) and over three probes, bit depth is chosen from encodes spread over
+        it and its blocks are made as the viewer reaches them (thd_block). Returns the bytes a second the probes took (0: whole)."""
         n, s = t["number"], strat[t["number"]]
         thd_guard(t)
         if secs(lo_n) + off < 0:
@@ -7732,7 +7735,9 @@ def _plan(a, rep, work, beside, due):
         thd_open(t, pre, g, work, lambda *a: thd_make(t, idx, *a), s["notes"])
         tv = seam_voids(orig._read(nxt[0], nxt[1] - nxt[0]), nxt[0], n, first=len(post) - 1)
         per_unit = stats.get(n, [0, 0])[0] / max(gap_s / d, 1)  # bytes the original's units took, a unit on average
-        if long_gap:
+        thd_ctx[n] = (post, per_unit, len(tv))
+        est = 0  # bytes a second of the probes' units: what the room check counts of a block track
+        if long_gap or fast and N > 3 * THD_PROBE_UNITS:  # a gap under three probes is encoded whole: they would cost more than it
             pts = [min(N - THD_PROBE_UNITS, int(N * f)) // THD_MAJOR_UNITS * THD_MAJOR_UNITS for f in (0.0, 1 / 3, 2 / 3)]
             pts = sorted({max(0, x) for x in pts})
             cnt = min(THD_PROBE_UNITS, N)
@@ -7741,30 +7746,46 @@ def _plan(a, rep, work, beside, due):
                 return [x for j in pts for x in thd_make(t, idx, j, cnt, bits)]
             us, bits = thd_fit(make, per_unit * cnt * len(pts) if per_unit else None)
             g["bits"] = bits
+            est = max(sum(map(len, us)) / (len(us) * d), stats.get(n, [0, 0])[0] / gap_s)
             aux_enc.append((t, idx))
+            blk = True
         else:
-            us, bits = thd_fit(lambda b: thd_make(t, idx, 0, N, b), per_unit * N if per_unit else None)
-            for j, x in enumerate(us):
-                aux.append((n, tk(g["g1"] + j * d), x, tk(d)))
-            # the original's major sync after the stretch carries the check byte of the samples it had before: set it to ours, in place
-            buf = orig._read(nxt[0], nxt[1] - nxt[0])
-            at = buf.find(post[-1][2])
-            if at >= 0 and len(post[-1][2]) > 32:
-                m0 = max(j for j, x in enumerate(us) if frame_sync(t["codec"], x))  # the byte covers no more: a long gap is not decoded whole
-                try:
-                    with tempfile.TemporaryDirectory(dir=work) as td:
-                        fixed = thd_restart(post[-1][2], None, thd_running_check(os.path.join(td, "chk.thd"), [], us[m0:] + [post[-1][2]]))
-                    tvoids.extend((nxt[0] + at + k, fixed[k]) for k in range(len(fixed)) if fixed[k] != post[-1][2][k])
-                except ToolError as e:  # a decoder only warns of the wrong byte: the stretch still plays
-                    s["notes"].append("TrueHD: the original's next major sync keeps its check byte (%s)" % e)
+            bits, blk = thd_put(t, idx), False
         lo_, hi_ = tk(g["g1"]), tk(g["g1"] + (N - 1) * d) + 1
         lay[n] = (min(lo_n, lo_), max(hi_n, hi_), (lay.get(n) or (0, 0, ivt))[2])
         tvoids.extend(tv)
+        thd_note(s, bits, N, post, len(tv), blk)
+        return est
+
+    def thd_note(s, bits, N, post, nv, blk):
+        s["notes"][:] = [x for x in s["notes"] if not x.startswith("TrueHD encode")]  # the whole-gap fallback replaces the blocks' note
         s["notes"].append("TrueHD encode of the donor at %d significant bits (%d units on the original's grid from a major sync, ending on the "
                           "original's next major sync %d units after the gap; %d of its units voided)%s" % (
-                              bits, N, len(post) - 1, len(tv), "; blocks made as played" if long_gap else ""))
+                              bits, N, len(post) - 1, nv, "; blocks made as played" if blk else ""))
         if bits < THD_BITS[0]:
             s["notes"].append("TrueHD encode kept to the bytes the original's units took: %d of 24 significant bits, dithered" % bits)
+
+    def thd_put(t, idx):
+        """track t's whole gap encoded now (thd_track's run), its units into aux, the check byte of the original's next major sync
+        set to ours (a Void patch). Returns the significant bits"""
+        n, s = t["number"], strat[t["number"]]
+        g, (post, per_unit, _nv) = thd[n], thd_ctx[n]
+        N, d = g["N"], g["d"]
+        us, bits = thd_fit(lambda b: thd_make(t, idx, 0, N, b), per_unit * N if per_unit else None)
+        for j, x in enumerate(us):
+            aux.append((n, tk(g["g1"] + j * d), x, tk(d)))
+        # the original's major sync after the stretch carries the check byte of the samples it had before: set it to ours, in place
+        buf = orig._read(nxt[0], nxt[1] - nxt[0])
+        at = buf.find(post[-1][2])
+        if at >= 0 and len(post[-1][2]) > 32:
+            m0 = max(j for j, x in enumerate(us) if frame_sync(t["codec"], x))  # the byte covers no more: a long gap is not decoded whole
+            try:
+                with tempfile.TemporaryDirectory(dir=work) as td:
+                    fixed = thd_restart(post[-1][2], None, thd_running_check(os.path.join(td, "chk.thd"), [], us[m0:] + [post[-1][2]]))
+                tvoids.extend((nxt[0] + at + k, fixed[k]) for k in range(len(fixed)) if fixed[k] != post[-1][2][k])
+            except ToolError as e:  # a decoder only warns of the wrong byte: the stretch still plays
+                s["notes"].append("TrueHD: the original's next major sync keeps its check byte (%s)" % e)
+        return bits
 
     head_enc = {}   # HE-AAC track -> (ss of the first block, seconds the encode runs before the gap start, ticks voided)
     head_drop = {}  # HE-AAC track -> (ticks of the original's frames before A that the encode takes over, file range of their clusters)
@@ -7816,6 +7837,9 @@ def _plan(a, rep, work, beside, due):
     def put_whole(t, idx, lo_n, hi_n):  # all of the track's gap, now
         n, out = t["number"], tmp("aux_%d.mkv" % t["number"])
         try:
+            if t["codec"] == "A_TRUEHD":  # the fallback of blocks: the track's whole-gap encode
+                thd_note(strat[n], thd_put(t, idx), thd[n]["N"], thd_ctx[n][0], thd_ctx[n][2], False)
+                return
             pk, differs = aux_make(t, idx, secs(lo_n) + off, secs(hi_n - lo_n) + 0.1, out)
             if differs:
                 strat[n]["notes"].append("AudioSpecificConfig differs from the original's")
@@ -7828,7 +7852,8 @@ def _plan(a, rep, work, beside, due):
             unmatched.append({"track": n, "codec": t["codec"], "lang": t["lang"], "why": [str(e)[:200]]})
 
     # a short gap with a viewer waiting on a ramp: its plain sound and text are made as blocks too, as a long gap's are
-    # (copies, frames, TrueHD, HE-AAC, MP3 and text of another format stay whole: bit depth, edges and reservoir differ between blocks)
+    # (copies, frames, HE-AAC, MP3 and text of another format stay whole: bit depth, edges and reservoir differ between blocks;
+    # TrueHD goes to blocks as a long gap's does, but a gap of under three probes is encoded whole)
     fast = bool(ramp) and not long_gap and strat[vtn]["strategy"] != "copy" and sum(x["type"] == 1 for x in otr) == 1
     est_bps = 0  # bytes per second the 1 s trials of the block tracks made
     for t in otr:
@@ -7843,7 +7868,7 @@ def _plan(a, rep, work, beside, due):
         if t["type"] == 2 and t["codec"] == "A_TRUEHD" and idx is not None:
             lo_n, hi_n, _s = lay.get(n) or (ivt[0], end_t, None)
             try:  # no other path: a TrueHD encode that fails stops the rebuild, the gap must not play silent
-                thd_track(t, idx, lo_n, hi_n)
+                est_bps += thd_track(t, idx, lo_n, hi_n)
             except ToolError as e:
                 raise Refuse("audio track %d (%s) cannot be encoded: %s" % (n, t["codec"], str(e)[:300]))
             continue
