@@ -52,7 +52,8 @@ the cue patches land in; tierfs treats a held chunk as not listed and keeps a re
 chunk after the bytes are written and synced, and for the chunks of the late patches after the
 patches. The fill lines are synced like the record.
 
-The record of a rebuild (<work>/state.json, beside the stub) is written before the first
+The record of a rebuild (<work>/state.json; <work> lies on the SSD of the state DB, or beside the
+stub when that has no room or the record of an older version lies there) is written before the first
 rebuilt byte. A promote that restarts finishes the same rebuild instead of mixing original and
 rebuilt bytes, and the promote's sha256 step knows the file is meant to differ. It also keeps
 the original bytes under every patch and the hash of the original bytes beside each stretch, so
@@ -109,6 +110,7 @@ ZERO_RUN = bytes(64 * 1024)  # AltMount zero-fills a segment it could not fetch
 FETCH_PAUSES = (1.0, 3.0)  # a piece that came back cut or zero-filled is read again after each of these
 WORK_MARGIN = 2 << 30  # free space the rebuild's own files (ffmpeg's pieces) need beyond the fill
 STATE = "state.json"
+SSD_RESERVE = 200 << 30  # free space the state SSD keeps for the server's containers: a rebuild never takes it
 
 
 def _carry_fit(new, olds) -> None:
@@ -131,8 +133,37 @@ class _NoRelease(Exception):
     """the pick found no release to rebuild from at this ask: it is asked again (_first_source, _again)"""
 
 
+def _ssd_base() -> str | None:
+    db = os.environ.get("TIERING_DB")
+    return os.path.join(os.path.dirname(os.path.abspath(db)), "stitch-work") if db else None
+
+
+def _on_ssd(path) -> bool:
+    b = _ssd_base()
+    return b is not None and os.path.abspath(path).startswith(b + os.sep)
+
+
 def work_dir(stub, id) -> str:
-    return os.path.join(os.path.dirname(stub) or ".", f".stitch-{id}")
+    """The rebuild folder: where a record already lies (the newest, were there two), else the state SSD
+    when it has room above its reserve (the record's save waits on this disk), else beside the stub.
+    Only a folder without a record is a free choice, so every call finds an existing record."""
+    old = os.path.join(os.path.dirname(stub) or ".", f".stitch-{id}")
+    base = _ssd_base()
+    if base is None:
+        return old
+    new = os.path.join(base, id)
+    found = []
+    for d in (new, old):
+        try:  # any other error raises: a record that cannot be looked at is not "none"
+            found.append((os.stat(os.path.join(d, STATE)).st_mtime, d))
+        except (FileNotFoundError, NotADirectoryError):
+            pass
+    if found:
+        return max(found)[1]
+    try:
+        return new if shutil.disk_usage(os.path.dirname(base)).free - SSD_RESERVE >= WORK_MARGIN else old
+    except OSError:
+        return old
 
 
 def load_state(stub, id) -> dict | None:
@@ -192,7 +223,9 @@ def revert(stub, id) -> bool:
 
 
 def drop(stub, id) -> None:
-    shutil.rmtree(work_dir(stub, id), ignore_errors=True)
+    shutil.rmtree(os.path.join(os.path.dirname(stub) or ".", f".stitch-{id}"), ignore_errors=True)
+    if _ssd_base():
+        shutil.rmtree(os.path.join(_ssd_base(), id), ignore_errors=True)
 
 
 _ENC_CACHE: dict = {}  # codec -> (monotonic time, (encoder, preset))
@@ -328,8 +361,9 @@ class _Pieces:
     def _room(self, n) -> bool:
         if self.floor is None:
             return True
-        try:
-            return shutil.disk_usage(os.path.dirname(self.path) or ".").free - n >= self.floor()
+        try:  # [(dir, free it must keep)]: the piece takes room on the first only
+            return all(shutil.disk_usage(d).free - (n if i == 0 else 0) >= fl
+                       for i, (d, fl) in enumerate(self.floor()))
         except OSError:
             return False
 
@@ -957,9 +991,13 @@ class Rescue:
             self._fwrite([f"open {self._foff(k)}" for k in ks])
             self._held -= set(ks)
 
-    def _floor(self) -> int:
-        """what the replacement cache leaves free: the fill's chunks still to come and the work files"""
-        return max(0, self.n - len(self._local)) * self.cs + WORK_MARGIN
+    def _floor(self) -> list:
+        """what the replacement cache leaves free: the fill's chunks still to come and the work files; on
+        the state SSD the reserve of the SSD, and the fill's chunks still on the stub's own disk"""
+        fill = max(0, self.n - len(self._local)) * self.cs
+        if not _on_ssd(self.work):
+            return [(self.work, fill + WORK_MARGIN)]
+        return [(self.work, SSD_RESERVE + WORK_MARGIN), (os.path.dirname(self.stub) or ".", fill)]
 
     def _sync_file(self) -> None:
         """A promote that starts again: the fill file holds the chunks of the stretches still to be

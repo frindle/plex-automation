@@ -1694,7 +1694,7 @@ def test_the_cache_is_not_kept_beyond_the_free_space_the_fill_still_needs(tmp_pa
     monkeypatch.setattr(ls, "SERVE_PIECE", 64 * 1024)
     data = os.urandom(4 * 64 * 1024)
     rd = CountingReader(data)
-    p = ls._Pieces(rd, "r", len(data), str(tmp_path / "part"), floor=lambda: 1 << 60)  # more than any disk
+    p = ls._Pieces(rd, "r", len(data), str(tmp_path / "part"), floor=lambda: [(str(tmp_path), 1 << 60)])  # more than any disk
     try:
         assert p.piece(0) == data[:64 * 1024]  # still served
         p.pool.shutdown(wait=True)
@@ -4318,3 +4318,61 @@ def test_close_ends_a_hold_at_once_without_an_error(stub, monkeypatch):
     r.close()
     t.join(5)
     assert not t.is_alive() and r.error() is None and [type(x) for x in got] == [ls._Stopped]
+
+
+@pytest.fixture
+def ssd(tmp_path, monkeypatch):
+    (tmp_path / "ssd").mkdir()
+    monkeypatch.setenv("TIERING_DB", str(tmp_path / "ssd" / "state.db"))
+    monkeypatch.setattr(ls.shutil, "disk_usage", lambda p: SimpleNamespace(free=1 << 50))  # the sandbox disk is small
+    return str(tmp_path / "ssd" / "stitch-work" / ID)
+
+
+def test_the_rebuild_folder_lies_on_the_state_ssd_and_without_it_beside_the_stub(stub, ssd, monkeypatch):
+    assert ls.work_dir(stub.path, ID) == ssd
+    r = _rescue(stub, [])
+    assert r.work == ssd
+    monkeypatch.delenv("TIERING_DB")
+    assert ls.work_dir(stub.path, ID) == os.path.join(os.path.dirname(stub.path), f".stitch-{ID}")
+
+
+def test_a_record_beside_the_stub_is_found_where_it_lies_whatever_the_room(stub, ssd, monkeypatch):
+    old = os.path.join(os.path.dirname(stub.path), f".stitch-{ID}")
+    os.makedirs(old)
+    with open(os.path.join(old, ls.STATE), "w") as f:
+        json.dump({"id": ID, "jobs": []}, f)
+    assert ls.work_dir(stub.path, ID) == old and ls.load_state(stub.path, ID) == {"id": ID, "jobs": []}
+    os.makedirs(ssd)
+    with open(os.path.join(ssd, ls.STATE), "w") as f:  # a newer one on the SSD wins
+        json.dump({"id": ID, "jobs": [], "new": 1}, f)
+    os.utime(os.path.join(old, ls.STATE), (1, 1))
+    assert ls.work_dir(stub.path, ID) == ssd
+
+
+def test_too_little_room_on_the_ssd_puts_the_folder_beside_the_stub(stub, ssd, monkeypatch):
+    free = [ls.SSD_RESERVE + ls.WORK_MARGIN - 1]
+    monkeypatch.setattr(ls.shutil, "disk_usage", lambda p: SimpleNamespace(free=free[0]))
+    assert ls.work_dir(stub.path, ID).endswith(f".stitch-{ID}")
+    free[0] += 1
+    assert ls.work_dir(stub.path, ID) == ssd
+
+
+def test_drop_removes_both_places(stub, ssd):
+    old = os.path.join(os.path.dirname(stub.path), f".stitch-{ID}")
+    for d in (old, ssd):
+        os.makedirs(d)
+    ls.drop(stub.path, ID)
+    assert not os.path.exists(old) and not os.path.exists(ssd)
+
+
+def test_the_cache_leaves_the_ssd_reserve_free_and_the_fills_room_on_the_stubs_disk(stub, ssd, monkeypatch):
+    r = _rescue(stub, [])
+    os.makedirs(r.work)
+    (ssd_dir, ssd_floor), (stub_dir, stub_floor) = r._floor()
+    assert ssd_dir == r.work and ssd_floor >= ls.SSD_RESERVE and stub_dir == os.path.dirname(stub.path)
+    free = {ssd_dir: ssd_floor + 10, stub_dir: stub_floor + 10}
+    monkeypatch.setattr(ls.shutil, "disk_usage", lambda p: SimpleNamespace(free=free[p]))
+    pc = ls._Pieces(None, "/r/x", 100, os.path.join(r.work, "x.part"), r._floor)
+    assert pc._room(10) and not pc._room(11)
+    free[stub_dir] = stub_floor - 1
+    assert not pc._room(1)
