@@ -899,6 +899,7 @@ def test_the_donor_fit_starts_when_the_chunks_before_a_are_here_and_the_plan_get
 
     def plan(a, rep, work):
         got.append(a.fit_pre.result())
+        got.append(a.fit_pre.aligned.is_set())  # find_offset never waits on a finished early fit
         return _plan(a, rep, work)
     r = _rescue(stub, [])
     r._plan = plan
@@ -913,7 +914,32 @@ def test_the_donor_fit_starts_when_the_chunks_before_a_are_here_and_the_plan_get
         _wait(r)
     finally:
         r.close()
-    assert calls == [(20.0, 5 * KIB)] and got == [("early",)]
+    assert calls == [(20.0, 5 * KIB)] and got == [("early",), True]
+
+
+def test_an_early_fit_that_fails_still_lets_find_offset_go_on_to_its_own_read(stub, monkeypatch):
+    def early(src, url, cA, A, pre=None):
+        raise ValueError("a read failed before its alignment")
+    monkeypatch.setattr(sx, "early_fit", early)
+    got = []
+
+    def plan(a, rep, work):
+        got.append((a.fit_pre.result(), a.fit_pre.aligned.is_set()))
+        return _plan(a, rep, work)
+    r = _rescue(stub, [])
+    r._plan = plan
+    try:
+        assert r.take(4)
+        r.seen({0, 1, 2, 3})
+        t = time.monotonic() + 10
+        while not r._jobs[0].get("fit_pre") and time.monotonic() < t:
+            time.sleep(0.02)
+        r._jobs[0]["fit_pre"].result(10)
+        r.seen(set(range(14)) - {4, 5})
+        _wait(r)
+    finally:
+        r.close()
+    assert got == [(None, True)]
 
 
 @pytest.mark.parametrize("cut", [True, False])
@@ -3395,8 +3421,83 @@ def test_the_sound_frames_after_a_stretch_are_voided_before_its_first_piece(stub
         r.close()
     was = stub.data[at]
     assert plans == [(7 * KIB, was)] * 2  # the second try plans on the original's bytes
-    assert builds == [(0xEC, [(at, was)], True)] * 3
+    assert len(builds) == 3 and builds[-1] == (0xEC, [(at, was)], True)  # the tries' piece 0 is built beside the record
     assert ls.undo(stub.path, ID) == [(at, was), (PATCH_AT, stub.data[PATCH_AT])] and now() == 0xEC
+
+
+def test_piece_zero_is_built_beside_the_record_and_written_after_it(stub, monkeypatch):
+    save, builds, seen = ls.Rescue._save, [], []
+
+    def slow_save(self, remote):
+        if builds and not seen:  # the record of the stretch: the build is under way and the stub still holds the original's bytes
+            seen.append(open(stub.path, "rb").read() == stub.data)
+            time.sleep(0.2)
+        return save(self, remote)
+
+    def build(S, c):
+        builds.append(c)
+        time.sleep(0.05)
+        return _build(S, c)
+    monkeypatch.setattr(ls.Rescue, "_save", slow_save)
+    r = _rescue(stub, [], build=build)
+    try:
+        assert r.take(4)
+        r.seen(set(range(14)) - {4})
+        _wait(r)
+    finally:
+        r.close()
+    assert seen == [True] and sorted(builds) == [0, 1]  # each piece built once, the first beside the record
+    assert open(stub.path, "rb").read()[5 * KIB:7 * KIB] == b"\xaa" * (2 * KIB)
+
+
+def test_a_record_that_fails_joins_the_piece_built_beside_it_and_writes_nothing(stub, monkeypatch):
+    monkeypatch.setattr(ls, "RETRY_PAUSES", (0.01, 0.01))
+    save, calls, builds, seen = ls.Rescue._save, [], [], []
+
+    def failing_save(self, remote):
+        calls.append(1)
+        if len(calls) == 1:
+            time.sleep(0.2)
+            raise OSError("disk full")
+        seen.append((open(stub.path, "rb").read() == stub.data, [x.name for x in threading.enumerate() if x.name.startswith("first-")]))
+        return save(self, remote)
+
+    def build(S, c):
+        builds.append(c)
+        return _build(S, c)
+    monkeypatch.setattr(ls.Rescue, "_save", failing_save)
+    r = _rescue(stub, [], build=build)
+    try:
+        assert r.take(4)
+        r.seen(set(range(14)) - {4})
+        _wait(r)
+    finally:
+        r.close()
+    # the first try's piece was built beside the failing record, then joined: the retry writes nothing before its own record
+    assert builds.count(0) == 2 and seen[0] == (True, [])
+    assert open(stub.path, "rb").read()[5 * KIB:7 * KIB] == b"\xaa" * (2 * KIB)
+
+
+def test_a_viewer_elsewhere_gets_his_piece_first_and_the_one_built_beside_the_record_keeps_its_turn(stub, monkeypatch):
+    nxt, builds, order = ls.Rescue._next, [], []
+
+    def pick(self, S, job, todo):  # the record's build names piece 1, the loop's first look names piece 0
+        order.append(len(todo))
+        return {1: 1, 2: 0}.get(len(order), nxt(self, S, job, todo))
+
+    def build(S, c):
+        builds.append(c)
+        return _build(S, c)
+    monkeypatch.setattr(ls.Rescue, "_next", pick)
+    r = _rescue(stub, [], build=build)
+    try:
+        assert r.take(4)
+        r.seen(set(range(14)) - {4})
+        _wait(r)
+    finally:
+        r.close()
+    assert sorted(builds) == [0, 1] and builds.count(1) == 1  # nothing built twice
+    assert open(stub.path, "rb").read()[5 * KIB:7 * KIB] == b"\xaa" * (2 * KIB)
 
 
 def test_a_patch_in_the_tail_of_a_stretch_widened_into_it_holds_the_last_middle_chunk(stub):

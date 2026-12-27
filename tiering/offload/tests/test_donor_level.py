@@ -282,7 +282,7 @@ def test_a_matroska_plan_tells_donor_level_the_originals_channels(monkeypatch, t
     lay = SimpleNamespace(scale=sx.NS, tracks={1: vt, 2: at}, vcues=lambda: [(0, 100), (2 * sx.NS, 900)], duration=0, end=1000, first_cluster=0,
                           clusters=lambda *a, **k: iter([]))
     streams = [{"codec_type": "video", "codec_name": "h264"}, {"codec_type": "audio", "codec_name": "eac3", "channels": 8, "tags": {"language": "eng"}}]
-    for k, v in dict(open_layout=lambda p: lay, live_ramp=lambda *a: None, find_offset=lambda *a: 0.0, ffprobe_json=lambda *a, **k: {"streams": streams},
+    for k, v in dict(open_layout=lambda p: lay, live_ramp=lambda *a: None, find_offset=lambda *a, **k: 0.0, ffprobe_json=lambda *a, **k: {"streams": streams},
                      gap_stats=lambda *a: ({}, 0), aux_layout=lambda *a: {2: (0, 2 * sx.NS, [0])}, MkvLayout=lambda p: (_ for _ in ()).throw(sx.Unsupported()),
                      video_align=lambda *a, **k: (0.0, 1.0), donor_fit=lambda *a: {}, _mkv_start=lambda m: 0.0, kept_subs=lambda *a: ({}, {}),
                      ended_audio=lambda *a: set(), hdr_meta=lambda p: {}, stretch_ps=lambda m, v, *a: v, parse_cp=lambda c, p: {"nal_len": 4, "nals": []},
@@ -318,7 +318,7 @@ def test_the_plan_runs_the_packet_hashes_beside_the_video_alignment(monkeypatch,
     lay = SimpleNamespace(scale=sx.NS, tracks={1: vt, 2: at}, vcues=lambda: [(0, 100), (2 * sx.NS, 900)], duration=0, end=1000, first_cluster=0,
                           clusters=lambda *a, **k: iter([]))
     streams = [{"codec_type": "video", "codec_name": "h264"}, {"codec_type": "audio", "codec_name": "eac3", "channels": 8, "tags": {"language": "eng"}}]
-    for k, v in dict(open_layout=lambda p: lay, live_ramp=lambda *a: None, find_offset=lambda *a: 0.0, ffprobe_json=lambda *a, **k: {"streams": streams},
+    for k, v in dict(open_layout=lambda p: lay, live_ramp=lambda *a: None, find_offset=lambda *a, **k: 0.0, ffprobe_json=lambda *a, **k: {"streams": streams},
                      gap_stats=lambda *a: ({}, 0), aux_layout=lambda *a: {2: (0, 2 * sx.NS, [0])}, MkvLayout=lambda p: lay,
                      video_align=meet, donor_fit=lambda *a: {}, _mkv_start=lambda m: 0.0, kept_subs=lambda *a: ({}, {}),
                      ended_audio=lambda *a: set(), hdr_meta=lambda p: {}, stretch_ps=lambda m, v, *a: v, parse_cp=lambda c, p: {"nal_len": 4, "nals": []},

@@ -182,6 +182,64 @@ def test_a_gap_over_aux_block_s_probes_three_places_and_hands_its_blocks_to_aux_
     assert all(abs(t - S.tk(allp[i0 + j][0])) <= 1 for j, (t, _x) in enumerate(got))
 
 
+def _numbers(S):
+    return {t["codec"]: t["number"] for t in S.otr}
+
+
+def _flat(by, n=None):
+    return sorted((x[0], x[1], x[2]) for iv in by for x in iv if n in (None, x[0]))
+
+
+def _blocks_setup(tmp_path, monkeypatch):
+    monkeypatch.setattr(st, "frame_donor_ok", lambda *a, **k: False)  # the AC-3 is encoded, not copied as frames
+    orig, donor = files(tmp_path, monkeypatch, FIVE_ONE % 1, ac3=True, delay=0.5)
+    with monkeypatch.context() as m:
+        whole, _log, rep = plan(tmp_path, m, orig, donor)  # no viewer ramp: all of it is made in the plan
+    assert whole is not None and whole.aux_blocks is None and not whole.aux_enc, rep
+    monkeypatch.setattr(st, "live_ramp", lambda a, vt: st.LIVE_RAMP_S)
+    return orig, donor, whole
+
+
+def test_a_short_gap_with_a_ramp_makes_its_plain_sound_as_blocks_and_keeps_the_truehd_whole(av1_ffmpeg, tmp_path, monkeypatch):  # noqa: F811
+    orig, donor, whole = _blocks_setup(tmp_path, monkeypatch)
+    S, _log, rep = plan(tmp_path, monkeypatch, orig, donor)
+    assert S is not None, rep
+    num = _numbers(S)
+    ac3, thd = num["A_AC3"], num["A_TRUEHD"]
+    assert S.aux_blocks and [t["number"] for t, _i in S.aux_enc] == [ac3] and S.rmap == {} and not any(S.aux_by)
+    assert _flat(S.kept_by, thd) == _flat(whole.aux_by, thd) and _flat(S.kept_by, thd)  # made as before, waiting for its block
+    got = [(x[1], x[2]) for iv in st.aux_block(S, 0, len(S.ivt)) for x in iv if x[0] == ac3]
+    want = [(x[1], x[2]) for x in _flat(whole.aux_by, ac3)]
+    assert len(got) == len(want) > 0 and [d for _t, d in got] == [d for _t, d in want]
+    assert all(abs(a[0] - b[0]) <= 1 for a, b in zip(got, want))  # the same packets at the same times
+
+
+def test_blocks_whose_sound_and_made_packets_overfill_an_interval_are_made_whole_as_before(av1_ffmpeg, tmp_path, monkeypatch):  # noqa: F811
+    orig, donor, whole = _blocks_setup(tmp_path, monkeypatch)
+    real, calls = st.room_bytes, []
+
+    def room(*a, **k):
+        r = real(*a, **k)
+        return (r[0] + 10 ** 9, r[1]) if not calls and not calls.append(1) else r  # the estimate's first look: no interval fits
+    monkeypatch.setattr(st, "room_bytes", room)
+    S, _log, rep = plan(tmp_path, monkeypatch, orig, donor)
+    assert S is not None, rep
+    assert S.aux_blocks is None and not S.aux_enc and _flat(S.aux_by) == _flat(whole.aux_by)
+
+
+def test_a_failing_trial_of_a_block_track_refuses_in_the_plan(av1_ffmpeg, tmp_path, monkeypatch):  # noqa: F811
+    orig, donor, _whole = _blocks_setup(tmp_path, monkeypatch)
+    run = st.audio_run
+
+    def audio_run(cmd, *a, **k):
+        if ("-c:a", "ac3") in zip(cmd, cmd[1:]) and float(cmd[cmd.index("-t") + 1]) == 1.0:
+            raise st.ToolError("no encoder")
+        return run(cmd, *a, **k)
+    monkeypatch.setattr(st, "audio_run", audio_run)
+    S, _log, rep = plan(tmp_path, monkeypatch, orig, donor)
+    assert S is None and "(A_AC3) cannot be encoded" in rep["result"], rep
+
+
 def test_a_later_block_of_a_long_gap_starts_at_its_own_unit_and_keeps_the_bit_depth(av1_ffmpeg, tmp_path, monkeypatch):  # noqa: F811
     monkeypatch.setattr(st, "AUX_BLOCK_S", 1.0)
     monkeypatch.setattr(st, "PRE_ROLL_S", 0.25)  # the gap is 3 s: the default pre-roll and step (15 s for TrueHD) would start every block's encode at the gap's first unit

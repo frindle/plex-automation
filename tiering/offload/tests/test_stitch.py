@@ -1,6 +1,7 @@
 """stitch.py proof tool: EBML primitives, Void padding, a synthetic segment, cluster writing, NAL
 helpers and the envelope alignment. Pure Python, no ffmpeg."""
 import inspect
+import math
 import os
 import random
 import struct
@@ -4499,6 +4500,66 @@ def test_an_early_donor_fit_still_running_is_waited_for_and_one_that_never_ends_
         assert st.fit_beside(SimpleNamespace(fit_pre=failed), ex.submit, key, args).result() and calls == [2.0, 2.0]
         monkeypatch.setattr(st, "EARLY_FIT_S", 0.05)
         assert st.fit_beside(SimpleNamespace(fit_pre=Future()), ex.submit, key, args).result() and calls == [2.0, 2.0, 2.0]
+
+
+def _aligned_future():
+    f = Future()
+    f.key, f.keyed, f.aligned = None, threading.Event(), threading.Event()
+    return f
+
+
+def test_the_early_fit_publishes_its_quick_alignment_before_the_fit_and_find_offset_takes_it(monkeypatch):
+    seen = []
+    monkeypatch.setattr(st, "open_layout", lambda p: SimpleNamespace(tracks={1: {"type": 1, "w": 3840, "h": 2160}}, f=SimpleNamespace(close=lambda: None)))
+    monkeypatch.setattr(st, "video_align", lambda *a, **kw: (0.5, 1.0))
+    monkeypatch.setattr(st, "ffprobe_json", lambda p, *a: {"streams": [{"codec_type": "video"}]})
+    pre = _aligned_future()
+    monkeypatch.setattr(st, "align", lambda *a, **kw: (0.5, 0.9))
+
+    def fit(*a):
+        seen.append((pre.aligned.is_set(), pre.align))  # published before the fit begins
+        return {}
+    monkeypatch.setattr(st, "donor_fit", fit)
+    st.early_fit("o.mkv", "http://r", 100.0, 7, pre)
+    assert seen == [(True, ("o.mkv", "http://r", 100.0, 0.5, 0.9))]
+    # find_offset: one read behind the gap, the quick one before it is the early fit's
+    calls, rep = [], {}
+    monkeypatch.setattr(st, "align", lambda *a, **kw: calls.append(a[2]) or (0.5, 0.9))
+    assert st.find_offset("o.mkv", "http://r", 100.0, 160.0, 20.0, rep, early=pre) == 0.5
+    assert calls == [160.5] and rep["align"]["path"] == "quick"
+    del calls[:]
+    assert st.find_offset("o.mkv", "http://r", 100.0, 160.0, 20.0, {}) == 0.5 and len(calls) == 2  # no early fit: its own read too
+
+
+@pytest.mark.parametrize("how", ["cA", "release", "unclear", "late"])
+def test_find_offset_reads_its_own_when_the_early_alignment_is_not_for_it_or_never_comes(monkeypatch, how):
+    monkeypatch.setattr(st, "EARLY_FIT_S", 0.05)
+    calls = []
+    monkeypatch.setattr(st, "align", lambda *a, **kw: calls.append(a[2]) or (0.5, 0.9))
+    pre = _aligned_future()
+    if how != "late":
+        if how != "unclear":  # early_fit publishes none under QUICK_CONF
+            pre.align = ("o.mkv", "http://other" if how == "release" else "http://r", 101.0 if how == "cA" else 100.0, 9.0, 0.9)
+        pre.aligned.set()
+    assert st.find_offset("o.mkv", "http://r", 100.0, 160.0, 20.0, {}, early=pre) == 0.5 and len(calls) == 2
+
+
+def test_the_four_loudness_reads_run_side_by_side_and_sum_as_a_serial_run_does(monkeypatch):
+    gate = threading.Barrier(4)
+
+    def power(cmd):
+        gate.wait(5)  # one at a time never gets all four here
+        return (1.0, 1.0) if cmd[cmd.index("-i") + 1] == "o.mkv" else (0.25, 1.0)
+    monkeypatch.setattr(st, "_power", power)
+    assert st.donor_gain_db("o.mkv", 0, "d.mkv", 0, 100.0, 200.0, 0.0, None, 300.0) == pytest.approx(10 * math.log10(4))
+
+    def bad(cmd):
+        if cmd[cmd.index("-i") + 1] == "d.mkv":
+            raise st.ToolError("read failed")
+        return 1.0, 1.0
+    monkeypatch.setattr(st, "_power", bad)
+    notes = []
+    assert st.donor_gain_db("o.mkv", 0, "d.mkv", 0, 100.0, 200.0, 0.0, None, 300.0, notes) == 0.0 and "level not matched" in notes[0]
 
 
 def _keyed_future(key=None):

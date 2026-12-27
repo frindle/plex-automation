@@ -1181,6 +1181,7 @@ class Rescue:
             for j in jobs:
                 j["fit_pre"] = Future()
                 j["fit_pre"].key, j["fit_pre"].keyed = None, threading.Event()  # the plan waits for the key, then the end
+                j["fit_pre"].aligned = threading.Event()  # and for the quick alignment, which find_offset takes
 
         def go(fut, url, cA, A):
             res = None
@@ -1195,6 +1196,7 @@ class Rescue:
             except Exception as e:  # noqa: BLE001  # the plan then fits it itself
                 log.info("early donor fit of %s not made: %s", self.id[:8], _why(e, 120))
             finally:
+                fut.aligned.set()  # also with none: find_offset then reads its own
                 fut.keyed.set()  # also with no key: the plan then fits at once
                 fut.set_result(res)  # also after a BaseException: the plan waits on it
         for j in jobs:
@@ -1361,21 +1363,46 @@ class Rescue:
                 if x is not job and x["state"] == "applied" and any(job["A"] <= p < job["B"] for p, _b in x["undo"]):
                     raise RescueError("the stretch covers bytes another stretch patched")
             undo_all = self._undo_all()
+        t_e = time.monotonic()
         edges = job["edges"] if job["state"] == "building" else self._edges(job, undo_all)
         late = self._late(S, job)
+        first = None  # (piece, its thread, its result): with no piece written before, piece 0 is built beside the record
+        if not job.get("built"):
+            c0, box = self._next(S, job, list(range(len(S.chunks)))), {}
+            S.refill_deadline = time.monotonic() + sx.chunk_play_s(S, c0) - LIVE_LEAD_S  # as the loop sets it for a piece
+
+            def early_piece():
+                try:
+                    box["got"] = self._build_piece(S, c0, enc)
+                except BaseException as e:  # noqa: BLE001  # raised where the loop takes it, as a build there would
+                    box["err"] = e
+            first = (c0, threading.Thread(target=early_piece, name=f"first-{self.id[:8]}", daemon=True), box, time.monotonic())
+            first[1].start()
+            threading.Thread(target=_presync, args=(self.stub,), name=f"presync-{self.id[:8]}", daemon=True).start()
         # 2. the record first: from here on the stub holds rebuilt bytes. The chunks of the stretch, and
         # those the patches at B and the cues land in, are held back from readers until they are final
         # (again, when the stretch is rebuilt a second time)
-        with self._writing():
-            with self._cv:
-                others = {k for x in self._jobs if x is not job and x["state"] != "applied"
-                          for k in x["chunks"] | x["late"]}
-                stale = job["late"] - late - job["chunks"] - others  # an earlier try's, held for nothing now
-                job["edges"], job["late"], job["state"] = edges, late, "building"
-            self._save(remote)
-            self._open(stale)
-            self._hold(job["chunks"] | late)
-        self._void_after(S, job, remote)
+        t_r = time.monotonic()
+        try:
+            with self._writing():
+                t_k = time.monotonic()
+                with self._cv:
+                    others = {k for x in self._jobs if x is not job and x["state"] != "applied"
+                              for k in x["chunks"] | x["late"]}
+                    stale = job["late"] - late - job["chunks"] - others  # an earlier try's, held for nothing now
+                    job["edges"], job["late"], job["state"] = edges, late, "building"
+                self._save(remote)
+                t_s = time.monotonic()
+                self._open(stale)
+                self._hold(job["chunks"] | late)
+            t_h = time.monotonic()
+            self._void_after(S, job, remote)
+        except BaseException:
+            if first:
+                first[1].join()  # a record that fails writes nothing, and no build runs on
+            raise
+        log.info("live stitch of %s: record: edges+late %.1f s, lock %.1f s, save %.1f s, hold %.1f s, void %.1f s", self.id[:8],
+                 t_r - t_e, t_k - t_r, t_s - t_k, t_h - t_s, time.monotonic() - t_h)
         # 3. the chunks, the one a viewer waits at first. Pieces an earlier try wrote stay: each lies
         # between two of the original's cues (the same ones whatever the release or encoder), so the
         # rest joins them, and a viewer who read them reads on without a seam
@@ -1405,10 +1432,10 @@ class Rescue:
             while todo:
                 c = self._next(S, job, todo)
                 todo.remove(c)
-                if not times:  # the first piece: the fill's backlog is flushed beside its build, so its own sync carries little else
+                if not times and first is None:  # the first piece: the fill's backlog is flushed beside its build, so its own sync carries little else
                     threading.Thread(target=_presync, args=(self.stub,), name=f"presync-{self.id[:8]}", daemon=True).start()
                 if lead is None or lead[2] != job.get("at"):
-                    lead = (time.monotonic(), 0.0, job.get("at"))
+                    lead = (first[3] if first and first[0] == c else time.monotonic(), 0.0, job.get("at"))
                 play = sx.chunk_play_s(S, c)
                 S.refill_deadline = lead[0] + lead[1] + play - LIVE_LEAD_S  # once per piece: a retry gets less time, never more
                 if time.monotonic() - t_log >= PROGRESS_S:  # an mp4 (every GOP in its slots, several passes) is slow: not silent
@@ -1419,7 +1446,13 @@ class Rescue:
                 t_p, enc0 = time.monotonic(), (getattr(S, "clock", None) or {}).get("enc_wall", 0.0)
                 aux0 = (getattr(S, "clock", None) or {}).get("aux_wall", 0.0)
                 src0 = self._src_stats()
-                pos, blob, per = self._build_piece(S, c, enc)
+                if first and first[0] == c:  # built beside the record
+                    first[1].join()
+                    if "err" in first[2]:
+                        raise first[2]["err"]
+                    (pos, blob, per), first = first[2]["got"], None
+                else:
+                    pos, blob, per = self._build_piece(S, c, enc)
                 t_b = time.monotonic()
                 self._slow_piece(S, c, t_b - t_p, times, src0)
                 times.append(t_b - t_p)
@@ -1455,6 +1488,8 @@ class Rescue:
             index.sort()
             patches, cpatch, cue_rep = sx.end_patches(S, index)
         finally:
+            if first:
+                first[1].join()  # a stop or failure before its turn: no build runs on
             os.close(fd)
         crc = S.orig.cues_crc if cpatch else None
         self._own(job, patches + cpatch)
