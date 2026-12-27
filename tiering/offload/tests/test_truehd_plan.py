@@ -220,7 +220,7 @@ def test_blocks_whose_sound_and_made_packets_overfill_an_interval_are_made_whole
 
     def room(*a, **k):
         r = real(*a, **k)
-        return (r[0] + 10 ** 9, r[1]) if not calls and not calls.append(1) else r  # the estimate's first look: no interval fits
+        return (r[0], r[1] - 10 ** 9) if not calls and not calls.append(1) else r  # the estimate's first look: no interval fits
     monkeypatch.setattr(st, "room_bytes", room)
     S, _log, rep = plan(tmp_path, monkeypatch, orig, donor)
     assert S is not None, rep

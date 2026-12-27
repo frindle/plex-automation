@@ -3948,6 +3948,30 @@ def test_a_failed_gpu_device_is_not_tried_three_times_with_the_same_command(stub
     assert calls == [0]
 
 
+@pytest.mark.parametrize("why, fails, tries", [
+    ("Connection reset by peer", 1, 2),  # a read that failed once: the same release again
+    ("Connection reset by peer", 9, ls.GPU_TRIES),
+    ("Invalid data found when processing input", 9, 1),
+])
+def test_a_block_of_sound_that_fails_is_made_again_before_the_release_is_blamed(stub, monkeypatch, why, fails, tries):
+    monkeypatch.setattr(ls, "GPU_WAIT_S", 0.0)
+    calls = []
+
+    def build(S, c):
+        calls.append(c)
+        if len(calls) <= fails:
+            raise sx.ToolError("the donor's track 2 fails in its block: " + why)
+        return "built"
+    r = _rescue(stub, [], build=build)
+    if fails == 1:
+        assert r._build_piece(None, 0, "hevc_qsv") == "built"
+    else:
+        with pytest.raises(sx.ToolError) as ei:
+            r._build_piece(None, 0, "hevc_qsv")
+        assert ls._blame(ei.value) == "donor"  # not the GPU's
+    assert len(calls) == tries
+
+
 def test_an_encode_that_failed_while_a_read_of_the_release_came_back_cut_is_not_the_gpus_fault(stub, monkeypatch):
     # Whatever the encoder says about an input that ends early, on a GPU encoder the third failure
     # was the GPU's: the stretch held at the same release (_machine) until the time limit, and the

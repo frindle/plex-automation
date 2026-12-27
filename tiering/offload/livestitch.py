@@ -559,8 +559,8 @@ class _GpuGaveUp(Exception):
 _DEVICE = re.compile(r"(?i)device failed|no capable device|OpenEncodeSession|out of memory|cannot allocate|"
                      r"temporarily unavailable|no such device|device or resource busy|too many (?:open )?(?:encode )?sessions")
 _BAD_DATA = re.compile(r"(?i)invalid data found|error while decoding|moov atom not found|truncated|corrupt|"
-                       r"frames still bigger than their slots|"
-                       r"the donor's track \d+ fails in its block")  # the last: every encode of these pictures ends the same
+                       r"frames still bigger than their slots")  # the last: every encode of these pictures ends the same
+_BLOCK = "fails in its block"  # aux_block's: the release's sound, or a read of it that failed this once
 
 
 def _blame(e) -> str:
@@ -577,7 +577,7 @@ def _blame(e) -> str:
         return "donor"
     if isinstance(e, sx.ToolError):
         t = str(e)
-        return "machine" if _DEVICE.search(t) else "donor" if _BAD_DATA.search(t) else ""
+        return "machine" if _DEVICE.search(t) else "donor" if _BAD_DATA.search(t) or _BLOCK in t else ""
     return ""
 
 
@@ -1590,6 +1590,8 @@ class Rescue:
             except sx.ToolError as e:
                 why = _why(e, n=900, tail=True)  # all of err_text: the encoder's first line says why
                 blame = _blame(e)
+                if blame == "donor" and i < GPU_TRIES - 1 and not _BAD_DATA.search(str(e)):
+                    blame = ""  # _BLOCK alone: again first, a change of release costs the viewer a whole plan
                 if blame == "donor" or (blame == "" and self._holed()):
                     raise  # the release's own data: the same command reads the same bytes
                 if blame == "machine" and enc.endswith(("_nvenc", "_qsv")):
