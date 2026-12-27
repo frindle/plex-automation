@@ -144,10 +144,19 @@ def _sound(*spec):
     ([("eng", True)], [("eng", False)], False), ([("eng", True)], [("eng", True)], True),
     ([("eng", True)], [("fra", True), ("eng", False)], False), ([("eng", False)], [("eng", False)], True),
     ([("eng", True), ("fra", True)], [("eng", True), ("fra", False)], True),  # only English counts beside English
-    ([(None, True)], [("eng", True)], True)])
+    ([(None, True)], [("eng", True)], True), ([("eng", True)], [(None, True)], True),
+    ([("eng", True)], [(None, False)], False)])
 def test_atmos_is_kept_in_the_language_that_has_it(tmp_path, monkeypatch, own, new, ok):
     w = over_world(tmp_path, monkeypatch)
     assert (w.sub.objects_kept(_sound(*own), _sound(*new)) is None) is ok
+
+
+def test_a_slow_replacement_keeps_atmos_too(tmp_path, monkeypatch):
+    from offload import slowpull
+    w = over_world(tmp_path, monkeypatch)
+    ours, plain = ({"duration_s": 7200.0, **_sound(("eng", ob))} for ob in (True, False))
+    assert "Atmos" in slowpull.refusal(ours, plain, w.deps)
+    assert slowpull.refusal(ours, ours, w.deps) is None and slowpull.refusal(plain, plain, w.deps) is None
 
 
 @pytest.mark.parametrize("state,donor,ok", [("whole", False, False), ("offloaded", False, True), ("whole", True, True)])

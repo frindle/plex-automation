@@ -91,7 +91,7 @@ class Pace:
 
 def refusal(own: dict, new: dict, d) -> str | None:
     """Why `new` must not replace `own` (probe results), or None. Only what the owner's approval does not cover:
-    English sound, English subtitles, HDR and Dolby Vision, sound channels, picture size, bit depth, run time. A
+    English sound, English subtitles, HDR and Dolby Vision, sound channels, Atmos, picture size, bit depth, run time. A
     lost non-English sound or subtitle track is fine. Uses substitute's helpers where they fit (`same_cut` also
     demands every subtitle language and the same first language, more than was approved)."""
     a, b = own.get("duration_s"), new.get("duration_s")
@@ -111,7 +111,7 @@ def refusal(own: dict, new: dict, d) -> str | None:
     if not new.get("audio"):
         return "no sound track was found in it"
     own, new = sub.assume_lang(own, new)
-    bad = sub.audio_covered(sub._tracks(sub.english_bar(own)), sub._tracks(new))
+    bad = sub.audio_covered(sub._tracks(sub.english_bar(own)), sub._tracks(new)) or sub.objects_kept(own, new)
     if bad:
         return bad
     if sub.ENG in (own.get("subs") or []) and sub.ENG not in (new.get("subs") or []):

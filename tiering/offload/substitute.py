@@ -260,6 +260,7 @@ def objects_kept(own: dict, new: dict) -> str | None:
     """None when `new` has Atmos or DTS:X sound in every language ours has it in (`english_bar`: only
     English counts beside an English main sound). Asked only for a file that still plays whole, which
     simply stays; a viewer of a damaged one gets plain sound rather than nothing."""
+    own, new = assume_lang(own, new)
     have = {t.get("lang") for t in _tracks(new) if t.get("objects")}
     for t in _tracks(english_bar(own)):
         if t.get("objects") and not (t.get("lang") in have or t.get("lang") is None and have):
