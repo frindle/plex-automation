@@ -342,7 +342,7 @@ def test_twin_goes_the_whole_way_and_the_second_source_is_proven(tmp_path, monke
         rig.runner._demote_one(rig.db, ID, rig.clock())
         assert len(proofs) == 3 and not done and tt.twin_of(rig.db, ID) is None  # an unproven second source: no offload
         assert st.get(rig.db, ID)["nzb_path"] is None and st.get(rig.db, ID)["remote_path"] is None
-        assert rig.runner.nzb_miss[ID] and replaced == ["no_exact_nzb"]  # as if there were no torrent
+        assert rig.runner.nzb_miss[ID] and replaced == []  # as if there were no torrent; a whole movie waits
         bad = sub.bad_releases(rig.db, ID)
         assert bad == [proofs[-1][1]]
         again = {**st.get(rig.db, ID), "lib_path": e.lib}

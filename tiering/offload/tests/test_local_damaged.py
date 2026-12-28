@@ -128,11 +128,13 @@ def test_runner_does_not_search_again_every_night_for_a_row_with_no_exact_nzb(tm
     rig = Rig(tmp_path, monkeypatch)
     try:
         row = {"id": "f" * 16, "state": "whole", "lib_path": str(tmp_path / "g.mkv"),
-               "release_name": "X", "size": 5, "sha256": "x"}
+               "release_name": "X", "size": 5, "sha256": "x", "kind": "episode"}
         with open(row["lib_path"], "wb") as fh:
             fh.write(b"12345")
         st.upsert(rig.db, row)
-        calls = []
+        calls, replaced = [], []
+        rig.runner._replace_on, rig.runner._spawn = (lambda: True), (lambda fn: fn())
+        rig.runner._replace_one = lambda id, why: replaced.append(why)
 
         class Q:
             ok, reasons, fields = False, ["no_exact_nzb"], {}
@@ -144,7 +146,7 @@ def test_runner_does_not_search_again_every_night_for_a_row_with_no_exact_nzb(tm
 
         rig.runner._demote_one(rig.db, row["id"], rig.clock())
         rig.runner._demote_one(rig.db, row["id"], rig.clock() + day)  # the next night
-        assert len(calls) == 1
+        assert len(calls) == 1 and replaced == ["no_exact_nzb"]
         assert rig.runner._kv_get(rig.db, "nzb_miss", {})[row["id"]]
         assert [e["kind"] for e in st.events(rig.db, row["id"])].count("qualify_failed") == 1
 
