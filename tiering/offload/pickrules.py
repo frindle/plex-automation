@@ -15,7 +15,7 @@ UPSCALE = re.compile(r"(?i)upscal|(?<![a-z0-9])ai(?![a-z0-9])")
 HEVC = re.compile(r"(?i)x265|h[ .]?265|hevc|av1")
 DUB = {"german", "french", "italian", "spanish", "dutch", "danish", "swedish", "norwegian", "finnish", "polish", "czech",
        "hungarian", "russian", "ukrainian", "turkish", "hindi", "tamil", "telugu", "korean", "japanese", "chinese", "portuguese", "dubbed"}
-DL = re.compile(r"(?i)(?<![a-z0-9])dl(?![a-z0-9])")
+DL = re.compile(r"(?i)(?<![a-z0-9])(?<!web[-. _])dl(?![a-z0-9])")  # the DL of WEB-DL says nothing about the language
 
 def name_english(t, lt):
     """False only when the name says the copy carries a dub alone: a language word or DUBBED with no MULTi/DUAL/DL."""
