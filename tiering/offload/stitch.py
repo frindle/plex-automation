@@ -4071,7 +4071,8 @@ def donor_gain_db(src, oi, repl, ri, cA, cB, off, af=None, dur=None, notes=None,
     po = pd = n_o = n_d = 0.0
     try:
         reads = []
-        for lo, hi in ((cA - pre - LEVEL_WIN_S, cA - pre), (cB + post, cB + post + LEVEL_WIN_S)):
+        end = min(cA - pre, clear_end(cA, LEVEL_MIN_WIN_S))
+        for lo, hi in ((end - LEVEL_WIN_S, end), (cB + post, cB + post + LEVEL_WIN_S)):
             lo = max(0.0, lo)
             hi = min(hi, dur) if dur else hi
             if hi - lo < LEVEL_MIN_WIN_S or lo + off < 0:

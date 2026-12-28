@@ -4396,7 +4396,7 @@ def test_track_shift_and_level_reads_keep_their_margins(monkeypatch):
     monkeypatch.setattr(st, "_power", lambda cmd: cmds.append((float(cmd[cmd.index("-ss") + 1]), float(cmd[cmd.index("-t") + 1]))) or (1.0, 1))
     st.donor_gain_db("o", 0, "r", 0, 100.0, 200.0, 0.0)
     st.donor_gain_db("o", 0, "r", 0, 100.0, 200.0, 0.0, pre=2.0, post=3.0)
-    assert cmds[0] == (100 - 0.5 - st.LEVEL_WIN_S, st.LEVEL_WIN_S) and cmds[2] == (200.5, st.LEVEL_WIN_S)
+    assert cmds[0] == (100 - st.GAP_CLEAR_S - st.LEVEL_WIN_S, st.LEVEL_WIN_S) and cmds[2] == (200.5, st.LEVEL_WIN_S)
     assert cmds[4] == (100 - 2.0 - st.LEVEL_WIN_S, st.LEVEL_WIN_S) and cmds[6] == (203.0, st.LEVEL_WIN_S)
 
 
