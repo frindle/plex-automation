@@ -780,7 +780,7 @@ def cue_hole(m):
     """(seconds, start, last cue's time, duration) of the widest stretch the video cues skip, up to the end of the film"""
     ct = [t * m.scale / NS for t, _ in m.vcues()]
     dur = m.duration * m.scale / NS
-    if dur > 0 and m.data_end is not None:  # a header longer than the data (shortcut: up to 60 s of tail after the last key still passes)
+    if dur > 0 and m.data_end is not None and m.whole:  # a header longer than the data (shortcut: up to 60 s of tail after the last key still passes)
         dur = max(ct[-1], min(dur, m.data_end * m.scale / NS))
     holes = [(ct[0], 0.0)] + [(y - x, x) for x, y in zip(ct, ct[1:])] + ([(dur - ct[-1], ct[-1])] if dur > 0 else [])
     return (*max(holes), ct[-1], dur)
@@ -846,6 +846,7 @@ class MkvLayout:
         self.scale, self.duration, self.tracks, self.cues, self.first_cluster = 1_000_000, 0.0, {}, [], None
         self._cue_refs, self._cue_src, self.cues_crc = [], None, None
         self.data_end = None
+        self.whole = ssz is not None and self.seg + ssz <= self.size  # a cut-off copy keeps its Segment size: its header duration must not be trusted
         self._load()
         vt = sorted(t["number"] for t in self.tracks.values() if t["type"] == 1)
         self.vtrack = vt[0] if vt else None

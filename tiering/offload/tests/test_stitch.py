@@ -417,6 +417,13 @@ def test_a_header_duration_longer_than_the_data_does_not_refuse(tmp_path):
     assert st.rebuild_blockers(p) is None
 
 
+def test_a_cut_off_copy_with_a_long_header_is_still_refused(tmp_path):
+    p = str(tmp_path / "f.mkv")
+    make_mkv(p, n_clusters=20, cue_idx=range(10), dur=200000.0)
+    os.truncate(p, os.path.getsize(p) - len(st.element(st.CUES, b"")) - 1)  # the last clusters are all there; the Segment size still says more
+    assert (st.rebuild_blockers(p) or "").startswith("video cues stop")
+
+
 def test_a_long_header_on_a_punched_stub_needs_the_kept_end(tmp_path):
     p = _punched(tmp_path, dur=200000.0)
     assert st.rebuild_blockers(p) is None
