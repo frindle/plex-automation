@@ -14,7 +14,7 @@ import pytest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
 
-from offload import paths, plex_watch, runner  # noqa: E402
+from offload import paths, plex_watch, runner, torrent  # noqa: E402
 from offload.runner import Config, Deps, Runner  # noqa: E402
 
 GB = 10**9
@@ -2055,7 +2055,7 @@ def test_a_failing_torrent_search_is_asked_again_and_the_janitor_still_runs(w, m
 DAYTIME = NIGHT + 10 * 3600  # outside 02:00-06:00
 
 
-def _request(w, tmp_path, monkeypatch, ids, hold=("a",), name="r1", until=None):
+def _request(w, tmp_path, monkeypatch, ids, hold=("a",), name="r1", until=None, **extra):
     """A request file for ids; hold: the ids that have a test-hold entry and a hold copy of their size."""
     d = tmp_path / "req"
     d.mkdir(exist_ok=True)
@@ -2070,7 +2070,7 @@ def _request(w, tmp_path, monkeypatch, ids, hold=("a",), name="r1", until=None):
     monkeypatch.setenv("TIERING_OFFLOAD_REQ_DIR", str(d))
     monkeypatch.setenv("TIERING_TEST_HOLD_FILE", str(tmp_path / "th.json"))
     monkeypatch.setenv("TIERING_TEST_HOLDCOPY_FILE", str(tmp_path / "hh.json"))
-    (d / f"{name}.json").write_text(json.dumps({"rows": ids, "until": until or w.clock() + 3600}))
+    (d / f"{name}.json").write_text(json.dumps({"rows": ids, "until": until or w.clock() + 3600, **extra}))
     return d
 
 
@@ -2086,6 +2086,44 @@ def test_request_offloads_a_row_outside_the_window(tmp_path, monkeypatch):
     assert w.ops("demote") == ["a"], "b is nobody's request and it is daytime"
     assert _result(d)["a"]["state"] == "done"
     assert w.runner.night.get("tried", []) == [] and w.runner.night["bytes"] == 0, "the normal night record is untouched"
+
+
+def _torrent_seen_at_qualify(w):
+    seen = []
+    real = w.runner.deps.qualify
+
+    def qualify(row):
+        seen.append(row["id"] in torrent.OFFLOAD_IDS)
+        return real(row)
+    w.runner.deps.qualify = qualify
+    return seen
+
+
+def test_a_request_with_torrent_true_lets_only_its_row_qualify_as_torrent_offload(tmp_path, monkeypatch):
+    w = World(tmp_path, monkeypatch, clock_t=DAYTIME)
+    _two_whole(w)
+    d = _request(w, tmp_path, monkeypatch, ["a"], torrent=True)
+    seen = _torrent_seen_at_qualify(w)
+    w.run()
+    assert seen == [True] and _result(d)["a"]["state"] == "done"
+    assert "a" not in torrent.OFFLOAD_IDS, "gone once the request is final"
+
+
+def test_a_request_without_the_torrent_flag_leaves_the_set_alone(tmp_path, monkeypatch):
+    w = World(tmp_path, monkeypatch, clock_t=DAYTIME)
+    _two_whole(w)
+    _request(w, tmp_path, monkeypatch, ["a"])
+    seen = _torrent_seen_at_qualify(w)
+    w.run()
+    assert seen == [False]
+
+
+def test_an_expired_or_refused_torrent_request_leaves_nothing_in_the_set(tmp_path, monkeypatch):
+    w = World(tmp_path, monkeypatch, clock_t=DAYTIME)
+    _two_whole(w)
+    _request(w, tmp_path, monkeypatch, ["a", "b"], hold=("a",), until=DAYTIME - 1, torrent=True)
+    w.run()
+    assert not torrent.OFFLOAD_IDS
 
 
 def test_request_without_hold_copy_or_test_hold_is_refused(tmp_path, monkeypatch):

@@ -36,6 +36,7 @@ log = logging.getLogger("tiering.offload")
 
 TORRENT_CFG_FILE = "/state/torrent.json"
 MAX_FETCH = 10 * 1024 * 1024
+OFFLOAD_IDS: set = set()  # rows a test request lets qualify treat as torrent-offload on; the live setting stays off
 MIN_SEEDERS = 15  # a torrent that may be the only exact copy of an offloaded file
 MAX_WHOLE_READS = 2  # whole-file reads of our file for one row in one qualify
 PIECE_CAP = 64  # pieces verified per held range: bounds the reads of one candidate
