@@ -25,7 +25,7 @@ def q(name, res):
     return {"quality": {"quality": {"name": name, "resolution": res}}}
 
 
-def rel(n, score=0, size=1, name="Remux-2160p", res=2160, proto="usenet", title=MARK + ".2160p.Remux", cf=()):
+def rel(n, score=0, size=100, name="Remux-2160p", res=2160, proto="usenet", title=MARK + ".2160p.Remux", cf=()):
     return {"protocol": proto, "quality": q(name, res)["quality"], "title": title, "customFormatScore": score,
             "size": size, "downloadUrl": f"http://x/{MARK}/{n}", "releaseGroup": "G",
             "customFormats": [{"name": x} for x in cf]}
@@ -37,6 +37,8 @@ class Radarr:
         self.searched = []
 
     def get(self, path, **kw):
+        if path == "/api/v3/tag":
+            return [{"id": 7, "label": "Remux"}]
         if path == "/api/v3/movie":
             return self.movies
         if path.startswith("/api/v3/moviefile/"):
@@ -50,7 +52,7 @@ class Radarr:
 
 
 def movie(id, size, name="Bluray-2160p", res=2160):
-    return {"id": id, "title": MARK, "hasFile": True,
+    return {"id": id, "title": MARK, "hasFile": True, "tags": [7],
             "movieFile": {"id": id * 10, "path": f"/movies/{MARK}/{id}.mkv", "size": size,
                           **q(name, res)}}
 
@@ -91,6 +93,8 @@ def world(tmp_path, monkeypatch, _forget_lazy_imports):
 
     def go(radarr, *a, **kw):
         kw.setdefault("clock", lambda: 0)
+        if "--keep" not in a and "--tag" not in a:
+            a = (*a, "--tag", "remux")  # the old default mode is now the tagged one
         return bb.main(["--state", w.state, *a], env=w.env, radarrs=[radarr], db=db, fetch=w.fetch,
                        run_born=run_born, **kw)
     w.go = go
@@ -102,7 +106,7 @@ def world(tmp_path, monkeypatch, _forget_lazy_imports):
 def test_filters_and_best_score(world):
     r = Radarr([movie(1, 5)], {1: [
         rel("a", 9, proto="torrent"), rel("b", 9, name="Bluray-2160p"), rel("c", 9, name="Remux-1080p", res=1080),
-        rel("d", 1), rel("e", 5, size=1), rel("f", 5, size=2)]})
+        rel("d", 1), rel("e", 5, size=100), rel("f", 5, size=101)]})
     world.row(1)
     assert world.go(r, "--apply") == 0
     assert world.fetched == ["http://x/%s/f" % MARK]  # best score, then biggest; the rest not read
@@ -180,12 +184,12 @@ def test_state_skip_rules(world):
     old = (now - timedelta(days=15)).isoformat()
     new = (now - timedelta(days=1)).isoformat()
     json.dump({"r0-m1": {"status": "done", "at": old}, "r0-m2": {"status": "refused", "at": new},
-               "r0-m3": {"status": "no_remux", "at": old}, "r0-m4": {"status": "failed", "at": new}},
+               "r0-m3": {"status": "no_keep", "at": old}, "r0-m4": {"status": "failed", "at": new}},
               open(world.state, "w"))
     r = Radarr([movie(i, i) for i in (1, 2, 3, 4)], {i: [rel("a")] for i in (1, 2, 3, 4)})
     for i in (1, 2, 3, 4):
         world.row(i)
-    world.go(r, "--limit", "9")
+    world.go(r, "--limit", "9", "--keep")
     assert r.searched == [3, 4]
 
 
@@ -253,8 +257,8 @@ def test_exception_is_a_failure(world):
         raise RuntimeError(MARK)
     r = Radarr([movie(1, 1), movie(2, 2)], {1: [rel("a")], 2: [rel("a")]})
     world.row(1), world.row(2)
-    assert bb.main(["--state", world.state, "--max-fails", "2", "--apply"], env=world.env, radarrs=[r],
-                   db=world.db, fetch=world.fetch, run_born=boom, clock=lambda: 0) == 1
+    assert bb.main(["--state", world.state, "--max-fails", "2", "--apply", "--tag", "remux"],
+                   env=world.env, radarrs=[r], db=world.db, fetch=world.fetch, run_born=boom, clock=lambda: 0) == 1
     assert world.st()["r0-m1"]["why"] == "RuntimeError"
 
 
@@ -387,3 +391,44 @@ def test_keep_and_remux_skip_another_film_under_the_id(world):
 def test_listed_keeps_the_real_picks_of_job_2060(world, title, year, name):
     r = Radarr([], {1: [rel("a", title=name), rel("b", title=name.replace(str(year), "1977") if str(year) in name else name.replace(".1080p", ".1977.1080p"))]})
     assert [x["title"] for x in bb._listed(r, {"id": 1, "title": title, "year": year})] == [name]  # 1977: another film
+
+
+GB = 10**9
+
+
+def test_tag_takes_only_tagged_movies_and_a_remux_of_any_size(world):
+    tagged, other = movie(1, 10 * GB), {**movie(2, 10 * GB), "tags": []}
+    r = Radarr([tagged, other], {1: [rel("a", size=60 * GB), rel("w", 9, size=10 * GB, name="WEBDL-2160p",
+                                                                  title=MARK + ".2160p.WEB-DL")],
+                                     2: [rel("b", size=60 * GB)]})
+    world.row(1), world.row(2)
+    assert world.go(r, "--apply", "--limit", "9", "--tag", "REMUX") == 0  # the label's case does not matter
+    assert world.fetched == ["http://x/%s/a" % MARK] and r.searched == [1]
+
+
+def test_unknown_tag_picks_nothing(world):
+    r = Radarr([movie(1, 1)], {1: [rel("a")]})
+    world.row(1)
+    assert world.go(r, "--apply", "--tag", "nope") == 2
+    assert r.searched == [] and world.fetched == []
+
+
+def test_a_tagged_movie_that_waits_is_asked_again_and_is_no_failure(world):
+    json.dump({"r0-m1": {"status": "no_remux", "at": datetime.now(timezone.utc).isoformat(), "why": "x"}},
+              open(world.state, "w"))
+    r = Radarr([movie(1, 1)], {})
+    world.row(1)
+    assert world.go(r, "--apply") == 0
+    assert r.searched == [1] and world.st()["r0-m1"]["status"] == "no_remux"
+
+
+def test_keep_caps_an_untagged_movie_at_5_gb_more(world):
+    r = Radarr([{**movie(1, 10 * GB), "tags": []}], {1: [rel("a", size=16 * GB), rel("b", 1, size=15 * GB)]})
+    world.row(1)
+    assert world.go(r, "--apply", "--keep") == 0
+    assert world.fetched == ["http://x/%s/b" % MARK]
+
+
+def test_without_tag_or_keep_nothing_runs(world):
+    with pytest.raises(SystemExit):
+        bb.main(["--state", world.state], env=world.env, radarrs=[Radarr([])], db=world.db)

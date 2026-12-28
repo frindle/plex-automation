@@ -1,14 +1,19 @@
 """Walk the Radarr library and upgrade offloaded movies to usenet Remux releases with offload.born.
-`python -m offload.born_batch [--radarr I] [--limit K] [--apply] [--local] [--keep] [--state PATH]`
+`python -m offload.born_batch [--radarr I] [--limit K] [--apply] [--local] (--tag LABEL | --keep) [--state PATH]`
 --local also takes movies whose file is local (a whole row): born swaps it for the offloaded Remux
 and keeps the local original for the grace days.
+
+--tag LABEL (a Radarr tag, looked up case-insensitively) is the only way to a Remux: just the movies
+carrying it, the best Remux that loses nothing against our file, of any size. Without the tag a movie
+gets no Remux bigger than our file + 5 GB. A waiting tagged movie is retried at every run; removing
+the tag changes nothing for a movie already done.
 
 --keep takes any usenet copy that loses nothing against our file (pickrules.judge: resolution,
 channels, lossless, Atmos, HDR/DV, cut, English audio, no hardsub, not smaller), Remux or not, and
 also movies whose file is already a Remux, so the movie can be offloaded without a whole download.
 
-Per movie (smallest file first): the interactive search is filtered to usenet Remux of the file's
-resolution that carry every HDR feature the file has; the best three by score are read as NZBs only,
+Per movie (smallest file first): the interactive search is filtered by pickrules.judge (--tag: to
+Remux releases); the best three are read as NZBs only,
 and the first that `born.reject` accepts and born takes is the pick. Default is a dry run: picks are
 recorded and their NZBs kept for a later --apply. Logs name ids, sizes and short reasons only.
 """
@@ -29,6 +34,7 @@ from . import born, newznab, paths, pickrules, register as reg
 
 log = logging.getLogger(__name__)
 RETRY_AFTER = timedelta(days=14)
+EXTRA_BYTES = 5 * 10**9  # Penn: the same size as ours or at most 5 GB bigger, unless the movie is tagged
 
 
 def hdr_need(t):
@@ -72,11 +78,11 @@ def _save(path, data):
     os.replace(tmp, path)
 
 
-def _skip(entry, apply, now):
+def _skip(entry, apply, now, tagged=False):
     s = (entry or {}).get("status")
     if s == "done":
         return True
-    if s in ("refused", "no_remux", "no_keep"):
+    if s in ("refused", "no_remux", "no_keep") and not tagged:  # a tagged movie that waits is tried at every run
         try:
             return now - datetime.fromisoformat(entry["at"]) < RETRY_AFTER
         except (KeyError, ValueError):
@@ -99,16 +105,7 @@ def _listed(c, m):
             if r.get("protocol") == "usenet" and same(r.get("title") or "")]
 
 
-def _pick(c, m, need, res):
-    """The (at most 3) releases to try, best score first."""
-    rels = _listed(c, m)
-    rx = [r for r in rels if "remux" in (qual(r).get("name") or "").lower()
-          and qual(r).get("resolution") == res and need <= rel_has(r)]
-    rx.sort(key=lambda r: (-(r.get("customFormatScore") or 0), -(r.get("size") or 0)))
-    return rx[:3]
-
-
-def _pick_keep(c, m, rec):
+def _pick_keep(c, m, rec, tagged=False):
     """The (at most 3) usenet releases that lose no axis of our file, most gains first, and why none
     when it is empty. While our own release is still listed the row offloads as it is, so only a copy
     that gains something is worth a swap."""
@@ -121,6 +118,9 @@ def _pick_keep(c, m, rec):
             continue
         if (qual(r).get("name") or "").upper() == "BR-DISK":
             continue  # a full disc (BDMV or ISO) is no playable file to offload (12-19: Wolf Man's COMPLETE.UHD.BLURAY)
+        remux = "remux" in (qual(r).get("name") or "").lower()
+        if (tagged and not remux) or (not tagged and (r.get("size") or 0) > (rec.get("size") or 0) + EXTRA_BYTES):
+            continue
         rel = [r["title"], qual(r).get("resolution") or 0, r.get("size") or 0]
         lost, unk, gained = pickrules.judge(rec, rel, newznab.edition_of, newznab.language_tags)
         if not lost and not unk and (gained or not listed):
@@ -147,7 +147,10 @@ def main(argv=None, env=None, radarrs=None, db=None, fetch=None, run_born=None, 
     ap.add_argument("--apply", action="store_true", help="import for real; default is a dry run")
     ap.add_argument("--state", help="default: born-batch.json next to the tiering db")
     ap.add_argument("--local", action="store_true", help="also local (whole) rows, not only offloaded ones")
-    ap.add_argument("--keep", action="store_true",
+    mode = ap.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--tag", help="Radarr tag label: only movies carrying it, and for them the best Remux that "
+                      "loses nothing, of any size; without it no Remux is fetched")
+    mode.add_argument("--keep", action="store_true",
                     help="pick any usenet copy that loses nothing against our file, not only a Remux")
     ap.add_argument("--max-fails", type=int, default=3, help="stop after N consecutive failed movies")
     ap.add_argument("--max-minutes", type=float, default=50, help="stop starting movies after M minutes")
@@ -200,7 +203,17 @@ def main(argv=None, env=None, radarrs=None, db=None, fetch=None, run_born=None, 
         c = radarrs[i]
         try:
             cands = []
+            tid = None
+            if args.tag:
+                tid = next((t.get("id") for t in c.get("/api/v3/tag") or []
+                            if (t.get("label") or "").lower() == args.tag.lower()), None)
+                if tid is None:
+                    log.error("r%d: no Radarr tag called %r, nothing picked", i, args.tag)
+                    rc = 2
+                    continue
             for m in c.get("/api/v3/movie") or []:
+                if tid is not None and tid not in (m.get("tags") or []):
+                    continue
                 f = m.get("movieFile") or {}
                 if not m.get("hasFile") or not f.get("path") or (
                         not args.keep and "remux" in (qual(f).get("name") or "").lower()):
@@ -227,7 +240,7 @@ def main(argv=None, env=None, radarrs=None, db=None, fetch=None, run_born=None, 
                 stop = True
                 break
             key = f"r{i}-m{m['id']}"
-            if _skip(state.get(key), args.apply, datetime.now(timezone.utc)):
+            if _skip(state.get(key), args.apply, datetime.now(timezone.utc), bool(args.tag)):
                 n["skipped"] += 1
                 continue
             tag = f"{key} row={rowid} {rstate} {size / 1e9:.1f}GB"
@@ -247,14 +260,13 @@ def main(argv=None, env=None, radarrs=None, db=None, fetch=None, run_born=None, 
                 if have and prior.get("status") in ("picked", "quality"):
                     rels = [None]  # reuse: no search
                     nzb = prior["nzb"]
-                elif args.keep:
-                    status = "no_keep"
-                    rels, why = _pick_keep(c, m, _own_rec(m, f))
                 else:
-                    rels = _pick(c, m, need, res)
+                    status = "no_remux" if args.tag else "no_keep"
+                    rels, why = _pick_keep(c, m, _own_rec(m, f), bool(args.tag))
                 refused = False
                 for r in rels:
                     if r is not None:
+                        tag += f" release={(r.get('size') or 0) / 1e9:.1f}GB"
                         raw = fetch(r["downloadUrl"])
                         bad = born.reject(raw)
                         if bad:
