@@ -71,11 +71,19 @@ def test_test_row_adult_and_unlisted_movie_denied(tmp_path):
     assert not cg.ok({**row, "id": 2}) and not cg.ok({**row, "lib_path": row["lib_path"].replace("a.mkv", "adult/a.mkv")})
 
 
-def test_resume_row_always_admitted(tmp_path):
-    cg, row, _ = make(tmp_path, allowed=None)
-    assert cg.ok({**row, "state": "offloading"})
+def test_resume_row_needs_only_its_facts_from_before_the_swap(tmp_path):
+    cg, row, f = make(tmp_path, allowed=None)
+    f.unlink()
+    f.symlink_to("/mnt/tierfs/1.mkv")  # swapped already, the punch still to come
+    row["state"] = "offloading"
+    assert cg.ok(row)
+    for bad in ({}, {str(f): [1, 1, CLS, [["aac", "LC"]], cg.gate, "no GPU rebuild", 0.0]},  # never seen, refused,
+                {str(f): [1, 1, CLS, [["aac", "LC"]], None, None, 0.0]}):  # gate not asked
+        cg.cache, keep = bad, cg.cache
+        assert not cg.ok(row)
+        cg.cache = keep
     cg.is_test = lambda i: True
-    assert not cg.ok({**row, "state": "offloading"}), "a test's half-done row is its setup's business"
+    assert not cg.ok(row), "a test's half-done row is its setup's business"
 
 
 def test_fill_classifies_and_gates(tmp_path, monkeypatch):

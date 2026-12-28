@@ -146,9 +146,11 @@ class ClassGate:
 
     def ok(self, row):
         """May this row be offloaded by class? Disk is touched only for a row that passed everything else.
-        A half-done offload (resume) always may, but a test's own row is its setup's business."""
+        A half-done offload (resume) needs only its facts from before the swap (its library path may be the tierfs link
+        already): classified, and no rebuild refusal. A test's own row is its setup's business."""
         if row.get("state") == "offloading":
-            return not self.is_test(row["id"])
+            es = [self.cache.get(p) for p in self._look(row.get("lib_path") or "")]
+            return len(es) == 1 and bool(es[0] and len(es[0]) > 6 and es[0][4] and not es[0][5]) and not self.is_test(row["id"])
         if not self.allowed or not self.allowed["classes"]:
             return False
         lp = row.get("lib_path")

@@ -1569,6 +1569,29 @@ def test_an_unlisted_file_of_a_proven_class_is_demoted(tmp_path, monkeypatch):
     assert sorted(w.ops("demote")) == ["a", "b"] and not any(w.runner.classgate.asked)
 
 
+def test_a_broken_class_file_does_not_stop_the_files_on_the_list(tmp_path, monkeypatch):
+    w = World(tmp_path, monkeypatch)
+    w.cfg.only_paths, w.runner.classgate = frozenset([_two_whole(w)[0]]), _Gate()
+    w.runner.classgate.ok = lambda row: tuple(None)
+    w.run()
+    assert w.ops("demote") == ["a"] and w.runner.classgate.allowed == {"classes": set(), "audio_class": {}}
+
+
+def test_a_row_no_longer_allowed_after_its_check_is_dropped(tmp_path, monkeypatch):
+    w = World(tmp_path, monkeypatch)
+    g = w.runner.classgate = _Gate("a", "b")
+    _two_whole(w)
+    w.cfg.only_paths = frozenset(["/m/other.mkv"])
+    inner = w.runner.deps.qualify
+
+    def qualify(row, **kw):
+        g.yes = ()  # the format closes while the file is read
+        return inner(row, **kw)
+    w.runner.deps.qualify = qualify
+    w.run()
+    assert w.ops("qualify") and w.ops("demote") == []
+
+
 def test_the_class_is_worked_out_only_for_files_not_on_the_list(tmp_path, monkeypatch):
     w = World(tmp_path, monkeypatch)
     w.cfg.only_paths, w.runner.classgate = frozenset([_two_whole(w)[0]]), _Gate()

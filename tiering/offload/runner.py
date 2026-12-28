@@ -1519,7 +1519,7 @@ class Runner:
     def _may_demote(self, row) -> bool:
         """The TIERING_ONLY_PATHS allowlist; only ever asked about demotes. A requested row is exempt."""
         if row.get("id") in self.req_active:
-            return True
+            return not self._req_refusal(row)
         if self.only_blocked:  # the allowlist file could not be read this pass: no demotes
             return False
         only = self.cfg.only_paths
@@ -1530,7 +1530,12 @@ class Runner:
         # entry of the path it came from; the entry must still be on the list
         if p in only or self.only_follow.get(p) in only:
             return True
-        return bool(self.classgate and self.classgate.ok(row))  # the list stays the outer limit: a broken one returned above
+        try:
+            return bool(self.classgate and self.classgate.ok(row))  # the list stays the outer limit: a broken one returned above
+        except Exception:  # a malformed state file must not stop the files on the list
+            log.exception("offload by format: closed until the next pass")
+            self.classgate.allowed = {"classes": set(), "audio_class": {}}
+            return False
 
     def refresh_only_paths(self):
         """Start of each pass: an `@file` allowlist is read again. A file that cannot be read,
@@ -6496,8 +6501,8 @@ class Runner:
                 st.log_event(db, id, "qualify", {k: hs[k] for k in ("path", "why") if k in hs})
             row = st.get(db, id)
             block = self._demote_block(self.clock(), own=id, others=False, req=id in self.req_active)  # qualify takes a while
-            if block or row.get("rating_key") in self.desired_rks:
-                log.info("demote %s dropped after qualify: %s", id, block or "wanted again")
+            if block or row.get("rating_key") in self.desired_rks or not self._may_demote(row):
+                log.info("demote %s dropped after qualify: %s", id, block or "wanted again, or not allowed any more")
                 return
             # qualify read the whole file and takes minutes: a torrent may have started
             # to seed it, or a link been made, since the first look. Ask again, now.
