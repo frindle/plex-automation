@@ -1924,7 +1924,7 @@ class Rescue:
         log.warning("live stitch of %s: nothing to rebuild the stretch at %d from now (%s); again in %.0f s",
                     self.id[:8], job["A"], why, pause)
         if n == 1:  # the viewer is stuck from the first hold on, not minutes into it
-            self.held(why)
+            self.held("; before it: ".join(list(dict.fromkeys([why, *reversed(self.failures)]))[:3]))  # "none left" alone hides why the last one failed
         self._sit(pause, e)
 
     def held(self, why):

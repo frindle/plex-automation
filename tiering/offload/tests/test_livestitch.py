@@ -4071,11 +4071,13 @@ def test_a_held_stretch_is_told_at_its_first_hold_once_per_hold_and_the_error_st
     told = []
     r = _rescue(stub, [])
     r._on_hold = told.append
+    r.failures.append("Refuse: another cut")
     job = {"state": "planning", "need": set(), "A": 0, "B": 1, "undo": [], "seq": 0}
     r._jobs = [job]
     e = ls._NoGpu("no GPU encoder opens")
     r._machine(job, e)
     assert len(told) == 1  # at the first hold: the viewer is stuck at the stretch from then on
+    assert "NoGpu" in told[0] and "another cut" in told[0]  # what failed before it is told too
     with pytest.raises(ls._NoGpu):
         while True:
             r._machine(job, e)

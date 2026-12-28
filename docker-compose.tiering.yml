@@ -66,6 +66,8 @@ services:
       # substitute hash build) wait when it is spent, promote and restore are only counted.
       TIERING_MAX_BG_READS: "${TIERING_MAX_BG_READS:-}"
       TIERING_SWAP_GB_PER_DAY: "${TIERING_SWAP_GB_PER_DAY:-100}"
+      # Plex's Databases folder: a file stays whole until Plex's checks (voices, credits) have finished it, 14 days at most
+      TIERING_PLEX_DB_DIR: "${TIERING_PLEX_DB_DIR:-}"
       TIERING_IDLE_DAYS: "${TIERING_IDLE_DAYS:-60}"
       TIERING_ATIME_COUNTS: "${TIERING_ATIME_COUNTS:-plex}"
       # Days a new import stays whole. 0: an unwatched import is offloaded like any

@@ -38,7 +38,7 @@ from datetime import datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Callable
 
-from . import alerting, backups, bgreads, classgate, escalate, fmtwatch, hotset, needs, ops, paths, plex_watch, stitch, subkeep, torrent
+from . import alerting, backups, bgreads, classgate, escalate, fmtwatch, hotset, needs, ops, paths, plex_watch, plexdone, stitch, subkeep, torrent
 
 log = logging.getLogger("tiering.runner")
 
@@ -295,6 +295,7 @@ class Config:
     rebuild_gate: bool = True
     # TIERING_CLASS_OFFLOAD=1: besides the path list, a file whose class and sound the promote jobs allowed (classgate)
     class_offload: bool = False
+    plex_db_dir: str = ""  # Plex's Databases folder: a file its checks have not finished stays whole (plexdone.py)
     check_every_h: float = CHECK_EVERY_H
     check_max_h: float = CHECK_MAX_H
     auto_redownload: bool = True  # TIERING_AUTO_REDOWNLOAD (only acts with apply)
@@ -392,6 +393,7 @@ class Config:
             auto_restore=_flag(e.get("TIERING_AUTO_RESTORE")),
             rebuild_gate=e.get("TIERING_REBUILD_GATE", "1").strip() != "0",
             class_offload=_flag(e.get("TIERING_CLASS_OFFLOAD")),
+            plex_db_dir=(e.get("TIERING_PLEX_DB_DIR") or "").strip(),
             cue_gap_backfill=e.get("TIERING_CUE_GAP_BACKFILL", "1").strip() != "0",
             check_every_h=max(0.1, float(e.get("TIERING_CHECK_EVERY_H") or CHECK_EVERY_H)),
             check_max_h=max(0.01, float(e.get("TIERING_CHECK_MAX_H") or CHECK_MAX_H)),
@@ -1515,6 +1517,7 @@ class Runner:
         self.classgate = classgate.ClassGate(
             cfg.path_map, lambda i: bool(self.test_marked.get(i, {}).get("row") or _test_row(i))
         ) if cfg.class_offload and cfg.rebuild_gate else None  # needs the rebuild gate: no gate, no classes
+        self.plexdone = plexdone.PlexDone(cfg.plex_db_dir) if cfg.plex_db_dir else None
 
     # ---- small helpers
 
@@ -5568,6 +5571,9 @@ class Runner:
                 if len(kept) != len(dcands):
                     log.info("demotes skipped by TIERING_ONLY_PATHS: %d", len(dcands) - len(kept))
             dcands = kept
+        if self.plexdone:
+            asked = [r for r in dcands if r["id"] not in self.req_active]
+            dcands = [r for r in dcands if r["id"] in self.req_active] + self.plexdone.ready(asked, now)
         disk, disk_key = {}, {}  # built aside and swapped in once: demote workers read them meanwhile
         usable = []
         for r in dcands:
