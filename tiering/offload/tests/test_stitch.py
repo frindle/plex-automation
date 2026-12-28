@@ -424,6 +424,20 @@ def test_a_cut_off_copy_with_a_long_header_is_still_refused(tmp_path):
     assert (st.rebuild_blockers(p) or "").startswith("video cues stop")
 
 
+def test_a_cluster_size_past_the_end_is_no_proof_of_where_the_data_ends(tmp_path):
+    p = str(tmp_path / "f.mkv")
+    make_mkv(p, n_clusters=20, cue_idx=range(10), dur=200000.0)
+    m = st.MkvLayout(p)
+    at = m.seg + m._key_cues(1)[12][2]
+    with open(p, "r+b") as f:
+        f.seek(at)
+        _, q = st.read_id(h := f.read(16), 0)
+        _, e = st.read_size(h, q)
+        f.seek(at + q)
+        f.write(((1 << 7 * (e - q)) | (1 << 7 * (e - q)) - 2).to_bytes(e - q, "big"))  # the largest size its field holds
+    assert (st.rebuild_blockers(p) or "").startswith("video cues stop")
+
+
 def test_a_long_header_on_a_punched_stub_needs_the_kept_end(tmp_path):
     p = _punched(tmp_path, dur=200000.0)
     assert st.rebuild_blockers(p) is None
@@ -4371,6 +4385,7 @@ def test_find_offset_places_the_originals_windows_by_pre_and_post(monkeypatch):
 
 
 def test_track_shift_and_level_reads_keep_their_margins(monkeypatch):
+    monkeypatch.setattr(st, "side_by_side", lambda *fs, most=None: [f() for f in fs])  # the order is asked below
     env = []
     monkeypatch.setattr(st, "envelope", lambda p, ws, d, *a: env.append((round(ws, 3), round(d, 3))) or [1.0] * 10)
     monkeypatch.setattr(st, "best_lag", lambda *a: (0, 1.0))

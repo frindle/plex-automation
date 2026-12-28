@@ -1,5 +1,6 @@
 import json
 import os
+import time
 
 from tiering.offload import classgate, formats
 
@@ -16,11 +17,12 @@ def make(tmp_path, allowed="ok", entry=None, is_test=lambda i: False, **over):
         allowed = {"classes": [CLS], "gate": cg.gate}
     if allowed is not None:
         (tmp_path / "allowed.json").write_text(allowed if isinstance(allowed, str) else json.dumps(allowed))
-    e = [st.st_size, st.st_mtime_ns, CLS, [["aac", "LC"]], cg.gate, None]
+    e = [st.st_size, st.st_mtime_ns, CLS, [["aac", "LC"]], cg.gate, None, 0.0]
     e = entry(e) if entry else e
     (tmp_path / "cache.json").write_text(json.dumps({str(f): e}))
     (tmp_path / "report.json").write_text(json.dumps([{"id": 1, "class": "as-is"}]))
     cg.refresh()
+    cg.disk[str(f)] = str(f)  # as after a fill()
     row = {"id": 1, "kind": "movie", "state": "whole", "lib_path": str(f), "size": st.st_size, **over}
     return cg, row, f
 
@@ -69,14 +71,18 @@ def test_test_row_adult_and_unlisted_movie_denied(tmp_path):
 def test_resume_row_always_admitted(tmp_path):
     cg, row, _ = make(tmp_path, allowed=None)
     assert cg.ok({**row, "state": "offloading"})
+    cg.is_test = lambda i: True
+    assert not cg.ok({**row, "state": "offloading"}), "a test's half-done row is its setup's business"
 
 
 def test_fill_classifies_and_gates(tmp_path, monkeypatch):
-    cg, row, f = make(tmp_path, entry=lambda e: [*e[:4], None, None])  # facts known, gate not yet asked
+    cg, row, f = make(tmp_path, entry=lambda e: [*e[:4], None, None])  # a job's entry: facts known, gate not yet asked
     assert not cg.ok(row)
     monkeypatch.setattr(classgate, "rebuild_why", lambda p, c: None)
     assert cg.fill([row]) == 1
     cg.refresh()
+    assert not cg.ok(row), "not settled yet"
+    cg.clock = lambda: time.time() + classgate.SETTLE + 1
     assert cg.ok(row)
 
 
@@ -102,8 +108,35 @@ def test_fill_counts_failures_and_caches_them(tmp_path, monkeypatch):
 
 def test_new_entry_waits_one_settle_window(tmp_path):
     now = [1000.0]
-    cg, row, _ = make(tmp_path, entry=lambda e: [*e, 1000.0])
+    cg, row, _ = make(tmp_path, entry=lambda e: [*e[:6], 1000.0])
     cg.clock = lambda: now[0]
     assert not cg.ok(row)
     now[0] += classgate.SETTLE
     assert cg.ok(row)
+
+
+def test_an_error_is_tried_again_later_and_not_cached(tmp_path, monkeypatch):
+    cg, _, _ = make(tmp_path)
+    g = tmp_path / "b.mkv"
+    g.write_bytes(b"y" * 10)
+    now, calls = [1000.0], []
+    cg.clock = lambda: now[0]
+
+    def busy(p):
+        calls.append(p)
+        raise OSError("busy")
+    monkeypatch.setattr(classgate, "facts", busy)
+    rows = [{"id": 1, "kind": "movie", "state": "whole", "lib_path": str(g)}]
+    cg.fill(rows)
+    cg.fill(rows)
+    assert len(calls) == 1 and str(g) not in cg.cache
+    now[0] += classgate.RETRY
+    cg.fill(rows)
+    assert len(calls) == 2
+
+
+def test_a_broken_sound_list_admits_nothing(tmp_path):
+    cg, row, _ = make(tmp_path)
+    (tmp_path / "allowed.json").write_text(json.dumps({"classes": [CLS], "gate": cg.gate, "audio_class": ["x"]}))
+    cg.refresh()
+    assert cg.allowed["audio_class"] == {}

@@ -18,6 +18,7 @@ CACHE = "/state/reach-scan/offload-gated-class-cache.json"
 REPORT = "/state/reach-scan/movies-v4-report.json"  # as-is movies; over 14 days old = no movies
 REPORT_DAYS = 14
 SETTLE = 900  # a file first classed less than this ago is not admitted (test-restore window)
+RETRY = 6 * 3600  # s until a file whose check ended in an error is tried again
 
 
 def gate_tag():
@@ -93,15 +94,18 @@ class ClassGate:
         self.allowed, self.cache, self.movies = None, {}, None
         self._cache_stamp = None
         self._bg = None
+        self.disk = {}  # library path -> disk path, filled by fill(): ok() runs for every row on every pass
+        self.retry = {}  # disk path -> when to try again after an error
 
     def refresh(self):
         """Start of a pass. A broken, empty or other-deploy allowed file admits nothing."""
         a = _load(self.allowed_file, dict)
         cl = a.get("classes") if a else None
+        ac = a.get("audio_class") if a else None
         ok = bool(cl) and isinstance(cl, list) and a.get("gate") == self.gate
         self.allowed = {
             "classes": {c for c in cl if isinstance(c, str)} | set(formats.PROVEN) if ok else set(),
-            "audio_class": {k: v for k, v in (a.get("audio_class") or {}).items() if isinstance(v, list)} if ok else {},
+            "audio_class": {k: v for k, v in ac.items() if isinstance(v, list)} if ok and isinstance(ac, dict) else {},
         }
         try:
             st = os.stat(self.cache_file)
@@ -110,7 +114,7 @@ class ClassGate:
             stamp = None
         if stamp != self._cache_stamp and not (self._bg and self._bg.is_alive()):
             self._cache_stamp = stamp
-            self.cache = _load(self.cache_file, dict) or {}
+            self.cache = {k: v for k, v in (_load(self.cache_file, dict) or {}).items() if isinstance(v, list) and len(v) > 5}
         rep = _load(self.report_file, list)
         fresh = False
         try:
@@ -119,8 +123,8 @@ class ClassGate:
             pass
         self.movies = {j.get("id") for j in rep if isinstance(j, dict) and j.get("class") == "as-is"} if rep and fresh else set()
 
-    def _file(self, row):
-        """(disk path, stat) of an eligible whole row, else None."""
+    def _path(self, row):
+        """The disk path of an eligible whole row, else None."""
         lp = row.get("lib_path")
         if row.get("state") != "whole" or not lp or "/adult" in lp.lower():
             return None
@@ -128,50 +132,65 @@ class ClassGate:
             return None
         if row.get("kind") not in ("movie", "episode"):
             return None
-        d = paths.disk_paths(lp, self.path_map) if self.path_map else [lp]
-        if len(d) != 1:
-            return None
-        try:
-            return d[0], os.stat(d[0])
-        except OSError:
-            return None
+        if lp not in self.disk:
+            d = self._look(lp)
+            if len(d) != 1:
+                return None
+            self.disk[lp] = d[0]
+        return self.disk[lp]
+
+    def _look(self, lp):
+        return paths.disk_paths(lp, self.path_map) if self.path_map else [lp]
 
     def ok(self, row):
-        """Cache-only: may this row be offloaded by class? A half-done offload (resume) always may."""
+        """May this row be offloaded by class? Disk is touched only for a row that passed everything else.
+        A half-done offload (resume) always may, but a test's own row is its setup's business."""
         if row.get("state") == "offloading":
-            return True
+            return not self.is_test(row["id"])
         if not self.allowed or not self.allowed["classes"]:
             return False
-        f = self._file(row)
-        e = f and self.cache.get(f[0])
-        if not e or e[0] != f[1].st_size or e[1] != f[1].st_mtime_ns or (row.get("size") and row["size"] != e[0]):
+        lp = row.get("lib_path")
+        p = self._path(row) if lp in self.disk else None
+        e = p and self.cache.get(p)
+        if not e or (row.get("size") and row["size"] != e[0]):
             return False
         cls = e[2]
         if e[4] != self.gate or e[5] or cls not in self.allowed["classes"]:
             return False
         if formats.audio_why(e[3], formats.PROVEN.get(cls, []) + self.allowed["audio_class"].get(cls, [])):
             return False
-        if len(e) > 6 and self.clock() - e[6] < SETTLE:
+        if len(e) < 7 or self.clock() - e[6] < SETTLE:  # a job's entry has no time yet: fill() stamps it
             return False
-        return not self.is_test(row["id"])  # last: reads files
+        try:
+            st = os.stat(p)
+        except OSError:
+            st = None
+        if not st or self._look(lp) != [p]:  # moved to another disk, or there twice now
+            self.disk.pop(lp, None)
+            return False
+        return e[0] == st.st_size and e[1] == st.st_mtime_ns and not self.is_test(row["id"])
 
     def fill(self, rows, limit=2):
         """Work out the class (and the rebuild gate for an allowed class) of up to `limit` files."""
         if not self.allowed or not self.allowed["classes"]:
             return 0
         done = 0
-        for row in sorted(rows, key=lambda r: r.get("kind") != "movie"):
-            f = self._file(row)
-            if not f:
+        rows = [(r, p) for r in sorted(rows, key=lambda r: r.get("kind") != "movie") if (p := self._path(r))]
+        for row, path in rows:
+            if self.clock() < self.retry.get(path, 0):
                 continue
-            path, st = f
+            try:
+                st = os.stat(path)
+            except OSError:
+                self.disk.pop(row["lib_path"], None)
+                continue
             e = self.cache.get(path)
             fresh = e and e[0] == st.st_size and e[1] == st.st_mtime_ns
-            if fresh and (e[2] not in self.allowed["classes"] or e[4] == self.gate):
+            if fresh and (e[2] not in self.allowed["classes"] or (e[4] == self.gate and len(e) > 6)):
                 continue
             if self.is_test(row["id"]):
                 continue
-            done += 1  # every attempt counts, failures too: a bad file is not probed again until it changes
+            done += 1  # every attempt counts, failures too
             try:
                 if not fresh:
                     r = facts(path)
@@ -179,10 +198,11 @@ class ClassGate:
                                             [st.st_size, st.st_mtime_ns, "none", [], None, "no class", self.clock()])
                 if e[2] in self.allowed["classes"]:
                     why = rebuild_why(path, e[2])
+                    e[6:] = [self.clock()]
                     e[5], e[4] = why, self.gate  # the refusal first: ok() reads this entry from the pass thread
             except Exception as ex:  # noqa: BLE001
                 log.warning("class of %s not worked out: %s", row["id"], type(ex).__name__)
-                self.cache[path] = [st.st_size, st.st_mtime_ns, "none", [], None, type(ex).__name__, self.clock()]
+                self.retry[path] = self.clock() + RETRY  # not cached: a busy disk or GPU is no property of the file
             if done >= limit:
                 break
         if done:

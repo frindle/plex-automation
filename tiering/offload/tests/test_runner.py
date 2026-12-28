@@ -2045,6 +2045,26 @@ def test_request_without_hold_copy_or_test_hold_is_refused(tmp_path, monkeypatch
     assert w.ops("demote") == []
 
 
+def test_request_read_again_after_a_restart_keeps_its_ended_rows(tmp_path, monkeypatch):
+    w = World(tmp_path, monkeypatch, clock_t=DAYTIME)
+    _two_whole(w)
+    d = _request(w, tmp_path, monkeypatch, ["a"])
+    (d / "r1.result.json").write_text(json.dumps({"rows": {"a": {"state": "done", "why": "", "ts": 1.0}}}))
+    w.run()
+    assert w.ops("demote") == [], "its setup has put it back since"
+    assert _result(d)["a"]["state"] == "done"
+
+
+def test_a_requested_row_that_vanishes_does_not_stop_the_pass(tmp_path, monkeypatch):
+    w = World(tmp_path, monkeypatch, clock_t=DAYTIME)
+    _two_whole(w)
+    d = _request(w, tmp_path, monkeypatch, ["a"])
+    w.runner.req_rows["r1"] = {"a": {"state": "queued", "why": "", "ts": 1.0}}
+    w.runner.req_active["a"] = "r1"
+    assert w.runner._requests(None, DAYTIME, []) == []
+    assert _result(d)["a"]["state"] == "refused"
+
+
 def test_request_withdrawn_before_it_is_taken_expires(tmp_path, monkeypatch):
     w = World(tmp_path, monkeypatch, clock_t=DAYTIME)
     _two_whole(w)

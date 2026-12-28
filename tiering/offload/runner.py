@@ -686,6 +686,15 @@ def _test_holdcopy(id, path=None) -> bool:
         return False
 
 
+def _req_result(d, name):
+    """The rows of a request's result file, {} when there is none."""
+    try:
+        with open(os.path.join(d, name + ".result.json")) as fh:
+            return dict(json.load(fh)["rows"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return {}
+
+
 def _req_dir() -> str:
     return os.environ.get("TIERING_OFFLOAD_REQ_DIR") or REQ_DIR
 
@@ -1468,6 +1477,7 @@ class Runner:
         self.req_active: dict = {}  # row id -> request name, while queued or running
         self.req_rows: dict = {}  # request name -> {id: {"state", "why", "ts"}}
         self.req_night = {"start": 0.0, "bytes": 0, "failed": False, "tried": []}  # the requests' own night, never saved
+        self.req_registering = False
         self.req_reg_retry = 0.0
         self.last_req_block = ""
         self.skipped_paths: set = set()
@@ -1866,7 +1876,10 @@ class Runner:
                 ids, until = [str(i) for i in req["rows"]], float(req["until"])
             except (OSError, ValueError, KeyError, TypeError):
                 continue
-            cur = self.req_rows.setdefault(name, {})
+            if name not in self.req_rows:  # new, or the service was restarted: what has ended stays ended
+                old = _req_result(d, name)
+                self.req_rows[name] = {i: v for i, v in old.items() if isinstance(v, dict) and v.get("state") in REQ_FINAL}
+            cur = self.req_rows[name]
             for id in ids:
                 if id not in cur:
                     why = self._req_refusal(by_id.get(id))
@@ -1875,9 +1888,11 @@ class Runner:
                             if id in self.req_night["tried"]:
                                 self.req_night["tried"].remove(id)
                     self._req_set(name, id, "refused" if why else "queued", why)
+                if id not in by_id and cur[id]["state"] == "queued":
+                    self._req_set(name, id, "refused", "the row is gone")
                 if now > until and cur[id]["state"] == "queued":
                     self._req_set(name, id, "expired", "not taken before its time ran out")
-                if self.req_active.get(id) == name and id not in order:
+                if self.req_active.get(id) == name and id in by_id and id not in order:
                     order.append(id)
                     queued = queued or cur[id]["state"] == "queued"
         for name in list(self.req_rows):
@@ -1893,7 +1908,7 @@ class Runner:
                 except OSError:
                     pass
         if queued and not self._req_register(db, now):
-            return []
+            order = [i for i in order if self.req_rows[self.req_active[i]][i]["state"] != "queued"]  # a running one stays planned
         return [by_id[i] for i in order]
 
     def _req_register(self, db, now) -> bool:
@@ -1902,12 +1917,16 @@ class Runner:
         reg = self.deps.register
         if reg is None or now - self.register_ok_ts <= REQ_REG_MAX_AGE:
             return True
-        if self.demote_busy or now < self.req_reg_retry:
-            return False
+        with self.demote_cv:
+            if self.demote_busy or now < self.req_reg_retry:
+                return False
+            self.req_registering = True  # no worker takes a row until it ends
         try:
             bad = self._register_verdict(reg(db, self.cfg.apply))
         except Exception as e:
             bad = f"{type(e).__name__}: {e}"
+        finally:
+            self.req_registering = False
         if bad:
             self.req_reg_retry = now + REGISTER_RETRY
             log.error("register for a request unhealthy (%s); trying again in %d min", bad, REGISTER_RETRY // 60)
@@ -6003,6 +6022,9 @@ class Runner:
             with self.mu:
                 keys = {i: self.disk_key.get(i, "?") for i in ids}
             with self.demote_cv:
+                if self.req_registering:
+                    self.demote_cv.wait(1.0)
+                    continue
                 if self.demote_busy and os.getloadavg()[0] > (os.cpu_count() or 1):
                     self.demote_cv.wait(5.0)  # a loaded server: no second demote beside the running one
                     continue

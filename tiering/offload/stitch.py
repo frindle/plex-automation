@@ -1055,7 +1055,7 @@ class MkvLayout:
             except (ValueError, IndexError):
                 raise Unsupported("cannot index the clusters at byte %d" % pos) from None
             pos += p + size
-        out.end = ts
+        out.end = ts if pos == self.end else None  # a damaged cluster size jumps past the end
         return out
 
     def _block_head(self, ps, eid, size):
