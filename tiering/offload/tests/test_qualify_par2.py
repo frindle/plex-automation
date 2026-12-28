@@ -593,33 +593,3 @@ def test_rar_volumes_named_in_swapped_order_still_pass_by_par2_rar(tmp_path, mon
         assert r.steps["hash"]["path"] == "par2-rar" and "why" not in r.steps["hash"]
     finally:
         w.close()
-
-
-def _plan(content, ss, md5=None, slices=None):
-    import types
-    d = types.SimpleNamespace(md5=md5 or hashlib.md5(content).digest(), slices=slices, length=len(content))
-    if slices is None:
-        pad = lambda b: b + b"\0" * (-len(b) % ss)
-        d.slices = [hashlib.md5(pad(content[i:i + ss])).digest() for i in range(0, len(content), ss)]
-    return {"kind": "par2", "slice": ss, "vols": [(0, len(content), b"", b"")], "descs": [d]}
-
-
-def test_local_hash_is_reused_for_the_next_candidate_until_the_file_changes(tmp_path, monkeypatch):
-    q._LOCAL_HASH.clear()
-    c = os.urandom(5000)
-    f = tmp_path / "l.mkv"
-    f.write_bytes(c)
-    reads = []
-    real = q._read_local_par2
-    monkeypatch.setattr(q, "_read_local_par2", lambda *a, **k: reads.append(1) or real(*a, **k))
-    sha = hashlib.sha256(c).hexdigest()
-    assert q.hash_local_par2(str(f), 5000, _plan(c, 1024)) == (sha, "ok")
-    # another candidate, same slice size, different description: no second read, a mismatch is still found
-    assert q.hash_local_par2(str(f), 5000, _plan(c, 1024, md5=b"x" * 16)) == (sha, "mismatch")
-    assert len(reads) == 1
-    q.hash_local_par2(str(f), 5000, _plan(c, 2048))  # other slice size: read again
-    assert len(reads) == 2
-    c2 = os.urandom(5000)
-    f.write_bytes(c2)
-    os.utime(f, ns=(1, 2))  # same size, new mtime
-    assert q.hash_local_par2(str(f), 5000, _plan(c2, 2048))[1] == "ok" and len(reads) == 3

@@ -413,3 +413,16 @@ def test_busy_count_drops_to_nothing_after_the_run(tmp_path, monkeypatch):
     r = Rig(tmp_path, monkeypatch, ["a", "a", "b"], demote_concurrency=3, demote_per_disk=2)
     r.w.run()
     assert r.w.runner.demote_busy == {}
+
+
+def test_a_taken_row_queued_again_is_not_taken_twice(tmp_path, monkeypatch):
+    rn = Rig(tmp_path, monkeypatch, ["a"], demote_concurrency=3, demote_per_disk=2).w.runner
+    rn.disk_key["m0"] = "a"
+    rn.demote_todo = deque(["m0"])
+    assert rn._demote_take() == ("m0", "a")
+    rn.demote_todo = deque(["m0"])  # a pass queues it again while its worker waits on the cap
+    rn.stop.set()  # the second take must find nothing free: it waits, and stop ends it with None
+    assert rn._demote_take() is None
+    rn.stop.clear()
+    rn.demote_taken.discard("m0")
+    assert rn._demote_take() == ("m0", "a")

@@ -1387,6 +1387,7 @@ class Runner:
         self.demote_workers = 0
         self.demote_cv = threading.Condition(self.mu)  # a demote ended or the queue changed
         self.demote_busy: dict = {}  # disk key -> demotes running on it (no zero entries)
+        self.demote_taken: set = set()  # ids a worker holds: a pass may queue them again, none may take them twice
         self.demote_reserved: dict = {}  # id -> size of a started demote, counted against the night's cap
         self._start_mu = threading.Lock()  # one worker at a time checks the cap and reserves
         self.threads: list = []
@@ -6037,9 +6038,10 @@ class Runner:
                     if id not in keys:
                         seen_all = False  # queued meanwhile: look again with its key
                         break
-                    if self.demote_busy.get(keys[id], 0) < (1 if keys[id] == "?" else self.cfg.demote_per_disk):  # "?" = unknown disk: stays one
+                    if id not in self.demote_taken and self.demote_busy.get(keys[id], 0) < (1 if keys[id] == "?" else self.cfg.demote_per_disk):  # "?" = unknown disk: stays one
                         self.demote_todo.remove(id)
                         self.demote_busy[keys[id]] = self.demote_busy.get(keys[id], 0) + 1
+                        self.demote_taken.add(id)
                         return id, keys[id]
                 if seen_all and self.demote_todo:
                     self.demote_cv.wait(1.0)
@@ -6142,6 +6144,7 @@ class Runner:
                     raise
                 finally:
                     with self.demote_cv:
+                        self.demote_taken.discard(id)
                         if self.demote_busy.get(key, 0) <= 1:
                             self.demote_busy.pop(key, None)
                         else:
