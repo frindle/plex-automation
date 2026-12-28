@@ -1621,10 +1621,13 @@ def frame_shift(o_frames, r_frames, guess, search):
 # and an HDR one is tonemapped for our SDR file. A whole-file swap never gets here with another size.
 HDR_TRC = ("smpte2084", "arib-std-b67")
 DONOR_ASPECT_TOL = 0.01  # active pictures further apart in aspect are framed otherwise (open matte, IMAX)
+# frames from the GPU: "format=nv12|p010le" took nv12 for a 10-bit film too and gave wrong pixels (4K lab 12-27)
+GPU_DOWN = "scale_vaapi=%sformat=p010,hwdownload,format=p010le"
 AREA_STEP = 6            # a 4K file's second area pass searches every 6th frame (4 a second), all decoded on the GPU
 EARLY_FIT_WAIT_S = 60.0  # the plan waits this long for an early fit whose key matches, then fits itself
 EARLY_FIT_S = 20.0       # the plan waits this long for a donor fit begun before it (one took 11 s beside another film)
-DONOR_AREA_S = 20.0      # cropdetect reads the keyframes of this much before the gap (the quick align read it)
+DONOR_AREA_S = 20.0      # cropdetect reads this much before the gap (the quick align read it)
+GAP_CLEAR_S = 2.0        # ffmpeg reads up to 1.5 s past a picture window; at 0.5 s it scanned gigabytes of zeroed gap (10 s)
 # The framing proof: per frame, both 32x18 grey pictures less their mean and divided by their mean |deviation|,
 # then the mean |difference|. The same picture scores near 0 whatever its grade or contrast; two unrelated
 # ones about 1.41 (sqrt 2, for independent pictures of the same spread). Above this, it is another framing.
@@ -1661,6 +1664,12 @@ def side_by_side(*fs, most=None):
         return [x.result() for x in [ex.submit(f) for f in fs]]
 
 
+def clear_end(cA, need=3.0):
+    """where a picture read of `need` seconds of our own file ends before the gap at cA: GAP_CLEAR_S before it, and
+    close to it only when the film has not run that long yet"""
+    return cA - (GAP_CLEAR_S if cA >= GAP_CLEAR_S + need else 0.5)
+
+
 def active_area(path, start, dur, w, h, keys=True, vi=0, step=1):
     """(w, h, x, y) of the picture inside its black bars, from cropdetect over the keyframes (every frame
     with keys=False) in [start, start+dur): the largest area any of them shows (a dark scene alone looks
@@ -1675,7 +1684,7 @@ def active_area(path, start, dur, w, h, keys=True, vi=0, step=1):
     r = run(["ffmpeg", "-nostdin", "-v", "info", "-nostats", "-max_error_rate", "1"] + (["-skip_frame", "nokey"] if keys else []) +
             hw_dec() + (["-hwaccel_output_format", "vaapi"] if gpu else []) + ["-ss", "%.3f" % max(0.0, start), "-t", "%.3f" % dur, "-i", path,
              "-map", "0:v:%d" % vi, "-an", "-sn", "-dn", "-vf",
-             ("select='not(mod(n,%d))',hwdownload,format=nv12|p010le,format=yuv420p," % step if gpu else "") + "cropdetect=limit=0.094:round=2:skip=0:reset=0",
+             ("select='not(mod(n,%d))',%s,format=yuv420p," % (step, GPU_DOWN % "") if gpu else "") + "cropdetect=limit=0.094:round=2:skip=0:reset=0",
              "-f", "null", "-"], check=False)
     m = re.findall(rb"crop=(\d+):(\d+):(\d+):(\d+)", r.stderr)
     if gpu and not m:
@@ -1838,26 +1847,29 @@ def donor_fit(src, repl, cA, voff, osz, ovs, rv, rep, vo=0, vr=0):
     if not all(rsz):
         raise Refuse("its picture size cannot be read")
     laps, began = rep.setdefault("plan_laps", {}), time.monotonic()  # it runs beside other steps: lap() sees only its rest
-    t0 = max(0.0, cA - 0.5 - DONOR_AREA_S)
-    span = cA - 0.5 - t0
-    oa, ra = side_by_side(lambda: active_area(src, t0, span, *osz, vi=vo), lambda: active_area(repl, t0 + voff, span, *rsz, vi=vr))
+    end = clear_end(cA)
+    t0 = max(0.0, end - DONOR_AREA_S)
+    span = end - t0
+    # ours not by its keyframes: that read ends at the next keyframe after the window, which may lie behind the whole gap
+    oa, ra = side_by_side(lambda: active_area(src, t0, span, *osz, keys=False, vi=vo, step=AREA_STEP),
+                          lambda: active_area(repl, t0 + voff, span, *rsz, vi=vr))
     whole = lambda a, sz: a is not None and a[:2] == tuple(sz)  # noqa: E731
     fill = lambda a, sz: a or (*sz, 0, 0)  # noqa: E731
-    # two encodes' keyframes are different frames, and a dark one looks barred: more frames of a file whose keyframes
-    # show less than its whole frame (more frames can only grow an area, never one that is whole). A 4K file's pass is
+    # a dark keyframe looks barred: more frames of a replacement whose keyframes show less than its whole frame
+    # (more frames can only grow an area, never one that is whole). A 4K file's pass is
     # sampled and can miss a short bright moment: when the areas still disagree after it, a 4K side that is not whole
     # is read at every frame, as before
     disagree = lambda: cut_to(fill(oa, osz), _sar(ovs), fill(ra, rsz), _sar(rv)) != fill(ra, rsz)  # noqa: E731
     if disagree():
         t_all, k0, k1, full = time.monotonic(), oa, ra, []
-        oa, ra = side_by_side(lambda: oa if whole(oa, osz) else grow_area(oa, active_area(src, t0, span, *osz, keys=False, vi=vo, step=AREA_STEP)),
-                              lambda: ra if whole(ra, rsz) else grow_area(ra, active_area(repl, t0 + voff, span, *rsz, keys=False, vi=vr, step=AREA_STEP)))
+        if not whole(ra, rsz):
+            ra = grow_area(ra, active_area(repl, t0 + voff, span, *rsz, keys=False, vi=vr, step=AREA_STEP))
         sampled = [sz[0] > GPU_SHRINK_W and bool(hw_dec()) for sz in (osz, rsz)]
         if disagree() and any(sm and not whole(a_, sz) for sm, a_, sz in zip(sampled, (oa, ra), (osz, rsz))):
             full = [sm and not whole(a_, sz) for sm, a_, sz in zip(sampled, (oa, ra), (osz, rsz))]
             oa, ra = side_by_side(lambda: grow_area(oa, active_area(src, t0, span, *osz, keys=False, vi=vo)) if full[0] else oa,
                                   lambda: grow_area(ra, active_area(repl, t0 + voff, span, *rsz, keys=False, vi=vr)) if full[1] else ra)
-        log.info("donor area: keyframes %s / %s, then %s %s / %s, %.1f s", k0, k1,
+        log.info("donor area: ours %s / its keyframes %s, then %s %s / %s, %.1f s", k0, k1,
                  "every frame of the 4K side after every %dth" % AREA_STEP if any(full) else ("every %dth frame of 4K" % AREA_STEP if any(sampled) else "every frame"),
                  oa, ra, time.monotonic() - t_all)
     oa, ra = fill(oa, osz), fill(ra, rsz)
@@ -1868,8 +1880,8 @@ def donor_fit(src, repl, cA, voff, osz, ovs, rv, rep, vo=0, vr=0):
 
     def proof(oa, ra):
         rvf = ",".join(x for x in (crop(ra, rsz), tone and "scale=64:36:flags=area," + tone) if x)
-        return framing_cost(*side_by_side(lambda: grey_frames(src, cA - 3.5, 3.0, crop(oa, osz), vo, big=osz[0] > GPU_SHRINK_W),
-                                          lambda: grey_frames(repl, cA - 3.5 + voff - 0.2, 3.4, rvf, vr, big=rsz[0] > GPU_SHRINK_W)), voff)
+        return framing_cost(*side_by_side(lambda: grey_frames(src, end - 3.0, 3.0, crop(oa, osz), vo, big=osz[0] > GPU_SHRINK_W),
+                                          lambda: grey_frames(repl, end - 3.0 + voff - 0.2, 3.4, rvf, vr, big=rsz[0] > GPU_SHRINK_W)), voff)
     cost, boxed = proof(oa, ra), False
     if ra != ra0 and (cost is None or cost > DONOR_FRAME_MAX):
         # less picture than ours (ours IMAX, theirs scope): when it is the middle of ours it goes inside ours
@@ -1941,7 +1953,7 @@ def early_fit(src, repl, cA, A, pre=None):
         pre.align = (src, repl, cA, off, conf)
         pre.aligned.set()
     t1 = time.monotonic()
-    voff, _margin = video_align(src, repl, cA - 0.5, off, big=osz[0] > GPU_SHRINK_W)
+    voff, _margin = video_align(src, repl, clear_end(cA), off, big=osz[0] > GPU_SHRINK_W)
     log.info("early fit: align %.1f s, video_align %.1f s", t1 - t0, time.monotonic() - t1)
     if voff is None or abs(voff - off) > 0.25:
         voff = off
@@ -3992,7 +4004,7 @@ def grey_frames(path, start, dur, vf="", vi=0, keys=False, size=None, big=False)
     r = run(["ffmpeg", "-nostdin", "-v", "info", "-nostats", "-max_error_rate", "1", "-copyts", "-start_at_zero"] +
             (["-skip_frame", "nokey"] if keys else hw_dec()) + (["-hwaccel_output_format", "vaapi"] if gpu else []) +
             ["-ss", "%.3f" % max(0.0, start), "-t", "%.3f" % dur, "-i", path, "-map", "0:v:%d" % vi, "-an", "-sn", "-dn", "-fps_mode", "passthrough",
-             "-vf", ("scale_vaapi=w=trunc(iw/16)*2:h=trunc(ih/16)*2,hwdownload,format=nv12|p010le," if gpu else "") + (vf + "," if vf else "") +
+             "-vf", (GPU_DOWN % "w=trunc(iw/16)*2:h=trunc(ih/16)*2:" + "," if gpu else "") + (vf + "," if vf else "") +
              "scale=%d:%d:flags=area,format=gray,showinfo" % (gw, gh),
              "-f", "rawvideo", "-"], check=False)
     pts = [float(m) for m in re.findall(rb"pts_time:\s*(-?[0-9.]+)", r.stderr)]
@@ -4278,7 +4290,7 @@ def lineup_by_picture(src, repl, cA, cB, tail, rep, post, reads):
     earlier in the file) that must agree within MAX_DRIFT_S. Still or black scenes (flat frames) are not used, and a
     winner needs a runner-up well behind it. OrigRefuse when the original has no two places with picture."""
     t0 = time.monotonic()
-    ends = {"before": cA - 0.5, "earlier": cA - 0.5 - 30.0}
+    ends = {"before": clear_end(cA, PIC_WIN_S), "earlier": cA - 0.5 - 30.0}
     if tail >= PIC_WIN_S + 1:
         ends["after"] = cB + post + 0.5 + PIC_WIN_S
     ends = {k: e for k, e in ends.items() if e >= PIC_WIN_S}
@@ -7287,7 +7299,7 @@ def _plan(a, rep, work, beside, due):
     log.info("align reads (s): %s", " ".join("%.1f" % r[3] for r in (rep.get("align") or {}).get("reads", [])))
     # the packet hashes need only `off`: they run beside video_align (ffmpeg, by path; each layout handle has one reader)
     (voff, vmargin), *hs = side_by_side(
-        lambda: video_align(src, repl, cA - 0.5, off, big=vt["w"] > GPU_SHRINK_W),
+        lambda: video_align(src, repl, clear_end(cA), off, big=vt["w"] > GPU_SHRINK_W),
         *([lambda: window_packets(orig, cA - HASH_WINDOW_S, cA, hashed=True),
            lambda: window_packets(rm, cA - HASH_WINDOW_S + off - 3, cA + off + 3, hashed=True)] if rm else []))
     ohash, rhash = hs or ({}, {})

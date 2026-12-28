@@ -290,8 +290,8 @@ def test_a_donor_that_is_not_our_picture_either_way_is_refused(tools):
 
 
 def test_a_dark_keyframe_is_read_again_over_every_frame(tools):
-    # live 12-13: our keyframes were dark at the sides (1.667:1); every frame of both shows the whole picture
-    tools["areas"].update({("o", True): (1800, 1080, 60, 0)}, r=(1280, 720, 0, 0))
+    # live 12-13: keyframes were dark at the sides (1.667:1); every frame of both shows the whole picture
+    tools["areas"].update({("r", True): (1200, 720, 40, 0)}, r=(1280, 720, 0, 0))
     tools["grey"].update(o=frames(1, t0=596.5), r=frames(1, t0=598.0, gain=0.8, lift=12))
     assert st.donor_fit("o", "r", 600.0, 1.5, (1920, 1080), OURS, {"width": 1280, "height": 720}, {}) == {}
 
@@ -354,7 +354,7 @@ def test_our_picture_and_the_donors_are_read_side_by_side(tools, monkeypatch):
     gate = threading.Barrier(2, timeout=5)
     pic = {"o": frames(1, t0=596.5), "r": frames(1, t0=598.0)}
     monkeypatch.setattr(st, "active_area", lambda path, s, d, w, h, keys=True, vi=0, **_: (
-        gate.wait(), (1920, 1080, 0, 0) if not keys else (1800, 1080, 60, 0) if path == "o" else (1920, 800, 0, 140))[1])  # the keyframes disagree: every frame of both is read too
+        path == "r" and not keys or gate.wait(), (1920, 1080, 0, 0) if not keys else (1920, 800, 0, 140))[1])  # its keyframes disagree with ours: it alone is read again
     monkeypatch.setattr(st, "grey_frames", lambda path, s, d, vf="", vi=0, **_: (gate.wait(), pic[path])[1])
     assert st.donor_fit("o", "r", 600.0, 1.5, (1920, 1080), OURS, {"width": 1920, "height": 1088}, {})
     assert st.video_align("o", "r", 599.5, 1.5)[0] == pytest.approx(1.5, abs=0.05)
@@ -450,21 +450,36 @@ def _area_calls(monkeypatch, area):
 
 def test_a_file_whose_keyframes_show_its_whole_frame_is_not_read_again(tools, monkeypatch):
     tools["grey"].update(o=frames(1, t0=596.5), r=frames(1, t0=598.0, gain=0.8, lift=12))
-    # ours shows less in its keyframes (a dark one), the donor's whole frame: only ours can grow
-    calls = _area_calls(monkeypatch, lambda p, keys, w, h: (1800, 1080, 60, 0) if p == "o" and keys else (w, h, 0, 0))
+    # the donor shows less in its keyframes (a dark one): it is read again, ours was read at every frame already
+    calls = _area_calls(monkeypatch, lambda p, keys, w, h: (1200, 720, 40, 0) if p == "r" and keys else (w, h, 0, 0))
     st.donor_fit("o", "r", 600.0, 1.5, (1920, 1080), OURS, {"width": 1280, "height": 720}, {})
-    assert calls == [("o", True), ("r", True), ("o", False)]
+    assert calls == [("o", False), ("r", True), ("r", False)]
     # both whole: the aspects agree, nothing more is read
     calls = _area_calls(monkeypatch, lambda p, keys, w, h: (w, h, 0, 0))
     st.donor_fit("o", "r", 600.0, 1.5, (1920, 1080), OURS, {"width": 1280, "height": 720}, {})
-    assert calls == [("o", True), ("r", True)]
+    assert calls == [("o", False), ("r", True)]
 
 
 def test_a_keyframe_read_that_says_nothing_is_not_taken_for_a_whole_frame(tools, monkeypatch):
     tools["grey"].update(o=frames(1, t0=596.5), r=frames(1, t0=598.0))
     calls = _area_calls(monkeypatch, lambda p, keys, w, h: (1800, 1080, 60, 0) if p == "o" else None if keys else (w, h, 0, 0))
     st.donor_fit("o", "r", 600.0, 1.5, (1920, 1080), OURS, {"width": 1280, "height": 720}, {})
-    assert calls == [("o", True), ("r", True), ("o", False), ("r", False)]
+    assert calls == [("o", False), ("r", True), ("r", False)]
+
+
+def test_no_picture_read_of_our_own_file_runs_into_the_gap(tools, monkeypatch):
+    # 5207: ffmpeg reads on past a window (a keyframe-only read up to the next keyframe), and scanned 3.7 GB of zeros
+    seen = []
+    tools["grey"].update(o=frames(1, t0=595.0, n=72), r=frames(1, t0=596.5, n=72, gain=0.8, lift=12))
+    grey = st.grey_frames
+    monkeypatch.setattr(st, "active_area", lambda path, s, d, w, h, keys=True, vi=0, **_: seen.append((path, keys, s + d)) or (w, h, 0, 0))
+    monkeypatch.setattr(st, "grey_frames", lambda path, s, d, vf="", vi=0, **k: seen.append((path, k.get("keys", False), s + d)) or grey(path, s, d))
+    st.donor_fit("o", "r", 600.0, 1.5, (1920, 1080), OURS, {"width": 1280, "height": 720}, {})
+    assert st.video_align("o", "r", st.clear_end(600.0), 1.5)[0] == pytest.approx(1.5, abs=0.05)
+    ours = [x for x in seen if x[0] == "o"]
+    assert len(ours) == 3 and all(not keys and end <= 598.0 for _, keys, end in ours)
+    # a gap in the first seconds keeps the window it had: less film before it than the wider distance needs
+    assert (st.clear_end(5.0), st.clear_end(4.9), st.clear_end(5.5, st.PIC_WIN_S)) == (3.0, 4.4, 5.0)
 
 
 def test_active_area_is_none_when_cropdetect_says_nothing_and_whole_when_it_overshoots(monkeypatch):
@@ -490,7 +505,7 @@ def test_a_4k_second_pass_decodes_on_the_gpu_and_searches_every_sixth_frame(monk
     assert st.active_area("f", 0, 20, 3840, 2160, keys=False, step=6) == (3840, 2080, 0, 40)
     c = cmds[0]
     assert c[c.index("-hwaccel_output_format") + 1] == "vaapi" and "-skip_frame" not in c
-    assert c[c.index("-vf") + 1].startswith("select='not(mod(n,6))',hwdownload,format=nv12|p010le,format=yuv420p,cropdetect")
+    assert c[c.index("-vf") + 1].startswith("select='not(mod(n,6))',scale_vaapi=format=p010,hwdownload,format=p010le,format=yuv420p,cropdetect")
 
 
 def test_a_second_pass_with_no_crop_line_reads_every_frame_as_before(monkeypatch):

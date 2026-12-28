@@ -4471,7 +4471,7 @@ def test_4k_grey_frames_are_shrunk_on_the_gpu_before_the_download_and_read_as_be
     gpu, again = cmds
     assert gpu[gpu.index("-hwaccel_output_format") + 1] == "vaapi"
     vf = gpu[gpu.index("-vf") + 1]
-    assert vf.startswith("scale_vaapi=w=trunc(iw/16)*2:h=trunc(ih/16)*2,hwdownload,format=nv12|p010le,scale=32:18:flags=area")
+    assert vf.startswith("scale_vaapi=w=trunc(iw/16)*2:h=trunc(ih/16)*2:format=p010,hwdownload,format=p010le,scale=32:18:flags=area")
     assert "-hwaccel_output_format" not in again and again[again.index("-vf") + 1].startswith("scale=32:18")
     cmds.clear()
     st.grey_frames("in.mkv", 0, 3)  # not 4K
@@ -4491,11 +4491,11 @@ LINE = "1\\n00:00:06,750 --> 00:00:08,500\\n<i>inside</i> gap\\n\\n"
 
 def test_a_plan_wires_the_short_gpu_reads():
     plan = inspect.getsource(st._plan)
-    assert "video_align(src, repl, cA - 0.5, off, big=vt[\"w\"] > GPU_SHRINK_W)" in plan
+    assert "video_align(src, repl, clear_end(cA), off, big=vt[\"w\"] > GPU_SHRINK_W)" in plan
     fit = inspect.getsource(st.donor_fit)
     assert fit.count("big=osz[0] > GPU_SHRINK_W") == 1 and fit.count("big=rsz[0] > GPU_SHRINK_W") == 1
     for mod in (mp4stitch, avistitch):
-        assert 'video_align(src, repl, cA - 0.5, off, big=vt["w"] > sx.GPU_SHRINK_W)' in inspect.getsource(mod)
+        assert 'video_align(src, repl, sx.clear_end(cA), off, big=vt["w"] > sx.GPU_SHRINK_W)' in inspect.getsource(mod)
 
 
 def test_the_video_encoders_settings_of_every_plan_path_carry_the_donors_tags():
