@@ -175,3 +175,24 @@ def test_a_broken_sound_list_admits_nothing(tmp_path):
     (tmp_path / "allowed.json").write_text(json.dumps({"classes": [CLS], "gate": cg.gate, "audio_class": ["x"]}))
     cg.refresh()
     assert cg.allowed["audio_class"] == {}
+
+
+def test_truehd_is_admitted_by_channel_count(tmp_path, monkeypatch):
+    allowed = lambda pair: {"classes": [CLS], "gate": classgate.gate_tag(), "audio_class": {CLS: [pair]}}  # noqa: E731
+    for sound, ok in (("8ch", True), ("6ch", False), (None, False)):
+        cg, row, _ = make(tmp_path, allowed(["truehd", "8ch"]), entry=lambda e: [*e[:3], [["truehd", sound]], *e[4:]])
+        assert cg.ok(row) is ok
+    cg, row, _ = make(tmp_path, allowed(["truehd", None]), entry=lambda e: [*e[:3], [["truehd", "6ch"]], *e[4:]])
+    assert not cg.ok(row)  # a pair without a count opens nothing
+    streams = [{"codec_type": "video", "codec_name": "hevc", "height": 1080}, {"codec_type": "audio", "codec_name": "truehd", "channels": 6}]
+    monkeypatch.setattr(classgate.subprocess, "run",
+                        lambda *a, **k: subprocess.CompletedProcess(a, 0, json.dumps({"streams": streams}), ""))
+    assert classgate.facts("a.mp4")[1] == [["truehd", "6ch"]]
+
+
+def test_a_truehd_entry_without_its_channel_count_is_worked_out_again(tmp_path, monkeypatch):
+    cg, row, f = make(tmp_path, entry=lambda e: [*e[:3], [["truehd", None]], *e[4:]])
+    monkeypatch.setattr(classgate, "facts", lambda p: (CLS, [["truehd", "8ch"]]))
+    monkeypatch.setattr(classgate, "rebuild_why", lambda p, c: None)
+    assert cg.fill([row]) == 1 and cg.cache[str(f)][3] == [["truehd", "8ch"]]
+    assert cg.fill([row]) == 0  # once only

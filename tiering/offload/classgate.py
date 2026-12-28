@@ -74,7 +74,8 @@ def facts(path):
     cc = "cc" if s.get("closed_captions") else "nocc"
     res = "hd" if int(s.get("height") or 0) <= 1088 else "uhd"  # the HEVC pack proved <= 1088 lines only
     cls = f"{cont}-{codec}-{bits}b-{hdr}-{dv}-{fld}-{cc}-v{nvt}-{res}"
-    return cls, [[a.get("codec_name"), a.get("profile") if a.get("codec_name") in formats.PROFILED else None]
+    return cls, [[a.get("codec_name"), f"{a.get('channels')}ch" if a.get("codec_name") == "truehd" else
+                  a.get("profile") if a.get("codec_name") in formats.PROFILED else None]
                  for a in ss if a.get("codec_type") == "audio"]
 
 
@@ -189,7 +190,8 @@ class ClassGate:
                 self.disk.pop(row["lib_path"], None)
                 continue
             e = self.cache.get(path)
-            fresh = e and e[0] == st.st_size and e[1] == st.st_mtime_ns
+            # a TrueHD entry without its channel count (an older one, or a job's) is worked out again
+            fresh = e and e[0] == st.st_size and e[1] == st.st_mtime_ns and ["truehd", None] not in e[3]
             if fresh and (e[2] not in self.allowed["classes"] or (e[4] == self.gate and len(e) > 6)):
                 continue
             if self.is_test(row["id"]):

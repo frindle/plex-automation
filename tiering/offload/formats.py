@@ -10,7 +10,7 @@ PROVEN = {
 
 # audio whose rebuild from another release is proven; Atmos E-AC-3, TrueHD, DTS-HD are not in it
 AUDIO_OK = {("ac3", None), ("aac", "LC"), ("dts", "DTS"), ("opus", None), ("mp3", None), ("eac3", None)}
-PROFILED = ("aac", "dts", "eac3")  # codecs whose profile counts
+PROFILED = ("aac", "dts", "eac3", "truehd")  # codecs whose profile counts; for TrueHD its channel count ("8ch"): 7.1 and 5.1 are encoded differently
 
 
 def audio_why(audio, extra=()):
