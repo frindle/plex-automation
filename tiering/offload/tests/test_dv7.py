@@ -142,3 +142,13 @@ def test_the_originals_own_rpu_loses_its_el_mapping_and_a_full_el_refuses():
     assert dvrpu.parse_rpu(st.el_free_meta([MEL])[0])["disable_residual"] == 1
     with pytest.raises(st.OrigRefuse, match="full enhancement layer"):
         st.el_free_meta([_fel()])
+
+
+def test_a_full_el_is_dropped_only_when_the_switch_is_on(tmp_path, monkeypatch):
+    monkeypatch.setenv("TIERING_CPU_ENCODE", "1")
+    p = _p7_file(tmp_path, SLICE, EL, _fel())
+    monkeypatch.setenv("TIERING_DV7_DROP_FEL", "1")
+    assert st.rebuild_blockers(p) is None
+    assert dvrpu.parse_rpu(st.el_free_meta([_fel()])[0])["disable_residual"] == 1
+    monkeypatch.delenv("TIERING_DV7_DROP_FEL")
+    assert "FEL" in st.rebuild_blockers(p)

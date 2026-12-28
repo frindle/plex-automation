@@ -8374,14 +8374,20 @@ def dv7_layers(m, vt, spots=(0.25, 0.5, 0.75)):
                     if ty == 62:
                         h = dvrpu.parse_rpu(bytes(x))
                         full |= h is None or bool(h.get("nlq")) and not dvrpu.is_mel(h)
-    return el, el and full
+    return el, el and full and not fel_drop_on()
+
+
+def fel_drop_on() -> bool:
+    """TIERING_DV7_DROP_FEL=1: a full enhancement layer is dropped in a rebuilt stretch like a minimum one (its residual
+    detail is lost there, the kept head and tail keep it). Off by default: a lowered quality rule, the owner's call."""
+    return os.environ.get("TIERING_DV7_DROP_FEL", "0") == "1"
 
 
 def el_free_meta(meta):
     """profile 7 with its EL in the track: the original's RPU as the rebuilt pictures can carry it, without its EL
     mapping. Only a minimum EL (no residual) is left out; a full one refuses the original."""
     from . import dvrpu
-    if any(h is None or h.get("nlq") and not dvrpu.is_mel(h) for h in map(dvrpu.parse_rpu, filter(_is_rpu, meta))):
+    if not fel_drop_on() and any(h is None or h.get("nlq") and not dvrpu.is_mel(h) for h in map(dvrpu.parse_rpu, filter(_is_rpu, meta))):
         raise OrigRefuse("Dolby Vision profile 7 with a full enhancement layer: its residual cannot be rebuilt")
     return [no_el(x) if _is_rpu(x) else x for x in meta]
 
