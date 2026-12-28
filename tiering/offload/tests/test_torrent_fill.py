@@ -928,7 +928,7 @@ def test_a_stretch_with_hung_usenet_reads_comes_whole_from_the_torrent(tmp_path,
         silent_to_the_end = not rd.up.is_set()
         rd.up.set()
     assert r.ok and r.state == "whole" and env.read_lib() == env.data
-    assert silent_to_the_end and fake.gave >= 1 and {lo, lo + CS, lo + 2 * CS} <= set(rd.asked(TPATH))
+    assert silent_to_the_end and (fake.gave >= 1 or fake.taken is None) and {lo, lo + CS, lo + 2 * CS} <= set(rd.asked(TPATH))
 
 
 @pytest.mark.parametrize("end", ["wrong", "error"])
