@@ -110,6 +110,36 @@ def test_a_spent_read_cap_defers_before_anything_is_imported(tmp_path, monkeypat
     assert imp.calls == [] and w.scored == [] and w.sub.bad_releases(w.db, OLD) == []
 
 
+def test_new_copies_stop_at_the_days_bytes_and_go_on_a_day_later(tmp_path, monkeypatch):
+    w = local_world(tmp_path, monkeypatch)
+    imp = jobs(w)
+    n = len(TS.DATA)
+    w.deps.swap_day_bytes = n
+    w.deps.plex_idle = lambda: True
+    w.st.kv_set(w.db, "swap_bytes", [[w.t[0], 1]])  # one byte is spent: the new copy no longer fits
+    r = w.sub.substitute_release(w.db, w.row, w.deps)
+    assert not r.ok and r.reason == w.sub.READS_SPENT
+    assert w.sub.bad_releases(w.db, OLD) == [] and len(imp.removed) == len(imp.calls)
+    assert w.st.kv_get(w.db, "swap_bytes") == [[w.t[0], 1]]  # nothing was booked
+    w.t[0] += 86401
+    assert w.sub.substitute_release(w.db, w.row, w.deps).ok
+    assert w.st.kv_get(w.db, "swap_bytes") == [[w.t[0], n]]
+
+
+def test_the_days_bytes_never_hold_back_a_viewers_live_switch(tmp_path, monkeypatch):
+    w = local_world(tmp_path, monkeypatch)
+    jobs(w)
+    w.deps.swap_day_bytes, w.deps.plex_idle = 0, None
+    assert w.sub.substitute_release(w.db, w.row, w.deps).ok
+
+
+def test_the_days_bytes_never_hold_back_an_offloaded_file(tmp_path, monkeypatch):
+    w = TS.world(tmp_path, monkeypatch)  # its release is dead: a viewer may need the new one now
+    w.deps.swap_day_bytes, w.deps.plex_idle = 0, lambda: True
+    assert w.sub.substitute_release(w.db, w.row, w.deps).ok
+    assert w.st.kv_get(w.db, "swap_bytes") is None
+
+
 def test_a_cap_spent_during_the_swap_is_a_deferral_not_a_bad_release(tmp_path, monkeypatch):
     w = local_world(tmp_path, monkeypatch)
     imp = jobs(w)

@@ -228,6 +228,7 @@ def substitute_deps(cfg, env=None, short_lived=False, live=False):
         probe=probe.probe_bytes, spawn=sub.no_spawn if short_lived else None,
         peek=lambda raw: _mod("rar_peek").peek(raw, peek_cfg),
         reads=read_counter(e),
+        swap_day_bytes=int(float(e.get("TIERING_SWAP_GB_PER_DAY") or 100) * 1e9),
         head_min_s=max(0.0, float(e.get("TIERING_HEAD_MIN_S") or 1200.0)),
         open_holders=lambda path: _mod("ops").scan_open_holders(path, ignore_comm=()),
         plex=_mod("plex_watch").WatchState() if e.get("PLEX_URL") and e.get("PLEX_TOKEN") else None,

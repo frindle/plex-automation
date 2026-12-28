@@ -65,6 +65,7 @@ services:
       # Whole-file remote reads per rolling 20 h; background ones (qualify, monthly sample,
       # substitute hash build) wait when it is spent, promote and restore are only counted.
       TIERING_MAX_BG_READS: "${TIERING_MAX_BG_READS:-}"
+      TIERING_SWAP_GB_PER_DAY: "${TIERING_SWAP_GB_PER_DAY:-100}"
       TIERING_IDLE_DAYS: "${TIERING_IDLE_DAYS:-60}"
       TIERING_ATIME_COUNTS: "${TIERING_ATIME_COUNTS:-plex}"
       # Days a new import stays whole. 0: an unwatched import is offloaded like any

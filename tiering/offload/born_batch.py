@@ -49,18 +49,6 @@ def hdr_need(t):
     return need
 
 
-def rel_has(r):
-    s = (r.get("title") or "") + " " + " ".join(x.get("name", "") for x in r.get("customFormats") or [])
-    have = set()
-    if re.search(r"\b(DV|DoVi|Dolby[ .]?Vision)\b", s, re.I):
-        have.add("DV")
-    if re.search(r"HDR10(\+|P\b|Plus)", s, re.I):
-        have.add("HDR10+")
-    if re.search(r"\bHDR(10)?\b|HDR10(\+|P\b|Plus)", s, re.I):
-        have.add("HDR")
-    return have
-
-
 def qual(x):
     return ((x.get("quality") or {}).get("quality") or {})
 

@@ -120,6 +120,7 @@ class Deps:
     runtime_tol_s: float = RUNTIME_TOL_S
     runtime_tol_frac: float = RUNTIME_TOL_FRAC
     reads: object = None  # bgreads.ReadCounter: the hash build's whole-file read takes one first
+    swap_day_bytes: int | None = None  # new copies for local files, per rolling 24 h (None: no cap)
     plex: object = None  # snapshot(rk), rating_key_of(path), rating_keys(paths), apply(rk, state): the watch state
     arr: object = None  # check(row, share, size) -> "synced"|"pending"|"unknown": the arr's file record
     plex_idle: Callable | None = None  # asked again before the swap is committed and while the hash is built: False defers it
@@ -796,6 +797,23 @@ def prove_backup(db, row, d: Deps, path) -> dict:
         _refuse_import(db, d, res.get("job"))
 
 
+def _swap_room(db, d: Deps, n, take=False) -> bool:
+    """Does a new copy of `n` bytes for a local file fit in the last 24 h's cap? `take` books it. Only these
+    count: a viewer's stream and the repair of an offloaded file never ask."""
+    if d.swap_day_bytes is None or d.plex_idle is None:  # no plex_idle: a viewer's live switch
+        return True
+    fits = False
+
+    def book(cur):
+        nonlocal fits
+        now = d.clock()
+        rows = [e for e in cur or [] if e[0] > now - 86400]
+        fits = sum(e[1] for e in rows) + n <= d.swap_day_bytes
+        return rows + [[now, n]] if take and fits else rows
+    st.kv_update(db, "swap_bytes", book)
+    return fits
+
+
 def _defer_until(db, id, reason, d: Deps) -> None:
     """Remember a deferral: the row is not tried again (no import, no fetch) for DEFER_S."""
     st.kv_set(db, f"substitute_defer:{id}", {"until": d.clock() + DEFER_S, "reason": reason})
@@ -1008,6 +1026,8 @@ def _build(db, id, pick, d: Deps, born=None, nohash=False) -> ops.Result:
     if new_lib != lib and os.path.lexists(new_lib):
         return fail(f"{name} already exists beside L; not overwriting")
 
+    if local and not _swap_room(db, d, size, take=True):
+        return fail(READS_SPENT)
     nid = id if born else ops.new_id(db)
     stub = os.path.join(stub_root, f"{nid}{ext}")
     target = os.path.join(d.tierfs_mount, f"{nid}{ext}") if d.tierfs_mount else stub
@@ -2213,9 +2233,9 @@ def substitute_release(db, row, d: Deps, apply=True) -> ops.Result:
         wait = _deferred(db, row["id"], d)
         if wait:
             return ops.Result(False, row["state"], int(row.get("step") or 0), wait)
-    if apply and row.get("state") == "whole" and d.reads is not None \
-            and not d.reads.available():
-        # the whole file would be read: with the cap spent nothing is imported or fetched first
+    if apply and row.get("state") == "whole" and (
+            (d.reads is not None and not d.reads.available()) or not _swap_room(db, d, row.get("size") or 0)):
+        # the whole file would be read: with a cap spent nothing is imported or fetched first
         _defer_until(db, row["id"], READS_SPENT, d)
         return ops.Result(False, row["state"], int(row.get("step") or 0), READS_SPENT)
     if apply and row.get("state") == "whole" and row.get("lib_path") and d.open_holders is not None:

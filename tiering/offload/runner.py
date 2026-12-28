@@ -6494,7 +6494,8 @@ class Runner:
                     with self.mu:
                         self.nzb_miss[str(id)] = now
                     self._kv_set_copy(db, "nzb_miss", self.nzb_miss)
-                    if self._replace_on():
+                    if self._replace_on() and row.get("kind") != "movie":
+                        # shortcut: whole movies wait (Penn 2026-12-28), until every format can be offloaded
                         # no exact NZB: a release of the same cut and quality may be had, and
                         # the local file stays in a hold until it is proven
                         self._spawn(lambda: self._replace_one(id, "no_exact_nzb"))

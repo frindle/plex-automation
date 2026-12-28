@@ -119,7 +119,7 @@ def test_hdr_need_subset(world):
     world.row(1)
     world.go(r, "--apply")
     assert world.fetched[0].endswith("/b")
-    assert bb.hdr_need("HDR10Plus") == {"HDR10+", "HDR"} and bb.rel_has(rel("x", cf=["DoVi"])) == {"DV"}
+    assert bb.hdr_need("HDR10Plus") == {"HDR10+", "HDR"}
 
 
 def test_skips_remux_and_not_offloaded_and_orders_by_size(world):
