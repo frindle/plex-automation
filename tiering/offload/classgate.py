@@ -1,0 +1,190 @@
+"""Offload by file class instead of by path list. fill() works out a few files' class per pass
+(ffprobe plus the rebuild gate, cached by size+mtime); ok() is cache-only and says whether a
+row's class and sound are allowed. The promote jobs write ALLOWED after all six tests passed;
+the cache has the job format (path -> [size, mtime_ns, class, audio, gate tag, gate refusal])."""
+import hashlib
+import json
+import logging
+import os
+import subprocess
+import time
+
+from . import formats, paths, stitch
+
+log = logging.getLogger("tiering")
+ALLOWED = "/state/reach-scan/offload-gated-allowed.json"
+CACHE = "/state/reach-scan/offload-gated-class-cache.json"
+REPORT = "/state/reach-scan/movies-v4-report.json"  # as-is movies; over 14 days old = no movies
+REPORT_DAYS = 14
+
+
+def gate_tag():
+    """Hash of the offload code: a deploy changes it, so allowed classes wait for the promote jobs."""
+    d = os.path.dirname(__file__)
+    try:
+        return hashlib.sha1(b"".join(open(os.path.join(d, n), "rb").read()
+                                     for n in sorted(os.listdir(d)) if n.endswith(".py"))).hexdigest()[:12]
+    except OSError:
+        return "?" + str(time.time())  # never equals a written tag
+
+
+def _load(path, kind):
+    try:
+        with open(path) as f:
+            v = json.load(f)
+        return v if isinstance(v, kind) else None
+    except (OSError, ValueError):
+        return None
+
+
+def facts(path):
+    """(class, [[audio codec, profile], ...]) or None when there is no video stream."""
+    r = subprocess.run(["nice", "-n", "19", "ffprobe", "-v", "error", "-show_streams", "-of", "json", path],
+                       capture_output=True, text=True, timeout=120, check=False)
+    ss = json.loads(r.stdout).get("streams", [])
+    vs = [s for s in ss if s.get("codec_type") == "video" and not (s.get("disposition") or {}).get("attached_pic")]
+    if not vs:
+        return None
+    s = vs[0]
+    cont = {".mkv": "mkv", ".mp4": "mp4", ".m4v": "mp4", ".avi": "avi"}.get(
+        os.path.splitext(path)[1].lower(), os.path.splitext(path)[1].lower().strip(".") or "none")
+    if cont == "mkv":  # track count from the container, as the gate counts it
+        m = stitch.MkvLayout(path)
+        try:
+            nvt = sum(1 for t in m.tracks.values() if t["type"] == 1)
+        finally:
+            m.f.close()
+    else:
+        nvt = len(vs)
+    codec = {"h264": "avc", "hevc": "hevc", "av1": "av1"}.get(s.get("codec_name"), str(s.get("codec_name")))
+    pf = s.get("pix_fmt") or ""
+    bits = "12" if "12" in pf else "10" if "10" in pf else "8"
+    trc = s.get("color_transfer") or ""
+    hdr = "hdr10" if trc == "smpte2084" else "hlg" if trc == "arib-std-b67" else "sdr"
+    dv = "none"
+    for sd in s.get("side_data_list") or []:
+        if "dovi" in str(sd.get("side_data_type", "")).lower():
+            dv = "dv%s" % sd.get("dv_profile", "x")
+    fld = "int" if s.get("field_order") in ("tt", "bb", "tb", "bt") else "prog"
+    cc = "cc" if s.get("closed_captions") else "nocc"
+    res = "hd" if int(s.get("height") or 0) <= 1088 else "uhd"  # the HEVC pack proved <= 1088 lines only
+    cls = f"{cont}-{codec}-{bits}b-{hdr}-{dv}-{fld}-{cc}-v{nvt}-{res}"
+    return cls, [[a.get("codec_name"), a.get("profile") if a.get("codec_name") in formats.PROFILED else None]
+                 for a in ss if a.get("codec_type") == "audio"]
+
+
+def rebuild_why(path, cls):
+    if cls.startswith("mkv-"):
+        return stitch.rebuild_blockers(path)
+    if cls.startswith("mp4-"):
+        from . import mp4stitch
+        return mp4stitch.blockers(path, gpu=True)
+    return f"{cls.split('-')[0]} has no GPU rebuild"
+
+
+class ClassGate:
+    def __init__(self, path_map, is_test=lambda id: False, allowed_file=ALLOWED, cache_file=CACHE,
+                 report_file=REPORT, clock=time.time):
+        self.path_map, self.is_test, self.clock = path_map, is_test, clock
+        self.allowed_file, self.cache_file, self.report_file = allowed_file, cache_file, report_file
+        self.gate = gate_tag()
+        self.allowed, self.cache, self.movies = None, {}, None
+        self._cache_stamp = None
+
+    def refresh(self):
+        """Start of a pass. A broken, empty or other-deploy allowed file admits nothing."""
+        a = _load(self.allowed_file, dict)
+        cl = a.get("classes") if a else None
+        ok = bool(cl) and isinstance(cl, list) and a.get("gate") == self.gate
+        self.allowed = {
+            "classes": {c for c in cl if isinstance(c, str)} | set(formats.FORMATS) if ok else set(),
+            "audio_class": {k: v for k, v in (a.get("audio_class") or {}).items() if isinstance(v, list)} if ok else {},
+        }
+        try:
+            st = os.stat(self.cache_file)
+            stamp = (st.st_mtime_ns, st.st_size)
+        except OSError:
+            stamp = None
+        if stamp != self._cache_stamp:
+            self._cache_stamp = stamp
+            self.cache = _load(self.cache_file, dict) or {}
+        rep = _load(self.report_file, list)
+        fresh = False
+        try:
+            fresh = time.time() - os.path.getmtime(self.report_file) <= REPORT_DAYS * 86400
+        except OSError:
+            pass
+        self.movies = {j.get("id") for j in rep if isinstance(j, dict) and j.get("class") == "as-is"} if rep and fresh else set()
+
+    def _file(self, row):
+        """(disk path, stat) of an eligible whole row, else None."""
+        lp = row.get("lib_path")
+        if row.get("state") != "whole" or not lp or "/adult" in lp.lower():
+            return None
+        if row.get("kind") == "movie" and row["id"] not in (self.movies or ()):
+            return None
+        if row.get("kind") not in ("movie", "episode"):
+            return None
+        d = paths.disk_paths(lp, self.path_map) if self.path_map else [lp]
+        if len(d) != 1:
+            return None
+        try:
+            return d[0], os.stat(d[0])
+        except OSError:
+            return None
+
+    def ok(self, row):
+        """Cache-only: may this row be offloaded by class? A half-done offload (resume) always may."""
+        if row.get("state") == "offloading":
+            return True
+        if not self.allowed or not self.allowed["classes"]:
+            return False
+        f = self._file(row)
+        e = f and self.cache.get(f[0])
+        if not e or e[0] != f[1].st_size or e[1] != f[1].st_mtime_ns or (row.get("size") and row["size"] != e[0]):
+            return False
+        cls = e[2]
+        if e[4] != self.gate or e[5] or cls not in self.allowed["classes"]:
+            return False
+        if formats.audio_why(e[3], formats.FORMATS.get(cls, []) + self.allowed["audio_class"].get(cls, [])):
+            return False
+        return not self.is_test(row["id"])  # last: reads files
+
+    def fill(self, rows, limit=2):
+        """Work out the class (and the rebuild gate for an allowed class) of up to `limit` files."""
+        if not self.allowed or not self.allowed["classes"]:
+            return 0
+        done = 0
+        for row in sorted(rows, key=lambda r: r.get("kind") != "movie"):
+            f = self._file(row)
+            if not f:
+                continue
+            path, st = f
+            e = self.cache.get(path)
+            fresh = e and e[0] == st.st_size and e[1] == st.st_mtime_ns
+            if fresh and (e[2] not in self.allowed["classes"] or e[4] == self.gate):
+                continue
+            if self.is_test(row["id"]):
+                continue
+            try:
+                if not fresh:
+                    r = facts(path)
+                    if r is None:
+                        continue
+                    e = self.cache[path] = [st.st_size, st.st_mtime_ns, r[0], r[1], None, None]
+                if e[2] in self.allowed["classes"]:
+                    e[4], e[5] = self.gate, rebuild_why(path, e[2])
+            except Exception as ex:  # noqa: BLE001  not cached: tried again next pass
+                log.warning("class of %s not worked out: %s", row["id"], type(ex).__name__)
+                self.cache.pop(path, None)
+                continue
+            done += 1
+            if done >= limit:
+                break
+        if done:
+            tmp = f"{self.cache_file}.tmp{os.getpid()}"
+            with open(tmp, "w") as fh:
+                json.dump(self.cache, fh)
+            os.replace(tmp, self.cache_file)
+            self._cache_stamp = None  # reloaded next pass
+        return done

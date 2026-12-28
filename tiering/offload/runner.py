@@ -38,7 +38,7 @@ from datetime import datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Callable
 
-from . import alerting, backups, bgreads, escalate, fmtwatch, hotset, needs, ops, paths, plex_watch, stitch, subkeep, torrent
+from . import alerting, backups, bgreads, classgate, escalate, fmtwatch, hotset, needs, ops, paths, plex_watch, stitch, subkeep, torrent
 
 log = logging.getLogger("tiering.runner")
 
@@ -287,6 +287,8 @@ class Config:
     auto_restore: bool = False  # TIERING_AUTO_RESTORE: restore from the restore path when the exact copy is bad
     # TIERING_REBUILD_GATE=0: offload files a live rebuild could not fill too (the e2e stack's fake media)
     rebuild_gate: bool = True
+    # TIERING_CLASS_OFFLOAD=1: besides the path list, a file whose class and sound the promote jobs allowed (classgate)
+    class_offload: bool = False
     check_every_h: float = CHECK_EVERY_H
     check_max_h: float = CHECK_MAX_H
     auto_redownload: bool = True  # TIERING_AUTO_REDOWNLOAD (only acts with apply)
@@ -382,6 +384,7 @@ class Config:
                 else e["TIERING_ORPHAN_GRACE_DAYS"])),
             auto_restore=_flag(e.get("TIERING_AUTO_RESTORE")),
             rebuild_gate=e.get("TIERING_REBUILD_GATE", "1").strip() != "0",
+            class_offload=_flag(e.get("TIERING_CLASS_OFFLOAD")),
             cue_gap_backfill=e.get("TIERING_CUE_GAP_BACKFILL", "1").strip() != "0",
             check_every_h=max(0.1, float(e.get("TIERING_CHECK_EVERY_H") or CHECK_EVERY_H)),
             check_max_h=max(0.01, float(e.get("TIERING_CHECK_MAX_H") or CHECK_MAX_H)),
@@ -1469,6 +1472,9 @@ class Runner:
         self.gone_next: dict = {}  # id -> when its missing L is looked up in the arrs again
         self.only_follow: dict = {}  # path -> allowlist entry it descends from (state.note_only_follow)
         self.heartbeat_path = cfg.db + ".heartbeat"
+        self.classgate = classgate.ClassGate(
+            cfg.path_map, lambda i: bool(self.test_marked.get(i, {}).get("row") or _test_row(i))
+        ) if cfg.class_offload and cfg.rebuild_gate else None  # needs the rebuild gate: no gate, no classes
 
     # ---- small helpers
 
@@ -1482,7 +1488,9 @@ class Runner:
         p = _norm_only(str(row.get("lib_path") or ""))
         # a row that moved (a substitute with another extension, an arr rename) keeps the
         # entry of the path it came from; the entry must still be on the list
-        return p in only or self.only_follow.get(p) in only
+        if p in only or self.only_follow.get(p) in only:
+            return True
+        return bool(self.classgate and self.classgate.ok(row))  # the list stays the outer limit: a broken one returned above
 
     def refresh_only_paths(self):
         """Start of each pass: an `@file` allowlist is read again. A file that cannot be read,
@@ -5371,6 +5379,10 @@ class Runner:
         for r in rows:  # an offload a crash left half done is resumed, not restarted
             if r["state"] == "offloading":
                 dcands.insert(0, r)
+        if self.classgate and cfg.only_paths and not self.only_blocked:
+            self.classgate.refresh()
+            if self._demote_block(now) == "":  # a few files a pass, only when demotes may run
+                self.classgate.fill([r for r in dcands if r["state"] == "whole" and not self._may_demote(r)])
         if cfg.only_paths or cfg.only_spec or self.only_blocked:  # before disk, qualify or anything remote: others never offload
             kept = [r for r in dcands if self._may_demote(r)]
             if not cfg.apply:
