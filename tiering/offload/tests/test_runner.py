@@ -2227,6 +2227,45 @@ def test_pending_viewer_promote_delays_a_request(tmp_path, monkeypatch):
     assert w.ops("demote") == ["a"] and _result(d)["a"]["state"] == "done"
 
 
+def _wanted_request(tmp_path, monkeypatch, hold=("a",), requested=True, sessions=False):
+    """Row a (rating key 1) is on a viewer's deck; hold: the ids with a test hold."""
+    w = World(tmp_path, monkeypatch, clock_t=DAYTIME if requested else NIGHT + 3600)
+    _two_whole(w)
+    w.deck = [{"ratingKey": "1"}]
+    if sessions:
+        w.sessions = [{"ratingKey": "1"}]
+    if requested:
+        _request(w, tmp_path, monkeypatch, ["a"], hold=hold)
+    else:
+        (tmp_path / "th.json").write_text(json.dumps({i: True for i in hold}))
+        monkeypatch.setenv("TIERING_TEST_HOLD_FILE", str(tmp_path / "th.json"))
+    return w
+
+
+def test_a_requested_test_held_row_is_offloaded_though_the_play_record_wants_it(tmp_path, monkeypatch):
+    w = _wanted_request(tmp_path, monkeypatch)
+    w.run()
+    assert w.ops("demote") == ["a"]
+
+
+def test_a_requested_row_without_a_test_hold_is_still_refused_when_wanted(tmp_path, monkeypatch):
+    w = _wanted_request(tmp_path, monkeypatch, hold=())
+    w.run()
+    assert w.ops("demote") == []
+
+
+def test_a_test_held_row_nobody_requested_is_still_refused_when_wanted(tmp_path, monkeypatch):
+    w = _wanted_request(tmp_path, monkeypatch, requested=False)
+    w.run()
+    assert "a" not in w.ops("demote")
+
+
+def test_a_requested_test_held_row_with_a_live_session_is_refused(tmp_path, monkeypatch):
+    w = _wanted_request(tmp_path, monkeypatch, sessions=True)
+    w.run()
+    assert w.ops("demote") == []
+
+
 def test_request_keeps_the_read_cap(tmp_path, monkeypatch):
     w = World(tmp_path, monkeypatch, clock_t=DAYTIME, max_bg_reads=3, qualify_full_read=True)
     w.runner.reads = _SpentReads()

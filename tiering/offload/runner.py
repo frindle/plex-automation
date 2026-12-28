@@ -1395,6 +1395,7 @@ class Runner:
         self._rows: dict = {}
         self.retry_after: dict = {}
         self.desired_rks: set = set()
+        self.live_rks: set = set()  # rating keys with a Plex session right now
         self.complete = False
         self.last_block: str | None = None  # the demote skip reason last logged
         self.pending_bad: dict = {}
@@ -5532,6 +5533,7 @@ class Runner:
         with self.mu:
             self.complete = complete
             self.desired_rks = set(desired)
+            self.live_rks = {str(s_.get("ratingKey")) for s_ in data["sessions"] or []}
             self.promote_todo = deque(r["id"] for _, r in pjobs)
             self._rows = {r["id"]: r for _, r in pjobs}
         if cfg.apply:
@@ -6309,6 +6311,14 @@ class Runner:
                 n["tried"].remove(id)
             self._save_night()
 
+    def _wanted(self, row) -> bool:
+        """A viewer wants the row local. Not so for a requested row a test holds: our own test plays keep it
+        in the wanted list, so only a live session on it still counts."""
+        rk = row.get("rating_key")
+        if rk not in self.desired_rks:
+            return False
+        return not (row.get("id") in self.req_active and _test_hold(row.get("id")) and str(rk) not in self.live_rks)
+
     def _demote_inner(self, db, id, now):
         cfg, st = self.cfg, self.state
         n = self._tonight(now, id)
@@ -6322,7 +6332,7 @@ class Runner:
             if id not in n.setdefault("tried", []):
                 n["tried"].append(id)
             self._save_night()
-        if row.get("rating_key") in self.desired_rks:
+        if self._wanted(row):
             return
         size = int(row.get("size") or 0)
         resume = row["state"] == "offloading"
@@ -6511,7 +6521,7 @@ class Runner:
                 st.log_event(db, id, "qualify", {k: hs[k] for k in ("path", "why") if k in hs})
             row = st.get(db, id)
             block = self._demote_block(self.clock(), own=id, others=False, req=id in self.req_active)  # qualify takes a while
-            if block or row.get("rating_key") in self.desired_rks or not self._may_demote(row):
+            if block or self._wanted(row) or not self._may_demote(row):
                 log.info("demote %s dropped after qualify: %s", id, block or "wanted again, or not allowed any more")
                 return
             # qualify read the whole file and takes minutes: a torrent may have started
