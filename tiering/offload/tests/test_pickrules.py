@@ -4,7 +4,7 @@ import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".."))
 
-from offload.pickrules import judge, name_sound  # noqa: E402
+from offload.pickrules import judge, name_english, name_sound  # noqa: E402
 
 
 def ed(t, title):
@@ -59,3 +59,9 @@ def test_english():
 def test_name_sound():
     assert name_sound("X.TrueHD.7.1.Atmos")["ch"] == 7.1
     assert name_sound("X.DTS-HD.MA.5.1")["ch"] == 5.1 and name_sound("X.DDP5.1")["ch"] == 5.1
+
+
+def test_web_dl_is_not_dual_language():
+    for name, english in (("X.2020.German.1080p.WEB-DL.x264-GRP", False), ("X 2020 German 1080p WEB DL x264", False),
+                          ("X.2020.German.DL.1080p.WEB-DL.x264-GRP", True), ("X.2020.1080p.WEB-DL.x264-GRP", True)):
+        assert name_english(name, lg(name, "")) is english, name
