@@ -5382,7 +5382,7 @@ class Runner:
         if self.classgate and cfg.only_paths and not self.only_blocked:
             self.classgate.refresh()
             if self._demote_block(now) == "":  # a few files a pass, only when demotes may run
-                self.classgate.fill([r for r in dcands if r["state"] == "whole" and not self._may_demote(r)])
+                self.classgate.fill_bg(r for r in dcands if r["state"] == "whole")
         if cfg.only_paths or cfg.only_spec or self.only_blocked:  # before disk, qualify or anything remote: others never offload
             kept = [r for r in dcands if self._may_demote(r)]
             if not cfg.apply:

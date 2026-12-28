@@ -7,6 +7,7 @@ import json
 import logging
 import os
 import subprocess
+import threading
 import time
 
 from . import formats, paths, stitch
@@ -16,6 +17,7 @@ ALLOWED = "/state/reach-scan/offload-gated-allowed.json"
 CACHE = "/state/reach-scan/offload-gated-class-cache.json"
 REPORT = "/state/reach-scan/movies-v4-report.json"  # as-is movies; over 14 days old = no movies
 REPORT_DAYS = 14
+SETTLE = 900  # a file first classed less than this ago is not admitted (test-restore window)
 
 
 def gate_tag():
@@ -90,6 +92,7 @@ class ClassGate:
         self.gate = gate_tag()
         self.allowed, self.cache, self.movies = None, {}, None
         self._cache_stamp = None
+        self._bg = None
 
     def refresh(self):
         """Start of a pass. A broken, empty or other-deploy allowed file admits nothing."""
@@ -105,7 +108,7 @@ class ClassGate:
             stamp = (st.st_mtime_ns, st.st_size)
         except OSError:
             stamp = None
-        if stamp != self._cache_stamp:
+        if stamp != self._cache_stamp and not (self._bg and self._bg.is_alive()):
             self._cache_stamp = stamp
             self.cache = _load(self.cache_file, dict) or {}
         rep = _load(self.report_file, list)
@@ -148,6 +151,8 @@ class ClassGate:
             return False
         if formats.audio_why(e[3], formats.FORMATS.get(cls, []) + self.allowed["audio_class"].get(cls, [])):
             return False
+        if len(e) > 6 and self.clock() - e[6] < SETTLE:
+            return False
         return not self.is_test(row["id"])  # last: reads files
 
     def fill(self, rows, limit=2):
@@ -166,19 +171,17 @@ class ClassGate:
                 continue
             if self.is_test(row["id"]):
                 continue
+            done += 1  # every attempt counts, failures too: a bad file is not probed again until it changes
             try:
                 if not fresh:
                     r = facts(path)
-                    if r is None:
-                        continue
-                    e = self.cache[path] = [st.st_size, st.st_mtime_ns, r[0], r[1], None, None]
+                    e = self.cache[path] = ([st.st_size, st.st_mtime_ns, r[0], r[1], None, None, self.clock()] if r else
+                                            [st.st_size, st.st_mtime_ns, "none", [], None, "no class", self.clock()])
                 if e[2] in self.allowed["classes"]:
                     e[4], e[5] = self.gate, rebuild_why(path, e[2])
-            except Exception as ex:  # noqa: BLE001  not cached: tried again next pass
+            except Exception as ex:  # noqa: BLE001
                 log.warning("class of %s not worked out: %s", row["id"], type(ex).__name__)
-                self.cache.pop(path, None)
-                continue
-            done += 1
+                self.cache[path] = [st.st_size, st.st_mtime_ns, "none", [], None, type(ex).__name__, self.clock()]
             if done >= limit:
                 break
         if done:
@@ -188,3 +191,9 @@ class ClassGate:
             os.replace(tmp, self.cache_file)
             self._cache_stamp = None  # reloaded next pass
         return done
+
+    def fill_bg(self, rows):
+        """fill() off the pass thread, one at a time: ffprobe and the rebuild gate read files for a while."""
+        if not (self._bg and self._bg.is_alive()):
+            self._bg = threading.Thread(target=self.fill, args=(list(rows),), daemon=True)
+            self._bg.start()

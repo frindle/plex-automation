@@ -84,3 +84,26 @@ def test_audio_why():
     assert formats.audio_why([["aac", "LC"], ["ac3", None]]) is None
     assert formats.audio_why([["eac3", "Dolby Digital Plus + Dolby Atmos"]])
     assert formats.audio_why([["dts", "DTS-HD MA"]])
+
+
+def test_fill_counts_failures_and_caches_them(tmp_path, monkeypatch):
+    cg, _, f = make(tmp_path)
+    rows = []
+    for i in range(3):
+        g = tmp_path / f"b{i}.mkv"
+        g.write_bytes(b"y" * 10)
+        rows.append({"id": 1, "kind": "movie", "state": "whole", "lib_path": str(g)})
+    calls = []
+    monkeypatch.setattr(classgate, "facts", lambda p: calls.append(p))  # no video stream
+    assert cg.fill(rows, limit=2) == 2 and len(calls) == 2
+    cg.fill(rows, limit=2)
+    assert len(calls) == 3  # the two failed ones are not probed again
+
+
+def test_new_entry_waits_one_settle_window(tmp_path):
+    now = [1000.0]
+    cg, row, _ = make(tmp_path, entry=lambda e: [*e, 1000.0])
+    cg.clock = lambda: now[0]
+    assert not cg.ok(row)
+    now[0] += classgate.SETTLE
+    assert cg.ok(row)
