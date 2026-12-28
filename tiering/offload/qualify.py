@@ -1592,11 +1592,12 @@ def qualify(row: dict, *, reader, importer, indexers, stat_primary, stat_seconda
     laps: list = [("start", time.monotonic())]
     subs: dict = {}
     fields: dict = {}
+    bg: list = []
     try:
         res = _qualify(row, noted, laps=laps, subs=subs, reader=reader, importer=importer, indexers=indexers,
                        stat_primary=stat_primary, stat_secondary=stat_secondary,
                        archive_dir=archive_dir, clock=clock, reads=reads, uses_path=uses_path,
-                       par2=par2, full_read=full_read, stop=stop, fields=fields)
+                       par2=par2, full_read=full_read, stop=stop, fields=fields, bg=bg)
         if res.reasons == ["no_exact_nzb"]:
             guess = res.fields.get("remote_path")  # an import the refuted guess left behind
             res = _torrent_only(row, res, indexers=indexers, stat_primary=stat_primary,
@@ -1611,6 +1612,9 @@ def qualify(row: dict, *, reader, importer, indexers, stat_primary, stat_seconda
         _drop_import(importer, fields.get("remote_path"), uses_path)
         raise
     finally:
+        if bg:  # a refused or stopped check does not leave the restore search running
+            bg[1].set()
+            bg[0].join()
         if not noted:
             fn = getattr(indexers, "note_attempt", None)
             if fn:
@@ -1675,6 +1679,10 @@ def _log_timings(row, res, laps, subs=None) -> None:
         i = next((j for j, x in enumerate(parts) if x.split()[0] in ("nzb", "!nzb")), None)
         if i is not None:
             parts[i] += f" [{sub}]"
+    if (bgt := (subs or {}).get("restore_bg")):  # the search that ran beside the read of our file
+        i = next((j for j, x in enumerate(parts) if x.split()[0] == "restore"), None)
+        if i is not None:
+            parts[i] += f" [search beside the read {bgt[1]:.0f}s]"
     gb = max(0, local_size_of(row.get("lib_path") or "")) / 1e9
     logging.getLogger(__name__).info(
         "qualify %s %.1f GB: %s (%s, %.0fs)", str(row.get("id") or "?")[:8], gb, ", ".join(parts),
@@ -1697,8 +1705,10 @@ def _drop_import(importer, remote, uses_path) -> None:
 def _qualify(row: dict, noted: list, *, laps: list, reader, importer, indexers, stat_primary,
              stat_secondary, archive_dir: str, clock=time.time, reads=None,
              uses_path=None, par2: bool = True, full_read: bool = True,
-             subs: dict | None = None, stop=None, fields: dict | None = None) -> QualifyResult:
+             subs: dict | None = None, stop=None, fields: dict | None = None,
+             bg: list | None = None) -> QualifyResult:
     fields = {} if fields is None else fields
+    bg = [] if bg is None else bg  # [thread, quit event]: qualify() ends it before it returns
     steps: dict = {}
     name = release_name_of(row)
 
@@ -2160,6 +2170,14 @@ def _qualify(row: dict, noted: list, *, laps: list, reader, importer, indexers, 
             if isinstance(x, ProviderCfg)]
     usenet = UsenetFile(nzb_bytes, cfgs[0], local_size_of(lib_path), alts=cfgs[1:]) if cfgs and nzb_bytes else None
     path, why, plan, local, only = "full", None, None, None, None
+    providers = present((("secondary", stat_secondary), ("primary", stat_primary)))
+    dead_providers: dict = {}
+
+    def verify(raw: bytes):
+        return _stat_ok(raw, providers, archive_dir, dead_providers)
+
+    early: list = []  # [(score, error)] of the restore search that ran beside the own-file read
+    cut = [False]  # the search was cut short by quit/stop: its answer is not used
     try:
         if not par2:
             why = "switched off"
@@ -2176,6 +2194,28 @@ def _qualify(row: dict, noted: list, *, laps: list, reader, importer, indexers, 
         if not plan and not full_read:  # before L is read: no proof, no download
             return fail("hash", "par2_unproven", path="full", why=why)
         if plan:
+            # step 5's search and scoring (reads and writes nothing of ours) runs beside the read
+            # of L: a check that passes then waits for the rest of it, not all of it. Writes stay
+            # in step 5, after hash and stat.
+            quit_ev = threading.Event()
+
+            def early_verify(raw):
+                if quit_ev.is_set() or (stop is not None and stop()):
+                    cut[0] = True
+                    return None
+                return verify(raw)
+
+            def early_run():
+                t0 = time.monotonic()
+                try:
+                    early.append((score_with_packs(row, indexers, nzb_segment_ids(nzb_bytes), stop_at=1,
+                                                   found=searched(), verify=early_verify,
+                                                   pack_search=pack_searched), None))
+                except Exception as e:  # noqa: BLE001  # raised again in step 5, where it counted
+                    early.append((None, e))
+                subs["restore_bg"] = (1, time.monotonic() - t0)
+            bg[:] = [threading.Thread(target=early_run, daemon=True, name="restore-early"), quit_ev]
+            bg[0].start()
             try:
                 local, verdict = hash_local_par2(str(lib_path), local_size_of(lib_path), plan, stop)
             except OSError as e:
@@ -2253,6 +2293,9 @@ def _qualify(row: dict, noted: list, *, laps: list, reader, importer, indexers, 
                        **({"usenet": cmp["usenet"]} if cmp.get("usenet") else {}), **info)
     steps["hash"] = {"ok": True, **info}
     lap("hash")
+    if bg:  # before step 4: its STATs and the search's share the providers' links
+        bg[0].join()
+        lap("restore")  # the wait; step 5 below adds only its own work
 
     # 4. every segment on Usenet (two providers count as one, nntp_stat.Checker)
     for label, fn in present((("secondary", stat_secondary), ("primary", stat_primary))):
@@ -2279,12 +2322,6 @@ def _qualify(row: dict, noted: list, *, laps: list, reader, importer, indexers, 
 
     # 5. restore path: a different upload, checked on every provider like nzb_path
     fields["nzb_path2"] = None  # a stored one belongs to the release that was; set again below
-    providers = present((("secondary", stat_secondary), ("primary", stat_primary)))
-    dead_providers: dict = {}
-
-    def verify(raw: bytes):
-        return _stat_ok(raw, providers, archive_dir, dead_providers)
-
     try:
         found = searched()
     except IndexersUnavailable:
@@ -2294,8 +2331,13 @@ def _qualify(row: dict, noted: list, *, laps: list, reader, importer, indexers, 
     except _ERRORS as e:
         return fail("restore", "restore_check_failed", error=type(e).__name__)
     try:
-        sc = score_with_packs(row, indexers, nzb_segment_ids(nzb_bytes), stop_at=1, found=found,
-                              verify=verify, pack_search=pack_searched)
+        if early and not cut[0]:
+            if early[0][1] is not None:
+                raise early[0][1]
+            sc = early[0][0]
+        else:
+            sc = score_with_packs(row, indexers, nzb_segment_ids(nzb_bytes), stop_at=1, found=found,
+                                  verify=verify, pack_search=pack_searched)
     except IndexersUnavailable:
         return fail("restore", "restore_check_unsure", why="indexers unavailable")
     except NewznabError:  # an indexer could not be asked about the packs: not a "no"
