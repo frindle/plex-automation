@@ -1527,10 +1527,46 @@ def par2_plan(usenet, lib_path: str, size: int):
     return {"kind": "par2-rar", "slice": None, "vols": vols, "descs": descs}
 
 
+_LOCAL_HASH_MU = threading.Lock()
+_LOCAL_HASH: dict = {}  # the last file read: {"id": (path, size, mtime_ns), "by": {layout: (sha, slices, vol md5s)}}
+
+
 def hash_local_par2(path: str, size: int, plan: dict, stop=None):
     """One read of L: its sha256, and the proof against the PAR2 plan. Returns (sha256,
     verdict) with verdict "ok", "mismatch" (a plain upload's full MD5 or a slice MD5 differs)
-    or a Par2Skip reason (a RAR volume with no description: the whole upload is read)."""
+    or a Par2Skip reason (a RAR volume with no description: the whole upload is read).
+    The next candidate of the same check reuses the read when the file's size and mtime and
+    the plan's slice size and volume layout are the same (the hashes depend on nothing else)."""
+    vols, ss = plan["vols"], plan["slice"]
+    layout = (ss, tuple(vols))
+    st = os.stat(path)
+    ident = (path, size, st.st_mtime_ns)
+    with _LOCAL_HASH_MU:
+        hit = _LOCAL_HASH["by"].get(layout) if _LOCAL_HASH.get("id") == ident else None
+    if hit is None:
+        hit = _read_local_par2(path, size, plan, stop)
+        st2 = os.stat(path)
+        if (st2.st_size, st2.st_mtime_ns) == (st.st_size, st.st_mtime_ns):  # changed while read: not kept
+            with _LOCAL_HASH_MU:
+                if _LOCAL_HASH.get("id") != ident:  # one file at a time: bounded memory
+                    _LOCAL_HASH.clear()
+                    _LOCAL_HASH.update(id=ident, by={})
+                _LOCAL_HASH["by"][layout] = hit
+    sha, got, vmd = hit
+    if ss:
+        d = plan["descs"][0]
+        return sha, "ok" if vmd[0] == d.md5 and got == d.slices else "mismatch"
+    want = {(d.length, d.md5) for d in plan["descs"]}
+    for (_s, ln, head, tail), m in zip(vols, vmd):
+        if (len(head) + ln + len(tail), m) not in want:
+            return sha, "no match: a rar volume is not described"
+    if len(set(vmd)) != len(vmd):
+        return sha, "no match: rar volumes are not distinct"
+    return sha, "ok"
+
+
+def _read_local_par2(path: str, size: int, plan: dict, stop=None):
+    """The read itself: (sha256 hex, slice MD5s, one MD5 per volume with its head and tail)."""
     vols, ss = plan["vols"], plan["slice"]
     sha = hashlib.sha256()
     vm = [hashlib.md5(v[2]) for v in vols]  # each volume's MD5 starts with its head
@@ -1565,18 +1601,9 @@ def hash_local_par2(path: str, size: int, plan: dict, stop=None):
     if ss and left != ss:
         cur.update(b"\0" * left)  # the last slice is summed padded to the slice size
         got.append(cur.digest())
-    if ss:
-        d = plan["descs"][0]
-        return sha.hexdigest(), "ok" if vm[0].digest() == d.md5 and got == d.slices else "mismatch"
     for v, m in zip(vols, vm):
         m.update(v[3])
-    want = {(d.length, d.md5) for d in plan["descs"]}
-    for (_s, ln, head, tail), m in zip(vols, vm):
-        if (len(head) + ln + len(tail), m.digest()) not in want:
-            return sha.hexdigest(), "no match: a rar volume is not described"
-    if len({m.digest() for m in vm}) != len(vm):
-        return sha.hexdigest(), "no match: rar volumes are not distinct"
-    return sha.hexdigest(), "ok"
+    return sha.hexdigest(), got, [m.digest() for m in vm]
 
 
 def qualify(row: dict, *, reader, importer, indexers, stat_primary, stat_secondary,

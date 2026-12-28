@@ -191,7 +191,7 @@ def test_unknown_disk_key_is_question_mark_and_never_overlaps(tmp_path, monkeypa
     t.start()
     assert waiting.wait(5) and not done.is_set()  # "?" is one disk: b waits for a
     with rn.demote_cv:
-        rn.demote_busy.discard("?")
+        rn.demote_busy.pop("?")
         rn.demote_cv.notify_all()
     assert done.wait(5)
     t.join(5)
@@ -388,3 +388,28 @@ def test_concurrency_one_logs_no_worker_lines(tmp_path, monkeypatch, caplog):
     caplog.set_level(logging.INFO, logger="tiering.runner")
     Rig(tmp_path, monkeypatch, ["a", "b"], hold=0.02).w.run()
     assert not [m for m in caplog.records if m.getMessage().startswith("demote worker ")]
+
+
+def test_per_disk_two_lets_two_work_on_one_disk_not_three(tmp_path, monkeypatch):
+    r = Rig(tmp_path, monkeypatch, ["a", "a", "a"], meet=2, demote_concurrency=3, demote_per_disk=2)
+    r.w.run()
+    assert len(r.order) == 3 and r.peak == 2
+
+
+def test_per_disk_keeps_the_load_brake(tmp_path, monkeypatch):
+    r = Rig(tmp_path, monkeypatch, ["a", "a"], demote_concurrency=2, demote_per_disk=2)
+    monkeypatch.setattr(os, "getloadavg", lambda: (1e6, 0.0, 0.0))
+    r.w.run()
+    assert len(r.order) == 2 and r.peak == 1
+
+
+def test_per_disk_leaves_an_unknown_disk_at_one(tmp_path, monkeypatch):
+    r = Rig(tmp_path, monkeypatch, ["?", "?"], demote_concurrency=2, demote_per_disk=2)
+    r.w.run()
+    assert len(r.order) == 2 and r.peak == 1
+
+
+def test_busy_count_drops_to_nothing_after_the_run(tmp_path, monkeypatch):
+    r = Rig(tmp_path, monkeypatch, ["a", "a", "b"], demote_concurrency=3, demote_per_disk=2)
+    r.w.run()
+    assert r.w.runner.demote_busy == {}

@@ -59,6 +59,7 @@ services:
       TIERING_DEMOTE_GB_PER_NIGHT: "${TIERING_DEMOTE_GB_PER_NIGHT:-200}"
       # offloads at once, at most one per array disk; only one while the server's load is above its core count
       TIERING_DEMOTE_CONCURRENCY: "${TIERING_DEMOTE_CONCURRENCY:-1}"
+      TIERING_DEMOTE_PER_DISK: "${TIERING_DEMOTE_PER_DISK:-1}"
       # 1: besides the TIERING_ONLY_PATHS list, files of a class whose tests all passed
       TIERING_CLASS_OFFLOAD: "${TIERING_CLASS_OFFLOAD:-0}"
       # Whole-file remote reads per rolling 20 h; background ones (qualify, monthly sample,

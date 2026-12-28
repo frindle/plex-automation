@@ -270,7 +270,8 @@ class Config:
     stub_roots: str = ""
     apply: bool = False
     promote_concurrency: int = 2
-    demote_concurrency: int = 1  # demotes at once, at most one per array disk
+    demote_concurrency: int = 1  # demotes at once
+    demote_per_disk: int = 1  # of those, at most this many on one array disk
     window: tuple = (120, 360)
     demote_bytes_per_night: int = 200 * GB
     path_map: list = field(default_factory=list)
@@ -365,6 +366,7 @@ class Config:
             apply=apply,
             promote_concurrency=max(1, int(e.get("TIERING_PROMOTE_CONCURRENCY") or 2)),
             demote_concurrency=max(1, int(e.get("TIERING_DEMOTE_CONCURRENCY") or 1)),
+            demote_per_disk=max(1, int(e.get("TIERING_DEMOTE_PER_DISK") or 1)),
             window=parse_window(e.get("TIERING_DEMOTE_WINDOW") or "02:00-06:00"),
             demote_bytes_per_night=int(float(e.get("TIERING_DEMOTE_GB_PER_NIGHT") or 200) * GB),
             path_map=path_map,
@@ -1384,7 +1386,7 @@ class Runner:
         self.promote_workers = 0
         self.demote_workers = 0
         self.demote_cv = threading.Condition(self.mu)  # a demote ended or the queue changed
-        self.demote_busy: set = set()  # disk keys with a demote running
+        self.demote_busy: dict = {}  # disk key -> demotes running on it (no zero entries)
         self.demote_reserved: dict = {}  # id -> size of a started demote, counted against the night's cap
         self._start_mu = threading.Lock()  # one worker at a time checks the cap and reserves
         self.threads: list = []
@@ -6014,8 +6016,8 @@ class Runner:
         self._kv_set(db, key, snap)
 
     def _demote_take(self):
-        """The first queued id whose disk has no demote running, as (id, disk key) with the disk
-        marked busy; waits while every queued disk is busy; None when the queue is empty or stopped."""
+        """The first queued id whose disk has a free demote slot (TIERING_DEMOTE_PER_DISK), as (id, disk key) with the slot
+        taken; waits while every queued disk is busy; None when the queue is empty or stopped."""
         while not self.stop.is_set():
             with self.mu:
                 ids = list(self.demote_todo)
@@ -6035,9 +6037,9 @@ class Runner:
                     if id not in keys:
                         seen_all = False  # queued meanwhile: look again with its key
                         break
-                    if keys[id] not in self.demote_busy:
+                    if self.demote_busy.get(keys[id], 0) < (1 if keys[id] == "?" else self.cfg.demote_per_disk):  # "?" = unknown disk: stays one
                         self.demote_todo.remove(id)
-                        self.demote_busy.add(keys[id])
+                        self.demote_busy[keys[id]] = self.demote_busy.get(keys[id], 0) + 1
                         return id, keys[id]
                 if seen_all and self.demote_todo:
                     self.demote_cv.wait(1.0)
@@ -6140,7 +6142,10 @@ class Runner:
                     raise
                 finally:
                     with self.demote_cv:
-                        self.demote_busy.discard(key)
+                        if self.demote_busy.get(key, 0) <= 1:
+                            self.demote_busy.pop(key, None)
+                        else:
+                            self.demote_busy[key] -= 1
                         self.demote_cv.notify_all()
         except Exception as e:
             log.error("demote worker raised %s: %s", type(e).__name__, e)
