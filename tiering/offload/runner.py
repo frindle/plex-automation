@@ -6340,7 +6340,7 @@ class Runner:
             # off no qualify makes one (a row is proven by its PAR2 or refused), so a counter the
             # day's promotes spent stops no demote.
             used = self.reads.used() if cfg.qualify_full_read else None
-            if used is not None and used >= cfg.max_bg_reads and id not in self.req_active:
+            if used is not None and used >= cfg.max_bg_reads:
                 log.info("demote %s not tonight: whole-file read cap reached (%d in 20 h)", id, used)
                 return
             # qualify reads the file, so it gets the disk path; the DB row keeps the share path

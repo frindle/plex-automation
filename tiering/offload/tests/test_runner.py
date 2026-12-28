@@ -2081,3 +2081,12 @@ def test_pending_viewer_promote_delays_a_request(tmp_path, monkeypatch):
     assert w.ops("promote") == ["p"] and w.ops("demote") == [] and _result(d)["a"]["state"] == "queued"
     w.run()
     assert w.ops("demote") == ["a"] and _result(d)["a"]["state"] == "done"
+
+
+def test_request_keeps_the_read_cap(tmp_path, monkeypatch):
+    w = World(tmp_path, monkeypatch, clock_t=DAYTIME, max_bg_reads=3, qualify_full_read=True)
+    w.runner.reads = _SpentReads()
+    _two_whole(w)
+    _request(w, tmp_path, monkeypatch, ["a"])
+    w.run()
+    assert w.ops("demote") == []
