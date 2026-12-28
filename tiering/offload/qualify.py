@@ -1624,6 +1624,8 @@ def _torrent_only(row: dict, res: QualifyResult, *, indexers, stat_primary, stat
     else (setting off, no torrent, no other release) leaves `res`; a question that could not be
     asked is torrent_unsure."""
     cfg = torrent.load_cfg()
+    if cfg and not cfg.offload and row.get("id") in torrent.OFFLOAD_IDS:
+        cfg = replace(cfg, offload=True)
     if not (cfg and cfg.offload):
         return res
 

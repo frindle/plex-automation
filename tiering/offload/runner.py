@@ -1851,6 +1851,7 @@ class Runner:
             if state in REQ_FINAL:
                 if self.req_active.get(id) == name:  # a newer request may own the row by now
                     del self.req_active[id]
+                    torrent.OFFLOAD_IDS.discard(id)
                 if not self.req_active:  # nothing asked for any more: the next request counts from zero
                     self.req_night = {"start": 0.0, "bytes": 0, "failed": False, "tried": []}
             else:
@@ -1902,6 +1903,8 @@ class Runner:
                             if id in self.req_night["tried"]:
                                 self.req_night["tried"].remove(id)
                     self._req_set(name, id, "refused" if why else "queued", why)
+                    if req.get("torrent") and not why:
+                        torrent.OFFLOAD_IDS.add(id)
                 if id not in by_id and cur[id]["state"] == "queued":
                     self._req_set(name, id, "refused", "the row is gone")
                 if now > until and cur[id]["state"] == "queued":

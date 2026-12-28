@@ -131,6 +131,15 @@ def test_qualify_unchanged_unless_every_condition_holds(tw, monkeypatch, tmp_pat
     assert tw.run(row=row).reasons == ["no_exact_nzb"]  # no other Usenet release
 
 
+def test_a_row_a_test_request_names_qualifies_with_the_setting_off_and_no_other_row_does(tw, monkeypatch, tmp_path):
+    row = {**tw.row, "size": len(tw.content)}
+    tw.cfgf.write_text(json.dumps({"enabled": True, "torrent_dir": str(tmp_path / "t")}))  # offload is off
+    monkeypatch.setattr(tt, "OFFLOAD_IDS", {"other"})
+    assert tw.run(row=row).reasons == ["no_exact_nzb"]
+    monkeypatch.setattr(tt, "OFFLOAD_IDS", {row.get("id")})
+    assert tw.run(row=row).ok
+
+
 def test_qualify_unsure_when_the_search_or_the_read_budget_fails(tw, monkeypatch):
     row = {**tw.row, "size": len(tw.content)}
 
