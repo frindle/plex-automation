@@ -39,6 +39,7 @@ class Rig:
                 with rig.mu:
                     rig.cur -= 1
         monkeypatch.setattr(World, "_demote", demote)
+        monkeypatch.setattr(os, "getloadavg", lambda: (0.0, 0.0, 0.0))  # not the test machine's own load
         self.w = World(tmp_path, monkeypatch, **cfg)
         for i, d in enumerate(disks):
             path = self.w.movie(i, path=str(tmp_path / (d if real_key else "lib") / f"m{i}.mkv"))
@@ -60,6 +61,13 @@ def test_two_disks_overlap(tmp_path, monkeypatch):
     r = Rig(tmp_path, monkeypatch, ["a", "b"], meet=2, demote_concurrency=2)
     r.w.run()
     assert sorted(r.order) == ["m0", "m1"] and r.peak == 2
+
+
+def test_a_loaded_server_runs_one_at_a_time(tmp_path, monkeypatch):
+    r = Rig(tmp_path, monkeypatch, ["a", "b", "c"], demote_concurrency=3)
+    monkeypatch.setattr(os, "getloadavg", lambda: (1e6, 0.0, 0.0))
+    r.w.run()
+    assert len(r.order) == 3 and r.peak == 1
 
 
 def test_one_disk_never_overlaps(tmp_path, monkeypatch):

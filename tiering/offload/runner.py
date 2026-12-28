@@ -5845,6 +5845,9 @@ class Runner:
             with self.mu:
                 keys = {i: self.disk_key.get(i, "?") for i in ids}
             with self.demote_cv:
+                if self.demote_busy and os.getloadavg()[0] > (os.cpu_count() or 1):
+                    self.demote_cv.wait(5.0)  # a loaded server: no second demote beside the running one
+                    continue
                 seen_all = True
                 for id in self.demote_todo:
                     if id not in keys:
