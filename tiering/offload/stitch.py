@@ -748,6 +748,10 @@ class _Punched:
 INDEX_MAX = 256 << 20  # far above any real SeekHead, Info, Tracks or Cues (a cue for every frame of three tracks is about 10 MiB)
 
 
+class _Walk(list):
+    end = None  # the last cluster's Timestamp (ticks): where the file's data really ends
+
+
 _WALKED = {}  # (device, inode, size, mtime, Cues digest) -> the cues walk_cues found
 
 
@@ -776,6 +780,8 @@ def cue_hole(m):
     """(seconds, start, last cue's time, duration) of the widest stretch the video cues skip, up to the end of the film"""
     ct = [t * m.scale / NS for t, _ in m.vcues()]
     dur = m.duration * m.scale / NS
+    if dur > 0 and m.data_end is not None:  # a header longer than the data (shortcut: up to 60 s of tail after the last key still passes)
+        dur = max(ct[-1], min(dur, m.data_end * m.scale / NS))
     holes = [(ct[0], 0.0)] + [(y - x, x) for x, y in zip(ct, ct[1:])] + ([(dur - ct[-1], ct[-1])] if dur > 0 else [])
     return (*max(holes), ct[-1], dur)
 
@@ -798,7 +804,7 @@ def keep_cues(stub, stop=None):
         cues = [[t, p] for t, _tr, p in m.added]
         tmp = cues_path(stub) + ".tmp"
         with open(tmp, "w") as f:
-            json.dump({"size": m.size, "index": m._cue_tag, "cues": cues, "sum": _cues_sum(cues)}, f)
+            json.dump({"size": m.size, "index": m._cue_tag, "cues": cues, "sum": _cues_sum(cues), "end": m.data_end}, f)
             f.flush()
             os.fsync(f.fileno())
         os.replace(tmp, cues_path(stub))
@@ -839,6 +845,7 @@ class MkvLayout:
         self.end = self.size if ssz is None else min(self.size, self.seg + ssz)
         self.scale, self.duration, self.tracks, self.cues, self.first_cluster = 1_000_000, 0.0, {}, [], None
         self._cue_refs, self._cue_src, self.cues_crc = [], None, None
+        self.data_end = None
         self._load()
         vt = sorted(t["number"] for t in self.tracks.values() if t["type"] == 1)
         self.vtrack = vt[0] if vt else None
@@ -973,6 +980,8 @@ class MkvLayout:
             with open(cues_path(self.path)) as f:
                 d = json.load(f)
             if d["size"] == self.size and d["index"] == self._cue_tag and d["sum"] == _cues_sum(d["cues"]):
+                e = d.get("end")  # beside the sum: old files lack it
+                self.data_end = e if isinstance(e, (int, float)) and not isinstance(e, bool) else None
                 return [(t, 0, p) for t, p in d["cues"]]
         except (OSError, ValueError, KeyError, TypeError):
             pass
@@ -987,6 +996,7 @@ class MkvLayout:
         if key not in _WALKED:
             with _idle_io():
                 _WALKED[key] = self._key_cues(self.vtrack, stop)
+        self.data_end = getattr(_WALKED[key], "end", None)
         return self._add_cues(_WALKED[key])
 
     def sound_end_s(self):
@@ -1016,7 +1026,7 @@ class MkvLayout:
     def _key_cues(self, vt, stop=None):
         """[(time, track, cluster position relative to the segment data)] of the first video keyframe of
         every cluster, from the cluster and block headers alone (no block data is read or decoded)"""
-        out, pos, cl, cend, ts = [], self.first_cluster, None, None, 0
+        out, pos, cl, cend, ts = _Walk(), self.first_cluster, None, None, 0
         while pos < self.end:
             if stop is not None and stop():
                 raise Unsupported("stopped")
@@ -1044,6 +1054,7 @@ class MkvLayout:
             except (ValueError, IndexError):
                 raise Unsupported("cannot index the clusters at byte %d" % pos) from None
             pos += p + size
+        out.end = ts
         return out
 
     def _block_head(self, ps, eid, size):
@@ -5861,20 +5872,22 @@ def rebuild_blockers(path, walk=True):
         if any((x["dv"] or (0,))[0] == 7 for x in vt[1:]):
             return "Dolby Vision profile 7 on a further video track"
         # the checks below sample the file by its cue list: walk an index that stops early first (keep_cues keeps it)
+        walk_err = ""
         gap, at, last, dur = cue_hole(m)
         if gap > CUE_HOLE_MAX_S and len(vt) == 1:  # the walk finds the first video track's cues only; extra_video needs each track's
             if not walk:  # the format watch runs on the runner's main pass: a short index is no format, asked again later
                 return "unreadable (index stops early, not walked)"
             try:
                 from . import substitute
-                if m.walk_cues(substitute.STOP.is_set):
-                    gap, at, last, dur = cue_hole(m)
+                m.walk_cues(substitute.STOP.is_set)
+                gap, at, last, dur = cue_hole(m)  # also when nothing new: the walk may only have shortened the duration
             except (Unsupported, OSError) as e:
                 if isinstance(e, OSError) or substitute.STOP.is_set():  # temporary, not a final refusal
                     return "unreadable (%s)" % type(e).__name__
+                walk_err = str(e)
         if gap > CUE_HOLE_MAX_S:
-            return f"video cues stop at {last:.0f} s of {dur:.0f} s" if at == last and dur > 0 and gap == dur - last \
-                else f"video cue gap of {gap:.0f} s at {at:.0f} s"
+            return (f"video cues stop at {last:.0f} s of {dur:.0f} s" if at == last and dur > 0 and gap == dur - last
+                    else f"video cue gap of {gap:.0f} s at {at:.0f} s") + (f" (cluster walk failed: {walk_err})" if walk_err else "")
         for t in tr:  # a 7.1 sync the plan cannot make ours from: the file's first major sync says the layout (after the cue checks: the read stops at a cue)
             if t["codec"] == "A_TRUEHD" and t["ch"] == 8 and (
                     pre := [x for x in window_packets(m, 0, 2, want={t["number"]}).get(t["number"], []) if frame_sync(t["codec"], x[2])]):
