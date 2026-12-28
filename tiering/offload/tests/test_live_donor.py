@@ -533,12 +533,13 @@ def test_the_second_pass_area_grows_the_keyframe_area_and_runs_with_the_step(too
     assert st.grow_area(None, (2, 2, 0, 0)) == (2, 2, 0, 0) and st.grow_area((2, 2, 0, 0), None) == (2, 2, 0, 0)
     tools["grey"].update(o=frames(1, t0=596.5), r=frames(1, t0=598.0, gain=0.8, lift=12))
     steps = []
-    # ours: dark keyframes (a bar too wide), a bright later frame fills the frame
+    # the donor: dark keyframes (a bar too wide), a bright later frame fills the frame
     monkeypatch.setattr(st, "active_area", lambda path, s, d, w, h, keys=True, vi=0, step=1: steps.append((path, keys, step)) or (
-        (1800, 1080, 60, 0) if keys and path == "o" else (w, h, 0, 0)))
+        (1200, 720, 40, 0) if keys and path == "r" else (w, h, 0, 0)))
     rep = {}
     st.donor_fit("o", "r", 600.0, 1.5, (1920, 1080), OURS, {"width": 1280, "height": 720}, rep)
-    assert ("o", False, st.AREA_STEP) in steps and rep["donor"]["area"][1] == [1920, 1080, 0, 0]
+    assert ("r", True, 1) in steps and ("r", False, st.AREA_STEP) in steps
+    assert [1280, 720, 0, 0] in rep["donor"]["area"] and [1200, 720, 40, 0] not in rep["donor"]["area"]
 
 
 def test_a_sampled_4k_pass_that_stays_barred_while_the_areas_disagree_reads_every_frame(tools, monkeypatch):

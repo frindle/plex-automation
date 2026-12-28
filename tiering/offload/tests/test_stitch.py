@@ -4494,6 +4494,7 @@ def test_a_plan_wires_the_short_gpu_reads():
     assert "video_align(src, repl, clear_end(cA), off, big=vt[\"w\"] > GPU_SHRINK_W)" in plan
     fit = inspect.getsource(st.donor_fit)
     assert fit.count("big=osz[0] > GPU_SHRINK_W") == 1 and fit.count("big=rsz[0] > GPU_SHRINK_W") == 1
+    assert "clear_end(cA)" in inspect.getsource(st.early_fit)  # the same window, or the plan does not adopt its result
     for mod in (mp4stitch, avistitch):
         assert 'video_align(src, repl, sx.clear_end(cA), off, big=vt["w"] > sx.GPU_SHRINK_W)' in inspect.getsource(mod)
 
