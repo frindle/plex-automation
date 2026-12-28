@@ -46,6 +46,11 @@ DAY = 86400.0
 GB = 10**9
 PASS_INTERVAL = 60.0
 RETRY_DELAY = 300.0
+# Test setups hand the running service rows to offload (no runner pause, no second runner):
+# REQ_DIR/<name>.json {"rows": [ids], "until": epoch}; the answer is <name>.result.json {"rows": {id: {state, why, ts}}}.
+REQ_DIR = "/state/offload-requests"
+REQ_FINAL = ("done", "failed", "refused", "expired")
+REQ_REG_MAX_AGE = 36 * 3600.0  # a request runs register itself when the last good one is older than this
 ACTIVE_STATES = ("offloaded", "promoting", "offloading")  # rows a promote can act on
 LINK_STEP = 2  # the offload step that hardlinks L to the stub
 PRELINK_FAILS_MAX = 3  # pre-link demote failures that stop a night
@@ -676,6 +681,20 @@ def _test_holdcopy(id, path=None) -> bool:
             return bool(json.load(f).get(id))
     except (OSError, ValueError, AttributeError):
         return False
+
+
+def _req_dir() -> str:
+    return os.environ.get("TIERING_OFFLOAD_REQ_DIR") or REQ_DIR
+
+
+def _hold_copy_size(id) -> int:
+    """Size of the hold copy a test setup made of the row (the original, kept until the row is whole again), -1 if none."""
+    path = os.environ.get("TIERING_TEST_HOLDCOPY_FILE") or TEST_HOLDCOPY_FILE
+    try:
+        with open(path) as f:
+            return os.path.getsize((json.load(f).get(id) or {}).get("hold_path") or "")
+    except (OSError, ValueError, AttributeError):
+        return -1
 
 
 def _test_row(id) -> bool:
@@ -1442,6 +1461,12 @@ class Runner:
         self._loaded = False
         self.slot_timeouts = 0  # seen this pass
         self.register_state = {"start": None, "ok": False, "tries": 0, "retry_at": 0.0}
+        self.register_ok_ts = 0.0  # last good register, any time of day
+        self.req_active: dict = {}  # row id -> request name, while queued or running
+        self.req_rows: dict = {}  # request name -> {id: {"state", "why", "ts"}}
+        self.req_night = {"start": 0.0, "bytes": 0, "failed": False, "tried": []}  # the requests' own night, never saved
+        self.req_reg_retry = 0.0
+        self.last_req_block = ""
         self.skipped_paths: set = set()
         self.disk: dict = {}
         self.disk_key: dict = {}  # id -> what its demote reads from (set with self.disk, once per pass)
@@ -1473,7 +1498,9 @@ class Runner:
     # ---- small helpers
 
     def _may_demote(self, row) -> bool:
-        """The TIERING_ONLY_PATHS allowlist; only ever asked about demotes."""
+        """The TIERING_ONLY_PATHS allowlist; only ever asked about demotes. A requested row is exempt."""
+        if row.get("id") in self.req_active:
+            return True
         if self.only_blocked:  # the allowlist file could not be read this pass: no demotes
             return False
         only = self.cfg.only_paths
@@ -1617,8 +1644,11 @@ class Runner:
             json.dump(self.night, fh)
         os.replace(tmp, self._night_file())
 
-    def _tonight(self, now):
-        """The night record for now (reset when a new night begins), or None."""
+    def _tonight(self, now, id=None):
+        """The night record for now (reset when a new night begins), or None. A requested row's
+        is the requests' own, whatever the time."""
+        if id is not None and id in self.req_active:
+            return self.req_night
         start = night_start(now, self.cfg.window)
         if start is None:
             return None
@@ -1744,20 +1774,21 @@ class Runner:
         self.damaged = {str(k): list(v) for k, v in (self._kv_get(db, "local_damaged", {}) or {}).items()}
         self.nzb_miss = {str(k): float(v) for k, v in (self._kv_get(db, "nzb_miss", {}) or {}).items()}
 
-    def _demote_block(self, now, promotes_planned: bool = False, own=None, others: bool = True) -> str:
+    def _demote_block(self, now, promotes_planned: bool = False, own=None, others: bool = True, req: bool = False) -> str:
         """Why demotes may not run right now, or "" when they may. promotes_planned:
         this pass planned a promote, which blocks its demotes even when the promote
         has already finished by the time this is asked. own: a running demote's id, whose
         reservation is not counted against itself. others False: no reservation is counted
-        (a row past its qualify was counted at admission)."""
-        if night_start(now, self.cfg.window) is None:
+        (a row past its qualify was counted at admission). req: for a requested row: the requests' own
+        night, at any hour, with no weekly check and no register of the night."""
+        if not req and night_start(now, self.cfg.window) is None:
             return "outside the demote window"
         if not self.complete:
             return "a Plex read failed this pass"
-        n = self._tonight(now)
+        n = self.req_night if req else self._tonight(now)
         if n["failed"]:
             return "a demote or promote failed tonight" + (f" ({n['why']})" if n.get("why") else "")
-        if now < n.get("indexers_hold", 0.0):
+        if now < max(n.get("indexers_hold", 0.0), self.night.get("indexers_hold", 0.0) if req else 0.0):
             return "the indexers could not answer a qualify"
         if not self.history_ok:
             return "the Plex play history looks wiped or truncated"
@@ -1766,6 +1797,8 @@ class Runner:
             return "a promote is pending"
         if n["bytes"] + (self._reserved(own) if others else 0) >= self.cfg.demote_bytes_per_night:
             return "the night's byte cap is reached"
+        if req:
+            return ""
         if self._weekly_due(now):
             if not self.weekly_running or self.weekly_trouble is None:
                 return "the weekly check has not finished"
@@ -1776,6 +1809,103 @@ class Runner:
                      and self.register_state["ok"]):
             return "tonight's register did not succeed"
         return ""
+
+    # ---- requests from test setups
+
+    def _req_set(self, name, id, state, why=""):
+        """Record a requested row's state and rewrite the request's result file (tmp + replace)."""
+        with self.mu:
+            cur = self.req_rows.setdefault(name, {})
+            cur[id] = {"state": state, "why": why, "ts": self.clock()}
+            if state in REQ_FINAL:
+                self.req_active.pop(id, None)
+                if not self.req_active:  # nothing asked for any more: the next request counts from zero
+                    self.req_night = {"start": 0.0, "bytes": 0, "failed": False, "tried": []}
+            else:
+                self.req_active[id] = name
+            path = os.path.join(_req_dir(), name + ".result.json")
+            try:
+                with open(path + ".tmp", "w") as fh:
+                    json.dump({"rows": cur}, fh)
+                os.replace(path + ".tmp", path)
+            except OSError as e:
+                log.error("request result %s not written: %s", name, type(e).__name__)
+
+    def _req_refusal(self, row) -> str:
+        """Why a requested row is not taken (the setup made its hold copy and test-hold entry before asking)."""
+        if row is None or row["state"] not in ("whole", "offloading"):
+            return "no such row, or not whole"
+        if not _test_hold(row["id"]):
+            return "not a test-hold row"
+        if _hold_copy_size(row["id"]) != int(row.get("size") or -2):
+            return "no hold copy of the row's size"
+        return ""
+
+    def _requests(self, db, now, rows):
+        """The queued and running requested rows, in request order. Takes new request files in,
+        expires what was not taken in time or whose file is gone, runs register when it is stale."""
+        d = _req_dir()
+        try:
+            names = sorted(f[:-5] for f in os.listdir(d) if f.endswith(".json") and not f.endswith(".result.json"))
+        except OSError:
+            names = []
+        by_id = {r["id"]: r for r in rows}
+        order, queued = [], False
+        for name in names:
+            try:
+                with open(os.path.join(d, name + ".json")) as fh:
+                    req = json.load(fh)
+                ids, until = [str(i) for i in req["rows"]], float(req["until"])
+            except (OSError, ValueError, KeyError, TypeError):
+                continue
+            cur = self.req_rows.setdefault(name, {})
+            for id in ids:
+                if id not in cur:
+                    why = self._req_refusal(by_id.get(id))
+                    if not why:
+                        with self.mu:  # asked again (a new request): not tried by an earlier one
+                            if id in self.req_night["tried"]:
+                                self.req_night["tried"].remove(id)
+                    self._req_set(name, id, "refused" if why else "queued", why)
+                if now > until and cur[id]["state"] == "queued":
+                    self._req_set(name, id, "expired", "not taken before its time ran out")
+                if self.req_active.get(id) == name and id not in order:
+                    order.append(id)
+                    queued = queued or cur[id]["state"] == "queued"
+        for name in list(self.req_rows):
+            if name in names:
+                continue
+            for id, v in list(self.req_rows[name].items()):
+                if v["state"] == "queued":
+                    self._req_set(name, id, "expired", "request withdrawn")
+            if not any(v["state"] not in REQ_FINAL for v in self.req_rows[name].values()):
+                del self.req_rows[name]
+                try:
+                    os.remove(os.path.join(d, name + ".result.json"))
+                except OSError:
+                    pass
+        if queued and not self._req_register(db, now):
+            return []
+        return [by_id[i] for i in order]
+
+    def _req_register(self, db, now) -> bool:
+        """The night's register guards demotes; a request outside the night runs it itself when the
+        last good one is old, never beside a running demote. False: not yet."""
+        reg = self.deps.register
+        if reg is None or now - self.register_ok_ts <= REQ_REG_MAX_AGE:
+            return True
+        if self.demote_busy or now < self.req_reg_retry:
+            return False
+        try:
+            bad = self._register_verdict(reg(db, self.cfg.apply))
+        except Exception as e:
+            bad = f"{type(e).__name__}: {e}"
+        if bad:
+            self.req_reg_retry = now + REGISTER_RETRY
+            log.error("register for a request unhealthy (%s); trying again in %d min", bad, REGISTER_RETRY // 60)
+            return False
+        self.register_ok_ts = now
+        return True
 
     # ---- weekly check
 
@@ -4999,6 +5129,7 @@ class Runner:
                 self._register_alert(bad, result=res)
             return
         st["ok"] = True
+        self.register_ok_ts = now
         log.info("register done%s: %s", f" on try {st['tries']}" if st["tries"] > 1 else "",
                  json.dumps(res, sort_keys=True, default=str))
 
@@ -5371,6 +5502,9 @@ class Runner:
         for r in rows:  # an offload a crash left half done is resumed, not restarted
             if r["state"] == "offloading":
                 dcands.insert(0, r)
+        # a test setup's rows go first, on the requests' own night (_may_demote lets them past the allowlist)
+        reqs = self._requests(db, now, rows) if cfg.apply else []
+        dcands = reqs + [r for r in dcands if r["id"] not in self.req_active]
         if cfg.only_paths or cfg.only_spec or self.only_blocked:  # before disk, qualify or anything remote: others never offload
             kept = [r for r in dcands if self._may_demote(r)]
             if not cfg.apply:
@@ -5392,17 +5526,28 @@ class Runner:
         with self.mu:
             self.disk, self.disk_key = disk, disk_key
         dcands = usable
+        for r in reqs:
+            if r not in dcands:
+                self._req_set(self.req_active[r["id"]], r["id"], "refused", "no single disk path")
         # a promote sitting in its retry delay (or held as lost) cannot start: it must not block demotes
-        block = self._demote_block(now, promotes_planned=any(
-            self.retry_after.get(r["id"], 0) <= now and r["id"] not in self.lost_hold
-            and not _test_row(r["id"]) for _, r in pjobs))
+        planned = any(self.retry_after.get(r["id"], 0) <= now and r["id"] not in self.lost_hold
+                      and not _test_row(r["id"]) for _, r in pjobs)
+        block = self._demote_block(now, promotes_planned=planned)
         n = self._tonight(now)
         tried = n.setdefault("tried", []) if n is not None else []
         with self.mu:  # nzb_/import_unsure rows wait out their retry delay
             waiting = {i for i, (s, _, t) in self.unsure_retry.items()
                        if n is not None and s == n["start"] and t > now}
-        todo = [] if block else [r for r in dcands if r["id"] not in waiting and (
+        todo = [] if block else [r for r in dcands if r["id"] not in waiting and r["id"] not in self.req_active and (
             r["id"] not in tried or (r["state"] == "offloading" and r["id"] in self.resume_ok))]
+        rblock = self._demote_block(now, promotes_planned=planned, req=True) if self.req_active else ""
+        if rblock != self.last_req_block:
+            log.info("requested demotes skipped: %s", rblock) if rblock else log.info("requested demotes may run")
+            self.last_req_block = rblock
+        with self.mu:
+            rwait = {i for i, (_, _, t) in self.unsure_retry.items() if t > now}  # a qualify the indexers could not answer
+            rtried = set(self.req_night["tried"])
+        rtodo = [] if rblock else [r for r in dcands if r["id"] in self.req_active and r["id"] not in rtried | rwait]
         # Said once when the reason changes, not on every pass (a failure early in the night
         # otherwise repeats its line every minute until morning).
         if block != self.last_block:
@@ -5435,6 +5580,7 @@ class Runner:
         # Movies before TV: Penn's order of 2026-12-25, until the movies are done.
         todo.sort(key=lambda r: (r["state"] != "offloading", r.get("kind") != "movie",
                                  -big[os.path.dirname(r["lib_path"])], os.path.dirname(r["lib_path"])))
+        todo = rtodo + todo
         if not cfg.apply:
             used = n["bytes"] if n else 0
             for r in todo:
@@ -5867,7 +6013,7 @@ class Runner:
         already started (not tried: it may fit once one ends), else ""."""
         if self.cfg.demote_concurrency <= 1:
             return ""  # _demote_inner asks, as ever
-        n = self._tonight(now)
+        n = self._tonight(now, id)
         row = self.state.get(db, id)
         if n is None or row is None or row["state"] not in ("whole", "offloading") \
                 or not self._may_demote(row) or row.get("rating_key") in self.desired_rks:
@@ -5917,7 +6063,7 @@ class Runner:
                         now = self.clock()
                         skip = ""
                         with self._start_mu:  # the cap check and the reservation are one step
-                            block = self._demote_block(now)
+                            block = self._demote_block(now, req=id in self.req_active)
                             if not block:
                                 size = int((self.state.get(db, id) or {}).get("size") or 0)
                                 skip = self._over_cap(db, id, now, size)
@@ -5941,6 +6087,8 @@ class Runner:
                         continue
                     if self.cfg.demote_concurrency > 1:  # wave tests read these to prove one demote per disk
                         log.info("demote worker took %s (disk key %s)", id, key)
+                    if id in self.req_active:
+                        self._req_set(self.req_active[id], id, "running")
                     try:
                         self._demote_one(db, id, now)
                     finally:
@@ -5949,6 +6097,7 @@ class Runner:
                         with self.demote_cv:
                             self.demote_reserved.pop(id, None)
                             self.demote_cv.notify_all()
+                        self._req_end(db, id)
                 except Exception:
                     if not reserved:
                         self._requeue(id)
@@ -5963,6 +6112,21 @@ class Runner:
             with self.demote_cv:
                 self.demote_workers -= 1
                 self.demote_cv.notify_all()
+
+    def _req_end(self, db, id):
+        """A requested row's demote is over: offloaded is done, a whole row not tried again is queued
+        again (a stop or a cap that fits it alone), anything else failed."""
+        name = self.req_active.get(id)
+        if name is None:
+            return
+        row = self.state.get(db, id) or {}
+        if row.get("state") == "offloaded":
+            self._req_set(name, id, "done")
+        elif row.get("state") in ("whole", "offloading") and id not in self.req_night["tried"]:
+            self._req_set(name, id, "queued", "to be tried again")
+        else:
+            self._req_set(name, id, "failed", "a viewer wants it local" if row.get("rating_key") in self.desired_rks
+                          else "not offloaded; the service log has the reason under this id")
 
     def _demote_one(self, db, id, now):
         with self.mu:
@@ -6088,7 +6252,7 @@ class Runner:
 
     def _demote_inner(self, db, id, now):
         cfg, st = self.cfg, self.state
-        n = self._tonight(now)
+        n = self._tonight(now, id)
         row = st.get(db, id)
         if row is None or row["state"] not in ("whole", "offloading"):
             return
@@ -6176,7 +6340,7 @@ class Runner:
             # off no qualify makes one (a row is proven by its PAR2 or refused), so a counter the
             # day's promotes spent stops no demote.
             used = self.reads.used() if cfg.qualify_full_read else None
-            if used is not None and used >= cfg.max_bg_reads:
+            if used is not None and used >= cfg.max_bg_reads and id not in self.req_active:
                 log.info("demote %s not tonight: whole-file read cap reached (%d in 20 h)", id, used)
                 return
             # qualify reads the file, so it gets the disk path; the DB row keeps the share path
@@ -6287,7 +6451,7 @@ class Runner:
             if hs.get("path"):  # which proof ran (par2, par2-rar, full) and why a fallback: the morning report counts them
                 st.log_event(db, id, "qualify", {k: hs[k] for k in ("path", "why") if k in hs})
             row = st.get(db, id)
-            block = self._demote_block(self.clock(), own=id, others=False)  # qualify takes a while
+            block = self._demote_block(self.clock(), own=id, others=False, req=id in self.req_active)  # qualify takes a while
             if block or row.get("rating_key") in self.desired_rks:
                 log.info("demote %s dropped after qualify: %s", id, block or "wanted again")
                 return

@@ -1994,3 +1994,90 @@ def test_a_failing_torrent_search_is_asked_again_and_the_janitor_still_runs(w, m
     w.runner._torrent_janitor(None, 10_000.0)
     w.runner._torrent_scan_t.join(5)
     assert ran and "torrent scan: RuntimeError" in caplog.text and "secret detail" not in caplog.text
+
+
+# ---- rows a test setup requests of the running service (no pause, no second runner)
+
+DAYTIME = NIGHT + 10 * 3600  # outside 02:00-06:00
+
+
+def _request(w, tmp_path, monkeypatch, ids, hold=("a",), name="r1", until=None):
+    """A request file for ids; hold: the ids that have a test-hold entry and a hold copy of their size."""
+    d = tmp_path / "req"
+    d.mkdir(exist_ok=True)
+    holds = {}
+    for i in hold:
+        hp = tmp_path / f"{i}.orig"
+        with open(hp, "wb") as fh:
+            fh.truncate(GB)
+        holds[i] = {"hold_path": str(hp)}
+    (tmp_path / "th.json").write_text(json.dumps({i: True for i in hold}))
+    (tmp_path / "hh.json").write_text(json.dumps(holds))
+    monkeypatch.setenv("TIERING_OFFLOAD_REQ_DIR", str(d))
+    monkeypatch.setenv("TIERING_TEST_HOLD_FILE", str(tmp_path / "th.json"))
+    monkeypatch.setenv("TIERING_TEST_HOLDCOPY_FILE", str(tmp_path / "hh.json"))
+    (d / f"{name}.json").write_text(json.dumps({"rows": ids, "until": until or w.clock() + 3600}))
+    return d
+
+
+def _result(d, name="r1"):
+    return json.loads((d / f"{name}.result.json").read_text())["rows"]
+
+
+def test_request_offloads_a_row_outside_the_window(tmp_path, monkeypatch):
+    w = World(tmp_path, monkeypatch, clock_t=DAYTIME)
+    _two_whole(w)
+    d = _request(w, tmp_path, monkeypatch, ["a"])
+    w.run()
+    assert w.ops("demote") == ["a"], "b is nobody's request and it is daytime"
+    assert _result(d)["a"]["state"] == "done"
+    assert w.runner.night.get("tried", []) == [] and w.runner.night["bytes"] == 0, "the normal night record is untouched"
+
+
+def test_request_without_hold_copy_or_test_hold_is_refused(tmp_path, monkeypatch):
+    w = World(tmp_path, monkeypatch, clock_t=DAYTIME)
+    _two_whole(w)
+    d = _request(w, tmp_path, monkeypatch, ["a", "b", "zz"], hold=("a",))
+    os.unlink(tmp_path / "a.orig")  # a's hold copy is gone
+    w.run()
+    res = _result(d)
+    assert {i: v["state"] for i, v in res.items()} == {"a": "refused", "b": "refused", "zz": "refused"}
+    assert w.ops("demote") == []
+
+
+def test_request_withdrawn_before_it_is_taken_expires(tmp_path, monkeypatch):
+    w = World(tmp_path, monkeypatch, clock_t=DAYTIME)
+    _two_whole(w)
+    d = _request(w, tmp_path, monkeypatch, ["a"], until=DAYTIME - 1)
+    w.run()
+    assert _result(d)["a"]["state"] == "expired" and w.ops("demote") == []
+    (d / "r1.json").unlink()
+    w.run()
+    assert not (d / "r1.result.json").exists(), "a withdrawn request's result is cleaned up"
+
+
+def test_failed_request_row_does_not_stop_the_night_and_a_later_request_runs(tmp_path, monkeypatch):
+    w = World(tmp_path, monkeypatch, clock_t=NIGHT)
+    _two_whole(w)
+    w.qualify_ok = False
+    d = _request(w, tmp_path, monkeypatch, ["a"], hold=("a", "b"))
+    w.run()
+    assert _result(d)["a"]["state"] == "failed" and w.runner.night["failed"] is False
+    assert w.runner.req_night["tried"] == [], "the requests' night starts again once nothing is asked for"
+    w.qualify_ok = True
+    w.runner.nzb_miss.clear()  # the failed qualify's "no exact NZB" is remembered for days
+    (d / "r2.json").write_text(json.dumps({"rows": ["b"], "until": NIGHT + 3600}))
+    w.run()
+    assert _result(d, "r2")["b"]["state"] == "done"
+
+
+def test_pending_viewer_promote_delays_a_request(tmp_path, monkeypatch):
+    w = World(tmp_path, monkeypatch, clock_t=DAYTIME)
+    _two_whole(w)
+    d = _request(w, tmp_path, monkeypatch, ["a"])
+    w.row("p", 3, w.movie(3), "offloaded")
+    w.deck = [{"ratingKey": "3"}]  # a viewer wants p back
+    w.run()
+    assert w.ops("promote") == ["p"] and w.ops("demote") == [] and _result(d)["a"]["state"] == "queued"
+    w.run()
+    assert w.ops("demote") == ["a"] and _result(d)["a"]["state"] == "done"
