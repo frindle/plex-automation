@@ -1836,7 +1836,8 @@ class Runner:
             cur = self.req_rows.setdefault(name, {})
             cur[id] = {"state": state, "why": why, "ts": self.clock()}
             if state in REQ_FINAL:
-                self.req_active.pop(id, None)
+                if self.req_active.get(id) == name:  # a newer request may own the row by now
+                    del self.req_active[id]
                 if not self.req_active:  # nothing asked for any more: the next request counts from zero
                     self.req_night = {"start": 0.0, "bytes": 0, "failed": False, "tried": []}
             else:

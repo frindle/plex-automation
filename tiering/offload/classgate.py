@@ -10,7 +10,7 @@ import subprocess
 import threading
 import time
 
-from . import formats, paths, stitch
+from . import fmtwatch, formats, paths, stitch
 
 log = logging.getLogger("tiering")
 ALLOWED = "/state/reach-scan/offload-gated-allowed.json"
@@ -18,6 +18,8 @@ CACHE = "/state/reach-scan/offload-gated-class-cache.json"
 REPORT = "/state/reach-scan/movies-v4-report.json"  # as-is movies; over 14 days old = no movies
 REPORT_DAYS = 14
 SETTLE = 900  # a file first classed less than this ago is not admitted (test-restore window)
+# refusals a busy disk or GPU also gives: asked again after RETRY, never kept
+BUSY = (*fmtwatch.TRANSIENT, "no GPU encoder opens", "mp4 stitch cannot read", "not Matroska stitch can read")
 RETRY = 6 * 3600  # s until a file whose check ended in an error is tried again
 
 
@@ -43,7 +45,7 @@ def _load(path, kind):
 def facts(path):
     """(class, [[audio codec, profile], ...]) or None when there is no video stream."""
     r = subprocess.run(["nice", "-n", "19", "ffprobe", "-v", "error", "-show_streams", "-of", "json", path],
-                       capture_output=True, text=True, timeout=120, check=False)
+                       capture_output=True, text=True, timeout=120, check=True)
     ss = json.loads(r.stdout).get("streams", [])
     vs = [s for s in ss if s.get("codec_type") == "video" and not (s.get("disposition") or {}).get("attached_pic")]
     if not vs:
@@ -198,6 +200,8 @@ class ClassGate:
                                             [st.st_size, st.st_mtime_ns, "none", [], None, "no class", self.clock()])
                 if e[2] in self.allowed["classes"]:
                     why = rebuild_why(path, e[2])
+                    if why and why.startswith(BUSY):
+                        raise OSError(why)
                     e[6:] = [self.clock()]
                     e[5], e[4] = why, self.gate  # the refusal first: ok() reads this entry from the pass thread
             except Exception as ex:  # noqa: BLE001

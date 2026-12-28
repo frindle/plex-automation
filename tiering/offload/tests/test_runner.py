@@ -2065,6 +2065,17 @@ def test_a_requested_row_that_vanishes_does_not_stop_the_pass(tmp_path, monkeypa
     assert _result(d)["a"]["state"] == "refused"
 
 
+def test_an_old_request_that_ends_leaves_the_row_to_the_newer_one(tmp_path, monkeypatch):
+    w = World(tmp_path, monkeypatch, clock_t=DAYTIME)
+    _request(w, tmp_path, monkeypatch, ["a"])
+    w.runner._req_set("r1", "a", "queued")
+    w.runner._req_set("r2", "a", "queued")
+    w.runner._req_set("r1", "a", "expired")
+    assert w.runner.req_active == {"a": "r2"}
+    w.runner._req_set("r2", "a", "done")
+    assert w.runner.req_active == {}
+
+
 def test_request_withdrawn_before_it_is_taken_expires(tmp_path, monkeypatch):
     w = World(tmp_path, monkeypatch, clock_t=DAYTIME)
     _two_whole(w)

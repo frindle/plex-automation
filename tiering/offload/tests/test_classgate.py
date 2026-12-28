@@ -1,6 +1,9 @@
 import json
 import os
+import subprocess
 import time
+
+import pytest
 
 from tiering.offload import classgate, formats
 
@@ -133,6 +136,30 @@ def test_an_error_is_tried_again_later_and_not_cached(tmp_path, monkeypatch):
     now[0] += classgate.RETRY
     cg.fill(rows)
     assert len(calls) == 2
+
+
+def test_a_refusal_of_a_busy_gpu_is_asked_again_later(tmp_path, monkeypatch):
+    cg, _, _ = make(tmp_path)
+    g = tmp_path / "b.mkv"
+    g.write_bytes(b"y" * 10)
+    now, whys = [1000.0], ["no GPU encoder opens hevc yuv420p10le (x)", None]
+    cg.clock = lambda: now[0]
+    monkeypatch.setattr(classgate, "facts", lambda p: (next(iter(cg.allowed["classes"])), [["ac3", ""]]))
+    monkeypatch.setattr(classgate, "rebuild_why", lambda p, c: whys.pop(0))
+    rows = [{"id": 1, "kind": "movie", "state": "whole", "lib_path": str(g)}]
+    cg.fill(rows)
+    cg.fill(rows)
+    assert cg.cache[str(g)][4] is None and len(whys) == 1
+    now[0] += classgate.RETRY
+    cg.fill(rows)
+    assert cg.cache[str(g)][4:6] == [cg.gate, None]
+
+
+def test_a_failed_ffprobe_is_an_error_not_a_file_without_video(monkeypatch):
+    run = subprocess.run
+    monkeypatch.setattr(classgate.subprocess, "run", lambda a, **k: run(["sh", "-c", "echo '{}'; exit 1"], **k))
+    with pytest.raises(subprocess.CalledProcessError):
+        classgate.facts("x.mkv")
 
 
 def test_a_broken_sound_list_admits_nothing(tmp_path):
