@@ -2172,6 +2172,7 @@ def _qualify(row: dict, noted: list, *, laps: list, reader, importer, indexers, 
                 why = str(e)
             except OSError as e:
                 return fail("hash", "local_unreadable", error=type(e).__name__)
+        lap("par2")
         if not plan and not full_read:  # before L is read: no proof, no download
             return fail("hash", "par2_unproven", path="full", why=why)
         if plan:
@@ -2179,6 +2180,7 @@ def _qualify(row: dict, noted: list, *, laps: list, reader, importer, indexers, 
                 local, verdict = hash_local_par2(str(lib_path), local_size_of(lib_path), plan, stop)
             except OSError as e:
                 return fail("hash", "local_unreadable", error=type(e).__name__)
+            lap("read")
             fields["sha256"] = local
             if verdict == "mismatch":
                 # L differs from what the PAR2 describes: L may be the damaged one (a zero-filled
