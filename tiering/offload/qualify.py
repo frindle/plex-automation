@@ -2176,7 +2176,7 @@ def _qualify(row: dict, noted: list, *, laps: list, reader, importer, indexers, 
     def verify(raw: bytes):
         return _stat_ok(raw, providers, archive_dir, dead_providers)
 
-    early: list = []  # [(score, error)] of the restore search that ran beside the own-file read
+    early: list = []  # the score of the restore search that ran beside the own-file read
     cut = [False]  # the search was cut short by quit/stop: its answer is not used
     try:
         if not par2:
@@ -2208,11 +2208,11 @@ def _qualify(row: dict, noted: list, *, laps: list, reader, importer, indexers, 
             def early_run():
                 t0 = time.monotonic()
                 try:
-                    early.append((score_with_packs(row, indexers, nzb_segment_ids(nzb_bytes), stop_at=1,
-                                                   found=searched(), verify=early_verify,
-                                                   pack_search=pack_searched), None))
-                except Exception as e:  # noqa: BLE001  # raised again in step 5, where it counted
-                    early.append((None, e))
+                    early.append(score_with_packs(row, indexers, nzb_segment_ids(nzb_bytes), stop_at=1,
+                                                  found=searched(), verify=early_verify,
+                                                  pack_search=pack_searched))
+                except Exception as e:  # noqa: BLE001  # step 5 asks again, and its answer counts
+                    logging.getLogger(__name__).info("restore search beside the read failed: %s", type(e).__name__)
                 subs["restore_bg"] = (1, time.monotonic() - t0)
             bg[:] = [threading.Thread(target=early_run, daemon=True, name="restore-early"), quit_ev]
             bg[0].start()
@@ -2331,11 +2331,10 @@ def _qualify(row: dict, noted: list, *, laps: list, reader, importer, indexers, 
     except _ERRORS as e:
         return fail("restore", "restore_check_failed", error=type(e).__name__)
     try:
-        if early and not cut[0]:
-            if early[0][1] is not None:
-                raise early[0][1]
-            sc = early[0][0]
-        else:
+        sc = early[0] if early and not cut[0] else None
+        # an unsure answer may only mean the read kept the links busy: ask again, now that nothing else runs
+        if sc is None or sc["partial"] or (sc["unsure"] and not sc["count"]):
+            dead_providers.clear()
             sc = score_with_packs(row, indexers, nzb_segment_ids(nzb_bytes), stop_at=1, found=found,
                                   verify=verify, pack_search=pack_searched)
     except IndexersUnavailable:

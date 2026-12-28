@@ -503,6 +503,24 @@ def test_indexer_error_in_the_early_search_is_restore_check_unsure(world, monkey
     assert r.reasons == ["restore_check_unsure"] and r.steps["restore"]["why"] == "indexers failed"
 
 
+@pytest.mark.parametrize("early", ["error", "unsure"])
+def test_a_search_that_failed_beside_the_read_is_asked_again_after_it(world, monkeypatch, early):
+    _beside_read(world, monkeypatch)
+    monkeypatch.setattr(q, "hash_local_par2", lambda path, size, p, stop=None: (sha(world.content), "ok"))
+    real, calls = q.score_with_packs, []
+
+    def score(*a, **k):
+        calls.append(1)
+        if len(calls) > 1:
+            return real(*a, **k)
+        if early == "error":
+            raise nz.NewznabError("x")
+        return {**real(*a, **{**k, "verify": lambda raw: None}), "count": 0, "unsure": True}
+    monkeypatch.setattr(q, "score_with_packs", score)
+    r = world.run()
+    assert r.ok and len(calls) == 2 and r.fields["nzb_path2"]
+
+
 def test_stop_during_the_read_leaves_no_thread(world, monkeypatch):
     import threading
 
