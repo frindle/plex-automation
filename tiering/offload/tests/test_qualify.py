@@ -459,3 +459,80 @@ def test_an_nzb_taken_during_the_qualify_is_written_again(world, monkeypatch):
     r = world.run()
     assert r.ok and os.path.exists(r.fields["nzb_path"])
     assert nz.read_archived(r.fields["nzb_path"]) == world.nzb
+
+
+# the restore search runs beside the read of our own file (only where a PAR2 plan makes the read start)
+def _beside_read(world, monkeypatch, read=None, plan=True):
+    """Fake a PAR2 plan and our own read; `seen` tells whether the restore grab happened before the read ended."""
+    import threading
+    grabbed, seen = threading.Event(), {}
+    real = nz.NewznabClient.fetch_nzb_ids
+
+    def spy(self, rel):
+        if rel.title == ALT:
+            grabbed.set()
+        return real(self, rel)
+    monkeypatch.setattr(nz.NewznabClient, "fetch_nzb_ids", spy)
+    monkeypatch.setattr(q, "par2_plan", lambda *a: {"kind": "par2"} if plan else (_ for _ in ()).throw(q.Par2Skip("none")))
+
+    def hash_local(path, size, p, stop=None):
+        seen["early"] = grabbed.wait(5)
+        return read(stop) if read else (sha(world.content), "ok")
+    monkeypatch.setattr(q, "hash_local_par2", hash_local)
+    return seen
+
+
+def test_restore_search_starts_before_the_own_read_ends(world, monkeypatch):
+    seen = _beside_read(world, monkeypatch)
+    r = world.run()
+    assert r.ok and seen["early"] and r.fields["nzb_path2"] and r.steps["restore"]["count"] == 1
+
+
+def test_hash_mismatch_with_an_early_search_leaves_no_restore_fields(world, monkeypatch):
+    seen = _beside_read(world, monkeypatch, read=lambda stop: ("0" * 64, "mismatch"))
+    r = world.run(full_read=False)
+    assert seen["early"] and r.reasons == ["par2_unproven"] and "restore" not in r.steps
+    assert not any(k in r.fields for k in ("restore_score", "restore_note", "nzb_path2"))
+    assert len(os.listdir(world.archive)) == 1  # the primary's NZB only, no archived candidate
+
+
+def test_indexer_error_in_the_early_search_is_restore_check_unsure(world, monkeypatch):
+    _beside_read(world, monkeypatch)
+    monkeypatch.setattr(q, "score_with_packs", lambda *a, **k: (_ for _ in ()).throw(nz.NewznabError("x")))
+    r = world.run()
+    assert r.reasons == ["restore_check_unsure"] and r.steps["restore"]["why"] == "indexers failed"
+
+
+@pytest.mark.parametrize("early", ["error", "unsure"])
+def test_a_search_that_failed_beside_the_read_is_asked_again_after_it(world, monkeypatch, early):
+    _beside_read(world, monkeypatch)
+    monkeypatch.setattr(q, "hash_local_par2", lambda path, size, p, stop=None: (sha(world.content), "ok"))
+    real, calls = q.score_with_packs, []
+
+    def score(*a, **k):
+        calls.append(1)
+        if len(calls) > 1:
+            return real(*a, **k)
+        if early == "error":
+            raise nz.NewznabError("x")
+        return {**real(*a, **{**k, "verify": lambda raw: None}), "count": 0, "unsure": True}
+    monkeypatch.setattr(q, "score_with_packs", score)
+    r = world.run()
+    assert r.ok and len(calls) == 2 and r.fields["nzb_path2"]
+
+
+def test_stop_during_the_read_leaves_no_thread(world, monkeypatch):
+    import threading
+
+    def read(stop):
+        raise q.Stopping()
+    _beside_read(world, monkeypatch, read=read)
+    r = world.run(stop=lambda: False)
+    assert r.reasons == ["stopped"] and not [t for t in threading.enumerate() if t.name == "restore-early"]
+
+
+def test_a_row_without_a_par2_plan_does_not_search_early(world, monkeypatch):
+    seen = _beside_read(world, monkeypatch, plan=False)
+    monkeypatch.setattr(q, "hash_local_par2", lambda *a, **k: pytest.fail("no plan: no PAR2 read"))
+    r = world.run()  # the full read; the restore step runs after it, as before
+    assert r.ok and not seen
