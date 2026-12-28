@@ -639,7 +639,7 @@ def test_a_failed_or_empty_answer_keeps_the_last_one_and_asks_again(tmp_path, mo
     assert tt.st.kv_get(e.db, "torrent:seeders:a")["seeders"] == 30 and e.events("weekly_flag") == []
 
 
-def test_one_check_per_day_and_off_by_default(tmp_path, monkeypatch):
+def test_one_check_per_day_also_for_rows_offloaded_with_the_setting_off(tmp_path, monkeypatch):
     e = SeedEnv(tmp_path, monkeypatch)
     e.body = _feed(_item("T", "TL", 100, 30, IH))
     e.run(1e9)
@@ -648,7 +648,7 @@ def test_one_check_per_day_and_off_by_default(tmp_path, monkeypatch):
     e.run(1e9 + tt.SEEDERS_EVERY_S + 60)
     assert e.calls == 2
     off = dataclasses.replace(e.cfg, offload=False)
-    assert tt.check_seeders(e.db, off, now=1e9 + 9 * DAY, get=e.get) == {} and e.calls == 2
+    assert tt.check_seeders(e.db, off, now=1e9 + 9 * DAY, get=e.get) == {"a": 30} and e.calls == 3
 
 
 def test_a_day_is_spread_over_the_runs(tmp_path, monkeypatch):

@@ -2118,6 +2118,27 @@ def test_a_request_without_the_torrent_flag_leaves_the_set_alone(tmp_path, monke
     assert seen == [False]
 
 
+def test_a_later_plain_request_for_the_same_row_takes_the_torrent_flag_back(tmp_path, monkeypatch):
+    w = World(tmp_path, monkeypatch, clock_t=DAYTIME)
+    _two_whole(w)
+    _request(w, tmp_path, monkeypatch, ["a"], torrent=True)
+    _request(w, tmp_path, monkeypatch, ["a"], name="r2")
+    seen = _torrent_seen_at_qualify(w)
+    w.run()
+    assert seen == [False] and not torrent.OFFLOAD_IDS
+
+
+@pytest.mark.parametrize("flag", [True, False])
+def test_only_a_torrent_request_asks_again_about_a_row_without_an_exact_nzb(tmp_path, monkeypatch, flag):
+    w = World(tmp_path, monkeypatch, clock_t=DAYTIME)
+    _two_whole(w)
+    w.state.kv["nzb_miss"] = {"a": DAYTIME - 3600}
+    _request(w, tmp_path, monkeypatch, ["a"], torrent=flag)
+    seen = _torrent_seen_at_qualify(w)
+    w.run()
+    assert seen == ([True] if flag else [])
+
+
 def test_an_expired_or_refused_torrent_request_leaves_nothing_in_the_set(tmp_path, monkeypatch):
     w = World(tmp_path, monkeypatch, clock_t=DAYTIME)
     _two_whole(w)

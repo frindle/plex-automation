@@ -1903,8 +1903,10 @@ class Runner:
                             if id in self.req_night["tried"]:
                                 self.req_night["tried"].remove(id)
                     self._req_set(name, id, "refused" if why else "queued", why)
-                    if req.get("torrent") and not why:
-                        torrent.OFFLOAD_IDS.add(id)
+                    if not why:
+                        with self.mu:  # the newest request decides; one that ended meanwhile leaves nothing behind
+                            on = req.get("torrent") and self.req_active.get(id) == name
+                            (torrent.OFFLOAD_IDS.add if on else torrent.OFFLOAD_IDS.discard)(id)
                 if id not in by_id and cur[id]["state"] == "queued":
                     self._req_set(name, id, "refused", "the row is gone")
                 if now > until and cur[id]["state"] == "queued":
@@ -6375,7 +6377,7 @@ class Runner:
                 log.info("demote %s skipped: the arr has a grab or an import queued for it", id)
                 return
             miss = self.nzb_miss.get(str(id))
-            if miss is not None and now < miss + NZB_MISS_DAYS * DAY:
+            if miss is not None and now < miss + NZB_MISS_DAYS * DAY and str(id) not in torrent.OFFLOAD_IDS:
                 # a complete search found no exact NZB: searching again every night spends the
                 # indexers' searches for the same answer
                 log.info("demote %s skipped: no exact NZB found %.1f days ago, searched again after %d days",

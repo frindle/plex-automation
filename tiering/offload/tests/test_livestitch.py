@@ -4376,3 +4376,12 @@ def test_the_cache_leaves_the_ssd_reserve_free_and_the_fills_room_on_the_stubs_d
     assert pc._room(10) and not pc._room(11)
     free[stub_dir] = stub_floor - 1
     assert not pc._room(1)
+
+
+def test_a_slow_piece_names_its_longest_steps_wherever_they_are(caplog):
+    now = time.time()
+    steps = [(now - 30 + i * 0.01, "quick") for i in range(80)] + [(now - 20, "encode"), (now - 2, "join")]
+    me = SimpleNamespace(id=ID, _src_stats=lambda: None)
+    with caplog.at_level("INFO"):
+        ls.Rescue._slow_piece(me, SimpleNamespace(steps=steps), 2, 40.0, [3.0], None)
+    assert "longest: 18.0 s encode (+10.0), 10.0 s before the first step (+-10.0), 9.2 s quick" in caplog.text

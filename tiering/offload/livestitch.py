@@ -1615,6 +1615,10 @@ class Rescue:
                 msg += ", source: waited %.1f s, %d slow reads, longest so far %.1f s" % (s1[0] - src0[0], s1[1] - src0[1], s1[2])
             st = getattr(S, "steps", None)
             if st:
+                now = time.time()
+                every = [(now - took, "before the first step"), *st, (now, "")]
+                long = sorted(((e - at, what, at - st[0][0]) for (at, what), (e, _w) in zip(every, every[1:])), reverse=True)
+                msg += ", longest: " + ", ".join("%.1f s %s (+%.1f)" % x for x in long[:5])
                 msg += ", steps: " + ", ".join("+%.1f %s" % (at - st[0][0], what) for at, what in st[:60])
             log.info("%s", msg)
         except Exception:  # noqa: BLE001  # timing never fails a rebuild

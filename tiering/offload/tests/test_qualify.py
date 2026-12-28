@@ -536,3 +536,21 @@ def test_a_row_without_a_par2_plan_does_not_search_early(world, monkeypatch):
     monkeypatch.setattr(q, "hash_local_par2", lambda *a, **k: pytest.fail("no plan: no PAR2 read"))
     r = world.run()  # the full read; the restore step runs after it, as before
     assert r.ok and not seen
+
+
+def test_the_search_beside_the_read_ends_before_the_torrent_is_asked(world, monkeypatch):
+    import threading
+    quit_ev, alive = threading.Event(), []
+    t = threading.Thread(target=quit_ev.wait, args=(10,), daemon=True)
+
+    def refused(*a, bg, **k):
+        t.start()
+        bg[:] = [t, quit_ev]
+        return q.QualifyResult(False, ["no_exact_nzb"])
+
+    def torrent_only(row, res, *a, **k):
+        alive.append(t.is_alive())
+        return res
+    monkeypatch.setattr(q, "_qualify", refused)
+    monkeypatch.setattr(q, "_torrent_only", torrent_only)
+    assert world.run().reasons == ["no_exact_nzb"] and alive == [False]

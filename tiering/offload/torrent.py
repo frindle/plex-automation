@@ -884,9 +884,7 @@ def check_seeders(db, cfg, now=None, *, get=None) -> dict:
     same title, indexer and size). No answer (search failed, torrent not listed, no count) keeps the
     last one and asks again later; 3 days without any raise one alert. Under SEEDERS_MIN: a
     weekly_flag event, one row at a time. Nothing is removed. Returns {row id: seeders}."""
-    if cfg.offload is not True:
-        return {}
-    now = time.time() if now is None else now
+    now = time.time() if now is None else now  # not behind cfg.offload: a test request offloads such rows with it off
     only = lambda r: not r.get("nzb_path") and (r.get("remote_path") or "").startswith("/torrent/")  # noqa: E731
     offl, prom = st.list_files(db, "offloaded"), st.list_files(db, "promoting")
     for k in st.kv_list(db, "torrent:seeders:"):  # a row that is whole again starts fresh when offloaded again

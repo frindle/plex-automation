@@ -1593,12 +1593,18 @@ def qualify(row: dict, *, reader, importer, indexers, stat_primary, stat_seconda
     subs: dict = {}
     fields: dict = {}
     bg: list = []
+
+    def hush():  # the restore search beside the read, if one runs, ends here
+        if bg:
+            bg[1].set()
+            bg[0].join()
     try:
         res = _qualify(row, noted, laps=laps, subs=subs, reader=reader, importer=importer, indexers=indexers,
                        stat_primary=stat_primary, stat_secondary=stat_secondary,
                        archive_dir=archive_dir, clock=clock, reads=reads, uses_path=uses_path,
                        par2=par2, full_read=full_read, stop=stop, fields=fields, bg=bg)
         if res.reasons == ["no_exact_nzb"]:
+            hush()
             guess = res.fields.get("remote_path")  # an import the refuted guess left behind
             res = _torrent_only(row, res, indexers=indexers, stat_primary=stat_primary,
                                 stat_secondary=stat_secondary, archive_dir=archive_dir, reads=reads, stop=stop)
@@ -1612,9 +1618,7 @@ def qualify(row: dict, *, reader, importer, indexers, stat_primary, stat_seconda
         _drop_import(importer, fields.get("remote_path"), uses_path)
         raise
     finally:
-        if bg:  # a refused or stopped check does not leave the restore search running
-            bg[1].set()
-            bg[0].join()
+        hush()  # a refused or stopped check does not leave it running
         if not noted:
             fn = getattr(indexers, "note_attempt", None)
             if fn:
@@ -2216,8 +2220,9 @@ def _qualify(row: dict, noted: list, *, laps: list, reader, importer, indexers, 
                 except Exception as e:  # noqa: BLE001  # step 5 asks again, and its answer counts
                     logging.getLogger(__name__).info("restore search beside the read failed: %s", type(e).__name__)
                 subs["restore_bg"] = (1, time.monotonic() - t0)
-            bg[:] = [threading.Thread(target=early_run, daemon=True, name="restore-early"), quit_ev]
-            bg[0].start()
+            t = threading.Thread(target=early_run, daemon=True, name="restore-early")
+            t.start()
+            bg[:] = [t, quit_ev]
             try:
                 local, verdict = hash_local_par2(str(lib_path), local_size_of(lib_path), plan, stop)
             except OSError as e:
@@ -2335,7 +2340,7 @@ def _qualify(row: dict, noted: list, *, laps: list, reader, importer, indexers, 
     try:
         sc = early[0] if early and not cut[0] else None
         # an unsure answer may only mean the read kept the links busy: ask again, now that nothing else runs
-        if sc is None or sc["partial"] or (sc["unsure"] and not sc["count"]):
+        if sc is None or (sc["unsure"] and not sc["count"]):
             dead_providers.clear()
             sc = score_with_packs(row, indexers, nzb_segment_ids(nzb_bytes), stop_at=1, found=found,
                                   verify=verify, pack_search=pack_searched)
