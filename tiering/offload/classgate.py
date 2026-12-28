@@ -100,7 +100,7 @@ class ClassGate:
         cl = a.get("classes") if a else None
         ok = bool(cl) and isinstance(cl, list) and a.get("gate") == self.gate
         self.allowed = {
-            "classes": {c for c in cl if isinstance(c, str)} | set(formats.FORMATS) if ok else set(),
+            "classes": {c for c in cl if isinstance(c, str)} | set(formats.PROVEN) if ok else set(),
             "audio_class": {k: v for k, v in (a.get("audio_class") or {}).items() if isinstance(v, list)} if ok else {},
         }
         try:
@@ -149,7 +149,7 @@ class ClassGate:
         cls = e[2]
         if e[4] != self.gate or e[5] or cls not in self.allowed["classes"]:
             return False
-        if formats.audio_why(e[3], formats.FORMATS.get(cls, []) + self.allowed["audio_class"].get(cls, [])):
+        if formats.audio_why(e[3], formats.PROVEN.get(cls, []) + self.allowed["audio_class"].get(cls, [])):
             return False
         if len(e) > 6 and self.clock() - e[6] < SETTLE:
             return False
@@ -178,7 +178,8 @@ class ClassGate:
                     e = self.cache[path] = ([st.st_size, st.st_mtime_ns, r[0], r[1], None, None, self.clock()] if r else
                                             [st.st_size, st.st_mtime_ns, "none", [], None, "no class", self.clock()])
                 if e[2] in self.allowed["classes"]:
-                    e[4], e[5] = self.gate, rebuild_why(path, e[2])
+                    why = rebuild_why(path, e[2])
+                    e[5], e[4] = why, self.gate  # the refusal first: ok() reads this entry from the pass thread
             except Exception as ex:  # noqa: BLE001
                 log.warning("class of %s not worked out: %s", row["id"], type(ex).__name__)
                 self.cache[path] = [st.st_size, st.st_mtime_ns, "none", [], None, type(ex).__name__, self.clock()]

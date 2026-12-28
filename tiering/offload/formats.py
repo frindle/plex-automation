@@ -1,13 +1,10 @@
-"""The format table: one entry per file class that may be offloaded by itself (classgate.py).
-A new format is a new FORMATS line, nothing else. The class string is
-container-codec-bits-hdr-dv-field-captions-videotracks-res, as classgate.facts() builds it.
-A class listed here is still offloaded only while the promote jobs' allowed file also lists it
-and carries this code's gate tag (classgate), so the table alone never starts an offload.
-The test chain generator reads the same table: per class it needs the class string, the audio
-set the class may carry, and the container (the first field)."""
+"""File classes and sounds whose rebuild from another release is proven (classgate.py offloads them).
+A class string is container-codec-bits-hdr-dv-field-captions-videotracks-res, as classgate.facts() builds it.
+A new format needs no line here: the promote job adds its class to the allowed file once all six tests passed.
+Never add an untested class: PROVEN is admitted as soon as the allowed file carries this code's gate tag."""
 
 # class -> audio (codec, profile) pairs admitted for that class on top of AUDIO_OK
-FORMATS = {
+PROVEN = {
     "mkv-hevc-10b-sdr-none-prog-nocc-v1-hd": [],  # deploy 57/61 pack: six tests passed
 }
 
