@@ -19,10 +19,8 @@ def _backup(folder, rows, day="2026-01-02", age=0.0):
     return p
 
 
-def _row(folder, name, size=5, state="whole"):
-    p = folder / f"{name}.mkv"
-    p.write_bytes(b"x")
-    return {"id": name, "lib_path": str(p), "size": size, "state": state}
+def _row(name, size=5, state="whole", came=None, seen=0.0):
+    return {"id": name, "lib_path": f"/lib/{name}.mkv", "size": size, "state": state, "imported_ts": came, "created_ts": seen}
 
 
 def test_a_file_waits_for_both_checks_then_goes_after_two_weeks(tmp_path):
@@ -33,9 +31,10 @@ def test_a_file_waits_for_both_checks_then_goes_after_two_weeks(tmp_path):
                      ("/plex/half.mkv", 5, VOICES), ("/plex/newcopy.mkv", 4, VOICES + "," + CREDITS)])
     (folder / "com.plexapp.plugins.library.db").write_text("the live database is never opened")
     gate = plexdone.PlexDone(str(folder))
-    rows = [_row(tmp_path, n) for n in ("done", "tried", "half", "newcopy", "unknown")] + [_row(tmp_path, "resumed", state="offloading")]
-    os.utime(tmp_path / "half.mkv", (1, 1))  # the release's own old date: the file still came just now
     now = time.time()
+    rows = [_row(n, seen=now) for n in ("done", "tried", "half", "newcopy")] + [_row("unknown", came=now), _row("resumed", state="offloading")]
+    old = _row("old", came=now - plexdone.WAIT, seen=now)  # the arr's date counts, not the day the service met it
+    assert gate.ready([old], now) == [old]
 
     def ids(at):
         return [r["id"] for r in gate.ready(rows, at)]
@@ -47,8 +46,19 @@ def test_a_file_waits_for_both_checks_then_goes_after_two_weeks(tmp_path):
     assert ids(now + plexdone.WAIT + 60) == [r["id"] for r in rows]
 
 
+def test_a_backup_being_written_keeps_what_the_last_one_said(tmp_path):
+    _backup(tmp_path, [("/plex/done.mkv", 5, VOICES + "," + CREDITS)])
+    gate, now = plexdone.PlexDone(str(tmp_path)), time.time()
+    rows = [_row("done", seen=now), _row("new", seen=now)]
+    assert gate.ready(rows, now) == rows[:1]
+    (tmp_path / "com.plexapp.plugins.library.db-2026-01-05").write_text("half written" * 99)
+    assert gate.ready(rows, now) == rows[:1]
+    _backup(tmp_path, [("/plex/new.mkv", 5, b"\x00")], day="2026-01-05")  # marks that are no text
+    assert gate.ready(rows, now) == rows[:1]
+
+
 def test_without_a_usable_backup_nothing_is_held(tmp_path):
-    rows = [_row(tmp_path, "a")]
+    rows = [_row("a", seen=time.time())]
     gate = plexdone.PlexDone(str(tmp_path))
     assert gate.ready(rows, time.time()) == rows  # none
     p = _backup(tmp_path, [], age=plexdone.STALE + 60)

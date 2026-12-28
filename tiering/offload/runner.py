@@ -5586,7 +5586,7 @@ class Runner:
             self.disk, self.disk_key = disk, disk_key
         dcands = usable
         for r in reqs:
-            if r not in dcands:
+            if r not in dcands and r["id"] in self.req_active:  # it may have ended meanwhile
                 self._req_set(self.req_active[r["id"]], r["id"], "refused", "no single disk path")
         # a promote sitting in its retry delay (or held as lost) cannot start: it must not block demotes
         planned = any(self.retry_after.get(r["id"], 0) <= now and r["id"] not in self.lost_hold

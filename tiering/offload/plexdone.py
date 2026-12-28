@@ -19,7 +19,7 @@ _SQL = "SELECT file, size, extra_data FROM media_parts WHERE deleted_at IS NULL 
 
 class PlexDone:
     def __init__(self, folder):
-        self.folder, self.key, self.done = folder, None, frozenset()
+        self.folder, self.key, self.done, self.said = folder, None, frozenset(), ""
 
     def _load(self, now) -> bool:
         path = max(glob.glob(os.path.join(glob.escape(self.folder), "com.plexapp.plugins.library.db-20??-??-??")), default=None)
@@ -40,22 +40,16 @@ class PlexDone:
         """The rows that may be offloaded: a whole one only once Plex has checked it, or WAIT after its file came.
         By name and size: a new copy often keeps the old one's name. No usable backup holds nothing."""
         try:
-            if not self._load(now):
-                log.warning("no recent Plex database backup: files are offloaded without asking whether Plex has checked them")
-                return rows
-        except (OSError, sqlite3.Error) as e:
-            log.warning("Plex database backup not read (%s): files are offloaded without it", type(e).__name__)
-            return rows
-        out = [r for r in rows if r["state"] != "whole" or (os.path.basename(r["lib_path"] or ""), r["size"]) in self.done
-               or now - _came(r["lib_path"]) >= WAIT]
-        if len(out) != len(rows):
-            log.info("files held until Plex has checked them: %d", len(rows) - len(out))
+            usable, why = self._load(now), "none is recent"
+        except Exception as e:  # Plex may be writing the newest one right now: what the last one said still holds
+            usable, why = self.key is not None, type(e).__name__
+        out = [r for r in rows if not usable or r["state"] != "whole"
+               or (os.path.basename(r["lib_path"] or ""), r["size"]) in self.done
+               # the arr's date for the file, else when the service first saw it; the disk's dates move with every read
+               or now - float(r.get("imported_ts") or r.get("created_ts") or 0) >= WAIT]
+        said = f"files held until Plex has checked them: {len(rows) - len(out)}" if usable else \
+            f"no usable Plex database backup ({why}): files are offloaded without asking whether Plex has checked them"
+        if said != self.said:
+            log.log(logging.INFO if usable else logging.WARNING, "%s", said)
+            self.said = said
         return out
-
-
-def _came(path) -> float:
-    """when the file came: its change time, for a download keeps the release's own date as its modification time"""
-    try:
-        return os.stat(path).st_ctime
-    except (OSError, TypeError):
-        return 0.0  # a missing file is for the later checks to refuse
