@@ -5535,10 +5535,11 @@ class Runner:
         dcands = reqs + [r for r in dcands if r["id"] not in self.req_active]
         if self.classgate and cfg.only_paths and not self.only_blocked:
             self.classgate.refresh()
-            if self._demote_block(now) == "":  # a few files a pass, only when demotes may run
-                self.classgate.fill_bg(r for r in dcands if r["state"] == "whole")
         if cfg.only_paths or cfg.only_spec or self.only_blocked:  # before disk, qualify or anything remote: others never offload
             kept = [r for r in dcands if self._may_demote(r)]
+            if self.classgate and cfg.only_paths and not self.only_blocked and self._demote_block(now) == "":
+                on = {r["id"] for r in kept}  # listed files need no class: they would hold a new format's files up for days
+                self.classgate.fill_bg(r for r in dcands if r["state"] == "whole" and r["id"] not in on)
             if not cfg.apply:
                 for r in dcands:
                     if not self._may_demote(r):

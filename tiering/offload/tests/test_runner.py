@@ -1545,6 +1545,37 @@ def test_only_paths_unlisted_file_is_never_qualified(tmp_path, monkeypatch):
     assert not [c for c in w.calls if c[0] == "gate" and c[1].endswith("m1.mkv")]
 
 
+class _Gate:
+    """classgate.ClassGate as the pass uses it: admits `yes`, notes what it is given to work out."""
+    def __init__(self, *yes):
+        self.yes, self.asked = yes, []
+
+    def refresh(self):
+        pass
+
+    def ok(self, row):
+        return row["id"] in self.yes
+
+    def fill_bg(self, rows):
+        self.asked.append([r["id"] for r in rows])
+
+
+def test_an_unlisted_file_of_a_proven_class_is_demoted(tmp_path, monkeypatch):
+    w = World(tmp_path, monkeypatch)
+    w.cfg.only_paths, w.runner.classgate = frozenset([_two_whole(w)[0]]), _Gate("b")
+    for _ in range(3):
+        w.run()
+        w.clock.t += 60
+    assert sorted(w.ops("demote")) == ["a", "b"] and not any(w.runner.classgate.asked)
+
+
+def test_the_class_is_worked_out_only_for_files_not_on_the_list(tmp_path, monkeypatch):
+    w = World(tmp_path, monkeypatch)
+    w.cfg.only_paths, w.runner.classgate = frozenset([_two_whole(w)[0]]), _Gate()
+    w.run()
+    assert w.runner.classgate.asked == [["b"]] and w.ops("demote") == ["a"]
+
+
 def test_only_paths_unlisted_row_is_not_demoted_by_the_worker_either(tmp_path, monkeypatch):
     w = World(tmp_path, monkeypatch)
     a, b = _two_whole(w)
