@@ -542,6 +542,12 @@ class Puller:
             log.warning("%s: arr or Plex not told (%s)", rid, type(e).__name__)
 
 
+def open_rows(db, base=BASE) -> set:
+    """Rows whose planned replacement is still to come: an offload changes the library file, and the pull is refused."""
+    p = Puller(db, None, None, None, base)
+    return {r for r in p.plan()[1] if p.rec(r).get("state") not in ("done", "refused")}
+
+
 def undo(db, d, rid, idle=_plex_idle) -> str | None:
     """Put the held old file back. None when done, else why not. Only while the hold is there and is the file that
     was moved into it, and the new file in L is the one swapped in."""

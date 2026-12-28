@@ -1509,6 +1509,7 @@ class Runner:
         self.orphan_ask_next: dict = {}  # id -> when a GONE row's stub is asked about in the arrs again
         self.gone_next: dict = {}  # id -> when its missing L is looked up in the arrs again
         self.only_follow: dict = {}  # path -> allowlist entry it descends from (state.note_only_follow)
+        self.replacing: set = set()  # rows a slow replacement is still loading for (slowpull.open_rows)
         self.heartbeat_path = cfg.db + ".heartbeat"
         self.classgate = classgate.ClassGate(
             cfg.path_map, lambda i: bool(self.test_marked.get(i, {}).get("row") or _test_row(i))
@@ -1520,6 +1521,8 @@ class Runner:
         """The TIERING_ONLY_PATHS allowlist; only ever asked about demotes. A requested row is exempt."""
         if row.get("id") in self.req_active:
             return not self._req_refusal(row)
+        if row.get("id") in self.replacing:
+            return False
         if self.only_blocked:  # the allowlist file could not be read this pass: no demotes
             return False
         only = self.cfg.only_paths
@@ -1541,6 +1544,8 @@ class Runner:
         """Start of each pass: an `@file` allowlist is read again. A file that cannot be read,
         or that holds no paths, blocks every demote this pass (never opens them up). The log
         holds the count only, never a path."""
+        from . import slowpull
+        self.replacing = slowpull.open_rows(self.db())
         if self.cfg.only_unset:  # fail closed: a lost .env line must not mean "all files"
             self.only_blocked = True
             if not getattr(self, "_only_unset_logged", False):  # once per process, not every pass

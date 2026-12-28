@@ -643,3 +643,25 @@ def test_bytes_whose_checkpoint_could_not_be_saved_are_read_again(tmp_path, monk
     w.puller().round()
     assert open(w.lib, "rb").read() == NEW
     assert st.get(w.db, RID)["sha256"] == hashlib.sha256(NEW).hexdigest()
+
+
+def test_a_row_is_open_until_its_replacement_is_done_or_refused(tmp_path, monkeypatch):
+    from offload import slowpull, state as st
+    w = world(tmp_path, monkeypatch)
+    w.plan(rows=(RID, "other"))
+    for state, want in ((None, {RID, "other"}), ("pulling", {RID, "other"}), ("done", {"other"}), ("refused", {"other"})):
+        if state:
+            st.kv_set(w.db, f"slowpull:{RID}", {"state": state})
+        assert slowpull.open_rows(w.db, w.slow) == want
+    assert slowpull.open_rows(w.db, w.slow + "/none") == set()
+
+
+def test_a_row_with_an_open_replacement_is_not_offloaded(tmp_path, monkeypatch):
+    from offload import slowpull
+    from test_runner import World as RW
+    r = RW(tmp_path, monkeypatch)
+    for i, rid in enumerate(("a", "b"), 1):
+        r.row(rid, i, r.movie(i), "whole")
+    monkeypatch.setattr(slowpull, "open_rows", lambda db: {"a"})
+    r.run()
+    assert r.ops("demote") == ["b"]
