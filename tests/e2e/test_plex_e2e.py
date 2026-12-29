@@ -361,6 +361,27 @@ class LtSourceBytes(unittest.TestCase):
         self.assertEqual(blocks, {})
         self.assertIn("200", errs[0])
 
+    def test_picture_like_uses_the_cpu_only_when_the_gpu_cannot_decode_the_original(self):
+        import subprocess
+        from unittest import mock
+        import plex_e2e as e
+
+        def run(bad):  # bad: the files the GPU cannot decode
+            calls = []
+
+            def ff(cmd, **kw):
+                calls.append(cmd)
+                fails = "vaapi" in cmd and any(b in cmd for b in bad)
+                return subprocess.CompletedProcess(cmd, 251 if fails else 0, "" if fails else "n:1 Y:0.98 U:1\n" * 120, "x" if fails else "")
+            with mock.patch.object(e.subprocess, "run", ff), mock.patch.object(e, "_qsv_dev", lambda: "/dev/x"):
+                try:
+                    return round(e._picture_like("/new", "/orig", 1304)[0], 2), len(calls)
+                except OSError:
+                    return "refused", len(calls)
+        self.assertEqual(run([]), (0.98, 1))
+        self.assertEqual(run(["/new"]), ("refused", 2))
+        self.assertEqual(run(["/orig"]), (0.98, 3))
+
     def test_a_refilled_stretch_is_compared_with_the_original(self):
         import random
         from unittest import mock

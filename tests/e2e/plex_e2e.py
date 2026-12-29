@@ -1639,10 +1639,19 @@ def _picture_like(path, original, t):
     """(mean, worst second) of the luma SSIM of 5 s of `path` at `t` against the same show times of `original`. A picture
     shown at a wrong time is compared with its neighbour, so it costs here too. GPU decode of both files, into system
     memory: with GPU pictures ffmpeg sets its filters up again at a join, and the 5 s start over there."""
-    dec = ["-hwaccel", "vaapi", "-hwaccel_device", _qsv_dev(), "-ss", f"{t:.3f}", "-t", "5", "-i"]
-    r = subprocess.run(["sh", "-c", "ulimit -t 240 && exec nice -n 19 \"$@\"", "sh", "ffmpeg", "-nostdin", "-v", "error", *dec, path,
-                        *dec, original, "-an", "-sn", "-lavfi", "[0:v:0][1:v:0]ssim=stats_file=-", "-f", "null", "-"],
-                       capture_output=True, text=True, timeout=600)
+    gpu, at = ["-hwaccel", "vaapi", "-hwaccel_device", _qsv_dev()], ["-ss", f"{t:.3f}", "-t", "5", "-i"]
+
+    def ff(*a):
+        return subprocess.run(["sh", "-c", "ulimit -t 240 && exec nice -n 19 \"$@\"", "sh", "ffmpeg", "-nostdin", "-v", "error", *a,
+                               "-f", "null", "-"], capture_output=True, text=True, timeout=600)
+
+    def both(hw):
+        return ff(*hw, *at, path, *hw, *at, original, "-an", "-sn", "-lavfi", "[0:v:0][1:v:0]ssim=stats_file=-")
+    r = both(gpu)
+    # only when the GPU cannot decode the original either: a refilled stretch that alone fails on the GPU stays a failure
+    if r.returncode and ff(*gpu, *at, original, "-an", "-sn").returncode:
+        print(f"INFO the GPU cannot decode the original at {t:.0f}s: these 5 s of both files are compared on the CPU", flush=True)
+        r = both([])
     y = [float(v) for v in re.findall(r"\bY:([0-9.]+)", r.stdout)]
     if r.returncode or len(y) < 48:
         raise OSError(f"rc={r.returncode}, {len(y)} pictures: " + (r.stderr.strip().splitlines() or [""])[-1][:120])
