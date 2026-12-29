@@ -44,7 +44,7 @@ func TestClassifierDownloadReaders(t *testing.T) {
 	for pid, want := range map[uint32]readerKind{
 		syncPid:   readerStream, // mobile sync / download with transcode
 		streamPid: readerStream,
-		dlServer:  readerStream, // Plex Download at original quality
+		dlServer:  readerServer, // Plex Download at original quality
 		shareA:    readerPlayer, // media share worker: waits for the promote
 		shareB:    readerPlayer,
 	} {

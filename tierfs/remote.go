@@ -245,7 +245,7 @@ type stream struct {
 	failing atomic.Bool   // the last fetch failed and is being retried
 	done    chan struct{} // closed when the producer goroutine exits
 
-	budget    *byteBudget   // charged with every byte received; the stream stops when it is spent (nil: not a background reader's)
+	budget    *byteBudget   // charged with every byte received (nil: not a background reader's)
 	dead      [][2]int64    // ranges a live test reads as gone (testDeadPath): zero-filled as they arrive
 	warm      bool          // started ahead of any reader; no slot deadline until attached
 	attached  atomic.Bool   // a reader has called readAt
@@ -528,11 +528,6 @@ func (s *stream) run() {
 		end := s.end
 		s.mu.Unlock()
 		if end >= s.limit {
-			return
-		}
-		if s.budget != nil && !s.budget.Allow() {
-			// The background byte budget is spent: fetch nothing more.
-			s.finish(errBgBudget)
 			return
 		}
 		began := time.Now()

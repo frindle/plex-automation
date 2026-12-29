@@ -18,6 +18,8 @@ const (
 	mediainfoPid = 7003
 	optimizePid  = 7006
 	downloadPid  = 7007
+	deepPid      = 7008
+	serverPid    = 7009
 )
 
 var optimizeArgs = []string{"Plex Transcoder", "-i", "/data/movie.mkv", "-codec:0", "h264", "-f", "mp4", "/data/Plex Versions/Optimized for TV/movie.mp4"}
@@ -104,27 +106,83 @@ func TestBudgetChargesFetchedBytes(t *testing.T) {
 	}
 }
 
-// With a small budget a seeking reader is stopped after its first fetch: the stream cannot run on.
-func TestBudgetStopsReadAheadAndSeeks(t *testing.T) {
+// A file being read when the budget runs out is read to its end, and read-ahead does not run away
+// from the reader; the next file is refused with no remote request.
+func TestBudgetSpentMidFile(t *testing.T) {
 	w := bgSetup(t)
 	w.s.bgBudget = newByteBudget(1 << 20)
 	h := w.open(t)
-	if _, errno := w.readAs(ctxPid(scanPid), h, w.m.HeadLen+w.m.ChunkSize, 4096); errno != 0 {
+	if _, errno := w.readAs(ctxPid(scanPid), h, 0, 4096); errno != 0 {
 		t.Fatal(errno)
 	}
-	time.Sleep(300 * time.Millisecond) // a stream that ignored the budget would be far ahead by now
-	used := w.s.bgBudget.Used()
-	if used > 2*w.m.ChunkSize {
-		t.Fatalf("a 1 MiB budget let %d bytes through", used)
+	w.spend() // by another reader, while this one is still in the head
+	for off := w.m.HeadLen; off < w.m.MidEnd(); off += 1 << 20 {
+		n := min(1<<20, w.m.MidEnd()-off)
+		b, errno := w.readAs(ctxPid(scanPid), h, off, n)
+		if errno != 0 || !bytes.Equal(b, w.data[off:off+n]) {
+			t.Fatalf("offset %d of a file already being read: %v", off, errno)
+		}
 	}
 	reqs := w.rs.reqCount()
 	for _, pid := range []uint32{scanPid, otherPid} {
+		h := w.open(t)
 		if _, errno := w.readAs(ctxPid(pid), h, w.m.HeadLen+30*w.m.ChunkSize, 4096); errno != syscall.EIO {
 			t.Fatalf("pid %d: %v, want EIO", pid, errno)
 		}
 	}
 	if w.rs.reqCount() != reqs {
 		t.Fatal("a refused read opened a remote stream")
+	}
+}
+
+// Plex's deep check saves the place of a read error as the film's length (12 minutes for an hour):
+// with the budget spent it is refused at the first byte, while the header check still works.
+func TestDeepCheckNeverSeesOnlyTheHead(t *testing.T) {
+	w := bgSetup(t)
+	proc := fakeProc(t, map[uint32][2]string{scanPid: {"Plex Media Scan", "1"}, deepPid: {"Plex Media Scan", "1"}})
+	writeCmdline(t, proc, scanPid, []string{"/usr/lib/plexmediaserver/Plex Media Scanner", "--analyze", "--item", "1"})
+	writeCmdline(t, proc, deepPid, []string{"/usr/lib/plexmediaserver/Plex Media Scanner", "--analyze-deeply", "--item", "1"})
+	w.s.class = newClassifier(proc, DefaultBackgroundComms)
+	w.s.bgBudget = newByteBudget(1 << 30)
+	started := w.open(t)
+	if _, errno := w.readAs(ctxPid(deepPid), started, 0, 4096); errno != 0 {
+		t.Fatalf("deep check with budget left: %v", errno)
+	}
+	w.spend()
+	reqs, refused := w.rs.reqCount(), w.s.m.BgRefused.Load()
+	if _, errno := w.readAs(ctxPid(deepPid), w.open(t), 0, 4096); errno != syscall.EIO {
+		t.Fatalf("deep check with the budget spent: %v, want EIO at the first byte", errno)
+	}
+	if w.rs.reqCount() != reqs || w.s.m.BgRefused.Load() != refused+1 {
+		t.Error("the refusal used the remote or was not counted")
+	}
+	if _, errno := w.readAs(ctxPid(scanPid), w.open(t), 0, 4096); errno != 0 {
+		t.Errorf("header check with the budget spent: %v", errno)
+	}
+	if _, errno := w.readAs(ctxPid(deepPid), started, w.m.HeadLen+w.m.ChunkSize, 4096); errno != 0 {
+		t.Errorf("deep check cut off mid-file: %v", errno)
+	}
+}
+
+// Opening an item's page makes the server read the file's header and tail. Nobody is watching: only
+// a direct play that nears the end of the head asks for the whole file.
+func TestServerHeaderReadWritesNoWant(t *testing.T) {
+	w := bgSetup(t)
+	w.s.class = newClassifier(fakeProc(t, map[uint32][2]string{serverPid: {"Plex Media Serv", "1"}}), DefaultBackgroundComms)
+	h := w.open(t)
+	for _, off := range []int64{0, w.m.Size - 4096} {
+		if _, errno := w.readAs(ctxPid(serverPid), h, off, 4096); errno != 0 {
+			t.Fatal(errno)
+		}
+	}
+	if got := w.wants(t); len(got) != 0 {
+		t.Fatalf("a header check asked for the whole file: %v", got)
+	}
+	if _, errno := w.readAs(ctxPid(serverPid), h, w.m.HeadLen*3/4, 4096); errno != 0 {
+		t.Fatal(errno)
+	}
+	if got := w.wants(t); len(got) != 1 {
+		t.Fatalf("a direct play near the end of the head: wants = %v, want one", got)
 	}
 }
 
@@ -174,7 +232,7 @@ func TestClassifierOptimizeIsBackgroundDownloadIsStream(t *testing.T) {
 	}
 }
 
-// An Optimize read of a whole offloaded file neither promotes nor outruns the budget.
+// An Optimize read of a whole offloaded file does not promote, and once the budget is spent the next one is refused.
 func TestOptimizeReadIsBudgetedAndWritesNoWant(t *testing.T) {
 	w := bgSetup(t)
 	w.s.bgBudget = newByteBudget(1 << 20)
@@ -183,8 +241,8 @@ func TestOptimizeReadIsBudgetedAndWritesNoWant(t *testing.T) {
 	if _, errno := w.readAs(ctxPid(optimizePid), h, off, 4096); errno != 0 {
 		t.Fatal(errno)
 	}
-	if _, errno := w.readAs(ctxPid(optimizePid), h, off+20*w.m.ChunkSize, 4096); errno != syscall.EIO {
-		t.Fatalf("second read past the budget: %v, want EIO", errno)
+	if _, errno := w.readAs(ctxPid(optimizePid), w.open(t), off+20*w.m.ChunkSize, 4096); errno != syscall.EIO {
+		t.Fatalf("next file past the budget: %v, want EIO", errno)
 	}
 	if len(w.wants(t)) != 0 {
 		t.Error("optimize wrote a want")

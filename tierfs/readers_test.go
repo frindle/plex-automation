@@ -110,9 +110,9 @@ func TestClassifierTranscoderJobs(t *testing.T) {
 			t.Errorf("pid %d: background = %v, want %v", pid, got, want)
 		}
 	}
-	// The server, a client stream and a transcoder whose command line cannot be read are Plex streams.
-	for pid, want := range map[uint32]readerKind{100: readerStream, 101: readerBackground, 104: readerStream,
-		105: readerStream, 106: readerStream} {
+	// A client stream and a transcoder whose command line cannot be read are Plex streams.
+	for pid, want := range map[uint32]readerKind{100: readerServer, 101: readerBackground, 104: readerStream,
+		105: readerStream, 106: readerServer} {
 		if got := c.kind(ctxPid(pid)); got != want {
 			t.Errorf("pid %d: kind = %v, want %v", pid, got, want)
 		}
@@ -134,7 +134,7 @@ func TestClassifierStreamsAndOtherPlayers(t *testing.T) {
 	c := newClassifier(proc, DefaultBackgroundComms)
 	// Only the listed streams wait for and ask for a promote. Every other reader, and a pid that cannot
 	// be read (999), is read from the remote and never asks for one.
-	for pid, want := range map[uint32]readerKind{100: readerStream, 101: readerStream, 102: readerOther,
+	for pid, want := range map[uint32]readerKind{100: readerServer, 101: readerStream, 102: readerOther,
 		103: readerOther, 104: readerBackground, 105: readerBackground, 106: readerOther,
 		107: readerOther, 108: readerOther, 999: readerOther} {
 		if got := c.kind(ctxPid(pid)); got != want {
@@ -144,7 +144,7 @@ func TestClassifierStreamsAndOtherPlayers(t *testing.T) {
 	// TIERFS_PLAYER_COMMS lists the other players that do wait.
 	c = newClassifier(proc, DefaultBackgroundComms).withPlayers([]string{"vlc", "ffprobe"})
 	for pid, want := range map[uint32]readerKind{108: readerPlayer, 102: readerPlayer, 106: readerOther,
-		104: readerBackground, 100: readerStream} {
+		104: readerBackground, 100: readerServer} {
 		if got := c.kind(ctxPid(pid)); got != want {
 			t.Errorf("listed players, pid %d: kind = %v, want %v", pid, got, want)
 		}

@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -25,7 +26,8 @@ const (
 var DefaultBackgroundComms = []string{"Plex Media Scan", "watch-align"}
 
 // DefaultStreamComms names Plex's own streaming processes. A read by one of them is someone pressing
-// play (or a sync), so it asks for the file on its first read.
+// play (or a sync), so it asks for the file on its first read. The server itself asks like a listed
+// player, near the end of the head: opening an item's page makes it read the header with nobody watching.
 var DefaultStreamComms = []string{"Plex Media Server", "Plex Transcoder", "Plex DLNA Server"}
 
 // DefaultPlayerComms names the other readers that wait for a promote. It is empty: a reader that is not
@@ -40,10 +42,17 @@ type readerKind uint8
 const (
 	readerPlayer     readerKind = iota // a listed player: waits for the middle; asks for it at the last quarter of the head
 	readerStream                       // a Plex stream: waits for the middle; asks for it on its first read
+	readerServer                       // the Plex server itself: a stream, but it also reads the header when someone only opens the item's page, so it asks like a player
 	readerBackground                   // the scanner and analysis jobs: reads the middle from the remote
 	readerOther                        // an unlisted or unreadable reader: handled like background, never asks for a promote
+	readerDeep                         // Plex's deep check (--analyze-deeply): background, but it saves where a read failed as the file's length
 	readerAlign                        // the live switch's audio match: reads the remote like background, but is never charged or refused
 )
+
+// background reports whether a reader of this kind reads the middle from the remote and never asks for a promote.
+func (k readerKind) background() bool {
+	return k == readerBackground || k == readerDeep || k == readerOther || k == readerAlign
+}
 
 // alignComms names the readers that make the short, user-facing reads of the live
 // switch. They read the middle from the remote and never promote, but the daily byte
@@ -117,7 +126,7 @@ func truncComm(s string) string {
 // remote: the scanner and analysis jobs, and every reader that is not listed (or cannot be read).
 func (c *classifier) background(ctx context.Context) bool {
 	k := c.kind(ctx)
-	return k == readerBackground || k == readerOther || k == readerAlign
+	return k.background()
 }
 
 // kind classifies the caller of the request in ctx. A request that carries no caller, or a server
@@ -205,6 +214,9 @@ func (c *classifier) classify(tid uint32) readerKind {
 		return readerAlign
 	}
 	if _, bg := c.names[truncComm(name)]; bg {
+		if args, ok := c.cmdline(pid); ok && slices.Contains(args, "--analyze-deeply") {
+			return readerDeep
+		}
 		return readerBackground
 	}
 	if pp, ok := c.ppid(pid); ok {
@@ -223,6 +235,9 @@ func (c *classifier) classify(tid uint32) readerKind {
 		}
 	}
 	if _, st := c.streams[truncComm(name)]; st {
+		if truncComm(name) == truncComm(serverComm) {
+			return readerServer
+		}
 		return readerStream
 	}
 	if _, pl := c.players[truncComm(name)]; pl {
@@ -238,6 +253,9 @@ func (c *classifier) cmdline(pid uint32) ([]string, bool) {
 	}
 	return strings.Split(strings.TrimRight(string(b), "\x00"), "\x00"), true
 }
+
+// serverComm is the comm of the Plex Media Server, which reads a direct play itself.
+const serverComm = "Plex Media Server"
 
 // transcoderComm is the comm of the Plex Transcoder. Plex Media Server starts
 // it both to stream to a client and for its own analysis jobs, so its command

@@ -154,6 +154,7 @@ func TestBackgroundReadsStopWhenBudgetSpent(t *testing.T) {
 			t.Fatalf("pid %d: read inside the budget: errno %v", pid, errno)
 		}
 		w.s.bgBudget.Charge(1 << 30) // the rest of the day's budget goes
+		h = w.open(t)                // the next file: only a reader already in one goes on
 		reqs := w.rs.reqCount()
 		start := time.Now()
 		if _, errno := w.readAs(ctxPid(pid), h, mid+w.m.ChunkSize, 4096); errno != syscall.EIO {

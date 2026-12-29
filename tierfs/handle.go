@@ -59,6 +59,7 @@ type handle struct {
 	holeChecks atomic.Int64 // holeIn calls: each is a SEEK_DATA, which can block on ZFS
 	allDone    atomic.Bool  // manifest removed: the stub is the whole file
 	warmed     atomic.Bool  // pre-warm want sent
+	admitted   atomic.Bool  // a budgeted reader started with budget left: it is never cut off mid-file
 	wantMu     sync.Mutex
 	hasWant    bool
 	lastW      int64
@@ -114,11 +115,22 @@ func (h *handle) Read(ctx context.Context, dest []byte, off int64) (fuse.ReadRes
 	var total int64
 	kind := h.srv.class.kind(ctx)
 	// The scanner, analysis jobs and every reader nobody listed read the middle from the remote.
-	background := kind == readerBackground || kind == readerOther || kind == readerAlign
+	background := kind.background()
 	// Their remote bytes are charged to the daily budget, except the live switch's.
 	budgeted := background && kind != readerAlign
 	if kind == readerStream {
 		h.wantNow() // someone pressed play: ask for the middle now, not at the end of the head
+	}
+	// shortcut: a file already being read overshoots the budget to its end; cap that if many big files are read at once.
+	if budgeted && !h.admitted.Load() {
+		if h.srv.bgBudget.Allow() {
+			h.admitted.Store(true)
+		} else if kind == readerDeep {
+			// Given the head and then an error, it would save the head's length as the film's.
+			h.srv.m.BgRefused.Add(1)
+			log.Printf("read %s: offset %d: %v", m.ID, off, errBgBudget)
+			return nil, syscall.EIO
+		}
 	}
 	for _, sg := range segs {
 		p := dest[sg.Off-off : sg.Off-off+sg.N]
@@ -143,7 +155,7 @@ func (h *handle) Read(ctx context.Context, dest []byte, off int64) (fuse.ReadRes
 			// A stream of a pending manifest has no promote to wait on: the remote is its only copy.
 			// A connection gap is waited out for as long as any other player read waits, not
 			// answered as an error after one remote window.
-			for err != nil && kind == readerStream && m.Pending && !patient && ctx.Err() == nil && !h.closed.Load() &&
+			for err != nil && (kind == readerStream || kind == readerServer) && m.Pending && !patient && ctx.Err() == nil && !h.closed.Load() &&
 				time.Since(began) < h.srv.cfg.WaitTimeout {
 				if errors.Is(err, errSlotTimeout) {
 					h.srv.ev.EmitSlotTimeout(m.ID) // told as before, also when a later try gets through
@@ -200,7 +212,7 @@ func (h *handle) Read(ctx context.Context, dest []byte, off int64) (fuse.ReadRes
 				switch {
 				case !background:
 					h.maybeWant(sg.Off + sg.N)
-				case !budgeted || h.srv.bgBudget.Allow():
+				case !budgeted || h.admitted.Load():
 					h.maybeWarm(sg.Off+sg.N, budgeted)
 				}
 				// A background or unlisted reader never writes a want: with the budget spent it
@@ -331,14 +343,14 @@ func (h *handle) maybeWarm(readEnd int64, budgeted bool) {
 }
 
 // readMid reads the middle from the remote. A budgeted read is refused at once, with no
-// remote request, when the daily byte budget is spent.
+// remote request, when the daily byte budget was spent before this handle's first read.
 func (h *handle) readMid(ctx context.Context, p []byte, off int64, budgeted bool) error {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if h.closed.Load() {
 		return errHandleClosed
 	}
-	if budgeted && !h.srv.bgBudget.Allow() {
+	if budgeted && !h.admitted.Load() {
 		return errBgBudget
 	}
 	if h.lastErr != nil && time.Since(h.lastErrAt) < failCooldown && h.ck.alignDown(off) == h.lastErrAt0 {
@@ -364,12 +376,6 @@ func (h *handle) readMid(ctx context.Context, p []byte, off int64, budgeted bool
 		h.dropStream()
 		if errors.Is(err, errRemoteRetrying) {
 			return err // a remote-first try gave way to the wait: no failure to remember
-		}
-		if errors.Is(err, errBgBudget) {
-			if budgeted {
-				return err
-			}
-			continue // a background reader's stream ran dry; this reader is not charged: start its own
 		}
 		if errors.Is(err, errStreamClosed) || errors.Is(err, errOutOfWindow) {
 			if h.closed.Load() {
