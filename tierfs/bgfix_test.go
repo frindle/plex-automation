@@ -186,6 +186,20 @@ func TestServerHeaderReadWritesNoWant(t *testing.T) {
 	}
 }
 
+// A download that goes on in the middle of a file still being hashed marks the row as watched.
+func TestServerMiddleReadOfPendingRowWritesAWant(t *testing.T) {
+	w := bgSetup(t)
+	w.s.class = newClassifier(fakeProc(t, map[uint32][2]string{serverPid: {"Plex Media Serv", "1"}}), DefaultBackgroundComms)
+	h := w.open(t)
+	h.m.Pending = true
+	if _, errno := w.readAs(ctxPid(serverPid), h, w.m.HeadLen+30*w.m.ChunkSize, 4096); errno != 0 {
+		t.Fatal(errno)
+	}
+	if got := w.wants(t); len(got) != 1 {
+		t.Fatalf("wants = %v, want one", got)
+	}
+}
+
 // The pre-warm stream of a background reader is charged too.
 func TestPrewarmIsCharged(t *testing.T) {
 	w := bgSetup(t)

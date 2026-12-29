@@ -121,7 +121,7 @@ func (h *handle) Read(ctx context.Context, dest []byte, off int64) (fuse.ReadRes
 	if kind == readerStream {
 		h.wantNow() // someone pressed play: ask for the middle now, not at the end of the head
 	}
-	// shortcut: a file already being read overshoots the budget to its end; cap that if many big files are read at once.
+	// shortcut: a handle let in reads on without a limit for as long as it is open; cap that if many big files are read at once.
 	if budgeted && !h.admitted.Load() {
 		if h.srv.bgBudget.Allow() {
 			h.admitted.Store(true)
@@ -150,6 +150,9 @@ func (h *handle) Read(ctx context.Context, dest []byte, off int64) (fuse.ReadRes
 				h.srv.m.BytesLocal.Add(sg.N)
 			}
 		} else if sg.Kind == Mid {
+			if kind == readerServer {
+				h.wantNow() // a download or a direct play, no header check reads here; readMid writes no want
+			}
 			began, viaRemote, patient := time.Now(), true, false
 			err := h.readMid(ctx, p, sg.Off, budgeted)
 			// A stream of a pending manifest has no promote to wait on: the remote is its only copy.

@@ -64,7 +64,7 @@ it never waits for a promote and never asks for one.
   rebuilt), or one the remote cannot serve, waits until it is listed. The fill file is
   checked at least every 200 ms.
 - The first read of an unlisted offset writes a `want` event, and a far seek writes a new
-  one. A Plex stream's first read of the file, wherever it is, writes one for the
+  one. A Plex transcoder's first read of the file, wherever it is, writes one for the
   start of the middle, so the promote starts when play is pressed. A listed
   player (`TIERFS_PLAYER_COMMS`) writes it only once a read is 75% of the way
   through the head. The promote fetches from the newest want.

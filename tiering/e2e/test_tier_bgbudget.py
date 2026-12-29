@@ -2,8 +2,8 @@
 
 A reader named like a Plex Transcoder and given a job's command line reads a whole offloaded file.
 The job must never start a promote (no want, no fill file, the row stays offloaded), what it reads
-must be right, its remote bytes stay within TIERFS_BG_BYTES_PER_DAY, a refused read is a clean read
-error right away, and the next UTC day's budget lets the job go on. A player is never refused.
+must be right, a job that starts with budget left reads its file to the end, the next one is refused with
+a clean read error right away, and the next UTC day's budget lets it go on. A player is never refused.
 Needs the real mount (E2E_TIERFS_BIN), so it is skipped on the emulated one.
 """
 import datetime
@@ -115,8 +115,12 @@ def small(make_stack, monkeypatch):
 
 
 @pytest.mark.parametrize("job", sorted(JOBS))
-def test_job_stops_cleanly_at_the_budget_and_never_promotes(small, job):
+def test_a_spent_budget_stops_the_next_job_not_the_running_one(small, job):
     stack, f = small
+    code, n, digest, _ = run_job(stack, f, job)
+    assert (code, n, digest) == (0, f["size"], f["sha256"]), "a job must not be cut off in the middle of a file"
+    spent = budget_file(stack)["spent_bytes"]
+    assert spent >= BUDGET
     code, n, digest, secs = run_job(stack, f, job)
     assert code == 3, "the job must end in a read error once the budget is spent"
     assert 0 < n < f["size"]
@@ -124,7 +128,7 @@ def test_job_stops_cleanly_at_the_budget_and_never_promotes(small, job):
     assert secs < WAIT_S, "a refused read must not wait out TIERFS_WAIT_S"
     b = budget_file(stack)
     assert b["limit_bytes"] == BUDGET
-    assert BUDGET <= b["spent_bytes"] <= BUDGET + 3 * S.CHUNK
+    assert b["spent_bytes"] == spent, "a refused job fetched something"
     assert_no_promote(stack, f)
 
 
@@ -143,6 +147,7 @@ def test_job_finishes_within_the_default_budget(make_stack, job):
 
 def test_next_day_budget_lets_the_job_go_on(small):
     stack, f = small
+    run_job(stack, f, "loudness")
     code, _, _, _ = run_job(stack, f, "loudness")
     assert code == 3
     # the file says it was spent yesterday; a new day starts at zero
@@ -152,10 +157,9 @@ def test_next_day_budget_lets_the_job_go_on(small):
         json.dump({"day": yesterday, "spent_bytes": b["spent_bytes"], "limit_bytes": b["limit_bytes"]}, fh)
     restart_tierfs(stack)
     code, n2, digest, _ = run_job(stack, f, "loudness")
-    assert code == 3 and n2 >= stack.row(f)["head_len"], "the new day's budget should carry the job past the head"
-    assert digest == prefix_sha(stack, f, n2)
+    assert (code, n2, digest) == (0, f["size"], f["sha256"]), "the new day's budget should carry the job to the end"
     b2 = budget_file(stack)
-    assert b2["day"] != yesterday and 0 < b2["spent_bytes"] <= BUDGET + 3 * S.CHUNK
+    assert b2["day"] != yesterday and 0 < b2["spent_bytes"] <= f["size"]
     assert_no_promote(stack, f)
 
 

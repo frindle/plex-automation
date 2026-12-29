@@ -32,7 +32,7 @@ type budgetState struct {
 }
 
 // byteBudget counts the bytes fetched from the remote on behalf of readers
-// that are not watching (readerBackground, readerOther), per UTC day. It is
+// that are not watching (readerBackground, readerDeep, readerOther), per UTC day. It is
 // written to a file after every charge and read back at start, so a restart or
 // a crash loop does not hand out a fresh budget. A player or a Plex stream is
 // never charged or refused.
