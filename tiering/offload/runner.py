@@ -130,6 +130,7 @@ PAGE_SWAP_RETRY = 120.0  # a page-open swap that waited for a viewer is tried ag
 PAGE_SWAP_RETRY_MAX = 480.0  # ... each further wait twice as long, up to this (below WATCHED_TTL: _open_idle takes looks further apart for a new open)
 SWAP_LOOK_AGAIN_S = 60.0  # a loss decided longer ago than this is looked at once more right before its swap
 PAGE_SWAP_WAIT = 6 * 3600.0  # ... and goes to the re-download flow after this long
+PAGE_FIX_MAX = 2  # restores of lost files started by a play-screen open at once; a play is never held by it
 PAGE_WAIT_KEY = "page_wait:"  # kv prefix: one parked page-open swap per row
 FOLLOW_POLL = 0.25  # the tierfs event file is read this often (a want starts a promote within 1 s)
 WANT_SPACING = 60.0  # wanted attempts on one id are at least this far apart
@@ -2091,7 +2092,9 @@ class Runner:
         run_weekly(only=) writes no report and no attempts file and the cursor is the worker's, so
         the two runs share only rows (guarded writes of the same fields) and the backup list."""
         now = self.clock()
-        ids = {r["id"] for r in self.state.list_files(db, "offloaded")
+        rows = self.state.list_files(db, "offloaded") + [  # a head start a restart or an error cut off goes on
+            r for r in self.state.list_files(db, "promoting") if r["id"] not in self.promote_running]
+        ids = {r["id"] for r in rows
                if str(r.get("rating_key")) == str(rk) and now - float(r.get("last_check_ts") or 0) > PAGE_CHECK_FRESH}
         if not ids:
             return False
@@ -2287,19 +2290,26 @@ class Runner:
     def _hand_lost(self, db, lost, info, page=False):
         """`page`: somebody just opened the play screen of a lost file no backup took over. Its restore
         with the live rebuild starts now, as if the player already waited: a head start on the play button."""
+        if page and not info.get("provider_trouble") and len(lost) <= self.cfg.redownload_max:
+            for id in [lr["id"] for lr in lost]:  # first: the re-download flow leaves a watched row alone
+                if len(self.page_fix) >= PAGE_FIX_MAX:
+                    break
+                self.page_fix.add(id)  # beyond WATCHED_TTL: unwatched, a gone chunk fails the row instead
+                try:
+                    self._want({"id": id, "ts": self.clock()})
+                except Exception as e:  # noqa: BLE001  # no thread: the row still goes to the flow below
+                    log.warning("head start of %s failed: %s", id, type(e).__name__)
+                if id not in self.promote_running:  # no promote started: none will take it out again
+                    self.page_fix.discard(id)
         rd = self.redownloader()
         if rd is None:
             for lr in lost:
                 self._once("lost_file", str(lr["id"]), reason="no automatic re-download")
-        else:
-            try:
-                rd.process(db, lost, info, now=self.clock())
-            except Exception as e:  # noqa: BLE001
-                log.error("re-download pass failed: %s: %s", type(e).__name__, e)
-        if page and not info.get("provider_trouble") and len(lost) <= self.cfg.redownload_max:
-            for lr in lost:
-                self.page_fix.add(lr["id"])  # beyond WATCHED_TTL: unwatched, a gone chunk fails the row instead
-                self._want({"id": lr["id"], "ts": self.clock()})
+            return
+        try:
+            rd.process(db, lost, info, now=self.clock())
+        except Exception as e:  # noqa: BLE001
+            log.error("re-download pass failed: %s: %s", type(e).__name__, e)
 
     def _prove_backups(self, db):
         """A few backups a night get the GPU-free proof (backups.prove_some); a failure only moves
@@ -4896,6 +4906,12 @@ class Runner:
             running = [o for o in self.promote_running if o != but]
         return any(self._is_watched(o, now) for o in running)
 
+    def _urgent(self, id):
+        """A promote's `urgent`: a viewer waits, or a play-screen open gave it a head start, which gives way to real viewers."""
+        if self._is_watched(id):
+            return True
+        return id in self.page_fix and (ops.GIVE_WAY if self._watched_running(but=id) else True)
+
     def _yield_to_watched(self, id=None):
         """Block while a promote someone is watching runs, unless `id` is watched too.
         Promotes nobody watches call it before each chunk, the demote worker before each file."""
@@ -4952,6 +4968,7 @@ class Runner:
             log.error("wanted promote %s died: %s: %s", id, type(e).__name__, e)
             with self.mu:
                 self.promote_running.discard(id)
+                self.page_fix.discard(id)
                 self.promote_started.pop(id, None)
 
     def follow_forever(self):
@@ -5842,7 +5859,7 @@ class Runner:
             # a test that ends mid-promote drops its marks: the promote's failure is still the test's
             self.test_marked[id] = {"row": _test_row(id), "unread": bool(_test_dead(id) or _test_unreadable(id)),
                                     "route": _test_route(id)}
-            kw = {"want": lambda: self.want_off.get(id), "urgent": lambda: self._is_watched(id) or id in self.page_fix,
+            kw = {"want": lambda: self.want_off.get(id), "urgent": lambda: self._urgent(id),
                   "pause": lambda: self._yield_to_watched(id), "stop": self.stop.is_set}
             res = self.deps.promote(db, cur, True, **{k: v for k, v in kw.items()
                                                       if _takes(self.deps.promote, k)})

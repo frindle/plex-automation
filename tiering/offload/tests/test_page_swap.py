@@ -81,6 +81,52 @@ def test_the_rebuild_of_a_page_open_goes_on_with_no_viewer_and_ends_with_its_pro
     assert seen == [(OLD, False, True)] and h.run.page_fix == set()
 
 
+def test_the_rebuild_of_a_page_open_gives_way_to_a_viewer_of_another_file(tmp_path, monkeypatch):
+    _w, h, _lost = _page(tmp_path, monkeypatch)
+    assert h.run._urgent(OLD) is False
+    h.run.page_fix.add(OLD)
+    assert h.run._urgent(OLD) is True
+    h.run.promote_running.add("other")
+    h.run.watched["other"] = h.run.clock()
+    assert h.run._urgent(OLD) == R.ops.GIVE_WAY
+    h.run.watched[OLD] = h.run.clock()  # its own viewer came
+    assert h.run._urgent(OLD) is True
+
+
+@pytest.mark.parametrize("want", ["starts", "refused", "no thread"])
+def test_a_page_open_starts_the_rebuild_before_the_redownload_flow_and_only_a_few_at_once(tmp_path, monkeypatch, want):
+    w, h, lost = _page(tmp_path, monkeypatch)
+    monkeypatch.setattr("offload.runner.backups.load", lambda *a: [])
+    lost, order = [dict(lost[0], id=f"{i:016x}") for i in range(R.PAGE_FIX_MAX + 1)], []
+    h.run.cfg.redownload_max = len(lost)
+
+    def _want(ev):
+        order.append(ev["id"])
+        if want == "no thread":
+            raise RuntimeError("can't start new thread")
+        if want == "starts":
+            h.run.promote_running.add(ev["id"])
+    monkeypatch.setattr(h.run, "_want", _want)
+    h.run.redownloader = lambda: type("Rd", (), {"process": lambda *a, **k: order.append("process")})()
+    h.run._hand_lost(w.db, lost, {}, page=True)
+    ids = [r["id"] for r in lost]
+    started = ids[:R.PAGE_FIX_MAX] if want == "starts" else ids
+    assert order == started + ["process"]
+    assert h.run.page_fix == (set(started) if want == "starts" else set())
+
+
+def test_a_page_open_checks_a_restore_an_error_cut_off_but_not_one_that_runs(tmp_path, monkeypatch):
+    w, h, _lost = _page(tmp_path, monkeypatch)
+    row = dict(h.run.state.list_files(w.db, "offloaded")[0], rating_key="77", last_check_ts=-R.PAGE_CHECK_FRESH)
+    monkeypatch.setattr(h.run.state, "list_files", lambda db, state: [row] if state == "promoting" else [])
+    asked = []
+    h.deps.weekly = lambda db, only=None, lost_hook=None: asked.append(only)
+    h.run.promote_running.add(row["id"])
+    assert not h.run._page_check(w.db, "77") and asked == []
+    h.run.promote_running.clear()
+    assert h.run._page_check(w.db, "77") and asked == [{row["id"]}]
+
+
 def test_provider_trouble_means_no_page_swap(tmp_path, monkeypatch):
     w, h, lost = _page(tmp_path, monkeypatch)
     assert h.run._night_swaps(w.db, lost, {"provider_trouble": True}, page=True) == lost

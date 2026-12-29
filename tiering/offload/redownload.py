@@ -552,8 +552,6 @@ class Redownload:
     # ---- entry points
 
     def mark_lost(self, db, id, kind, why):
-        if id in self.pending(db):
-            return False  # already noted: nothing to write, and nothing to wait for
         with self._lock:
             return self._mark_lost(db, id, kind, why)
 
@@ -563,20 +561,21 @@ class Redownload:
         row = self.state.get(db, id)
         if row is None or row["state"] not in ("offloaded", "promoting", "failed") or not row.get("lib_path"):
             return False
-        p = self.pending(db)
-        if id in p:
-            return False
         if row["state"] == "failed" and str(row.get("restore_note") or "").startswith("restored"):
             return False  # a restored row has its way back: not a lost row
         if str(row.get("restore_note") or "") in TERMINAL_NOTES:
             return False  # already answered for good
-        p[id] = {"kind": kind, "since": self.clock()}
-        self._save_pending(db, p)
-        self.state.log_event(db, id, "lost_exact_file", {"how": kind, "why": why})
+        p = self.pending(db)
+        new = id not in p
+        if new:
+            p[id] = {"kind": kind, "since": self.clock()}
+            self._save_pending(db, p)
+            self.state.log_event(db, id, "lost_exact_file", {"how": kind, "why": why})
+        # also a row a check listed before its promote failed: without the note the next pass drops it
         if row["state"] == "failed" and not is_lost_note(row.get("restore_note")):
             self.state.update_if(db, id, "failed",
                                  restore_note=f"{NOTE_PENDING}; {row.get('restore_note') or why}")
-        return True
+        return new
 
     def process(self, db, lost, info, now=None):
         with self._work:

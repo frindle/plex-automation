@@ -417,6 +417,14 @@ def test_a_search_wait_does_not_tell_the_rebuild_a_chunk_is_synced_before_it_is_
     assert calls and not [s for _d, s in calls if s], calls[:1]  # none was listed: none may be reported as synced
 
 
+def test_a_head_start_that_gives_way_pauses_like_an_unwatched_one_and_still_rebuilds(env):
+    reader, _row = _dead_reader(env)
+    fake, paused = FakeRescue(), []
+    r = env.promote(reader, urgent=lambda: ops.GIVE_WAY, rescue=fake, pause=lambda: paused.append(1))
+    assert r.ok and r.state == "whole", r
+    assert paused and _events(env, "stitched")
+
+
 def test_nobody_watching_fails_as_before(env):
     reader, _row = _dead_reader(env)
     fake = FakeRescue()

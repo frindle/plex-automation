@@ -762,6 +762,14 @@ def _record_off(db, id, step, hook):
         hook(step)
 
 
+GIVE_WAY = "give way"  # `urgent()`'s answer for a head start while a watched file is fetched: rebuild what is gone, fetch as if unwatched
+
+
+def _hot(urgent) -> bool:
+    now = urgent and urgent()
+    return bool(now) and now != GIVE_WAY
+
+
 def _fail(db, id, reason, **detail):
     log.error("%s: %s", id, reason)
     st.set_state(db, id, "failed", restore_note=reason[:500])
@@ -2025,7 +2033,7 @@ def _promote(db, id, reader, apply, chunk, manifest_dir, after_step, path_map=No
         fill_pause = pause
 
         def pause():  # the fill's rule: never for a promote a viewer waits on
-            if not (urgent and urgent()):
+            if not _hot(urgent):
                 fill_pause()
         if fill_pause is None:
             pause = None
@@ -3459,10 +3467,10 @@ def _fill_middle(reader, row, stub, lib, chunk_size, digests, fpath, want, retry
                         and not _span_done(done, widx, n_chunks, chunk_size))):
                     cursor = widx
                 first = False
-            hot = bool(urgent and urgent())
+            hot = _hot(urgent)
             if not hot and not busy and pause is not None and not (resc is not None and resc.active()):
                 pause()  # a promote nobody watches waits while a watched one runs
-                hot = bool(urgent and urgent())
+                hot = _hot(urgent)
             width = wide if hot else 1
             taken = set(busy.values())
             if hot and any(k not in done and k not in taken and k not in owned for k in needed):

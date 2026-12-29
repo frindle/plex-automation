@@ -229,6 +229,16 @@ def test_disabled_only_alerts(radarr):
     assert radarr.deleted == [] and ("lost_file", "a") in w.alerts
 
 
+def test_a_pending_row_whose_restore_then_fails_stays_in_the_lost_flow(radarr):
+    w = W(arrs_for(radarr))
+    assert w.rd.mark_lost(None, "a", "a", "articles gone")
+    w.state.rows["a"].update(state="failed", restore_note="chunk mismatch")
+    assert not w.rd._valid(w.state.rows["a"])
+    since = w.rd.pending(None)["a"]["since"]
+    assert w.rd.mark_lost(None, "a", "a", "chunk mismatch") is False  # not new, but its note is written
+    assert w.rd._valid(w.state.rows["a"]) and w.rd.pending(None)["a"]["since"] == since
+
+
 def test_chunk_mismatch_row_is_marked_and_acted_on_clean_night(radarr):
     w = W(arrs_for(radarr))
     w.state.rows["a"]["state"] = "failed"
