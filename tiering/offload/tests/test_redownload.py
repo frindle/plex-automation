@@ -239,6 +239,20 @@ def test_a_pending_row_whose_restore_then_fails_stays_in_the_lost_flow(radarr):
     assert w.rd._valid(w.state.rows["a"]) and w.rd.pending(None)["a"]["since"] == since
 
 
+def test_a_row_marked_again_while_a_pass_works_on_another_stays_on_the_list(radarr, monkeypatch):
+    w = W(arrs_for(radarr))
+    w.state.rows["b"] = dict(w.state.rows["a"], id="b", state="failed", restore_note="chunk mismatch")
+    w.rd._save_pending(None, {"a": {"since": 0}, "b": {"since": 0}})  # b: failed, its note not written yet
+
+    def act(db, id, now, may_delete=True):
+        assert id == "a" and "b" not in w.rd.pending(None)
+        assert w.rd.mark_lost(None, "b", "b", "chunk mismatch")
+        return "dropped"
+    monkeypatch.setattr(w.rd, "_act", act)
+    w.rd.run_pending(None, w.rd.clock())
+    assert set(w.rd.pending(None)) == {"b"} and w.rd._valid(w.state.rows["b"])
+
+
 def test_chunk_mismatch_row_is_marked_and_acted_on_clean_night(radarr):
     w = W(arrs_for(radarr))
     w.state.rows["a"]["state"] = "failed"

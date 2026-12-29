@@ -824,7 +824,7 @@ class _HeldCopy:
                 if os.path.getsize(path) == self.size_:
                     with self.mu:
                         b = _LocalReader().read_range(path, off, n)
-                        if not (self.urgent and self.urgent()):  # nobody waits for this file
+                        if not ops._hot(self.urgent):  # nobody waits for this file
                             self.sleep(len(b) / self.BPS)
                     if len(b) == n:
                         self.given.add(off)
@@ -2092,9 +2092,7 @@ class Runner:
         run_weekly(only=) writes no report and no attempts file and the cursor is the worker's, so
         the two runs share only rows (guarded writes of the same fields) and the backup list."""
         now = self.clock()
-        rows = self.state.list_files(db, "offloaded") + [  # a head start a restart or an error cut off goes on
-            r for r in self.state.list_files(db, "promoting") if r["id"] not in self.promote_running]
-        ids = {r["id"] for r in rows
+        ids = {r["id"] for r in self.state.list_files(db, "offloaded")
                if str(r.get("rating_key")) == str(rk) and now - float(r.get("last_check_ts") or 0) > PAGE_CHECK_FRESH}
         if not ids:
             return False
@@ -2294,9 +2292,9 @@ class Runner:
             for id in [lr["id"] for lr in lost]:  # first: the re-download flow leaves a watched row alone
                 if len(self.page_fix) >= PAGE_FIX_MAX:
                     break
-                self.page_fix.add(id)  # beyond WATCHED_TTL: unwatched, a gone chunk fails the row instead
+                self.page_fix.add(id)  # without it a gone chunk fails the row: nobody watches it yet
                 try:
-                    self._want({"id": id, "ts": self.clock()})
+                    self._want({"id": id, "ts": self.clock(), "page": True})
                 except Exception as e:  # noqa: BLE001  # no thread: the row still goes to the flow below
                     log.warning("head start of %s failed: %s", id, type(e).__name__)
                 if id not in self.promote_running:  # no promote started: none will take it out again
@@ -4843,8 +4841,9 @@ class Runner:
             return
         off = ev.get("offset")
         with self.mu:
-            self.watched[id] = max(self.watched.get(id, 0.0), now)
-            self.open_since.pop(id, None)  # a player read it: its open counts from here (_open_idle)
+            if not ev.get("page"):  # an opened play screen is no viewer yet: it holds nobody else's fetch up
+                self.watched[id] = max(self.watched.get(id, 0.0), now)
+                self.open_since.pop(id, None)  # a player read it: its open counts from here (_open_idle)
             if off is not None:
                 self.want_off[id] = off
             # a player waits: the retry backoff does not apply, only the 60 s spacing
@@ -4910,7 +4909,7 @@ class Runner:
         """A promote's `urgent`: a viewer waits, or a play-screen open gave it a head start, which gives way to real viewers."""
         if self._is_watched(id):
             return True
-        return id in self.page_fix and (ops.GIVE_WAY if self._watched_running(but=id) else True)
+        return id in self.page_fix and (ops.GIVE_WAY if self._watched_running(but=id) or self._disk_played(id) else True)
 
     def _yield_to_watched(self, id=None):
         """Block while a promote someone is watching runs, unless `id` is watched too.

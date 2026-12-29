@@ -784,13 +784,9 @@ class Redownload:
         return not (rs.get("state") == "failed" and now < float(rs.get("next") or 0))
 
     def _run_pending(self, db, now, destructive=True):
-        p = self.pending(db)
-        acted = set()
-        for id in list(p):
-            if not self._valid(self.state.get(db, id)):
-                p.pop(id)
-                acted.add(id)
-        self._save_unacted(db, acted)
+        with self._lock:  # mark_lost writes the note that makes a failed row valid: before this look or after it
+            p = {id: v for id, v in self.pending(db).items() if self._valid(self.state.get(db, id))}
+            self._save_pending(db, p)
         if not p:
             return
         day = self._day(now)
@@ -818,10 +814,8 @@ class Redownload:
             if res == "requested":
                 night["n"] += 1
             if res in ("requested", "dropped"):
-                p.pop(id, None)
-                acted.add(id)
+                self._save_unacted(db, {id})  # this one only: a row marked again meanwhile stays
             self.kv_set(db, "redownload_night", night)
-            self._save_unacted(db, acted)
 
     def _defer(self, db, id, now, secs, why):
         b = self._backoff(db)
