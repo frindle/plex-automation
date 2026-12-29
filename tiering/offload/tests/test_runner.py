@@ -2189,6 +2189,16 @@ def test_an_old_request_that_ends_leaves_the_row_to_the_newer_one(tmp_path, monk
     assert w.runner.req_active == {}
 
 
+def test_the_nights_search_pause_does_not_hold_a_requested_row(tmp_path, monkeypatch):
+    w = World(tmp_path, monkeypatch, clock_t=NIGHT)
+    _two_whole(w)
+    d = _request(w, tmp_path, monkeypatch, ["a"])
+    w.runner._tonight(NIGHT)["indexers_hold"] = w.clock() + 900
+    w.run()
+    assert _result(d)["a"]["state"] == "done"
+    assert w.ops("demote") == ["a"], "the regular row still waits"
+
+
 def test_request_withdrawn_before_it_is_taken_expires(tmp_path, monkeypatch):
     w = World(tmp_path, monkeypatch, clock_t=DAYTIME)
     _two_whole(w)

@@ -1823,7 +1823,7 @@ class Runner:
         n = self.req_night if req else self._tonight(now)
         if n["failed"]:
             return "a demote or promote failed tonight" + (f" ({n['why']})" if n.get("why") else "")
-        if now < max(n.get("indexers_hold", 0.0), self.night.get("indexers_hold", 0.0) if req else 0.0):
+        if now < n.get("indexers_hold", 0.0):  # a requested row waits for its own search only, not for the night's
             return "the indexers could not answer a qualify"
         if not self.history_ok:
             return "the Plex play history looks wiped or truncated"
@@ -6242,9 +6242,8 @@ class Runner:
             start, tries, _ = self.unsure_retry.get(id, (n["start"], 0, 0.0))
             tries = (tries if start == n["start"] else 0) + 1
             last = tries >= UNSURE_TRIES
-            if who == "indexers":  # the other candidates would meet the same indexers: wait
-                # out the retry delay, and after the last try tonight, the rest of the night
-                n["indexers_hold"] = n["start"] + 86400.0 if last else now + UNSURE_RETRY
+            if who == "indexers":  # the other candidates would meet the same indexers: wait out the retry delay
+                n["indexers_hold"] = now + UNSURE_RETRY
                 self._save_night()
             if last:
                 self.unsure_retry[id] = (n["start"], tries, 0.0)

@@ -77,6 +77,7 @@ def test_nzb_unsure_is_tried_again_later_tonight_up_to_the_cap(tmp_path, monkeyp
         n = r._tonight(now)
         assert len(calls) == runner.UNSURE_TRIES
         assert id in n["tried"], "after UNSURE_TRIES the row waits for the next night"
+        assert n["indexers_hold"] == now + runner.UNSURE_RETRY, "one row's last try does not end the night for the others"
         assert r.unsure_retry[id][2] == 0.0
         assert not [e for e in st.events(rig.db) if e["kind"] == "qualify_failed"]
     finally:
