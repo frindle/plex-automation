@@ -977,9 +977,7 @@ class LiveStitch:
         from . import state as st
         from . import substitute as sub
         donor = _test_donor(self.id)
-        if donor:
-            if donor in skip:
-                raise livestitch.RescueError("the test's local release already failed")
+        if donor and donor not in skip:  # it failed (it holds only the test's own stretch): a real one, as for any file
             log.warning("live stitch of %s: TEST, rebuilding from a local file (%s)", self.id[:8],
                         os.environ.get("TIERING_TEST_DONOR_FILE") or TEST_DONOR_FILE)
             return _LocalReader(), donor
@@ -1450,6 +1448,7 @@ class Runner:
         self.promote_dev: dict = {}  # id -> disk of a running promote
         self.paced: dict = {}  # id -> when a promote last read from a disk someone plays from
         self.watched: dict = {}  # id -> last want or live-session sighting: its promote goes first, wide
+        self.page_fix: set = set()  # lost files whose play screen was opened: their promote rebuilds with no viewer yet
         self.open_since: dict = {}  # id -> [first seen open, last seen open], until it is seen closed or a want comes (_open_idle)
         self.durations: dict = {}  # id -> play time in ms, from Plex (sets the head)
         self.tail_events: list = []  # bad_chunk and slot_timeout events for the pass
@@ -2283,18 +2282,24 @@ class Runner:
 
     def _on_lost(self, db, lost, info, page=False):
         """Called by a check, once, with the rows it confirmed lost (`page`: a play-screen open's)."""
-        self._hand_lost(db, self._night_swaps(db, lost, info, page), info)
+        self._hand_lost(db, self._night_swaps(db, lost, info, page), info, page)
 
-    def _hand_lost(self, db, lost, info):
+    def _hand_lost(self, db, lost, info, page=False):
+        """`page`: somebody just opened the play screen of a lost file no backup took over. Its restore
+        with the live rebuild starts now, as if the player already waited: a head start on the play button."""
         rd = self.redownloader()
         if rd is None:
             for lr in lost:
                 self._once("lost_file", str(lr["id"]), reason="no automatic re-download")
-            return
-        try:
-            rd.process(db, lost, info, now=self.clock())
-        except Exception as e:  # noqa: BLE001
-            log.error("re-download pass failed: %s: %s", type(e).__name__, e)
+        else:
+            try:
+                rd.process(db, lost, info, now=self.clock())
+            except Exception as e:  # noqa: BLE001
+                log.error("re-download pass failed: %s: %s", type(e).__name__, e)
+        if page and not info.get("provider_trouble") and len(lost) <= self.cfg.redownload_max:
+            for lr in lost:
+                self.page_fix.add(lr["id"])  # beyond WATCHED_TTL: unwatched, a gone chunk fails the row instead
+                self._want({"id": lr["id"], "ts": self.clock()})
 
     def _prove_backups(self, db):
         """A few backups a night get the GPU-free proof (backups.prove_some); a failure only moves
@@ -2385,12 +2390,12 @@ class Runner:
                 self._page_park(db, lr, info, why)
                 return False
             done = True
-            self._hand_lost(db, [lr], info)
+            self._hand_lost(db, [lr], info, page)
             return False
         except Exception as e:  # noqa: BLE001  # not swapped and not handed on yet: the old way still takes the row
             log.error("swap of %s failed: %s", id, type(e).__name__)
             if not done and not parked:
-                self._hand_lost(self._open(), [lr], info)
+                self._hand_lost(self._open(), [lr], info, page)
             return False
         finally:
             with self.mu:
@@ -5837,7 +5842,7 @@ class Runner:
             # a test that ends mid-promote drops its marks: the promote's failure is still the test's
             self.test_marked[id] = {"row": _test_row(id), "unread": bool(_test_dead(id) or _test_unreadable(id)),
                                     "route": _test_route(id)}
-            kw = {"want": lambda: self.want_off.get(id), "urgent": lambda: self._is_watched(id),
+            kw = {"want": lambda: self.want_off.get(id), "urgent": lambda: self._is_watched(id) or id in self.page_fix,
                   "pause": lambda: self._yield_to_watched(id), "stop": self.stop.is_set}
             res = self.deps.promote(db, cur, True, **{k: v for k, v in kw.items()
                                                       if _takes(self.deps.promote, k)})
@@ -5853,6 +5858,7 @@ class Runner:
                 self.promote_started.pop(id, None)
                 self.want_off.pop(id, None)
                 self.watched.pop(id, None)
+                self.page_fix.discard(id)
                 self.reader_stub.pop(id, None)
                 self.promote_dev.pop(id, None)
                 self.paced.pop(id, None)

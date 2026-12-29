@@ -48,6 +48,39 @@ def test_a_page_open_with_no_backup_goes_to_the_redownload_flow(tmp_path, monkey
     assert h.calls == [] and TR.owner_id(w) == OLD
 
 
+@pytest.mark.parametrize("what", ["page", "night", "trouble", "mass", "swapped", "swap failed"])
+def test_only_a_page_open_on_a_loss_no_backup_takes_over_starts_the_rebuild(tmp_path, monkeypatch, what):
+    w, h, lost = _page(tmp_path, monkeypatch)
+    if not what.startswith("swap"):
+        monkeypatch.setattr("offload.runner.backups.load", lambda *a: [])
+    if what == "swap failed":
+        monkeypatch.setattr(h.run, "_replace_one", lambda *a, **k: False)
+        monkeypatch.setattr(h.run, "_replace_due", lambda *a: False)  # a try that ran: not a deferral
+    if what == "mass":
+        lost = [dict(lost[0], id=f"{i:016x}") for i in range(h.run.cfg.redownload_max + 1)]
+    wants = []
+    monkeypatch.setattr(h.run, "_want", lambda ev: wants.append(ev["id"]))
+    h.run._on_lost(w.db, lost, {"provider_trouble": what == "trouble"}, page=what != "night")
+    h.run.join()
+    assert wants == ([OLD] if what in ("page", "swap failed") else [])
+    assert bool([x for x in h.rd if x]) == (what != "swapped")  # the re-download flow gets the row as before
+
+
+def test_the_rebuild_of_a_page_open_goes_on_with_no_viewer_and_ends_with_its_promote(tmp_path, monkeypatch):
+    w, h, lost = _page(tmp_path, monkeypatch)
+    monkeypatch.setattr("offload.runner.backups.load", lambda *a: [])
+    seen, clock = [], h.run.clock
+
+    def promote(db, row, apply, urgent=None, **k):
+        monkeypatch.setattr(h.run, "clock", lambda: clock() + R.WATCHED_TTL + 1)  # nobody pressed play
+        seen.append((row["id"], h.run._is_watched(row["id"]), urgent()))
+        return R.ops.Result(False, row["id"], "offloaded", "stopped")
+    h.deps.promote = promote
+    h.run._on_lost(w.db, lost, {}, page=True)
+    h.run.join()
+    assert seen == [(OLD, False, True)] and h.run.page_fix == set()
+
+
 def test_provider_trouble_means_no_page_swap(tmp_path, monkeypatch):
     w, h, lost = _page(tmp_path, monkeypatch)
     assert h.run._night_swaps(w.db, lost, {"provider_trouble": True}, page=True) == lost

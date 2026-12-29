@@ -5,7 +5,6 @@ from types import SimpleNamespace
 
 import pytest
 
-from tiering.offload import livestitch
 from tiering.offload import runner as R
 
 
@@ -75,8 +74,9 @@ def test_a_test_donor_is_the_release_to_rebuild_from(tmp_path, monkeypatch):
     assert remote == str(f) and reader.size(remote) == 256
     assert reader.read_range(remote, 250, 10) == bytes(range(250, 256))
     assert live.pick(remote=remote)[1] == remote  # a resume keeps it
-    with pytest.raises(livestitch.RescueError):
-        live.pick(skip=[remote])  # it failed: no search in its place
+    monkeypatch.setattr(live, "_deps", lambda: (_ for _ in ()).throw(LookupError("a real search")))
+    with pytest.raises(LookupError, match="a real search"):
+        live.pick(skip=[remote])  # it failed (a gap outside the test's stretch): a real release, as for any file
     assert live.used == []  # nothing to drop from AltMount after the promote
 
 
