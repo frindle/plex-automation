@@ -161,9 +161,48 @@ def test_recheck_not_listed_books_nothing(w):
     q = w.queue()
     q.round()  # first check: ready
     assert q.recs["0-1"]["state"] == "ready"
-    w.live.listed = lambda i, m: []
+    w.live.listed = lambda i, m: [{"title": "Another", "size": 40 * GB, "downloadUrl": "x", "quality": {}}]
     q.round()
     assert q.recs["0-1"]["state"] == "no" and w.booked() == 0 and not w.live.runs
+
+
+@pytest.mark.parametrize("how", ["empty", "error", "dead"])
+def test_outage_keeps_the_ready_ones(tmp_path, monkeypatch, how):
+    w = W(tmp_path, monkeypatch, n=10)
+    q = w.queue()
+    monkeypatch.setattr(w.sq, "gate_ok", lambda: False)
+    w.drain(q, 10)
+    assert {r["state"] for r in q.recs.values()} == {"ready"} and len(w.live.dropped) == 10
+    monkeypatch.setattr(w.sq, "gate_ok", lambda: True)
+
+    def away(*a):
+        raise OSError("away")
+    w.live.fetch = away if how == "dead" else w.live.fetch
+    w.live.listed = {"empty": lambda i, m: [], "error": away, "dead": w.live.listed}[how]
+    w.drain(q, 50)
+    s = [r["state"] for r in q.recs.values()]
+    assert s.count("ready") == 7 and s.count("waits") == 3 and not w.live.runs  # rests after three
+
+
+def test_a_recheck_stops_at_twice_the_searches(w, monkeypatch):
+    q = w.queue()
+    q.round()
+    w.st.kv_set(w.db, "swap_searches", [w.t[0]] * 120)
+    w.drain(q)
+    assert q.recs["0-1"]["state"] == "ready" and not w.live.runs
+    w.t[0] += 25 * 3600
+    w.drain(q)
+    assert q.recs["0-1"]["state"] == "done"
+
+
+def test_third_name_is_reached_when_two_are_refused_at_two_sites(w):
+    w.plan["movies"] = [{**w.plan["movies"][0], "releases": [["A", 40 * GB], ["B", 40 * GB], ["C", 40 * GB]]}]
+    w.write()
+    w.live.listed = lambda i, m: [{"title": t, "size": 40 * GB, "downloadUrl": f"{t}{n}", "quality": {}} for t in "ABC" for n in (1, 2)]
+    q = w.queue()
+    q.put("0-1", state="waits", refused=["a", "b"])
+    q.round()
+    assert q.recs["0-1"]["state"] == "ready" and q.recs["0-1"]["release"] == "C"
 
 
 @pytest.mark.parametrize("how", ["watch", "torrent"])
@@ -206,6 +245,7 @@ def test_three_tries_at_most(w):
         w.t[0] += 21 * 3600
         w.drain(q)
     assert len(w.live.runs) == 3 and q.recs["0-1"]["tries"] == 3
+    assert q.recs["0-1"]["state"] == "check" and q.due("0-1") is False  # no more searches for it
 
 
 def test_refused_release_not_tried_again(w):
@@ -217,6 +257,27 @@ def test_refused_release_not_tried_again(w):
     w.drain(q)
     assert len(w.live.runs) == 1 and q.recs["0-1"]["tries"] == 0
     assert q.recs["0-1"]["state"] == "no" and q.recs["0-1"]["refused"] == ["rel1"]
+
+
+def test_viewer_right_after_a_refusal_is_asked_again_in_an_hour(w):
+    w.live.extra = True
+    q = w.queue()
+    w.live.run_rcs, w.live.refused_now = [1], True
+    q.round()
+    run = w.live.run
+    w.live.run = lambda *a: (w.live.watch.add("row1"), run(*a))[1]
+    q.round()
+    r = q.recs["0-1"]
+    assert r["state"] == "waits" and r["next"] == w.t[0] + 3600
+
+
+def test_the_real_born_says_unchecked_in_these_words():  # Live.dry tells an outage from a missing article by them
+    from types import SimpleNamespace as NS
+    from offload import born
+    import unittest.mock as mock
+    with mock.patch.object(born, "reject", lambda raw: None):
+        r = born.born_import(None, b"", "t", {}, [], NS(peek=None, stat_raw=lambda raw: "unchecked"), apply=False)
+    assert not r.ok and "articles unchecked" in r.reason
 
 
 def touch(w):

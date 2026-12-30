@@ -28,7 +28,7 @@ GB = 1e9
 GOOD_S = 7 * 86400  # a result stays good this long
 WAITS_S = 3600  # before the search was spent: torrent, viewer, Plex, Deluge, a paused site
 AFTER_S = 20 * 3600  # a failure after the search was spent (dead link, 429, missing field)
-SEARCHES = 60  # checks that search, per rolling 24 h
+SEARCHES = 60  # checks that search, per rolling 24 h; a swap's re-check may go on to twice that
 OUTAGE_AFTER = 3  # outage results in a row (different movies) pause the checks
 TRY_GAP_S = 20 * 3600
 TRIES = 3
@@ -251,6 +251,8 @@ class Queue:
                 n = L.row_of(m["movieFile"])
                 if n and n["state"] == "offloaded" and n["id"] != e["row"]:
                     return "check", "swapped, but the result was not recorded", None, GOOD_S
+            if rec.get("tries", 0) >= TRIES:
+                return "check", f"{TRIES} tries failed", None, GOOD_S
             if (e["tag"] == "remux") != ("remux" in tags):  # asked again: changing the tag stops the swap
                 return "no", "the tag is not as planned", None, GOOD_S
             if not m.get("hasFile") or (m.get("movieFile") or {}).get("size") != e["size"]:
@@ -271,6 +273,8 @@ class Queue:
                 return "waits", "the day's searches are used up", None, WAITS_S
             searched = True  # from here a failure costs 20 h
             listed = L.listed(i, m)
+            if not listed:  # every movie on the plan had listings: Radarr's search sites may be away
+                return "outage", "the search gave nothing at all", None, AFTER_S
             got = [r for rel, size in e["releases"] for r in [x for x in listed if norm(x.get("title")) == norm(rel)
                    and abs((x.get("size") or 0) - size) < 0.5 * GB][:2]]
             got = list({r["downloadUrl"]: r for r in got}.values())
@@ -279,7 +283,7 @@ class Queue:
             dead, failed = set(rec.get("refused") or []), rec.get("failed") or []
             got.sort(key=lambda r: failed.index(norm(r["title"])) if norm(r["title"]) in failed else -1)  # one that failed last
             err = unchecked = False
-            for r in got[:LISTINGS]:
+            for r in got:  # at most two of each named release
                 if norm(r["title"]) in dead:
                     continue
                 args = None
@@ -302,10 +306,10 @@ class Queue:
             if unchecked:  # never "no": the providers may be away
                 return "outage", "the articles could not be checked", None, WAITS_S
             if err:
-                return "waits", "a listing could not be used", None, AFTER_S
+                return "outage", "a listing could not be used", None, AFTER_S
             return "no", "no usable release", None, GOOD_S
         except Exception as x:  # noqa: BLE001
-            return "waits", f"no answer ({type(x).__name__})", None, AFTER_S if searched else WAITS_S
+            return "outage", f"no answer ({type(x).__name__})", None, AFTER_S if searched else WAITS_S
 
     def record_check(self, key, e, force=False):
         state, why, pick, ttl = self.check(key, e, force)
@@ -323,7 +327,7 @@ class Queue:
 
     def due(self, key):
         r = self.recs.get(key)
-        return not r or (r["state"] not in ("done", "check") and self.clock() >= r.get("next", 0))
+        return not r or (r["state"] not in ("done", "check") and (self.clock() >= r.get("next", 0) or r.get("tries", 0) >= TRIES))
 
     # -- the swap
     def tryable(self, key):
@@ -346,6 +350,8 @@ class Queue:
         e = movies[key]
         if self.spent() + int(self.recs[key]["gb"] * GB + 0.5) > cap:
             return None  # not a smaller one out of order
+        if sum(t > self.clock() - 86400 for t in st.kv_get(self.db, SEARCHED, []) or []) >= 2 * SEARCHES:
+            return None  # the ready ones stay ready
         state, pick = self.record_check(key, e, force=True)  # right before the swap
         if state != "ready" or self.stop.is_set():
             return "checked"
@@ -385,9 +391,9 @@ class Queue:
                 rc = type(x).__name__
             if rc == 1 and L.refused(row["id"], t1):  # never again, and not a try
                 self.put(key, tries=tries - 1, refused=[*self.recs[key].get("refused", []), norm(r["title"])])
-                state, why, pick, _ = self.check(key, e, force=True)
+                state, why, pick, ttl = self.check(key, e, force=True)
                 if state != "ready":
-                    self.put(key, state=state if state != "outage" else "waits", why=why)
+                    self.put(key, state=state if state != "outage" else "waits", why=why, next=self.clock() + ttl)
                     return False
                 continue
             if rc in (0, 3):
@@ -416,11 +422,11 @@ class Queue:
             return False
         if self.live is None:
             self.live = Live(self.cfg, self.db)
+        if self.clock() < self.outage_until:
+            return False  # no swap either: its re-check would turn a ready one into a waiting one
         did = self.swap(movies, cap, mt)
         if did or self.stop.is_set():
             return did == "swapped"
-        if self.clock() < self.outage_until:
-            return False
         todo = sorted((k for k in movies if self.due(k)), key=lambda k: self.recs.get(k, {}).get("checked", 0))
         if todo:
             state, pick = self.record_check(todo[0], movies[todo[0]])
