@@ -1492,6 +1492,11 @@ class Par2Skip(Exception):
     """The PAR2 cannot prove these bytes; the whole upload is read instead. The reason."""
 
 
+def _outage(why: str) -> bool:
+    """A Par2Skip reason that is about the provider, not about the listing."""
+    return "provider" in why and "not on any provider" not in why
+
+
 def par2_plan(usenet, lib_path: str, size: int):
     """Fetch the release's PAR2 index and choose what it says about L. Returns
     {"kind", "slice", "vols": [(start, length, head, tail)], "descs"} (a plain upload is one
@@ -2022,6 +2027,8 @@ def _qualify(row: dict, noted: list, *, laps: list, reader, importer, indexers, 
                         except Par2Skip as e:
                             unproven.append(str(e))
                             nzb_bytes = None
+                            if _outage(str(e)):
+                                break  # no listing can be read now: the grabs are kept
                             continue
                         except OSError as e:
                             return fail("hash", "local_unreadable", error=type(e).__name__)
@@ -2064,7 +2071,8 @@ def _qualify(row: dict, noted: list, *, laps: list, reader, importer, indexers, 
                 if unproven:
                     note_attempt("reset")
                     return fail("hash", "par2_unproven", path="full", tried=len(unproven), partial=others,
-                                why=next((w for w in unproven if "provider" in w), unproven[0]))
+                                why=unproven[-1] if _outage(unproven[-1]) else
+                                next((w for w in unproven if "provider" not in w), unproven[0]))
                 if capped:
                     # listings are left that were not tried: not a miss (which waits a week,
                     # long enough for the strikes to expire and the same ones to be fetched

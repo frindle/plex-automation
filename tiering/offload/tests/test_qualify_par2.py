@@ -627,6 +627,28 @@ def test_the_next_exact_listing_is_tried_when_the_first_cannot_be_proven(tmp_pat
         w.close()
 
 
+@pytest.mark.parametrize("says, why, tried", [
+    (["par2 not fetched: provider network", "no match: b"], "par2 not fetched: provider network", 1),
+    (["no match: a", "no match, not a stored rar set: no provider connection free"],
+     "no match, not a stored rar set: no provider connection free", 2),
+    (["par2 not fetched: article not on any provider", "no match: b"], "no match: b", 2)])
+def test_an_outage_ends_the_tries_and_a_lost_article_does_not_hide_a_no(tmp_path, monkeypatch, says, why, tried):
+    w = make(tmp_path, monkeypatch)
+    try:
+        one, alt = w.nz.releases.pop("exact"), w.nz.releases.pop("alt")
+        w.nz.releases.update(a=one, b=dict(one), alt=alt)
+        left = list(says)
+
+        def plan(*a):
+            raise q.Par2Skip(left.pop(0))
+        monkeypatch.setattr(q, "par2_plan", plan)
+        r = w.run(full_read=False)
+        assert r.reasons == ["par2_unproven"] and "import" not in r.steps
+        assert (r.steps["hash"]["why"], r.steps["hash"]["tried"]) == (why, tried)
+    finally:
+        w.close()
+
+
 def test_a_volume_that_starts_otherwise_is_refused_before_the_file_is_read(tmp_path, monkeypatch):
     w = rar_world(tmp_path, monkeypatch, bump=lambda vol: vol[:9000] + b"x" + vol[9001:])
     try:
