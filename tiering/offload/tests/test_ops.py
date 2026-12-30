@@ -836,3 +836,27 @@ def test_hung_reads_of_a_small_grown_round_do_not_hold_the_hand_over_to_the_hard
     finally:
         ev.set()
     assert now[0] < ops.PROBE_S * ops.PROBE_BLIND_X
+
+
+def test_mover_running_knows_both_movers_by_their_process(tmp_path):
+    glacier = "/boot/config/plugins/user.scripts/scripts/glacier-mover/glacier-mover.sh"
+    tuning = "/usr/local/emhttp/plugins/ca.mover.tuning/"
+
+    def seen(comm, *argv):
+        d = tmp_path / "30"
+        d.mkdir(exist_ok=True)
+        (d / "comm").write_text(comm + "\n")
+        (d / "cmdline").write_bytes(b"".join(a.encode() + b"\0" for a in argv))
+        return ops.mover_running(str(tmp_path))
+    (tmp_path / "self").mkdir()
+    (tmp_path / "7").mkdir()  # gone between the listing and the read
+    for comm, *argv in (("kthreadd",), ("bash", "-bash"), ("bash", "bash", "/boot/config/plugins/dynamix/mover-guard.sh"),
+                        ("bash", "bash", glacier), ("vim", "vim", glacier, "--apply"),
+                        ("age_mover", "/bin/bash", tuning + "age_mover", "watchdog")):
+        assert seen(comm, *argv) == "", argv
+    for want, comm, *argv in (("glacier-mover.sh", "bash", "bash", glacier, "--apply"),
+                              ("glacier-mover.sh", "glacier-mover.s", "/bin/bash", glacier, "--apply"),
+                              ("age_mover", "age_mover", "/bin/bash", tuning + "age_mover", "start"),
+                              ("mover", "mover", "/bin/bash", "/usr/local/sbin/mover", "start"),
+                              ("mover.old", "mover.old", "/bin/bash", "/usr/local/sbin/mover.old", "start")):
+        assert seen(comm, *argv) == want

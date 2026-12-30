@@ -423,6 +423,9 @@ class Queue:
             return False
         if self.live is None:
             self.live = Live(self.cfg, self.db)
+        from . import ops
+        if ops.mover_running():
+            return False  # the movers' hours come first
         if self.clock() < self.outage_until:
             return False  # no swap either: its re-check would turn a ready one into a waiting one
         did = self.swap(movies, cap, mt)

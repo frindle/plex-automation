@@ -595,3 +595,19 @@ def test_a_restore_thread_that_cannot_start_leaves_its_id_free(tmp_path, monkeyp
         assert "x" not in r.runner.restore_running  # else the lost flow sees the row as busy until a restart
     finally:
         r.close()
+
+
+def test_a_running_mover_holds_new_demotes_only(tmp_path, monkeypatch):
+    """A requested row and the file already past its qualify go on."""
+    from offload import ops
+    r = Rig(tmp_path, monkeypatch)
+    try:
+        r.runner.complete = True
+        rest = r.runner._demote_block(r.clock())
+        assert "mover" not in rest
+        monkeypatch.setattr(ops, "mover_running", lambda: "age_mover")
+        assert r.runner._demote_block(r.clock()) == "a mover is running (age_mover)"
+        assert r.runner._demote_block(r.clock(), req=True) == ""
+        assert r.runner._demote_block(r.clock(), own="x", others=False) == rest
+    finally:
+        r.close()

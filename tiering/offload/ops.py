@@ -691,6 +691,25 @@ def scan_open_holders(path, ignore_comm=("tierfs",), ignore_unreadable=False) ->
     return holders
 
 
+def mover_running(proc="/proc") -> str:
+    """The name of the box's mover (Unraid's, Mover Tuning's or the glacier mover) while one runs, a paused
+    one too; "" when none does. Needs the host's PID namespace, like scan_open_holders."""
+    for pid in filter(str.isdigit, os.listdir(proc)):
+        try:
+            with open(f"{proc}/{pid}/comm") as f:  # cut at 15 characters
+                if f.read().strip() not in ("bash", "mover", "mover.old", "age_mover", "glacier-mover.s"):
+                    continue  # reading the cmdline of a stuck program can hang
+            with open(f"{proc}/{pid}/cmdline", "rb") as f:
+                argv = f.read().split(b"\0")  # all are scripts: interpreter, path, arguments
+        except OSError:
+            continue  # process went away
+        name = os.path.basename(argv[1]) if len(argv) > 1 else b""
+        if (name in (b"mover", b"mover.old", b"age_mover") and b"watchdog" not in argv  # cron, every 5 minutes
+                or name == b"glacier-mover.sh" and b"--apply" in argv):  # without it: a dry run
+            return name.decode()
+    return ""
+
+
 def _is_symlink_to(path, target) -> bool:
     """path is a symlink into the tierfs mount for this id. Matched on the entry's
     basename (<id><ext>), as promote does, so a mount spelled another way (a
@@ -1207,7 +1226,7 @@ class PreScan:
         if self.bad:
             return
         try:
-            if off != self.at or off % MIB:
+            if off != self.at or off % MIB or len(blk) > MIB:
                 self.bad = "blocks out of order"
                 return
             if self.tap is not None:
@@ -1239,6 +1258,8 @@ def prescan_open(id, disk, size, head_frac, stub_root=None):
         if why:
             return None
         stub = os.path.join(str(sr), f"{id}{os.path.splitext(disk)[1]}")
+        if os.path.lexists(stub):
+            return None  # an earlier attempt's: its kept files are not ours to remove
         subkeep.remove(stub, id)  # _offload leaves the names of an open tap alone
         tap, why = _offload_tap(plan, stub, id)
         # a tap that failed to open is no tap: _offload would try again, or keep less
@@ -1258,7 +1279,10 @@ def prescan_drop(id):
     """Whatever the runner is done with: close the taps, which leave nothing behind unless committed."""
     ps = _PRESCANS.pop(id, None)
     if ps is not None:
-        ps.close()
+        try:
+            ps.close()
+        except OSError as e:  # must not end the worker
+            log.warning("%s: closing the kept files of qualify's read: %s", id, e)
 
 
 def prescan_check(id, stub, size, head_len, tail_len, plan):

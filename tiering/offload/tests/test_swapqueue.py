@@ -572,3 +572,14 @@ def test_the_real_live_against_fake_services(tmp_path, monkeypatch):
     assert L.run(0, args, row) == 0 and seen[1][1].plex_idle() is True
     st.log_event(db, "r1", "substitute_failed", {"why": "it cannot be rebuilt"})
     assert L.refused("r1", time.time()) is True and L.refused("r2", time.time()) is False
+
+
+def test_a_running_mover_holds_the_queue(w, monkeypatch):
+    from offload import ops
+    q = w.queue()
+    monkeypatch.setattr(ops, "mover_running", lambda: "glacier-mover.sh")
+    w.drain(q)
+    assert not q.recs and w.booked() == 0
+    monkeypatch.setattr(ops, "mover_running", lambda: "")
+    w.drain(q)
+    assert q.recs

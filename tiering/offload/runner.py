@@ -1835,6 +1835,8 @@ class Runner:
             return "the night's byte cap is reached"
         if req:
             return ""
+        if own is None and (mover := ops.mover_running()):  # Penn 12-30: the movers' hours come first; the file in hand finishes
+            return f"a mover is running ({mover})"
         if self._weekly_due(now):
             if not self.weekly_running or self.weekly_trouble is None:
                 return "the weekly check has not finished"

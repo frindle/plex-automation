@@ -187,3 +187,21 @@ def test_runner_hands_the_prescan_to_qualify_and_drops_it_when_qualify_refuses(t
     w.run()
     assert seen == [ps] and "a" * 20 not in rops._PRESCANS
     assert not os.path.exists(ops.subkeep.path_for(str(tmp_path / f"{ID}.mkv"), ID) + ".tmp")
+
+
+def test_a_stub_that_is_there_already_and_a_failing_close(env, monkeypatch):
+    stub = env.root / "stubs" / f"{ID}{os.path.splitext(env.lib)[1]}"
+    stub.parent.mkdir(exist_ok=True)
+    stub.write_bytes(b"an earlier attempt's")
+    assert ops.prescan_open(ID, env.lib, len(env.data), 0.20, stub_root=str(stub.parent)) is None
+    stub.unlink()
+    ps = ops.prescan_open(ID, env.lib, len(env.data), 0.20, stub_root=str(stub.parent))
+    ps.begin(os.stat(env.lib))
+    ps.feed(0, bytes(ops.MIB + 1))  # the sums are cut at 1 MiB marks
+    assert ps.bad
+
+    def close():
+        raise OSError(5, "I/O error")
+    monkeypatch.setattr(ps, "close", close)
+    ops.prescan_drop(ID)  # does not raise: it would end the runner's worker
+    assert ops._PRESCANS == {}
