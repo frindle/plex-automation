@@ -1647,7 +1647,7 @@ def qualify(row: dict, *, reader, importer, indexers, stat_primary, stat_seconda
                        stat_primary=stat_primary, stat_secondary=stat_secondary,
                        archive_dir=archive_dir, clock=clock, reads=reads, uses_path=uses_path,
                        par2=par2, full_read=full_read, stop=stop, fields=fields, bg=bg)
-        if res.reasons == ["no_exact_nzb"]:
+        if res.reasons == ["no_exact_nzb"] and not row.get("ahead"):  # the look-ahead reads nothing of the file
             hush()
             guess = res.fields.get("remote_path")  # an import the refuted guess left behind
             res = _torrent_only(row, res, indexers=indexers, stat_primary=stat_primary,
@@ -1656,7 +1656,8 @@ def qualify(row: dict, *, reader, importer, indexers, stat_primary, stat_seconda
                 _drop_import(importer, guess, uses_path)
         if not res.ok:  # fields["remote_path"] is only set once our own import succeeded
             _drop_import(importer, res.fields.get("remote_path"), uses_path)
-        _log_timings(row, res, laps, subs)
+        if not row.get("ahead"):  # the look-ahead logs a count per batch, not a line per file
+            _log_timings(row, res, laps, subs)
         return res
     except Exception:  # the row is not offloaded: its import is not left in AltMount either
         _drop_import(importer, fields.get("remote_path"), uses_path)
@@ -1792,8 +1793,12 @@ def _qualify(row: dict, noted: list, *, laps: list, reader, importer, indexers, 
             pack_memo.append(timed("search", _search_packs, indexers, identity(row)))
         return pack_memo[0]
 
+    ahead = bool(row.get("ahead"))  # the runner's look-ahead: step 1 only, no read of the file, no import
+
     def note_attempt(streak: str) -> int:
         """Record this attempt for the row (when the client keeps such a record)."""
+        if ahead and streak == "add":
+            streak = "keep"  # a failed night counts once, at the offload itself
         noted.append(streak)
         fn = getattr(indexers, "note_attempt", None)
         return fn(name, streak) if fn else 0
@@ -1943,6 +1948,8 @@ def _qualify(row: dict, noted: list, *, laps: list, reader, importer, indexers, 
             reject(why)
             return True
         return gone_nzb(raw, rel) or encrypted_nzb(raw, rel)
+    if ahead and not getattr(indexers, "has_room", lambda: True)():
+        return fail("nzb", "nzb_unsure", why="reserve")  # the rest of the budget is for restores, swaps and the demotes
     try:
         if nzb_path and os.path.exists(nzb_path):
             nzb_bytes = read_archived(nzb_path)
@@ -2053,7 +2060,7 @@ def _qualify(row: dict, noted: list, *, laps: list, reader, importer, indexers, 
                     if unusable_nzb(nzb_bytes, scoped(rel)):
                         nzb_bytes = None
                         continue
-                    if par2 and not full_read and cfgs and local_size is not None:  # no proof, no import
+                    if par2 and not full_read and cfgs and local_size is not None and not ahead:  # no proof, no import
                         usenet = UsenetFile(nzb_bytes, cfgs[0], local_size, alts=cfgs[1:])
                         try:
                             plan = timed("par2", par2_plan, usenet, str(row["lib_path"]), local_size)
@@ -2145,6 +2152,8 @@ def _qualify(row: dict, noted: list, *, laps: list, reader, importer, indexers, 
         return fail("nzb", "nzb_error", error=type(e).__name__)
     fields["nzb_path"] = nzb_path
     lap("nzb")
+    if ahead:  # the NZB is found, kept in the store and its articles are there; the proof comes at the offload
+        return QualifyResult(True, [], fields, steps, 0)
 
     # 2. import: one NZB, one import. A failed import is not followed by another tonight.
     try:

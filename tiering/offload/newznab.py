@@ -1154,6 +1154,14 @@ class NewznabClient:
             q.append(now)
             self._save_state()
 
+    def has_room(self) -> bool:
+        """False once any indexer has used half its search or grab budget in the window: the runner's
+        look-ahead stops there, the other half is for restores, swaps and the demotes themselves."""
+        with self._sync():
+            now = self._clock()
+            return all(sum(1 for t in self._spent.get((k, ix.name), ()) if now - t < WINDOW_S) * 2
+                       < self._budget(k, ix.name) for ix in self.indexers for k in ("search", "grab"))
+
     def _gate(self, name: str) -> float:
         """Refuse a dropped indexer; space requests to one indexer apart: the seconds the caller
         sleeps before its request, once it has left ``_sync`` (a sleep under the lock would hold
