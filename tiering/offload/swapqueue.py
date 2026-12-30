@@ -143,7 +143,7 @@ class Live:
 
     def fetch(self, r):
         from . import born_batch
-        return born_batch._fetch(r["downloadUrl"])
+        return born_batch._fetch(r["downloadUrl"], r.get("guid"))
 
     def run(self, i, args, row):
         from . import born

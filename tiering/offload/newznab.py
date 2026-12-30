@@ -26,6 +26,8 @@ never resets anything.
 - An indexer is dropped for 24 hours after 3 errors in a row, and at once on a 429
   (for the ``Retry-After`` time when it gives one, else 24 hours).
 
+Every NZB is kept on disk (``NzbStore``) and is downloaded once.
+
 A budget that is spent, or an indexer that is dropped, makes a check unsure (unchecked,
 not failed). Message-ids are compared without ``<>`` or white space, and case-sensitive.
 """
@@ -714,6 +716,85 @@ SEARCH_KEEP_S = 6 * 3600.0
 _SEARCHES_KEPT = 64
 
 
+NZB_KEEP_S = 30 * 86400.0  # since the last use; longer than every retry wait (7 days)
+NZB_STORE_MAX = 10 * 1000 ** 3  # bytes on disk; the longest unused go first
+
+
+class NzbStore:
+    """Every NZB that was downloaded, kept beside the state file: an indexer closes an account
+    that fetches the identical NZB again and again (warning of 12-30: 54 repeats in a day).
+    Shared by all threads and processes. Without ``state_path`` nothing is kept."""
+
+    def __init__(self, state_path: str | None):
+        self.dir = state_path and os.path.join(
+            os.path.dirname(os.path.abspath(state_path)), "nzb-cache")
+
+    def fetch(self, link: str, guid: str | None, download) -> bytes:
+        """The NZB behind ``link``: the kept bytes, else those of ``download()``."""
+        if not self.dir:
+            return download()
+        # hashed: the link holds the API key
+        name = hashlib.sha256(
+            f"{urllib.parse.urlsplit(link).hostname}|{guid or link}".encode()).hexdigest()
+        path = os.path.join(self.dir, name + ".gz")
+        with self._alone(name[:2]):  # a second thread that wants the same NZB waits for it
+            raw = self._read(path)
+            if raw is None:
+                raw = download()
+                self._keep(path, raw)
+            return raw
+
+    @contextlib.contextmanager
+    def _alone(self, slot: str):
+        fd = None
+        try:
+            os.makedirs(self.dir, mode=0o700, exist_ok=True)
+            fd = os.open(os.path.join(self.dir, f"lock-{slot}"), os.O_RDWR | os.O_CREAT, 0o600)
+            fcntl.flock(fd, fcntl.LOCK_EX)
+        except OSError as e:
+            log.warning("nzb store: no lock (%s)", type(e).__name__)
+        try:
+            yield
+        finally:
+            if fd is not None:
+                os.close(fd)
+
+    def _read(self, path: str) -> bytes | None:
+        try:
+            with gzip.open(path) as f:
+                raw = f.read()
+            os.utime(path)
+            return raw or None  # an empty file (a crash while writing) reads as nothing
+        except (OSError, EOFError, zlib.error):
+            return None
+
+    def _keep(self, path: str, raw: bytes) -> None:
+        if b"</nzb>" not in raw[-4096:]:
+            return  # cut off on the way: not the whole NZB
+        tmp = f"{path}.{uuid.uuid4().hex}.tmp"
+        try:
+            with open(tmp, "wb") as f:
+                f.write(gzip.compress(raw, 6))
+            os.replace(tmp, path)
+        except OSError as e:
+            log.warning("nzb store: not kept (%s)", type(e).__name__)
+            with contextlib.suppress(OSError):
+                os.unlink(tmp)
+        with contextlib.suppress(OSError):  # another process may trim at the same time
+            self._trim()
+
+    def _trim(self) -> None:
+        with os.scandir(self.dir) as it:
+            files = sorted((st.st_mtime, st.st_size, e.path) for e in it
+                           if not e.name.startswith("lock-") for st in (e.stat(),))
+        total = sum(size for _, size, _ in files)
+        for t, size, path in files:
+            if total <= NZB_STORE_MAX and time.time() - t < NZB_KEEP_S:
+                break
+            os.unlink(path)
+            total -= size
+
+
 class NewznabClient:
     def __init__(self, indexers: list[Indexer], timeout: float = 30.0,
                  grab_interval: float | None = None, sleep=time.sleep, clock=time.monotonic,
@@ -748,6 +829,7 @@ class NewznabClient:
         self._lock = threading.RLock()
         self._wall = wall  # the clock that survives a restart (state_path only)
         self._state_path = state_path
+        self._store = NzbStore(state_path)
         self._sync_depth = 0
         self._unsaved = False
         self._clamped = False
@@ -1373,11 +1455,14 @@ class NewznabClient:
 
     # -- fetch
     def fetch_nzb(self, rel: Release) -> bytes:
-        """Download the NZB for a release. Returns raw NZB XML bytes."""
+        """The NZB of a release as raw XML bytes, downloaded only when it is not kept yet."""
         if not rel.link:
             raise NewznabError("release has no link")
         if self.is_bad(rel):
             raise BadRelease("this release had no NZB before")
+        return self._store.fetch(rel.link, rel.guid, lambda: self._download_nzb(rel))
+
+    def _download_nzb(self, rel: Release) -> bytes:
         with self._sync():
             wait = self._gate(rel.indexer)
             self._take("grab", rel.indexer, self._budget("grab", rel.indexer), GrabBudgetSpent)

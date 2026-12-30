@@ -551,7 +551,7 @@ def test_the_real_live_against_fake_services(tmp_path, monkeypatch):
     assert L.paused() is False
     got = L.listed(0, m)
     assert [r["downloadUrl"] for r in got] == ["u"]
-    monkeypatch.setattr(born_batch, "_fetch", lambda url: b"nzb")
+    monkeypatch.setattr(born_batch, "_fetch", lambda url, guid=None: b"nzb")
     assert L.fetch(got[0]) == b"nzb"
     seen = []
     monkeypatch.setattr(wiring, "substitute_deps", lambda cfg: NS())

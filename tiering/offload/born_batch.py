@@ -30,7 +30,7 @@ import time
 import urllib.request
 from datetime import datetime, timedelta, timezone
 
-from . import born, newznab, paths, pickrules, register as reg
+from . import born, newznab, paths, pickrules, register as reg, wiring
 
 log = logging.getLogger(__name__)
 RETRY_AFTER = timedelta(days=14)
@@ -53,7 +53,14 @@ def qual(x):
     return ((x.get("quality") or {}).get("quality") or {})
 
 
-def _fetch(url):
+def _fetch(url, guid=None):
+    e = os.environ
+    state = e.get("TIERING_NEWZNAB_STATE") or (
+        e.get("TIERING_DB") and wiring._beside_db(e, "newznab_state.json"))
+    return newznab.NzbStore(state).fetch(url, guid, lambda: _download(url))
+
+
+def _download(url):
     # newznab's User-Agent: indexers behind Cloudflare answer urllib's default with 403 (error 1010)
     rq = urllib.request.Request(url, headers={"User-Agent": newznab.USER_AGENT})
     return urllib.request.urlopen(rq, timeout=120).read()  # the NZB only, small
@@ -255,7 +262,7 @@ def main(argv=None, env=None, radarrs=None, db=None, fetch=None, run_born=None, 
                 for r in rels:
                     if r is not None:
                         tag += f" release={(r.get('size') or 0) / 1e9:.1f}GB"
-                        raw = fetch(r["downloadUrl"])
+                        raw = fetch(r["downloadUrl"], r.get("guid"))
                         bad = born.reject(raw)
                         if bad:
                             why = f"rejected: {bad}"

@@ -1,5 +1,7 @@
+import contextlib
 import gzip
 import hashlib
+import os
 import threading
 
 import pytest
@@ -620,3 +622,93 @@ def test_a_year_off_by_up_to_the_slack_matches_only_with_it():
     assert not nz.title_matches("Terrifier.2015.2160p.UHD.BluRay.REMUX-GRP", "Terrifier", 2018, year_slack=2)
     assert not nz.title_matches("Terrifier.2.2016.2160p", "Terrifier", 2018, year_slack=2)
     assert not nz.title_matches("Terrifier.2160p.UHD.BluRay", "Terrifier", 2018, year_slack=2)
+
+
+def _kept(tmp_path, s, **kw):
+    return nz.NewznabClient([nz.Indexer("ix", s.url, "nzkey")], grab_interval=0, min_interval=0,
+                            grab_budget=50, state_path=str(tmp_path / "newznab_state.json"), **kw)
+
+
+def _rel(s, guid="g1"):
+    return nz.Release("T", guid, 1, "ix", 1080, f"{s.url}/get/{guid}?apikey=nzkey")
+
+
+def test_an_nzb_is_downloaded_once_even_after_a_restart(tmp_path):
+    raw = make_nzb(["a@x"])
+    with contextlib.closing(FakeNewznab({"g1": {"title": "T", "nzb": raw}})) as s:
+        first = _kept(tmp_path, s)
+        assert first.fetch_nzb(_rel(s)) == first.fetch_nzb(_rel(s)) == raw
+        again = _kept(tmp_path, s)
+        assert again.fetch_nzb(_rel(s)) == again.fetch_nzb_ids(_rel(s))[1] == raw
+        assert len(s.gets) == 1 and (first.grabs, again.grabs) == (1, 0)
+    files = [p.name for p in (tmp_path / "nzb-cache").iterdir()]
+    assert not any("nzkey" in f or "g1" in f for f in files)
+
+
+def test_threads_that_want_the_same_nzb_download_it_once(tmp_path):
+    with contextlib.closing(FakeNewznab({"g1": {"title": "T", "nzb": make_nzb(["a@x"])}})) as s:
+        cs = [_kept(tmp_path, s) for _ in range(4)]
+        ts = [threading.Thread(target=c.fetch_nzb, args=(_rel(s),)) for c in cs]
+        [t.start() for t in ts]
+        [t.join() for t in ts]
+        assert len(s.gets) == 1
+
+
+def test_a_swap_reuses_the_nzb_the_service_downloaded(tmp_path, monkeypatch):
+    from tiering.offload import born_batch
+    raw = make_nzb(["a@x"])
+    monkeypatch.setenv("TIERING_DB", str(tmp_path / "tiering.db"))
+    monkeypatch.delenv("TIERING_NEWZNAB_STATE", raising=False)
+    with contextlib.closing(FakeNewznab({"g1": {"title": "T", "nzb": raw}})) as s:
+        _kept(tmp_path, s).fetch_nzb(_rel(s))
+        assert born_batch._fetch(_rel(s).link + "&other=1", "g1") == raw
+        assert len(s.gets) == 1
+
+
+@pytest.mark.parametrize("bad", [b"", b"no gzip"])
+def test_a_broken_kept_file_is_downloaded_again(tmp_path, bad):
+    raw = make_nzb(["a@x"])
+    with contextlib.closing(FakeNewznab({"g1": {"title": "T", "nzb": raw}})) as s:
+        c = _kept(tmp_path, s)
+        c.fetch_nzb(_rel(s))
+        [f] = (tmp_path / "nzb-cache").glob("*.gz")
+        f.write_bytes(bad)
+        assert c.fetch_nzb(_rel(s)) == c.fetch_nzb(_rel(s)) == raw
+        assert len(s.gets) == 2
+
+
+def test_an_nzb_cut_off_on_the_way_is_not_kept(tmp_path):
+    store = nz.NzbStore(str(tmp_path / "s.json"))
+    raw = make_nzb(["a@x"])
+    assert store.fetch("http://h/1", "g", lambda: raw[:-6]) == raw[:-6]
+    assert store.fetch("http://h/1", "g", lambda: raw) == raw
+
+
+def test_guids_of_two_sites_are_kept_apart(tmp_path):
+    store = nz.NzbStore(str(tmp_path / "s.json"))
+    a, b = make_nzb(["a@x"]), make_nzb(["b@x"])
+    assert store.fetch("http://one/1", "7", lambda: a) == a
+    assert store.fetch("http://two/1", "7", lambda: b) == b
+
+
+def test_the_store_drops_what_is_old_or_too_much(tmp_path, monkeypatch):
+    store = nz.NzbStore(str(tmp_path / "s.json"))
+    raw = make_nzb(["a@x"])
+    kept = lambda: {p.name for p in (tmp_path / "nzb-cache").glob("*.gz")}  # noqa: E731
+    store.fetch("http://h/old", None, lambda: raw)
+    [old] = (tmp_path / "nzb-cache").glob("*.gz")
+    os.utime(old, (0, 0))
+    store.fetch("http://h/new", None, lambda: raw)
+    assert len(kept()) == 1 and old.name not in kept()
+    before = kept()
+    monkeypatch.setattr(nz, "NZB_STORE_MAX", old.stat().st_size if old.exists() else len(raw) // 2)
+    [new] = (tmp_path / "nzb-cache").glob("*.gz")
+    os.utime(new, (new.stat().st_atime - 60, new.stat().st_mtime - 60))
+    store.fetch("http://h/third", None, lambda: raw)
+    assert not kept() & before
+
+
+def test_without_a_place_to_keep_it_the_nzb_still_comes(tmp_path):
+    (tmp_path / "nzb-cache").write_text("in the way")
+    raw = make_nzb(["a@x"])
+    assert nz.NzbStore(str(tmp_path / "s.json")).fetch("http://h/1", "g", lambda: raw) == raw

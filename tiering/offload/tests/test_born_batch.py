@@ -77,7 +77,7 @@ def world(tmp_path, monkeypatch, _forget_lazy_imports):
         db.execute("INSERT INTO files VALUES (?,?,?)", (f"row{mid}", f"/movies/{MARK}/{mid}.mkv", state))
     w.row = row
 
-    def fetch(url):
+    def fetch(url, guid=None):
         w.fetched.append(url)
         return w.nzbs.get(url.rsplit("/", 1)[1], b"GOOD")
     w.fetched = []
