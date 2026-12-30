@@ -546,5 +546,139 @@ class LDirect(unittest.TestCase):
         self.assertIn(("FAIL", "L"), results)
 
 
+class LDirectChecks(unittest.TestCase):
+    """sc_l in mode 2 with the play itself scripted (`script(e, v, read, plex)`) and the server faked: what the harness checks and sends."""
+    class Stop(Exception):
+        pass
+
+    def run_l(self, script, answers, sessions=True, timeline_answer=b""):
+        import time
+        from unittest import mock
+        import plex_e2e as e
+        calls, lines, reads = [], [], []
+        real_sleep = time.sleep
+
+        class FakePlex:
+            base, token = "http://x", "t"
+            hdr = None
+
+            def raw(self, path, params=None, hdr=None, timeout=0):
+                calls.append((path, dict(params or {}), dict(hdr or {})))
+                self.hdr = hdr or self.hdr
+                return 200, (timeline_answer if path == "/:/timeline" else b"")
+
+            def mc(self, path):
+                cid = (self.hdr or {}).get("X-Plex-Client-Identifier")
+                return {"Metadata": [{"Player": {"machineIdentifier": cid}}]} if sessions and cid else {}
+        plex = FakePlex()
+        md = {"duration": 3_600_000, "Media": [{"Part": [{"key": "/library/parts/1/2/f.mkv", "size": 1000}]}]}
+        row = {"id": "r", "state": "offloaded", "rating_key": "5", "size": 1000, "head_len": 100}
+        answers = list(answers)
+
+        def fake_range(pl, key, start, length, out, client, *rest):
+            reads.append((start, length, client, rest))
+            out.update(answers.pop(0)(length) if answers else dict(status=206, n=length, sha="s"))
+
+        def fake_play(v, cues, a, b, end_s, read, **kw):
+            while not plex.hdr:
+                real_sleep(0.01)
+            return script(v, read)
+
+        def stop(*a):
+            raise self.Stop
+
+        env = {"E2E_L_ID": "r", "E2E_L_DIRECT": "2", "E2E_L_FROM_S": "100", "E2E_L_TO_S": "200", "E2E_L_START_S": "0"}
+        with mock.patch.dict(os.environ, env), mock.patch.object(e, "Plex", lambda: plex), mock.patch.object(e, "row_of", lambda i: row), \
+                mock.patch.object(e, "_meta", lambda p, rk: md), mock.patch.object(e, "_dead_span", lambda i: (10, 20)), \
+                mock.patch.object(e, "events_size", lambda: 0), mock.patch.object(e, "tierfs_metrics", lambda: {}), \
+                mock.patch.object(e, "_mkv_cues", lambda r: [(0.0, 0), (3600.0, 1000)]), mock.patch.object(e, "_range_read", fake_range), \
+                mock.patch.object(e, "_direct_play", fake_play), mock.patch.object(e, "waits_over", stop), mock.patch.object(e, "emit", lines.append), \
+                mock.patch.object(e.time, "sleep", lambda s: real_sleep(min(s, 0.02))):
+            with self.assertRaises(self.Stop):
+                e.sc_l()
+        return calls, lines, reads
+
+    @staticmethod
+    def good(v, read):  # a play that went well: first picture at once, a read over the lost bytes
+        import time
+        n, _ = read(0, 100)
+        v.got(time.time(), 30)
+        return 0, [(0, 100, "s")]
+
+    def failed(self, lines, what):
+        return [ln for ln in lines if ln.startswith("FAIL L") and what in ln]
+
+    def test_a_good_play_fails_nothing(self):
+        _, lines, _ = self.run_l(self.good, [])
+        for what in ("answered every read", "first picture", "covered the lost", "listed the viewer", "did not end"):
+            self.assertFalse(self.failed(lines, what), what)
+
+    def test_a_read_that_was_refused_once_is_a_fail_though_the_second_try_worked(self):
+        def script(v, read):
+            self.good(v, read)
+            read(0, 100)
+            return 0, [(0, 100, "s")]
+        _, lines, _ = self.run_l(script, [lambda n: dict(status=404, n=0, sha="")])
+        self.assertTrue(self.failed(lines, "answered every read"))
+
+    def test_a_cut_body_is_a_fail(self):
+        _, lines, _ = self.run_l(self.good, [lambda n: dict(status=206, n=n - 1, sha="x")])
+        self.assertTrue(self.failed(lines, "answered every read"))
+
+    def test_reads_that_die_at_the_end_are_a_stall(self):
+        import time
+
+        def script(v, read):
+            v.got(time.time() - 60, 12)  # 12 s of media came a minute ago: the buffer ran out 48 s ago
+            return 0, [(0, 100, "s")]
+        _, lines, _ = self.run_l(script, [])
+        self.assertTrue(self.failed(lines, "no wait longer than"))
+
+    def test_a_late_first_picture_is_a_fail(self):
+        import time
+
+        def script(v, read):
+            read(0, 100)
+            v.got(time.time() + 100, 30)
+            return 0, [(0, 100, "s")]
+        _, lines, _ = self.run_l(script, [])
+        self.assertTrue(self.failed(lines, "first picture"))
+
+    def test_no_session_listed_is_a_fail(self):
+        _, lines, _ = self.run_l(self.good, [], sessions=False)
+        self.assertTrue(self.failed(lines, "listed the viewer"))
+
+    def test_no_read_over_the_lost_bytes_is_a_fail(self):
+        import time
+
+        def script(v, read):
+            v.got(time.time(), 30)
+            return 0, [(500, 100, "s")]
+        _, lines, _ = self.run_l(script, [])
+        self.assertTrue(self.failed(lines, "covered the lost"))
+
+    def test_a_session_plex_ended_is_a_fail(self):
+        _, lines, _ = self.run_l(self.good, [], timeline_answer=b'<Response terminationCode="2006" terminationText="ended"/>')
+        self.assertTrue(self.failed(lines, "did not end"))
+
+    def test_the_stopped_report_comes_before_the_resume_point_reset_and_no_transcode_stop_is_sent(self):
+        calls, _, _ = self.run_l(self.good, [])
+        paths = [c[0] for c in calls]
+        stopped = [i for i, c in enumerate(calls) if c[0] == "/:/timeline" and c[1].get("state") == "stopped"]
+        self.assertEqual(len(stopped), 1)
+        self.assertEqual(calls[stopped[0]][1]["duration"], 3_600_000)
+        self.assertIn("time", calls[stopped[0]][1])
+        reset = [i for i, p in enumerate(paths) if p in ("/:/progress", "/:/unscrobble")]
+        self.assertTrue(reset and stopped[0] < reset[0])
+        self.assertTrue(all(i < stopped[0] for i, c in enumerate(calls) if c[0] == "/:/timeline" and c[1].get("state") != "stopped"))
+        self.assertFalse([p for p in paths if p.endswith("/stop")])
+
+    def test_the_reads_and_the_reports_come_from_one_player_and_one_session(self):
+        calls, _, reads = self.run_l(self.good, [])
+        hdr = next(c[2] for c in calls if c[0] == "/:/timeline")
+        self.assertEqual(reads[0][2], hdr["X-Plex-Client-Identifier"])
+        self.assertEqual(reads[0][3], (hdr["X-Plex-Session-Identifier"],))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -1852,17 +1852,38 @@ def sc_l():
     if not direct:
         params.update({"maxVideoBitrate": 8000, "videoResolution": "1920x1080", "videoQuality": 80})
     v = _Viewer()
-    gone_at, got = None, []
+    gone_at, got, tl = None, [], None
+    refused, listed, ended = [], [0], []  # mode 2: reads not answered in full; looks that found the session; session-ended answers
     blocked = {"since": None, "longest": 0.0, "stop": False}
     try:
         if direct == 2:
             cid, size = hdr["X-Plex-Client-Identifier"], _int(row["size"])
             part = _part(md)
+            raw = plex.raw
 
-            def read(start, length):  # the request a direct-play client sends
+            def watch_raw(path, *a, **k):  # a session Plex ended says so in its answer to a timeline report
+                st, body = raw(path, *a, **k)
+                if path == "/:/timeline" and (b"terminationCode" in body or b"terminationText" in body):
+                    ended.append(body[:120])
+                return st, body
+            plex.raw = watch_raw
+            looked = [0.0]
+
+            def look():  # Plex must list the viewer as a player of the row
+                if any((m.get("Session") or {}).get("id") == sid or (m.get("Player") or {}).get("machineIdentifier") == cid
+                       for m in plex.mc("/status/sessions").get("Metadata") or []):
+                    listed[0] += 1
+
+            def read(start, length):  # the request a direct-play client sends; asked again until it is whole
+                if time.time() - looked[0] > 10:
+                    looked[0] = time.time()
+                    look()
                 out = {}
-                _range_read(plex, part["key"], start, length, out, cid)
-                return (out.get("n", 0), out.get("sha")) if out.get("status") == 206 else (0, "")
+                _range_read(plex, part["key"], start, length, out, cid, sid)
+                if out.get("status") == 206 and out.get("n") == length:
+                    return length, out["sha"]
+                refused.append((out.get("status") or out.get("error") or "no answer", out.get("n", 0), length, round(start_s + v.played)))
+                return 0, ""
 
             def index_read(start, length):
                 out = {"buf": bytearray()}
@@ -1927,11 +1948,14 @@ def sc_l():
             return f"Plex lists it at {_int(ses[0].get('viewOffset')) / 1000:.0f}s" if ses else "Plex lists no session"
         m0 = tierfs_metrics()
         threading.Thread(target=watch_tierfs, name="e2e-l-tierfs", daemon=True).start()
-        threading.Thread(target=report_timeline, name="e2e-l-timeline", daemon=True).start()
+        tl = threading.Thread(target=report_timeline, name="e2e-l-timeline", daemon=True)
+        tl.start()
         seg_budget = _int(os.environ.get("E2E_SWAP_BUDGET_S"), 900)
         last_seen = time.time()
         if direct == 2:
             _, got = _direct_play(v, cues, a, size, end_s, read, budget_s=seg_budget)
+            look()
+            v.got(time.time(), 0)  # a wait still open when the play ends (reads that died) is a stall
         # the loop below is the HLS viewer; direct play (2) has none of its state
         while direct != 2 and i < len(segs) and start_s + v.played < end_s:
             room = v.ahead(time.time())
@@ -1974,11 +1998,30 @@ def sc_l():
               f"no wait longer than {max_stall:.0f}s after the start (longest {max([w for _, w in v.stalls] or [0]):.1f}s)")
         viewer_ok = (gone_at is None and reached >= min(end_s, to_s + 30)
                      and all(w <= max_stall for _, w in v.stalls))
+        if direct == 2:
+            bound = float(os.environ.get("E2E_L_TIERFS_WAIT_S") or 30)
+            check(scn, v.first_frame is not None and v.first_frame - t0 <= bound,
+                  f"the first picture came within {bound:g}s ({'none' if v.first_frame is None else f'{v.first_frame - t0:.0f}s'})")
+            check(scn, not refused, "Plex answered every read in full" + ("" if not refused else f" ({len(refused)} not: " + "; ".join(
+                f"{'HTTP ' if isinstance(w, int) else ''}{w}, {n} of {ln} bytes, at {sec}s" for w, n, ln, sec in refused[:5]) + ")"))
+            check(scn, any(b0 < hi and b0 + n > lo for b0, n, _ in got), f"a read covered the lost stretch (bytes {lo} to {hi})")
+            check(scn, listed[0] > 0, f"Plex listed the viewer's session while it played ({listed[0]} look(s))")
+            check(scn, not ended, "Plex did not end the viewer's session" + (f": {ended[0]!r}" if ended else ""))
     finally:
-        st, _ = plex.raw(base + "stop", {"session": sid}, hdr, timeout=30)
-        say("INFO", scn, f"transcode session stopped (HTTP {st})")
+        if direct != 2:
+            st, _ = plex.raw(base + "stop", {"session": sid}, hdr, timeout=30)
+            say("INFO", scn, f"transcode session stopped (HTTP {st})")
         blocked["stop"] = True
         time.sleep(5)  # a read still blocked when the session stopped counts its wait as it ends
+        if direct == 2:  # the player stops: it says where it was, once its reports have ended and before the resume point is put back
+            if tl:
+                tl.join(15)
+            room = v.buffered - v.played
+            pos = v.played if v.last is None else v.played + min(time.time() - v.last, room)
+            st, _ = plex.raw("/:/timeline", {"ratingKey": row["rating_key"], "key": f"/library/metadata/{row['rating_key']}",
+                                             "state": "stopped", "time": int((start_s + pos) * 1000),
+                                             "duration": int(dur_s * 1000), "hasMDE": 1}, hdr, timeout=10)
+            say("INFO", scn, f"the player stopped at {start_s + pos:.0f}s (HTTP {st})")
         # here, not after the wait for the whole file: a job that ends early must not leave the title on deck (the runner restores those)
         was, seen = _int(md.get("viewOffset")), _int(md.get("viewCount"))
         if was:  # the owner's own place in it
@@ -2594,15 +2637,15 @@ def sc_z():
 
 # ---- M: two streams at once -------------------------------------------------------------------
 
-def _range_read(plex, key, start, length, out, client):
+def _range_read(plex, key, start, length, out, client, session=None):
     """Read `length` bytes at `start` of a part through the server, the request a second direct-play
-    client makes. Fills `out`: status, n, sha, zero (1 MiB blocks of only zeros), secs, error."""
+    client makes (`session`: its session id, else the client id). Fills `out`: status, n, sha, zero (1 MiB blocks of only zeros), secs, error."""
     u = urllib.parse.urlparse(plex.base)
     t0, h, n, zero = time.time(), hashlib.sha256(), 0, 0
     conn = http.client.HTTPConnection(u.hostname, u.port or 80, timeout=_wait_s())
     try:
         conn.request("GET", key, headers={"X-Plex-Token": plex.token, "X-Plex-Client-Identifier": client,
-                                          "X-Plex-Session-Identifier": client, "Range": f"bytes={start}-{start + length - 1}"})
+                                          "X-Plex-Session-Identifier": session or client, "Range": f"bytes={start}-{start + length - 1}"})
         r = conn.getresponse()
         out["status"] = r.status
         while r.status in (200, 206) and n < length:
