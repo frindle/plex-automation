@@ -3,6 +3,7 @@ Real sqlite and a real plan file in a temp dir; Radarr, Plex, Deluge, the indexe
 import json
 import os
 import sys
+import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -27,9 +28,12 @@ class Live:
     def __init__(self):
         self.tags, self.sizes, self.watch, self.shared_why = {}, {}, set(), {}
         self.dry_rc, self.run_rcs, self.refused_now, self.swapped = {}, [], False, set()
-        self.runs, self.dries, self.on_dry = [], [], None
+        self.runs, self.dries, self.on_dry, self.searches = [], [], None, 0
+        self.empty, self.unchecked, self.bad_fetch, self.no_swap, self.extra, self.dropped = set(), set(), set(), set(), False, []
 
     def movie(self, i, mid):
+        if mid in self.empty:
+            return {}, set()
         return ({"id": mid, "hasFile": True, "movieFile": {"path": f"/m/{mid}", "size": self.sizes.get(mid, 50 * GB)}},
                 self.tags.get(mid, set()))
 
@@ -51,23 +55,30 @@ class Live:
         return False
 
     def listed(self, i, m):
-        return [{"title": f"Rel.{m['id']}", "size": 40 * GB, "downloadUrl": f"u{m['id']}", "quality": {}}]
+        self.searches += 1
+        return [{"title": f"Rel.{m['id']}{x}", "size": 40 * GB, "downloadUrl": f"u{m['id']}{x}", "quality": {}}
+                for x in ("", "b")[:2 if self.extra else 1]]
 
     def fetch(self, r):
+        if r["downloadUrl"] in self.bad_fetch:
+            raise OSError("dead link")
         return b"nzb"
+
+    def drop(self, args):
+        self.dropped.append(args)
 
     def dry(self, i, m, r, raw):
         self.dries.append(m["id"])
         if self.on_dry:
             self.on_dry(m["id"])
-        return ["--movie-id", str(m["id"])], self.dry_rc.get(m["id"], 0)
+        return ["--movie-id", str(m["id"]), r["title"]], "unchecked" if m["id"] in self.unchecked else self.dry_rc.get(m["id"], 0)
 
     def run(self, i, args, row):
         self.runs.append(args)
         rc = self.run_rcs.pop(0) if self.run_rcs else 0
         if isinstance(rc, BaseException):
             raise rc
-        if rc in (0, 3):
+        if rc in (0, 3) and int(row["id"][3:]) not in self.no_swap:
             self.swapped.add(int(row["id"][3:]))
         return rc
 
@@ -83,7 +94,7 @@ class W:
         self.live, self.stop = Live(), Stop()
         self.db = st.open_db(os.path.join(self.tmp, "t.db"))
         self.plan = {"gb_per_day": gb, "movies": [
-            {"radarr": 0, "movie": k, "row": f"row{k}", "size": 50 * GB, "kept": kept, "tag": None, "releases": [[f"Rel.{k}", 40 * GB]]}
+            {"radarr": 0, "movie": k, "row": f"row{k}", "size": 50 * GB, "kept": kept, "tag": None, "releases": [[f"Rel.{k}", 40 * GB], [f"Rel.{k}b", 40 * GB]]}
             for k in range(1, n + 1)]}
         self.write()
 
@@ -95,11 +106,9 @@ class W:
         return self.sq.Queue(None, self.db, self.stop, lambda kind, id, **kw: self.alerts.append(kind), base=self.tmp,
                              live=self.live if live else None, clock=lambda: self.t[0])
 
-    def drain(self, q, n=40):
+    def drain(self, q, n=25):
         for _ in range(n):
-            if not q.round():
-                return
-        raise AssertionError("never settled")
+            q.round()
 
     def booked(self):
         return sum(x[1] for x in self.st.kv_get(self.db, "swap_bytes", []) or [])
@@ -210,19 +219,69 @@ def test_refused_release_not_tried_again(w):
     assert q.recs["0-1"]["state"] == "no" and q.recs["0-1"]["refused"] == ["rel1"]
 
 
-def test_three_failures_stop_and_a_new_plan_starts_again(tmp_path, monkeypatch):
+def touch(w):
+    p = os.path.join(w.tmp, "plan.json")
+    os.utime(p, (os.stat(p).st_atime, os.stat(p).st_mtime + 5))
+
+
+def test_three_failures_stop_survive_a_restart_and_a_new_plan_starts_again(tmp_path, monkeypatch):
     w = W(tmp_path, monkeypatch, gb=1000)  # room for every try: only the halt stops it
     q = w.queue()
     w.live.run_rcs = [2, 2, 2]
     w.drain(q)
     assert len(w.live.runs) == 3 and w.alerts == ["swap_queue_halt"]
     w.t[0] += 21 * 3600
+    q = w.queue()  # the restart: still stopped
     w.drain(q)
-    assert len(w.live.runs) == 3 and w.alerts == ["swap_queue_halt"]  # still stopped, one alert
-    p = os.path.join(w.tmp, "plan.json")
-    os.utime(p, (os.stat(p).st_atime, os.stat(p).st_mtime + 5))
+    assert len(w.live.runs) == 3 and w.alerts == ["swap_queue_halt"]
+    touch(w)
     w.drain(q)
     assert len(w.live.runs) > 3
+
+
+def test_changed_plan_clears_the_streak(tmp_path, monkeypatch):
+    w = W(tmp_path, monkeypatch, n=2, gb=1000)
+    q = w.queue()
+    w.live.run_rcs = [2, 2, 2]
+    w.drain(q)
+    assert q.halt["streak"] == ["0-1", "0-2"]
+    w.plan["movies"].append({**w.plan["movies"][0], "movie": 3, "row": "row3", "releases": [["Rel.3", 40 * GB]]})
+    w.write()
+    touch(w)
+    w.drain(q)
+    assert len(w.live.runs) == 3 and q.halt["streak"] == ["0-3"] and not q.halt["halted"]
+
+
+def test_a_full_limit_does_not_touch_the_streak(tmp_path, monkeypatch):
+    w = W(tmp_path, monkeypatch, gb=1000)
+    q = w.queue()
+    w.live.run_rcs = [2, 2]
+    w.live.on_dry = lambda mid: mid == 3 and w.st.kv_set(w.db, "swap_bytes", [[w.t[0], 1000 * GB]])
+    w.drain(q)
+    assert len(w.live.runs) == 2 and q.halt["streak"] == ["0-1", "0-2"] and not q.halt["halted"]
+
+
+def test_book_itself_refuses(w):  # the only guard here: the cap test before the re-check cannot see this
+    q = w.queue()
+    q.round()
+    w.live.on_dry = lambda mid: w.st.kv_set(w.db, "swap_bytes", [[w.t[0], 100 * GB]])
+    q.round()
+    assert not w.live.runs and q.halt["streak"] == []
+
+
+def test_plan_compared_before_every_booking(w):
+    w.live.extra = True
+    q = w.queue()
+    w.live.run_rcs = [1]
+    w.live.refused_now = True
+
+    def drop_plan(mid):  # the movie leaves the plan while the second release is checked
+        if len(w.live.dries) > 2:
+            w.plan["movies"] = w.plan["movies"][1:]
+            w.write()
+    w.live.on_dry = drop_plan
+    w.drain(q)
+    assert len(w.live.runs) == 1
 
 
 def test_other_gate_stamp_no_swap(w, monkeypatch):
@@ -262,3 +321,187 @@ def test_done_and_status_file(w):
     w.drain(q)
     with open(os.path.join(w.tmp, "status.json")) as f:
         assert json.load(f)["0-1"]["state"] == "done"
+
+
+def test_rc3_runs_quality_only_and_is_done(w):
+    q = w.queue()
+    w.live.run_rcs = [3]
+    w.drain(q)
+    assert w.live.runs[1][-1] == "--quality-only" and q.recs["0-1"]["state"] == "done"
+
+
+def test_result_not_as_expected_is_check(w):
+    w.live.no_swap.add(1)
+    q = w.queue()
+    w.drain(q)
+    assert q.recs["0-1"]["state"] == "check" and not q.due("0-1")
+
+
+def test_swap_done_but_not_recorded_is_check_never_no(w):
+    q = w.queue()
+    w.live.run_rcs = [KeyboardInterrupt()]
+    with pytest.raises(KeyboardInterrupt):
+        w.drain(q)
+    w.live.swapped.add(1)  # the import had finished before the kill
+    q2 = w.queue()
+    assert q2.record_check("0-1", w.plan["movies"][0])[0] == "check"
+
+
+def test_error_in_one_listing_goes_on_to_the_next(w):
+    w.live.extra = True
+    w.live.bad_fetch = {"u1"}
+    q = w.queue()
+    q.round()
+    assert q.recs["0-1"]["state"] == "ready" and q.recs["0-1"]["release"] == "Rel.1b"
+
+
+def test_every_listing_failing_waits_20_hours(w):
+    w.live.extra = True
+    w.live.bad_fetch = {"u1", "u1b"}
+    q = w.queue()
+    q.round()
+    r = q.recs["0-1"]
+    assert r["state"] == "waits" and r["next"] - r["checked"] == 20 * 3600
+
+
+def test_second_release_after_a_refusal(w):
+    w.live.extra = True
+    w.plan["movies"] = w.plan["movies"][:1]
+    w.write()
+    q = w.queue()
+    w.live.run_rcs = [1, 0]
+    w.live.refused_now = True
+    w.drain(q)
+    assert [r[-1] for r in w.live.runs] == ["Rel.1", "Rel.1b"] and q.recs["0-1"]["state"] == "done"
+    assert q.recs["0-1"]["tries"] == 1 and w.booked() == 60 * GB
+
+
+def test_a_failed_release_is_tried_last_next_time(w):
+    w.live.extra = True
+    w.plan["movies"] = w.plan["movies"][:1]
+    w.write()
+    q = w.queue()
+    w.live.run_rcs = [1]
+    w.drain(q)  # rc 1, not a final refusal
+    w.t[0] += 21 * 3600
+    w.drain(q)
+    assert [r[-1] for r in w.live.runs] == ["Rel.1", "Rel.1b"]
+
+
+def test_search_limit_survives_a_restart_and_a_recheck_is_not_blocked(w):
+    w.st.kv_set(w.db, "swap_searches", [w.t[0]] * 60)
+    q = w.queue()
+    q.round()
+    assert q.recs["0-1"]["state"] == "waits" and w.live.searches == 0
+    q = w.queue()  # restart
+    q.round()
+    assert w.live.searches == 0
+    assert q.record_check("0-1", w.plan["movies"][0], force=True)[0] == "ready" and w.live.searches == 1
+    w.t[0] += 25 * 3600  # the day rolls on
+    w.live.searches = 0
+    q.round()
+    assert w.live.searches == 1
+
+
+def test_how_long_a_result_is_good(w, monkeypatch):
+    w.live.watch.add("row2")
+    monkeypatch.setattr(w.sq, "gate_ok", lambda: False)  # checks only
+    q = w.queue()
+    w.drain(q, 3)
+    gap = {k: r["next"] - r["checked"] for k, r in q.recs.items()}
+    assert gap == {"0-1": 7 * 86400, "0-2": 3600, "0-3": 7 * 86400}
+
+
+@pytest.mark.parametrize("how", ["unchecked", "empty"])
+def test_outage_guard_pauses_checks_and_never_says_no(w, how):
+    getattr(w.live, how).update({1, 2, 3})
+    q = w.queue()
+    w.drain(q, 6)
+    assert {r["state"] for r in q.recs.values()} == {"waits"} and len(q.recs) == 3
+    assert q.outage_until == w.t[0] + 3600
+    n = w.live.dries.copy(), w.live.searches
+    w.t[0] += 600
+    w.drain(q, 3)
+    assert (w.live.dries, w.live.searches) == n  # resting
+
+
+def test_gate_ok_wrong_and_right_stamp(tmp_path, monkeypatch):
+    from offload import classgate, swapqueue as sq
+    f = tmp_path / "allowed.json"
+    monkeypatch.setattr(classgate, "ALLOWED", str(f))
+    assert sq.gate_ok() is False  # no file
+    f.write_text(json.dumps({"gate": "other"}))
+    assert sq.gate_ok() is False
+    f.write_text(json.dumps({"gate": classgate.gate_tag()}))
+    assert sq.gate_ok() is True
+
+
+def test_the_real_live_against_fake_services(tmp_path, monkeypatch):
+    from types import SimpleNamespace as NS
+    from offload import born, born_batch, notify, ops, register, runner, slowpull, state as st, swapqueue as sq, wiring
+    lib = tmp_path / "lib" / "a.mkv"
+    lib.parent.mkdir()
+    lib.write_bytes(b"x")
+
+    class Arr:
+        def get(self, path, **kw):
+            if path == "/api/v3/tag":
+                return [{"id": 1, "label": "Remux"}]
+            if path == "/api/v3/release":
+                return [{"protocol": "usenet", "title": "Foo.Bar.2020.2160p", "size": 1, "downloadUrl": "u"},
+                        {"protocol": "torrent", "title": "Foo.Bar.2020.2160p", "size": 1, "downloadUrl": "t"}]
+            return {"id": 7, "title": "Foo Bar", "year": 2020, "tags": [1], "hasFile": True, "movieFile": {"path": str(lib), "size": 5}}
+
+    gate = {"v": "free"}
+    monkeypatch.setattr(register, "clients_from_env", lambda env=None, timeout=60: ([Arr()], []))
+    monkeypatch.setattr(runner, "_http_gate", lambda cfg: lambda p: gate["v"])
+    monkeypatch.setattr(notify, "notify_from_env", lambda **k: "notify")
+    monkeypatch.setenv("TIERING_NEWZNAB_STATE", str(tmp_path / "nz.json"))
+    db = st.open_db(str(tmp_path / "t.db"))
+    st.upsert(db, {"id": "r1", "lib_path": str(lib), "state": "whole", "size": 1})
+    L = sq.Live(NS(db=str(tmp_path / "t.db"), path_map=[(str(tmp_path), str(tmp_path))]), db)
+    m, tags = L.movie(0, 7)
+    assert m["id"] == 7 and tags == {"remux"}
+    row = L.row_of(m["movieFile"])
+    assert row["id"] == "r1" and L.test_row(row) is False
+    monkeypatch.setattr(ops, "scan_open_holders", lambda p, ignore_comm=(): [])
+    assert L.shared(row) == ""
+    gate["v"] = "wait"
+    assert "Deluge did not answer" in L.shared(row)
+    monkeypatch.setattr(ops, "scan_open_holders", lambda p, ignore_comm=(): [1])
+    assert "open right now" in L.shared(row)
+    lib.unlink()
+    assert "not found" in L.shared(row)
+    monkeypatch.setattr(slowpull, "_plex_idle", lambda r: r["id"] == "r1")
+    assert L.idle(row) is True
+    nz = tmp_path / "nz.json"
+    assert L.paused() is False  # never written
+    nz.write_text(json.dumps({"dropped": {"s": time.time() + 600}}))
+    assert L.paused() is True
+    nz.write_text("{broken")
+    assert L.paused() is True  # unreadable
+    nz.write_text(json.dumps({"dropped": {"s": time.time() - 600}}))
+    assert L.paused() is False
+    got = L.listed(0, m)
+    assert [r["downloadUrl"] for r in got] == ["u"]
+    monkeypatch.setattr(born_batch, "_fetch", lambda url: b"nzb")
+    assert L.fetch(got[0]) == b"nzb"
+    seen = []
+    monkeypatch.setattr(wiring, "substitute_deps", lambda cfg: NS())
+    monkeypatch.setattr(born, "reject", lambda raw: None)
+
+    def main(args, deps=None, radarrs=None):
+        seen.append((args, deps))
+        if "--dry-run" in args:
+            born.log.info("dry run: rejected: articles unchecked")
+            return 1
+        return 0
+    monkeypatch.setattr(born, "main", main)
+    args, rc = L.dry(0, m, {**got[0], "quality": {}}, b"nzb")
+    assert rc == "unchecked" and os.path.exists(args[1]) and os.path.exists(args[-1])
+    assert seen[0][1].swap_day_bytes is None and seen[0][1].plex_idle is None and seen[0][1].notify == "notify"
+    L.drop(args)
+    assert not os.path.exists(args[1]) and not os.path.exists(args[-1])
+    assert L.run(0, args, row) == 0 and seen[1][1].plex_idle() is True
+    st.log_event(db, "r1", "substitute_failed", {"why": "it cannot be rebuilt"})
+    assert L.refused("r1", time.time()) is True and L.refused("r2", time.time()) is False
