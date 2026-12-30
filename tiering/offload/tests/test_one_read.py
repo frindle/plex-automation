@@ -183,7 +183,7 @@ def test_runner_hands_the_prescan_to_qualify_and_drops_it_when_qualify_refuses(t
     monkeypatch.setattr(rops, "prescan_open", lambda *a, **k: ps)
     real = w._qualify
     w.qualify_ok = False
-    w.runner.deps.qualify = lambda row: seen.append(row.get("prescan")) or real(row)
+    w.runner.deps.qualify = lambda row: seen.append(row.get("prescan")()) or real(row)
     w.run()
     assert seen == [ps] and "a" * 20 not in rops._PRESCANS
     assert not os.path.exists(ops.subkeep.path_for(str(tmp_path / f"{ID}.mkv"), ID) + ".tmp")

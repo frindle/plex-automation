@@ -2271,8 +2271,12 @@ def _qualify(row: dict, noted: list, *, laps: list, reader, importer, indexers, 
             t.start()
             bg[:] = [t, quit_ev]
             try:
+                try:  # opened only now that a read is certain; whatever it does never changes the verdict
+                    sink = row["prescan"]() if row.get("prescan") else None
+                except Exception:  # noqa: BLE001
+                    sink = None
                 local, verdict = hash_local_par2(str(lib_path), local_size_of(lib_path), plan, stop,
-                                                 **({"sink": row["prescan"]} if row.get("prescan") else {}))
+                                                 **({"sink": sink} if sink else {}))
             except OSError as e:
                 return fail("hash", "local_unreadable", error=type(e).__name__)
             lap("read")

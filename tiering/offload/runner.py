@@ -6450,9 +6450,8 @@ class Runner:
                 self.own_read.add(id)
             from . import substitute as sub
             # qualify's read of the file also makes the offload's scan, when nothing about the file or its plan changes
-            ps = ops.prescan_open(id, disk, ls.st_size, head_frac)
             q = self.deps.qualify({**row, "lib_path": disk, "bad_sources": st.kv_get(db, f"{sub.BAD_KEY}:{id}"),
-                                   **({"prescan": ps} if ps else {})})
+                                   "prescan": lambda: ops.prescan_open(id, disk, ls.st_size, head_frac)})
             read = int(getattr(q, "read_bytes", 0) or 0)
             if read:  # a whole-upload read (a download) counts against the night's cap, whatever the verdict
                 with self.mu:
