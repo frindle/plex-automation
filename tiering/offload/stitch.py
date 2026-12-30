@@ -5902,6 +5902,14 @@ def rebuild_blockers(path, walk=True):
         if gap > CUE_HOLE_MAX_S:
             return (f"video cues stop at {last:.0f} s of {dur:.0f} s" if at == last and dur > 0 and gap == dur - last
                     else f"video cue gap of {gap:.0f} s at {at:.0f} s") + (f" (cluster walk failed: {walk_err})" if walk_err else "")
+        if walk:  # lost_blocker asks this again with the real cut, but only after the whole qualify; a file's state, no format (walk=False)
+            cues = m.vcues()
+            try:
+                MkvLayout(path, hole=(cues[len(cues) // 2][1], cues[-1][1])).f.close()
+            except OSError as e:
+                return "unreadable (%s)" % type(e).__name__
+            except Exception:  # noqa: BLE001
+                return "index not named in the header: its stub could not be opened"
         for t in tr:  # a 7.1 sync the plan cannot make ours from: the file's first major sync says the layout (after the cue checks: the read stops at a cue)
             if t["codec"] == "A_TRUEHD" and t["ch"] == 8 and (
                     pre := [x for x in window_packets(m, 0, 2, want={t["number"]}).get(t["number"], []) if frame_sync(t["codec"], x[2])]):

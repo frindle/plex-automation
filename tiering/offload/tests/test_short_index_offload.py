@@ -89,6 +89,18 @@ def test_a_header_refusal_comes_before_the_walk_and_the_walk_is_once_per_file(tm
     assert len(n) == 1
 
 
+def test_an_index_the_header_does_not_name_is_refused_before_the_qualify(tmp_path):
+    p = str(tmp_path / "id1.mkv")
+    make_mkv(p, n_clusters=40, dur=80000.0)
+    assert sx.rebuild_blockers(p) is None
+    with open(p, "r+b") as f:  # the SeekHead's entry for the Cues now names Tags: only a walk over the clusters finds them
+        f.seek(f.read().index(sx.enc_id(sx.CUES)))
+        f.write(sx.enc_id(0x1254C367))
+    assert len(sx.MkvLayout(p).vcues()) == 40
+    assert sx.rebuild_blockers(p) == "index not named in the header: its stub could not be opened"
+    assert sx.rebuild_blockers(p, walk=False) is None  # the format watch: no new format
+
+
 def test_a_stop_ends_the_walk_and_a_failed_walk_is_not_remembered(tmp_path, monkeypatch):
     p = short_index(tmp_path)
     substitute.STOP.set()
