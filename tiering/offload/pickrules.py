@@ -72,8 +72,8 @@ def judge(rec, rel, edition_of, language_tags, frac=0.8):
     if UPSCALE.search(t) and not UPSCALE.search(rec.get("name") or ""): lost.append("upscale")
     src = rec.get("res") or 0
     if src and res and res < src: lost.append(f"{res}p")
-    elif not res: unk.append("res?")
-    elif src and res > src: gain.append(f"{res}p")
+    elif not (src and res): unk.append("res?")
+    elif res > src: gain.append(f"{res}p")
     ol, nl = own_layers(o), name_layers(t)
     for layer in sorted(ol - nl):
         if layer == "hdr" and "dv" in nl: unk.append("hdr10?")  # a DV name often carries HDR10 too; the probe tells

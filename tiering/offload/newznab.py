@@ -224,7 +224,7 @@ _RES = re.compile(r"(?<![0-9])(2160|1080|720|576|480)[pi]?(?![0-9])", re.I)
 
 def parse_resolution(title: str) -> int:
     """Vertical resolution from a release title; 0 when it does not say."""
-    m = re.search(r"(?i)(?<![0-9])(2160|1080|720|576|480)[pi](?![a-z0-9])", title)  # "UHD.BluRay.1080p" is a 1080p encode
+    m = re.search(r"(?i)(?<![0-9])(2160|1080|720|576|480)[pi]", title)  # "UHD.BluRay.1080p" is a 1080p encode
     if not m and re.search(r"(?i)(?<![a-z0-9])(4k|uhd)(?![a-z0-9])", title):
         return 2160
     m = m or _RES.search(title)

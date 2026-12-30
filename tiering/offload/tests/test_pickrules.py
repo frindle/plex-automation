@@ -78,3 +78,7 @@ def test_web_dl_is_not_dual_language():
     for name, english in (("X.2020.German.1080p.WEB-DL.x264-GRP", False), ("X 2020 German 1080p WEB DL x264", False),
                           ("X.2020.German.DL.1080p.WEB-DL.x264-GRP", True), ("X.2020.1080p.WEB-DL.x264-GRP", True)):
         assert name_english(name, lg(name, "")) is english, name
+
+
+def test_our_unknown_resolution_is_never_taken_as_settled():
+    assert "res?" in judge(dict(REC, res=0), UP, ed, lg)[1]
