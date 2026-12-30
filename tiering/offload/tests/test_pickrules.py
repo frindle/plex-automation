@@ -33,6 +33,12 @@ def test_lossy_and_smaller():
     assert "2.0ch" in lost and "lossy" in lost and "smaller" in lost
 
 
+def test_a_tiny_copy_is_smaller_at_a_higher_resolution_too():
+    tiny = ["AVP.2004.2160p.BluRay.HDR10.x265.DTS-HD.MA.5.1-GRP", 2160, 3e9]
+    assert judge(REC, tiny, ed, lg)[0] == ["smaller"]
+    assert not judge(REC, [tiny[0], 2160, 9e9], ed, lg)[0]
+
+
 def test_hdr_layers():
     hd = dict(REC, ours={"audioCodec": "EAC3", "audioChannels": 5.1, "videoDynamicRangeType": "DV HDR10"},
               res=2160, name="X.2160p.DV.HDR.DDP5.1")

@@ -89,6 +89,7 @@ def judge(rec, rel, edition_of, language_tags, frac=0.8):
     elif ns["atmos"] and not os_["atmos"]: gain.append("Atmos")
     if REMUX.search(t) and not REMUX.search(rec.get("name") or ""): gain.append("Remux")
     ours_h = h264_size(rec.get("size") or 0, rec.get("name") or "")
-    if size and ours_h and (not res or not src or res == src) and h264_size(size, t) < frac * ours_h: lost.append("smaller")
+    # also at a higher resolution: a 2.4 GB 2160p re-encode is no gain over our 7 GB 1080p file
+    if size and ours_h and h264_size(size, t) < frac * ours_h: lost.append("smaller")
     return lost, unk, gain
 
