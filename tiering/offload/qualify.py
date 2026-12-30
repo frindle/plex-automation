@@ -135,6 +135,7 @@ class QualifyResult:
     fields: dict = field(default_factory=dict)  # files columns only
     steps: dict = field(default_factory=dict)   # per-step detail, for logs
     read_bytes: int = 0  # whole-file remote read this qualify started (the file's size), whatever the verdict
+    back_in: float | None = None  # seconds until every dropped indexer answers again; None: none is dropped
 
 
 def resolution_floor(src_res: int) -> int:
@@ -1768,7 +1769,8 @@ def _qualify(row: dict, noted: list, *, laps: list, reader, importer, indexers, 
 
     def fail(step: str, reason: str, **info) -> QualifyResult:
         steps[step] = {"ok": False, **info}
-        return QualifyResult(False, [reason], fields, steps, read[0])
+        back = getattr(indexers, "back_in", None) if reason.endswith("_unsure") else None
+        return QualifyResult(False, [reason], fields, steps, read[0], back() if back else None)
 
     try:
         local_size = os.path.getsize(str(row.get("lib_path") or ""))

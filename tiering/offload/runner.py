@@ -6243,14 +6243,17 @@ class Runner:
         reasons = list(q.reasons)
         if n is None:
             return
+        now = max(now, self.clock())  # the qualify may have taken minutes since the caller's now
+        # an indexer that said when it answers again (a 429) ends the wait then, not a full delay later
+        wait = min(UNSURE_RETRY, getattr(q, "back_in", None) or UNSURE_RETRY)
         rwhy = str((steps.get("restore") or {}).get("why") or "")
         if reasons == ["restore_check_unsure"] and rwhy.startswith("indexers"):
             # the indexers could not answer after the NZB was found: no retry (the row stays
             # tried), but no other candidate is started for a while either
             with self.mu:
-                n["indexers_hold"] = now + UNSURE_RETRY
+                n["indexers_hold"] = now + wait
                 self._save_night()
-            log.info("demotes paused %d min: the indexers could not answer (%s)", UNSURE_RETRY // 60, rwhy)
+            log.info("demotes paused %d min: the indexers could not answer (%s)", wait // 60, rwhy)
             return
         # grab_failed counts the row's own failed nights; grab_cap (qualify fetched its last
         # NZB with listings left) is the row's own too: the next night, not the indexers' hold
@@ -6266,12 +6269,12 @@ class Runner:
             tries = (tries if start == n["start"] else 0) + 1
             last = tries >= UNSURE_TRIES
             if who == "indexers":  # the other candidates would meet the same indexers: wait out the retry delay
-                n["indexers_hold"] = now + UNSURE_RETRY
+                n["indexers_hold"] = now + wait
                 self._save_night()
             if last:
                 self.unsure_retry[id] = (n["start"], tries, 0.0)
             else:
-                self.unsure_retry[id] = (n["start"], tries, now + UNSURE_RETRY)
+                self.unsure_retry[id] = (n["start"], tries, now + (wait if who == "indexers" else UNSURE_RETRY))
                 if id in n.get("tried", []):
                     n["tried"].remove(id)
                     self._save_night()
@@ -6280,7 +6283,7 @@ class Runner:
                 self._once("altmount_unreachable", f"night {n['start']}", tries=tries, error=why)
             return
         log.info("demote %s: %s could not answer (%s); trying again in %d min (try %d of %d tonight)",
-                 id, who, why, UNSURE_RETRY // 60, tries + 1, UNSURE_TRIES)
+                 id, who, why, (wait if who == "indexers" else UNSURE_RETRY) // 60, tries + 1, UNSURE_TRIES)
 
     def _grab_pending(self, row, fresh=False) -> bool:
         """The arr has a grab or an import queued for the item (an upgrade on its way: the file

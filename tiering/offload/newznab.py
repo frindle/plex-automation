@@ -1074,6 +1074,13 @@ class NewznabClient:
             self._last_req[name] = now + wait  # the slot is taken here, so the spacing is the same
             return wait
 
+    def back_in(self) -> float | None:
+        """Seconds until the last dropped indexer may be asked again; None when none is dropped."""
+        with self._sync():
+            now = self._clock()
+            left = [t - now for ix in self.indexers if (t := self._dropped_until.get(ix.name, now)) > now]
+        return max(left, default=None)
+
     def _note(self, name: str, err: NewznabError | None) -> None:
         """Track consecutive errors; drop the indexer on the third, or at once on a 429.
 

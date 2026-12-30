@@ -35,6 +35,7 @@ def test_search_error_on_every_indexer_is_nzb_unsure(tmp_path):
 
 
 def _rig(tmp_path, monkeypatch, result):
+    tmp_path.mkdir(exist_ok=True)
     rig = Rig(tmp_path, monkeypatch)
     lib = tmp_path / "movie.mkv"
     lib.write_bytes(b"x" * 64)
@@ -82,6 +83,33 @@ def test_nzb_unsure_is_tried_again_later_tonight_up_to_the_cap(tmp_path, monkeyp
         assert not [e for e in st.events(rig.db) if e["kind"] == "qualify_failed"]
     finally:
         rig.close()
+
+
+def test_the_hold_ends_when_the_rate_limited_indexer_is_back(tmp_path, monkeypatch):
+    """12-30: a 429 with 'come back in an hour' held every demote in 45 min steps, past the return."""
+    for back, wait in ((300.0, 300.0), (90000.0, runner.UNSURE_RETRY), (None, runner.UNSURE_RETRY)):
+        res = _unsure("partial search")
+        res.back_in = back
+        rig, id, _ = _rig(tmp_path / str(back), monkeypatch, res)
+        try:
+            now = rig.clock()
+            rig.runner._demote_one(rig.db, id, now)
+            assert rig.runner._tonight(now)["indexers_hold"] == now + wait
+            assert rig.runner.unsure_retry[id][2] == now + wait
+        finally:
+            rig.close()
+
+
+def test_back_in_is_the_last_dropped_indexer(tmp_path):
+    t = [1000.0]
+    c = nz.NewznabClient([nz.Indexer(n, "http://127.0.0.1:9/api", "k") for n in ("a", "b")],
+                         clock=lambda: t[0], wall=lambda: t[0])
+    assert c.back_in() is None
+    c._note("a", nz.RateLimited(retry_after=60))
+    c._note("b", nz.RateLimited(retry_after=600))
+    assert c.back_in() == 600
+    t[0] += 700
+    assert c.back_in() is None
 
 
 def test_grab_failed_is_not_retried_the_same_night(tmp_path, monkeypatch):
