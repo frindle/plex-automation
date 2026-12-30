@@ -8,9 +8,8 @@ import os
 
 import pytest
 
-from offload import runner as rn  # the copy Rig runs
 from test_qualify import IDS, World
-from test_runner_contract import Rig
+from test_runner_contract import Rig, runner as rn
 from test_usenet_read import post
 from tiering.offload import newznab as nz
 from tiering.offload import qualify as q
