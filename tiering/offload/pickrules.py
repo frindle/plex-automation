@@ -55,8 +55,9 @@ def name_sound(t):
     chs = [int(a) + int(b) / 10 for a, b in CH.findall(t)]
     return {"ch": max(chs) if chs else None, "lossless": bool(LOSSLESS.search(t)), "atmos": bool(ATMOS.search(t))}
 
-def h264_size(size, t):
-    return size * (2 if HEVC.search(t) else 1)
+def h264_size(size, t, res=0, layers=()):
+    """2160p and HDR video is HEVC (or newer) even when the name does not say so."""
+    return size * (2 if HEVC.search(t) or (res or 0) >= 2160 or layers else 1)
 
 def judge(rec, rel, edition_of, language_tags, frac=0.8):
     """(lost, unknown, gained) for one listing against our file: lists of axis words."""
@@ -88,8 +89,8 @@ def judge(rec, rel, edition_of, language_tags, frac=0.8):
     if os_["atmos"] and not ns["atmos"]: lost.append("no Atmos")
     elif ns["atmos"] and not os_["atmos"]: gain.append("Atmos")
     if REMUX.search(t) and not REMUX.search(rec.get("name") or ""): gain.append("Remux")
-    ours_h = h264_size(rec.get("size") or 0, rec.get("name") or "")
-    # also at a higher resolution: a 2.4 GB 2160p re-encode is no gain over our 7 GB 1080p file
-    if size and ours_h and h264_size(size, t) < frac * ours_h: lost.append("smaller")
+    ours, up = rec.get("size") or 0, bool(src and res and res > src)
+    # plain bytes at a higher resolution: a 3 GB 2160p re-encode is no gain over our 7 GB 1080p file
+    if size and ours and (size < frac * ours if up else h264_size(size, t, res, nl) < frac * h264_size(ours, rec.get("name") or "", src, ol)): lost.append("smaller")
     return lost, unk, gain
 

@@ -34,9 +34,16 @@ def test_lossy_and_smaller():
 
 
 def test_a_tiny_copy_is_smaller_at_a_higher_resolution_too():
-    tiny = ["AVP.2004.2160p.BluRay.HDR10.x265.DTS-HD.MA.5.1-GRP", 2160, 3e9]
+    tiny = ["AVP.2004.2160p.BluRay.HDR10.x265.DTS-HD.MA.5.1-GRP", 2160, 5e9]
     assert judge(REC, tiny, ed, lg)[0] == ["smaller"]
     assert not judge(REC, [tiny[0], 2160, 9e9], ed, lg)[0]
+
+
+def test_two_2160p_files_compare_by_plain_size_even_when_our_name_hides_the_codec():
+    uhd = dict(REC, ours=dict(REC["ours"], videoDynamicRangeType="HDR10"), res=2160, size=28e9, name="X.2160p.HDR.DTS-HD.MA.5.1")
+    new = ["X.2160p.UHD.BluRay.HDR.DTS-HD.MA.5.1.x265-GRP", 2160, 15e9]
+    assert judge(uhd, new, ed, lg)[0] == ["smaller"]
+    assert not judge(uhd, [new[0], 2160, 24e9], ed, lg)[0]
 
 
 def test_hdr_layers():
