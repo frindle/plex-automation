@@ -642,6 +642,32 @@ check "the torrent file it shares stays too" onglacier "$D/Movie/m.mkv"
 check "nothing of it on disk2" test ! -e "$M/disk2/.stubs"
 check "another torrent still moves" src disk2 "$D/Other/o.mkv"
 
+# offload_link_case NAME OVERRIDE: Movie gets a link in .stubs (no .held) at some moment, Other never does
+offload_link_case() {
+  setup "$1"; evict_cfg
+  mkf disk1 "$D/Movie/m.mkv" 300 5
+  mkf disk1 "$D/Other/o.mkv" 300 5
+  mkdir -p "$M/disk1/.stubs"
+  printf 'seeding\t/%s/Movie\nseeding\t/%s/Other\n' "$D" "$D" >"$R/active.tsv"
+  link_it() { [ -e "$M/disk1/.stubs/43" ] || ln "$M/disk1/$D/Movie/m.mkv" "$M/disk1/.stubs/43"; }
+  export D; export -f link_it
+  [ -n "$2" ] || link_it
+  EXTRA_OVR="$EVICT_GATE_OVR
+$2"
+  out="$(run --apply)"
+  EXTRA_OVR=""; export EXTRA_OVR
+  check "the offload's link stays on disk1" onglacier .stubs/43
+  check "the file it belongs to stays too" onglacier "$D/Movie/m.mkv"
+  check "no copy of the file on disk2" test ! -e "$M/disk2/$D/Movie/m.mkv"
+  check "no .stubs on disk2" test ! -e "$M/disk2/.stubs"
+  check "another torrent still moves" src disk2 "$D/Other/o.mkv"
+}
+offload_link_case evict_running_offload_link_stays ''
+offload_link_case evict_offload_link_made_after_the_scan 'turbo_on() { link_it; }'
+echo "$out" | grep -q 'link outside this unit' && ok || bad "names the late link: $out"
+offload_link_case evict_offload_link_made_during_the_copy 'rsync() { command rsync "$@" || return; case "$*" in *Movie*) link_it ;; esac; }'
+echo "$out" | grep -q 'source changed during copy' && ok || bad "names the link made during the copy: $out"
+
 setup evict_hot_roots_move_databases_stay
 evict_cfg
 mkf disk1 data/Documents/notes.txt 100 3

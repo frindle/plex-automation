@@ -552,7 +552,7 @@ build_evict_candidates() {
     function extof(b,   e) { if (index(b, ".") == 0) return ""; e = b; sub(/^.*\./, "", e); return e }
     function why(rel, hot,   n, a, i, j, b, e) {
       n = split(tolower(rel), a, "/")
-      if (a[n] ~ /\.held$/) return "kept old copy of a swap"       # moving it would make the swap impossible to undo
+      if (a[1] == ".stubs") return "linked into Plex offload folder"   # a running offload or the kept old copy of a swap: the link must stay on this disk
       if (n >= 2 && (a[2] in nv)) return "never-touch folder"
       for (i = 1; i <= n; i++) {
         for (j = 1; j <= nxc; j++) if (index(a[i], xc[j])) return "never-touch folder"
@@ -616,8 +616,9 @@ build_evict_candidates() {
 move_unit() {
   local dk="$1" to="$2"; shift 2
   turbo_on
-  local p rel dest pre sz mt ino i
+  local p rel dest pre sz mt ino i n
   local -a src=() dst=() before=() rsrc=() atimes=()
+  local -A names=()
   pre="$MNT/$dk/"
   for p in "$@"; do
     rel="${p#"$pre"}"
@@ -627,14 +628,20 @@ move_unit() {
     fi
     if [ ! -f "$p" ]; then SKIP_REASON="source vanished"; return 3; fi
     src+=("$p"); dst+=("$dest"); rsrc+=("$pre./$rel")
-    before+=("$(stat -c '%s %Y %i' "$p")"); atimes+=("$(stat -c '%X' "$p")")   # before anything reads it
+    before+=("$(stat -c '%s %Y %i %h' "$p")"); atimes+=("$(stat -c '%X' "$p")")   # before anything reads it
+  done
+  # every name of a file must be in the unit: Plex offload may have linked it into .stubs since the scan
+  for i in "${!before[@]}"; do read -r _ _ ino _ <<<"${before[$i]}"; names[$ino]=$((${names[$ino]:-0} + 1)); done
+  for i in "${!before[@]}"; do
+    read -r _ _ ino n <<<"${before[$i]}"
+    [ "${names[$ino]}" = "$n" ] || { SKIP_REASON="the file has a link outside this unit (new since the scan)"; return 3; }
   done
   if any_open "${src[@]}"; then SKIP_REASON="file is open (re-checked before copy)"; return 3; fi
   if ! rsync $RSYNC_FLAGS -R "${rsrc[@]}" "$MNT/$to/" 2>"$TMP/rsync.err"; then
     FAIL_REASON="rsync copy failed: $(head -c 200 "$TMP/rsync.err" | tr '\n' ' ')"; rm -f -- "${dst[@]}"; return 1
   fi
   for i in "${!src[@]}"; do
-    read -r sz mt ino <<<"${before[$i]}"
+    read -r sz mt ino _ <<<"${before[$i]}"
     if [ "$(stat -c '%s' "${dst[$i]}" 2>/dev/null)" != "$sz" ]; then
       FAIL_REASON="size mismatch after copy"; rm -f -- "${dst[@]}"; return 1
     fi
@@ -647,7 +654,7 @@ move_unit() {
   done
   # the source must not have changed while we copied
   for i in "${!src[@]}"; do
-    if [ "$(stat -c '%s %Y %i' "${src[$i]}" 2>/dev/null)" != "${before[$i]}" ]; then
+    if [ "$(stat -c '%s %Y %i %h' "${src[$i]}" 2>/dev/null)" != "${before[$i]}" ]; then   # %h: a link made meanwhile counts too
       FAIL_REASON="source changed during copy"; rm -f -- "${dst[@]}"; return 1
     fi
   done
