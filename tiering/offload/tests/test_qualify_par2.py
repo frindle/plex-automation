@@ -9,7 +9,7 @@ import zlib
 import pytest
 
 from test_qualify import REL, World
-from test_usenet_read import nzb_of, old_names, post, rar4_volume, rar_volume, yenc
+from test_usenet_read import image_first, nzb_of, old_names, post, rar4_volume, rar_volume, yenc
 from tiering.offload import altmount as am
 from tiering.offload import par2
 from tiering.offload import usenet_read as ur
@@ -591,5 +591,50 @@ def test_rar_volumes_named_in_swapped_order_still_pass_by_par2_rar(tmp_path, mon
         r = w.run()
         assert r.ok, r.steps
         assert r.steps["hash"]["path"] == "par2-rar" and "why" not in r.steps["hash"]
+    finally:
+        w.close()
+
+
+def test_a_rar_set_with_a_cover_image_first_is_proven(tmp_path, monkeypatch, remote_bytes):
+    w = rar_world(tmp_path, monkeypatch, volume=image_first)
+    try:
+        r = w.run(full_read=False)
+        assert r.ok and r.steps["hash"]["path"] == "par2-rar", r.steps
+    finally:
+        w.close()
+
+
+@pytest.mark.parametrize("bad_first", [True, False])
+def test_the_next_exact_listing_is_tried_when_the_first_cannot_be_proven(tmp_path, monkeypatch, bad_first):
+    w = make(tmp_path, monkeypatch)
+    try:
+        ids = [f"n{i}@t" for i in range(40)]  # the same file posted again, without a PAR2
+        post(w.prim, w.content, ids)
+        for n in (w.prim, w.sec):
+            n.ids.update(ids)
+        good = w.nz.releases.pop("exact")
+        bare = {"title": REL, "nzb": nzb_of(("&quot;x.mkv&quot;", ids, SIZE * 21 // 20 // 40 + 1))}
+        both = [("bare", bare), ("good", good)]
+        alt = w.nz.releases.pop("alt")
+        w.nz.releases.update(dict(both if bad_first else both[::-1]), alt=alt)
+        r = w.run(full_read=False)
+        assert r.ok and r.steps["hash"]["path"] == "par2", r.steps
+        w.nz.releases.pop("good")  # none left that proves it
+        r = w.run(full_read=False)
+        assert r.reasons == ["par2_unproven"] and "import" not in r.steps
+        assert r.steps["hash"]["why"] == "par2 not fetched: no par2" and r.steps["hash"]["tried"] == 1
+    finally:
+        w.close()
+
+
+def test_a_volume_that_starts_otherwise_is_refused_before_the_file_is_read(tmp_path, monkeypatch):
+    w = rar_world(tmp_path, monkeypatch, bump=lambda vol: vol[:9000] + b"x" + vol[9001:])
+    try:
+        u = ur.UsenetFile(w.nzb, w.prim.cfg(), SIZE)
+        try:
+            with pytest.raises(q.Par2Skip, match="not described"):
+                q.par2_plan(u, str(w.lib), SIZE)
+        finally:
+            u.close()
     finally:
         w.close()

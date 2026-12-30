@@ -1524,6 +1524,13 @@ def par2_plan(usenet, lib_path: str, size: int):
         vols = usenet.rar_volumes()
     except CannotTell as e:
         raise Par2Skip(f"no match, not a stored rar set: {e}"[:80]) from None
+    known = {(d.length, d.md16k) for d in descs}
+    with open(lib_path, "rb") as f:  # each volume's length and start, before L is read whole
+        for start, ln, head, tail in vols:
+            f.seek(start)
+            top = (head + f.read(min(ln, 16 << 10)) + tail)[:16 << 10]
+            if (len(head) + ln + len(tail), hashlib.md5(top).digest()) not in known:
+                raise Par2Skip("no match: a rar volume is not described")
     return {"kind": "par2-rar", "slice": None, "vols": vols, "descs": descs}
 
 
@@ -1804,6 +1811,10 @@ def _qualify(row: dict, noted: list, *, laps: list, reader, importer, indexers, 
     pw_info: dict = {}  # listings struck or passed over before any import, and why
     peeked = ["unknown"]  # what the RAR peek said of the NZB now in hand
     grabs = [0]  # NZBs this qualify fetched (whatever became of them): at most MAX_GRABS
+    # a chunk that stays wrong is checked against the articles themselves
+    cfgs = [x for c in (stat_primary, stat_secondary) for x in getattr(c, "cfgs", (getattr(c, "cfg", None),))
+            if isinstance(x, ProviderCfg)]
+    plan = None  # what the PAR2 of the NZB in hand says of L
 
     def peek_cfg():
         return next((getattr(c, "cfg", None) for c in (stat_primary, stat_secondary)
@@ -1913,6 +1924,7 @@ def _qualify(row: dict, noted: list, *, laps: list, reader, importer, indexers, 
             items = 0  # candidates that failed as items: no NZB behind the listing
             capped = False  # MAX_GRABS NZBs fetched and struck, with listings still untried
             bad = None  # why bad_nzb struck a listing: the answer when no listing after it is taken
+            unproven = []  # why the PAR2 of a listing did not prove L: the next listing gets its turn
             try:
                 found = searched()
             except IndexersUnavailable:
@@ -2003,6 +2015,18 @@ def _qualify(row: dict, noted: list, *, laps: list, reader, importer, indexers, 
                     if unusable_nzb(nzb_bytes, scoped(rel)):
                         nzb_bytes = None
                         continue
+                    if par2 and not full_read and cfgs and local_size is not None:  # no proof, no import
+                        usenet = UsenetFile(nzb_bytes, cfgs[0], local_size, alts=cfgs[1:])
+                        try:
+                            plan = timed("par2", par2_plan, usenet, str(row["lib_path"]), local_size)
+                        except Par2Skip as e:
+                            unproven.append(str(e))
+                            nzb_bytes = None
+                            continue
+                        except OSError as e:
+                            return fail("hash", "local_unreadable", error=type(e).__name__)
+                        finally:
+                            usenet.close()
                     own_link = rel.link
                     grabbed = rel
                     break
@@ -2037,6 +2061,10 @@ def _qualify(row: dict, noted: list, *, laps: list, reader, importer, indexers, 
                     if fails >= MAX_FAILED_GRABS:
                         break
             if nzb_bytes is None:
+                if unproven:
+                    note_attempt("reset")
+                    return fail("hash", "par2_unproven", path="full", tried=len(unproven), partial=others,
+                                why=next((w for w in unproven if "provider" in w), unproven[0]))
                 if capped:
                     # listings are left that were not tried: not a miss (which waits a week,
                     # long enough for the strikes to expire and the same ones to be fetched
@@ -2171,11 +2199,8 @@ def _qualify(row: dict, noted: list, *, laps: list, reader, importer, indexers, 
     # 3. the local file read in full, the remote copy proven by its PAR2 or read in full
     if not lib_path:
         return fail("hash", "no_lib_path")
-    # a chunk that stays wrong is checked against the articles themselves
-    cfgs = [x for c in (stat_primary, stat_secondary) for x in getattr(c, "cfgs", (getattr(c, "cfg", None),))
-            if isinstance(x, ProviderCfg)]
     usenet = UsenetFile(nzb_bytes, cfgs[0], local_size_of(lib_path), alts=cfgs[1:]) if cfgs and nzb_bytes else None
-    path, why, plan, local, only = "full", None, None, None, None
+    path, why, local, only = "full", None, None, None
     providers = present((("secondary", stat_secondary), ("primary", stat_primary)))
     dead_providers: dict = {}
 
@@ -2189,7 +2214,7 @@ def _qualify(row: dict, noted: list, *, laps: list, reader, importer, indexers, 
             why = "switched off"
         elif usenet is None:
             why = "no nzb or provider"
-        else:
+        elif not plan:
             try:
                 plan = par2_plan(usenet, str(lib_path), local_size_of(lib_path))
             except Par2Skip as e:

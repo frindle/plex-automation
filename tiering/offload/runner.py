@@ -83,6 +83,7 @@ READS_SPENT = "the cap on whole-file background reads is spent; deferred"  # == 
 STOPPED = "the runner is stopping; deferred"  # == substitute.STOPPED
 RESTORE_MISS_DAYS = 7.0  # a row qualify refused with no_restore_path (no second upload, no pack) is qualified again after this long: each try costs minutes of searches
 PAR2_MISS_DAYS = 7.0  # a row qualify refused with par2_unproven is qualified again after this long or when its file changed: the same PAR2 says the same of the same file every night
+PAR2_PROOF = 2  # raised when the proof learns to read more posts: rows an older one refused are asked again at once
 NZB_MISS_DAYS = 7.0  # a row the indexers have no exact NZB for (qualify: no_exact_nzb) is searched again after this long, not every night
 HASH_RETRY_MAX = 3  # a substitute's stopped hash build is tried again this many times per process (each reads the whole file)
 HASH_GAVE_UP_RETRY = 12 * 3600.0  # after HASH_RETRY_MAX stops a hash build is asked again this seldom (the whole-file read budget still bounds it)
@@ -6427,7 +6428,7 @@ class Runner:
                 return
             miss = self.par2_miss.get(str(id))
             # only for the same file, and not once the full read is on: that proves what the PAR2 cannot
-            if miss is not None and not cfg.qualify_full_read and miss[1:] == [ls.st_size, ls.st_mtime_ns] \
+            if miss is not None and not cfg.qualify_full_read and miss[1:] == [ls.st_size, ls.st_mtime_ns, PAR2_PROOF] \
                     and now < miss[0] + PAR2_MISS_DAYS * DAY:
                 log.info("demote %s skipped: its PAR2 could not prove it %.1f days ago, asked again after %d days",
                          id, (now - miss[0]) / DAY, PAR2_MISS_DAYS)
@@ -6512,10 +6513,11 @@ class Runner:
                 # a post that cannot be placed and a check switched off are tonight's trouble. So is a rar
                 # set no provider served: qualify words that "no match, not a stored rar set: provider ..."
                 why = str((bad.get("hash") or {}).get("why") or "")
-                if list(q.reasons) == ["par2_unproven"] and "provider" not in why and why.startswith(
+                if list(q.reasons) == ["par2_unproven"] and "provider" not in why \
+                        and not (bad.get("hash") or {}).get("partial") and why.startswith(
                         ("ambiguous", "no match:", "no match, not a stored", "par2 mismatch", "par2 not fetched: no par2")):
                     with self.mu:
-                        self.par2_miss[str(id)] = [now, ls.st_size, ls.st_mtime_ns]
+                        self.par2_miss[str(id)] = [now, ls.st_size, ls.st_mtime_ns, PAR2_PROOF]
                     self._kv_set_copy(db, "par2_miss", self.par2_miss)
                 if list(q.reasons) == ["no_exact_nzb"]:
                     with self.mu:

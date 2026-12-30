@@ -154,16 +154,17 @@ def nzb_entries(nzb_bytes: bytes) -> list[tuple[str, list[str]]]:
     return [(subj, ids) for _, subj, ids in files]
 
 
-def rar5_head(data: bytes) -> dict:
+def rar5_head(data: bytes, size: int | None = None) -> dict:
     """First file header of a RAR5 volume's first part, strictly parsed (header CRCs
     checked): volume number (0 when the field is absent), name, unpacked size, split
     flags, and where its data sits (offset, size). Raises CannotTell for anything not
-    plainly a stored, unencrypted, non-directory file in a volume set."""
+    plainly a stored, unencrypted, non-directory file in a volume set. ``size``: the file
+    wanted; up to two small whole files packed in front of it (a cover image) are stepped over."""
     from .rar_peek import _vint  # lazy: rar_peek imports ydecode from here
     if not data.startswith(RAR5_SIG):
         raise CannotTell("not a RAR5 volume")
     i, out = len(RAR5_SIG), {}
-    for want in (1, 2):
+    for want in (1, 2, 2, 2):
         try:
             crc = int.from_bytes(data[i:i + 4], "little")
             hsize, j = _vint(data, i + 4)
@@ -199,11 +200,15 @@ def rar5_head(data: bytes) -> dict:
                 p = p2 + sz
         except (TypeError, IndexError):  # _vint returned None / ran off the bytes
             raise CannotTell("rar header") from None
+        if size not in (None, usize) and not flags & 24 and end + dsize < len(data):
+            i = end + dsize
+            continue
         if ff & 9 or comp >> 7 & 7 or not flags & 2 or nlen == 0 or k + nlen > end:
             raise CannotTell("rar not stored")
         out.update(name=data[k:k + nlen], usize=usize, before=bool(flags & 8),
                    after=bool(flags & 16), doff=end, dsize=dsize)
-    return out
+        return out
+    raise CannotTell("rar block order")
 
 
 def rar4_head(data: bytes) -> dict:
@@ -236,9 +241,9 @@ def rar4_head(data: bytes) -> dict:
             "after": bool(flags & 2), "doff": i + size, "dsize": pack}
 
 
-def rar_head(data: bytes) -> dict:
+def rar_head(data: bytes, size: int | None = None) -> dict:
     """The first file header of a RAR5 or RAR4 volume's first part (``rar5_head``, ``rar4_head``)."""
-    return rar4_head(data) if data.startswith(RAR4_SIG) else rar5_head(data)
+    return rar4_head(data) if data.startswith(RAR4_SIG) else rar5_head(data, size)
 
 # A provider that could not be reached is not dialed again for this long: every article would
 # otherwise pay its connect timeout, and one outage would end the reader for the others.
@@ -469,7 +474,7 @@ class UsenetFile:
 
     def _head(self, v: int) -> dict:
         mid = self.vols[v][0]
-        h = rar_head(self._first(mid)[1])
+        h = rar_head(self._first(mid)[1], self.size)
         if h["vol"] is not None:
             self.num[mid] = h["vol"]
         return h

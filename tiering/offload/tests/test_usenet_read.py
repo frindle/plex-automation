@@ -238,6 +238,16 @@ def _rar_reader(srv, data, pieces, **kw):
     return ur.UsenetFile(rar_set(srv, data, pieces, **kw), srv.cfg(), len(data))
 
 
+def image_first(j, v, usize, piece, image=b"i" * 90, **kw) -> bytes:
+    """``rar_volume`` whose first volume holds a small whole file before the movie."""
+    vol = rar_volume(j, v, usize, piece, **kw)
+    if j > 1:
+        return vol
+    ff = (_vint(0) + _vint(len(image)) + _vint(0) * 3 + _vint(5) + b"a.jpg")
+    at = len(ur.RAR5_SIG) + len(_block(1, 0, _vint(1)))
+    return vol[:at] + _block(2, 0, ff, b"", len(image)) + image + vol[at:]
+
+
 RAR_DATA = os.urandom(4500)
 RAR_PIECES = [999, 1000, 1000, 1000, 501]
 
@@ -1015,3 +1025,22 @@ def test_a_lost_article_reads_as_zeros_from_the_direct_reader_not_as_an_outage(s
             assert len(got) == len(RAR_DATA) and got != RAR_DATA
     finally:
         r.close()
+
+
+def test_a_cover_image_packed_before_the_movie_is_stepped_over(srv):
+    u = _rar_reader(srv, RAR_DATA, RAR_PIECES, volume=image_first)
+    try:
+        assert u.read(0, len(RAR_DATA)) == RAR_DATA
+        vols = u.rar_volumes()
+        assert [n for _, n, _, _ in vols] == RAR_PIECES and b"a.jpg" in vols[0][2]
+    finally:
+        u.close()
+
+
+def test_only_a_whole_small_file_is_stepped_over():
+    vol = image_first(1, 2, 4500, b"m" * 999)
+    assert ur.rar_head(vol, 4500)["usize"] == 4500
+    assert ur.rar_head(vol)["usize"] == 90  # nothing asked for: the first file, as before
+    cut = vol[:ur.rar_head(vol)["doff"] + 90]  # the next header is not in the bytes at hand
+    assert ur.rar_head(cut, 4500)["usize"] == 90
+    assert ur.rar_head(vol, 7777)["usize"] == 4500  # a split file is never stepped over

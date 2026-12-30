@@ -8,6 +8,7 @@ import os
 
 import pytest
 
+from offload import runner as rn  # the copy Rig runs
 from test_qualify import IDS, World
 from test_runner_contract import Rig
 from test_usenet_read import post
@@ -221,6 +222,9 @@ def test_runner_does_not_qualify_again_every_night_for_a_row_its_par2_cannot_pro
         assert len(calls) == 1
         rig.runner._demote_one(rig.db, id, rig.clock() + 8 * day)  # a week on: asked again
         assert len(calls) == 2
+        monkeypatch.setattr(rn, "PAR2_PROOF", rn.PAR2_PROOF + 1)  # a proof that reads more posts
+        rig.runner._demote_one(rig.db, id, rig.clock() + 9 * day)
+        assert len(calls) == 3
     finally:
         rig.close()
 
