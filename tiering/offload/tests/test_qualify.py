@@ -1,3 +1,4 @@
+import contextlib
 import os
 
 import pytest
@@ -186,24 +187,50 @@ def test_resolution_floor(src, alt, expect):
         s.close()
 
 
-@pytest.mark.parametrize("news,count", [({}, 0), ({"new": "z@t"}, 1)])
-def test_a_saved_list_with_nothing_usable_is_no_answer_until_the_site_is_asked(tmp_path, news, count):
-    row = {"release_name": "Movie.2020.1080p.X-GRP", "title": "Movie", "year": 2020}
-    s = FakeNewznab({"old": {"title": "Movie.2020.1080p.WEB-DL-A", "nzb": make_nzb(sorted(IDS))}})
+def _saved_world(tmp_path, old):
+    """One site that lists our own upload and another one with the ids ``old``; a client per restart."""
+    s = FakeNewznab({"own": {"title": SAVED_ROW["release_name"], "nzb": make_nzb(sorted(IDS))},
+                     "old": {"title": "Movie.2020.1080p.WEB-DL-A", "nzb": make_nzb(old)}})
     now = [1_700_000_000.0]
+    return s, now, lambda: nz.NewznabClient(
+        [nz.Indexer("one", s.url, "nzkey")], wall=lambda: now[0], grab_interval=0, min_interval=0,
+        state_path=str(tmp_path / "nz.json"))
 
-    def score():
-        ix = nz.NewznabClient([nz.Indexer("one", s.url, "nzkey")], wall=lambda: now[0], grab_interval=0,
-                              min_interval=0, state_path=str(tmp_path / "nz.json"))
-        return q.score_restore(row, ix, frozenset(IDS))
-    try:
-        assert score()["count"] == 0 and len(s.queries) == 1
+
+SAVED_ROW = {"release_name": "Movie.2020.1080p.X-GRP", "title": "Movie", "year": 2020}
+
+
+@pytest.mark.parametrize("old,news,count,asked", [
+    (["a@t"], {}, 1, 1),  # usable: the site is not asked again
+    (sorted(IDS), {}, 0, 2),
+    (sorted(IDS), {"new": {"title": "Movie.2020.1080p.WEB-DL-B", "nzb": make_nzb(["z@t"])}}, 1, 2)])
+def test_a_saved_list_answers_for_days_but_is_no_no_until_the_site_is_asked(tmp_path, old, news, count, asked):
+    s, now, client = _saved_world(tmp_path, old)
+    with contextlib.closing(s):
+        assert q.score_restore(SAVED_ROW, client(), frozenset(IDS))["count"] == (0 if news else count)
+        assert len(s.queries) == 1
         now[0] += 5 * 86400
-        s.releases.update({g: {"title": "Movie.2020.1080p.WEB-DL-B", "nzb": make_nzb([i])} for g, i in news.items()})
-        assert score()["count"] == count and len(s.queries) == 2
-        assert s.gets == ["old", *news]  # nothing is downloaded twice
-    finally:
-        s.close()
+        s.releases.update(news)
+        assert q.score_restore(SAVED_ROW, client(), frozenset(IDS))["count"] == count
+        assert len(s.queries) == asked
+        assert len(s.gets) == len(set(s.gets))  # nothing is downloaded twice
+
+
+def test_a_saved_list_sends_one_qualify_to_the_site_once(tmp_path):
+    s, now, client = _saved_world(tmp_path, sorted(IDS))
+    with contextlib.closing(s):
+        ident = q.identity(SAVED_ROW)
+        q._search(client(), ident)
+        now[0] += 5 * 86400
+        ix = client()
+        found = q._search(ix, ident, q._enough_for(SAVED_ROW, ident))
+        assert found.saved and len(s.queries) == 1
+        s.releases.clear()  # an empty answer is never kept, so only the flag stops a second round
+        asked = []
+        for _ in range(2):
+            assert q.score_restore(SAVED_ROW, ix, frozenset(IDS), found=found)["count"] == 0
+            asked.append(len(s.queries))
+        assert asked[0] == asked[1] > 1
 
 
 def test_4k_source_tries_every_4k_alternative_before_1080p():

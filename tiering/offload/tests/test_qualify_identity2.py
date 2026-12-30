@@ -208,6 +208,21 @@ def test_a_saved_pack_list_with_nothing_usable_asks_the_sites():
     assert asked == [False, True]
 
 
+def test_a_saved_pack_list_sends_one_qualify_to_the_sites_once():
+    asked = []
+
+    class Ix:
+        def search(self, *, fresh=False, **kw):
+            asked.append(fresh)
+            return nz.SearchResult()
+
+    kept = nz.SearchResult()
+    kept.saved = True
+    for _ in range(2):
+        assert not q.score_with_packs({**ROW}, Ix(), frozenset(), found=[], pack_search=lambda: kept)["count"]
+    assert asked == [True]
+
+
 def test_weekly_restore_score_looks_in_season_packs(tmp_path):
     """A pack-only episode: the weekly restore check finds its restore path in the pack."""
     from test_weekly import Env

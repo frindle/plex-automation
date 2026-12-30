@@ -853,6 +853,7 @@ def score_restore(row: dict, indexers, own_ids: frozenset | None,
         sc = score_restore(row, indexers, own_ids, stop_at, _newer(now, found), verify, fit, packs, max_gone)
         if sc["count"] or sc["unsure"]:
             return sc
+        found.saved = False  # the indexers were asked just now and have nothing more
     downgrade = bool(count) and 0 < best < src_res
     if count:
         note = f"{count} alternative(s), best {best}p"
@@ -1043,9 +1044,10 @@ def score_with_packs(row: dict, indexers, own_ids, *, stop_at=None, found=None, 
     sc2 = score_restore(row, indexers, own_ids, stop_at=stop_at, found=[], verify=verify, fit=fit,
                         packs=pk)
     if not sc2["count"] and not sc2["unsure"] and getattr(pk, "saved", False):  # as in score_restore
-        pk = _newer(_search_packs(indexers, rid, fresh=True), pk)
+        kept, pk = pk, _newer(_search_packs(indexers, rid, fresh=True), pk)
         sc2 = score_restore(row, indexers, own_ids, stop_at=stop_at, found=[], verify=verify, fit=fit,
                             packs=pk)
+        kept.saved = bool(sc2["unsure"] or pk.partial)
     if not sc2["count"] and getattr(pk, "partial", False):
         sc2["unsure"] = sc2["partial"] = True  # an indexer was not asked: not a "no"
     return sc2 if (sc2["count"] or sc2["unsure"] or sc2["partial"]) else sc
