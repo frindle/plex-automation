@@ -1,6 +1,7 @@
 """Dolby Vision profile 7 on the GPU rebuild: the RPU reader and rewriter (dvrpu), the EL scan, the donor's RPU per picture.
 Pure Python, no ffmpeg."""
 import os
+import pathlib
 import sys
 from types import SimpleNamespace
 
@@ -95,6 +96,25 @@ def test_rebuild_blockers_name_a_full_enhancement_layer_and_let_the_rest_through
     assert st.rebuild_blockers(_p7_file(tmp_path, SLICE, MEL)) is None
     why = st.rebuild_blockers(_p7_file(tmp_path, SLICE, EL, _fel()))
     assert "profile 7" in why and "FEL" in why
+
+
+def test_a_release_still_on_usenet_is_judged_whole_and_its_stub_without_the_middle(tmp_path, monkeypatch):
+    monkeypatch.setenv("TIERING_CPU_ENCODE", "1")
+    p = pathlib.Path(_p7_file(tmp_path, SLICE, EL, MEL))
+    raw = p.read_bytes()
+    assert st.rebuild_blockers(st.RangeFile(lambda lo, n: raw[lo:lo + n], len(raw))) is None
+    fel = pathlib.Path(_p7_file(tmp_path, SLICE, EL, _fel())).read_bytes()
+    assert "FEL" in st.rebuild_blockers(st.RangeFile(lambda lo, n: fel[lo:lo + n], len(fel)))
+    m = st.MkvLayout(str(p))
+    lo, hi = m.vcues()[1][1], m.vcues()[-1][1]
+    cues = m._cue_src[1]
+    m.f.close()
+    bad = raw[:cues] + b"\xbb\x88" + raw[cues + 2:]  # an index cut off inside its first point: no walk through Usenet
+    assert "damaged index" in st.rebuild_blockers(st.RangeFile(lambda lo, n: bad[lo:lo + n], len(bad)))
+    p.write_bytes(raw[:lo] + bytes(hi - lo) + raw[hi:])
+    with pytest.raises(ValueError, match="bad vint"):  # what refused the first Dolby Vision remux after its download
+        st.rebuild_blockers(str(p))
+    assert st.rebuild_blockers(str(p), middle=False) is None
 
 
 def test_own_meta_says_when_the_track_has_an_el(tmp_path):

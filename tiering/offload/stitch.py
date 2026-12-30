@@ -717,8 +717,26 @@ class HttpFile:
         self.close()
 
 
+class RangeFile(HttpFile):
+    """The same over `read(offset, n)`: a release that is still on Usenet only. Every block is a request there."""
+
+    BLOCK = 4 << 20
+
+    def __init__(self, read, size):
+        self._pos, self._cache, self._read, self.size = 0, {}, read, size
+
+    def _get(self, lo, hi):
+        return self._read(lo, hi - lo), ""
+
+    def close(self):
+        pass  # opened again by the next check: its blocks stay
+
+
 def _open_ro(path):
-    """(file object, size) of a local path or an http URL"""
+    """(file object, size) of a local path, an http URL or a RangeFile"""
+    if isinstance(path, RangeFile):
+        path.seek(0)
+        return path, path.size
     if str(path).startswith(("http://", "https://")):
         f = HttpFile(path)
         return f, f.size
@@ -958,6 +976,8 @@ class MkvLayout:
         vt = min((t["number"] for t in self.tracks.values() if t["type"] == 1), default=None)
         if vt is not None and self.first_cluster is not None and damaged:
             # a damaged or cut-off Cues may miss video keyframes: index them from the block headers
+            if isinstance(self.path, RangeFile):
+                raise Unsupported("damaged index")  # those headers are all over the file: it would fetch all of it
             have = {p for _t, tr, p in self.cues if tr in (vt, 0)}
             self.cues = sorted(self.cues + [c for c in self._key_cues(vt) if c[2] not in have])
 
@@ -974,8 +994,8 @@ class MkvLayout:
 
     def _more_cues(self):
         """[(time, track, position)] the Cues element lacks, as kept beside the stub (keep_cues; once it is punched its
-        clusters cannot be walked); [] when there are none, they are damaged, or the file is a URL"""
-        if str(self.path).startswith(("http://", "https://")):
+        clusters cannot be walked); [] when there are none, they are damaged, or the file is a URL or RangeFile"""
+        if isinstance(self.path, RangeFile) or str(self.path).startswith(("http://", "https://")):
             return []
         try:
             with open(cues_path(self.path)) as f:
@@ -5829,9 +5849,9 @@ def _vc1(why):
     return why
 
 
-def rebuild_blockers(path, walk=True):
+def rebuild_blockers(path, walk=True, middle=True):
     """Why a live rebuild could not fill a lost stretch of this file, or None when it can: the
-    offload keeps such a file local."""
+    offload keeps such a file local. `middle=False`: a stub, zeros between its head and tail."""
     from . import avistitch, mp4stitch
     try:
         if mp4stitch.is_mp4(path):
@@ -5845,7 +5865,7 @@ def rebuild_blockers(path, walk=True):
         m = MkvLayout(path)
     except Exception as e:  # noqa: BLE001  # mp4, avi, damaged: none of them can be rebuilt
         try:
-            with open(path, "rb") as f:
+            with _open_ro(path)[0] as f:
                 if f.read(8) == _ASF_GUID:
                     return "ASF/WMV (VC-1 or older WMV): " + VC1_WHY
         except OSError as oe:
@@ -5888,7 +5908,7 @@ def rebuild_blockers(path, walk=True):
         # the checks below sample the file by its cue list: walk an index that stops early first (keep_cues keeps it)
         walk_err = ""
         gap, at, last, dur = cue_hole(m)
-        if gap > CUE_HOLE_MAX_S and len(vt) == 1:  # the walk finds the first video track's cues only; extra_video needs each track's
+        if gap > CUE_HOLE_MAX_S and len(vt) == 1 and not isinstance(path, RangeFile):  # (fetches all of it) the walk finds the first video track's cues only; extra_video needs each track's
             if not walk:  # the format watch runs on the runner's main pass: a short index is no format, asked again later
                 return "unreadable (index stops early, not walked)"
             try:
@@ -5917,9 +5937,9 @@ def rebuild_blockers(path, walk=True):
                     thd_sync(8, pre)
                 except ToolError as e:
                     return str(e)
-        if vt[0]["codec"] == "V_MPEGH/ISO/HEVC" and (vt[0]["dv"] or (0,))[0] == 7 and dv7_layers(m, vt[0])[1]:
+        if middle and vt[0]["codec"] == "V_MPEGH/ISO/HEVC" and (vt[0]["dv"] or (0,))[0] == 7 and dv7_layers(m, vt[0])[1]:
             return "Dolby Vision profile 7 with a full enhancement layer (FEL): its residual cannot be rebuilt on the GPU"
-        if vt[0]["codec"] == "V_MPEGH/ISO/HEVC" and (why := hevc_il_blocker(m, vt[0])):  # ilprobe reads the first video track
+        if middle and vt[0]["codec"] == "V_MPEGH/ISO/HEVC" and (why := hevc_il_blocker(m, vt[0])):  # ilprobe reads the first video track
             return why
         if why := av1_blockers(m, vt[0]) if vt[0]["codec"] == "V_AV1" else vp9_blockers(m, vt[0]) if vt[0]["codec"] == "V_VP9" else None:
             return why

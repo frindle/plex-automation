@@ -1032,6 +1032,24 @@ def _build(db, id, pick, d: Deps, born=None, nohash=False) -> ops.Result:
     if new_lib != lib and os.path.lexists(new_lib):
         return fail(f"{name} already exists beside L; not overwriting")
 
+    if born or nohash:  # before the head is fetched: a release no rebuild can fill costs its index and a few samples only
+        from . import stitch
+        faults = []
+
+        def read(off, n):
+            try:
+                return _read_piece(d.reader, remote, off, n, "index or a sample")
+            except Exception as e:  # noqa: BLE001  # noted: the checks take a failed read for a bad file
+                faults.append(e)
+                raise
+        try:
+            why = stitch.rebuild_blockers(stitch.RangeFile(read, size))
+            if faults:
+                raise faults[0]
+        except Exception as e:  # noqa: BLE001  # remote faults, missing segments: asked again later
+            return fail(f"the new release cannot be imported or read ({type(e).__name__}: {e})")
+        if why:
+            return fail(f"cannot be rebuilt from another release ({why})")
     if local and not _swap_room(db, d, size, take=True):
         return fail(READS_SPENT)
     nid = id if born else ops.new_id(db)
@@ -1079,8 +1097,7 @@ def _build(db, id, pick, d: Deps, born=None, nohash=False) -> ops.Result:
                 raise _WrongBytes("the first bytes written to the stub are not what was probed "
                                   f"from the remote: {no}")
         if born or nohash:  # the stub's head and tail are what a rebuild reads: it must be one it can fill
-            from . import stitch
-            why = stitch.rebuild_blockers(stub)
+            why = stitch.rebuild_blockers(stub, middle=False)
             if why:
                 raise ops.OpsError(f"cannot be rebuilt from another release ({why})")
     except Exception as e:  # noqa: BLE001  # remote faults, missing segments, disk faults
