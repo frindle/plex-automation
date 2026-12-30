@@ -6650,6 +6650,8 @@ class Runner:
         if self.cfg.apply:  # idles without /state/slow-swap/plan.json
             from . import slowpull
             threading.Thread(target=slowpull.forever, args=(self.cfg, self.stop), daemon=True).start()
+            from . import swapqueue  # idles without /state/swap-queue/plan.json
+            threading.Thread(target=swapqueue.forever, args=(self.cfg, self.stop), daemon=True).start()
         while not self.stop.is_set():
             try:
                 self.run_pass()
