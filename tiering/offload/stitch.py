@@ -942,6 +942,8 @@ class MkvLayout:
                     self.first_cluster = hs
                 if INFO in found and TRACKS in found and (CUES in found or seek.get(CUES)):
                     break
+                if isinstance(self.path, RangeFile):  # looking further reads the release nearly whole; the check below refuses its stub anyway
+                    raise Unsupported("index not named in the header")
         for eid in (INFO, TRACKS, CUES, TAGS):
             if eid not in found and seek.get(eid):
                 h = self._read(seek[eid], 16)

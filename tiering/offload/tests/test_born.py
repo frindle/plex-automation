@@ -44,7 +44,8 @@ def born_world(tmp_path, monkeypatch, raw=GOOD, stat="ok", blockers=None, base=T
     w.reader.files[REMOTE] = TS.DATA
     w.notified = []
     w.deps.notify = lambda row, share: w.notified.append((row["id"], share))
-    monkeypatch.setattr(stitch, "rebuild_blockers", lambda p, **kw: blockers)
+    w.checked = []
+    monkeypatch.setattr(stitch, "rebuild_blockers", lambda p, **kw: w.checked.append((type(p).__name__, kw)) or blockers)
     w.pairs = [("/movies", str(tmp_path / "lib"))]
     w.movie = {**MOVIE, "path": "/movies"}  # the share folder is the test's lib dir
     w.raw = raw
@@ -201,7 +202,31 @@ def test_a_release_no_rebuild_can_fill_is_refused_before_its_head_is_fetched(tmp
     w = born_world(tmp_path, monkeypatch, blockers="a full enhancement layer")
     r = run(w)
     assert r.reason == "cannot be rebuilt from another release (a full enhancement layer)"  # the final words, not a read fault's
-    assert not any(n >= len(TS.DATA) // 2 for _r, _o, n in w.reader.reads)
+    assert w.checked == [("RangeFile", {})] and w.reader.reads == []
+    nothing_left(w)
+
+
+def test_the_stub_is_judged_without_the_middle_it_never_had(tmp_path, monkeypatch):
+    w = born_world(tmp_path, monkeypatch)
+    assert run(w).ok
+    assert w.checked == [("RangeFile", {}), ("str", {"middle": False})]
+
+
+def test_a_shutdown_during_that_check_is_deferred_not_a_failed_try(tmp_path, monkeypatch):
+    from offload import stitch, substitute
+    w = born_world(tmp_path, monkeypatch)
+
+    def stopped(p, **kw):
+        substitute.STOP.set()
+        try:
+            p.read(1)
+        except substitute._Stopping:
+            return "not Matroska stitch can read"
+    monkeypatch.setattr(stitch, "rebuild_blockers", stopped)
+    try:
+        assert run(w).reason == substitute.STOPPED
+    finally:
+        substitute.STOP.clear()
     nothing_left(w)
 
 

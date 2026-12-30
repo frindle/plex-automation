@@ -1038,6 +1038,8 @@ def _build(db, id, pick, d: Deps, born=None, nohash=False) -> ops.Result:
 
         def read(off, n):
             try:
+                if STOP.is_set():
+                    raise _Stopping()
                 return _read_piece(d.reader, remote, off, n, "index or a sample")
             except Exception as e:  # noqa: BLE001  # noted: the checks take a failed read for a bad file
                 faults.append(e)
@@ -1046,6 +1048,8 @@ def _build(db, id, pick, d: Deps, born=None, nohash=False) -> ops.Result:
             why = stitch.rebuild_blockers(stitch.RangeFile(read, size))
             if faults:
                 raise faults[0]
+        except _Stopping:
+            return fail(STOPPED)
         except Exception as e:  # noqa: BLE001  # remote faults, missing segments: asked again later
             return fail(f"the new release cannot be imported or read ({type(e).__name__}: {e})")
         if why:

@@ -66,7 +66,8 @@ class Live:
 
     def test_row(self, row):
         from . import runner
-        return runner._test_hold(row["id"]) or runner._test_holdcopy(row["id"]) or not row["lib_path"].lower().endswith(".mkv")
+        # the test's own mark only: a test's kept copy stays on record for weeks after it
+        return runner._test_hold(row["id"]) or not row["lib_path"].lower().endswith(".mkv")
 
     def shared(self, row) -> str:
         from . import ops, paths

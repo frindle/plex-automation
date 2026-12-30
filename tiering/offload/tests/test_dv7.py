@@ -107,14 +107,27 @@ def test_a_release_still_on_usenet_is_judged_whole_and_its_stub_without_the_midd
     assert "FEL" in st.rebuild_blockers(st.RangeFile(lambda lo, n: fel[lo:lo + n], len(fel)))
     m = st.MkvLayout(str(p))
     lo, hi = m.vcues()[1][1], m.vcues()[-1][1]
-    cues = m._cue_src[1]
     m.f.close()
-    bad = raw[:cues] + b"\xbb\x88" + raw[cues + 2:]  # an index cut off inside its first point: no walk through Usenet
-    assert "damaged index" in st.rebuild_blockers(st.RangeFile(lambda lo, n: bad[lo:lo + n], len(bad)))
     p.write_bytes(raw[:lo] + bytes(hi - lo) + raw[hi:])
     with pytest.raises(ValueError, match="bad vint"):  # what refused the first Dolby Vision remux after its download
         st.rebuild_blockers(str(p))
     assert st.rebuild_blockers(str(p), middle=False) is None
+
+
+def test_a_release_with_no_usable_index_is_refused_without_reading_it_through(tmp_path, monkeypatch):
+    monkeypatch.setattr(st.RangeFile, "BLOCK", 64)
+    p = _p7_file(tmp_path, SLICE + b"\x09" * 20000, EL, MEL)
+    raw = pathlib.Path(p).read_bytes()
+    m = st.MkvLayout(p)
+    cues = m._cue_src[1]
+    m.f.close()
+    named = st.element(st.SEEKID, st.enc_id(st.CUES))
+    assert raw.count(named) == 1
+    for bad, why in ((raw[:cues] + b"\xbb\x88" + raw[cues + 2:], "damaged index"),  # cut off inside its first point
+                     (raw.replace(named, st.element(st.SEEKID, st.enc_id(st.SEEKHEAD))), "index not named in the header")):
+        got = []
+        assert why in st.rebuild_blockers(st.RangeFile(lambda lo, n, b=bad, g=got: g.append(n) or b[lo:lo + n], len(bad)))
+        assert sum(got) < len(raw) // 10
 
 
 def test_own_meta_says_when_the_track_has_an_el(tmp_path):

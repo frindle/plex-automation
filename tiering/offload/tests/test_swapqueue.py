@@ -524,7 +524,13 @@ def test_the_real_live_against_fake_services(tmp_path, monkeypatch):
     m, tags = L.movie(0, 7)
     assert m["id"] == 7 and tags == {"remux"}
     row = L.row_of(m["movieFile"])
+    held = tmp_path / "held.json"
+    held.write_text('{"r1": {"hold_path": "x"}}')
+    monkeypatch.setenv("TIERING_TEST_HOLDCOPY_FILE", str(held))  # a finished test's kept copy does not stop the swap
+    monkeypatch.setenv("TIERING_TEST_HOLD_FILE", str(tmp_path / "hold.json"))
     assert row["id"] == "r1" and L.test_row(row) is False
+    (tmp_path / "hold.json").write_text('{"r1": true}')
+    assert L.test_row(row) is True
     monkeypatch.setattr(ops, "scan_open_holders", lambda p, ignore_comm=(): [])
     assert L.shared(row) == ""
     gate["v"] = "wait"
