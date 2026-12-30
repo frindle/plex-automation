@@ -260,6 +260,24 @@ def test_struck_listings_cost_no_grab(world, tmp_path):
     assert r.steps["nzb"]["struck_why"] == ["missing_segments_primary"]
 
 
+@pytest.mark.parametrize("partial", [False, True])
+def test_runner_waits_a_week_when_every_listing_was_read_and_is_bad(tmp_path, monkeypatch, partial):
+    """31 such rows a day were searched again the next night for the same answer. With a listing
+    that could not be read (``partial``) the row is still tried the next night."""
+    res = q.QualifyResult(False, ["nzb_bad"], {}, {"nzb": {"ok": False, "why": "zero_size", "partial": partial}})
+    rig, id, calls = _rig(tmp_path, monkeypatch, res)
+    replaced = []
+    try:
+        rig.runner._replace_on = lambda: True
+        rig.runner._spawn = lambda fn: fn()
+        rig.runner._replace_one = lambda id, why: replaced.append(why)
+        rig.runner._demote_one(rig.db, id, rig.clock())
+        assert calls == [id] and (str(id) in rig.runner.nzb_miss) is (not partial)
+        assert replaced == []  # no other release is looked for because of it, as before
+    finally:
+        rig.close()
+
+
 def test_runner_tries_a_capped_row_the_next_night_not_in_a_week(tmp_path, monkeypatch):
     res = q.QualifyResult(False, ["nzb_unsure"], {}, {"nzb": {"ok": False, "why": "grab_cap"}})
     rig, id, calls = _rig(tmp_path, monkeypatch, res)

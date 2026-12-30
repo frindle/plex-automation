@@ -2083,7 +2083,7 @@ def _qualify(row: dict, noted: list, *, laps: list, reader, importer, indexers, 
                     return fail("nzb", "nzb_unsure", why="grab_cap", grabs=grabs[0], **pw_info)
                 if bad is not None:
                     note_attempt("reset")
-                    return fail("nzb", "nzb_bad", why=bad, **pw_info)
+                    return fail("nzb", "nzb_bad", why=bad, partial=others, **pw_info)
                 if via in ("loose", "pack") and not getattr(found, "partial", False) \
                         and not (via == "pack" and pack_partial):
                     # a complete search and no listing named like the release: without loose

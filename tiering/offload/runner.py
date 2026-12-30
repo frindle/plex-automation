@@ -6522,11 +6522,13 @@ class Runner:
                     with self.mu:
                         self.par2_miss[str(id)] = [now, ls.st_size, ls.st_mtime_ns, PAR2_PROOF]
                     self._kv_set_copy(db, "par2_miss", self.par2_miss)
-                if list(q.reasons) == ["no_exact_nzb"]:
+                # every listing was read and struck (for a week too): asking again sooner spends searches on them
+                all_bad = list(q.reasons) == ["nzb_bad"] and (bad.get("nzb") or {}).get("partial") is False
+                if all_bad or list(q.reasons) == ["no_exact_nzb"]:
                     with self.mu:
                         self.nzb_miss[str(id)] = now
                     self._kv_set_copy(db, "nzb_miss", self.nzb_miss)
-                    if self._replace_on() and row.get("kind") != "movie":
+                    if not all_bad and self._replace_on() and row.get("kind") != "movie":
                         # shortcut: whole movies wait (Penn 2026-12-28), until every format can be offloaded
                         # no exact NZB: a release of the same cut and quality may be had, and
                         # the local file stays in a hold until it is proven
