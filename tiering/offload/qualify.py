@@ -1544,16 +1544,19 @@ def par2_plan(usenet, lib_path: str, size: int):
     return {"kind": "par2-rar", "slice": None, "vols": vols, "descs": descs}
 
 
-def hash_local_par2(path: str, size: int, plan: dict, stop=None):
+def hash_local_par2(path: str, size: int, plan: dict, stop=None, sink=None):
     """One read of L: its sha256, and the proof against the PAR2 plan. Returns (sha256,
     verdict) with verdict "ok", "mismatch" (a plain upload's full MD5 or a slice MD5 differs)
-    or a Par2Skip reason (a RAR volume with no description: the whole upload is read)."""
+    or a Par2Skip reason (a RAR volume with no description: the whole upload is read).
+    `sink` (ops.PreScan) sees the file's stat at both ends and every block, for the offload to reuse."""
     vols, ss = plan["vols"], plan["slice"]
     sha = hashlib.sha256()
     vm = [hashlib.md5(v[2]) for v in vols]  # each volume's MD5 starts with its head
     got, cur, left = [], hashlib.md5(), ss
     pos = vi = 0
     with open(path, "rb") as f:
+        if sink:
+            sink.begin(os.fstat(f.fileno()))
         while pos < size:
             if stop is not None and stop():
                 raise Stopping()
@@ -1561,6 +1564,8 @@ def hash_local_par2(path: str, size: int, plan: dict, stop=None):
             if not b:
                 raise OSError("file shorter than its size")
             sha.update(b)
+            if sink:
+                sink.feed(pos, b)
             if ss:
                 mv, i = memoryview(b), 0
                 while i < len(b):
@@ -1579,6 +1584,8 @@ def hash_local_par2(path: str, size: int, plan: dict, stop=None):
                 if start + ln <= pos + len(b):
                     vi = j + 1
             pos += len(b)
+        if sink:
+            sink.end(sha.hexdigest(), os.fstat(f.fileno()))
     if ss and left != ss:
         cur.update(b"\0" * left)  # the last slice is summed padded to the slice size
         got.append(cur.digest())
@@ -2264,7 +2271,8 @@ def _qualify(row: dict, noted: list, *, laps: list, reader, importer, indexers, 
             t.start()
             bg[:] = [t, quit_ev]
             try:
-                local, verdict = hash_local_par2(str(lib_path), local_size_of(lib_path), plan, stop)
+                local, verdict = hash_local_par2(str(lib_path), local_size_of(lib_path), plan, stop,
+                                                 **({"sink": row["prescan"]} if row.get("prescan") else {}))
             except OSError as e:
                 return fail("hash", "local_unreadable", error=type(e).__name__)
             lap("read")
