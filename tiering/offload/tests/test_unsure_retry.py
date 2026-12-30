@@ -87,7 +87,7 @@ def test_nzb_unsure_is_tried_again_later_tonight_up_to_the_cap(tmp_path, monkeyp
 
 def test_the_hold_ends_when_the_rate_limited_indexer_is_back(tmp_path, monkeypatch):
     """12-30: a 429 with 'come back in an hour' held every demote in 45 min steps, past the return."""
-    for back, wait in ((300.0, 300.0), (90000.0, runner.UNSURE_RETRY), (None, runner.UNSURE_RETRY)):
+    for back, wait in ((600.0, 600.0), (5.0, 300.0), (90000.0, runner.UNSURE_RETRY), (None, runner.UNSURE_RETRY)):
         res = _unsure("partial search")
         res.back_in = back
         rig, id, _ = _rig(tmp_path / str(back), monkeypatch, res)

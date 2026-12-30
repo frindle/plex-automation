@@ -102,6 +102,17 @@ def test_a_complete_answer_is_not_asked_again_for_some_hours():
         s.close()
 
 
+def test_an_empty_answer_is_asked_again():
+    s = FakeNewznab({})
+    try:
+        c = nz.NewznabClient([nz.Indexer("one", s.url, "nzkey")], sleep=lambda _: None)
+        assert not c.search(tvdb_id=5, season=1)
+        s.releases["g1"] = {"title": "Show.S01.1080p.WEB-A", "nzb": make_nzb(["a@x"])}
+        assert len(c.search(tvdb_id=5, season=1)) == 1
+    finally:
+        s.close()
+
+
 def test_an_answer_cut_short_is_asked_again():
     rel = {f"g{i}": {"title": f"Movie.{i}", "nzb": make_nzb([f"{i}@x"])} for i in range(5)}
     s = FakeNewznab(rel)

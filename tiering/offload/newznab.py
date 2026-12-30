@@ -1241,6 +1241,8 @@ class NewznabClient:
             out.extend(got)
             if sent < limit:  # a short page is the last one; an item that cannot be used still fills it
                 break
+        if not out:  # nothing found may be the site's hiccup: a repair minutes later asks again
+            return out
         with self._lock:
             self._answers.pop(key, None)
             self._answers[key] = (self._clock(), tuple(out))

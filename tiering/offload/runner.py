@@ -6245,7 +6245,8 @@ class Runner:
             return
         now = max(now, self.clock())  # the qualify may have taken minutes since the caller's now
         # an indexer that said when it answers again (a 429) ends the wait then, not a full delay later
-        wait = min(UNSURE_RETRY, getattr(q, "back_in", None) or UNSURE_RETRY)
+        # (never under 5 min: a site that says "5 s" each time would use up the row's tries at once)
+        wait = max(300.0, min(UNSURE_RETRY, getattr(q, "back_in", None) or UNSURE_RETRY))
         rwhy = str((steps.get("restore") or {}).get("why") or "")
         if reasons == ["restore_check_unsure"] and rwhy.startswith("indexers"):
             # the indexers could not answer after the NZB was found: no retry (the row stays

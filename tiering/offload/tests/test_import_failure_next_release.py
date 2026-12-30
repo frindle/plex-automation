@@ -528,6 +528,21 @@ def test_a_bad_nzb_with_no_listing_after_it_is_still_nzb_bad(world, tmp_path):
     assert r.steps["nzb"]["struck_why"] == ["nzb_bad"]  # the runner's log line names the strike
 
 
+def test_a_bad_nzb_is_partial_only_when_another_listing_was_not_read(world, tmp_path, monkeypatch):
+    world.nz.releases["exact"]["nzb"] = make_nzb(IDS, seg_bytes=0)
+    assert run_keeping_strikes(world, tmp_path / "a").steps["nzb"]["partial"] is False
+    another_upload(world, "exact2", "two")
+    real = nz.NewznabClient.fetch_nzb
+
+    def fetch(self, rel):
+        if "exact2" in rel.guid:
+            raise nz.ItemFailed("HTTP 404")
+        return real(self, rel)
+    monkeypatch.setattr(nz.NewznabClient, "fetch_nzb", fetch)
+    r = run_keeping_strikes(world, tmp_path / "b")
+    assert r.reasons == ["nzb_bad"] and r.steps["nzb"]["partial"] is True
+
+
 def test_under_one_percent_missing_imports_and_step_4_refuses_it(world, tmp_path):
     """Under the strike line our STAT does not stop the import; step 4 still refuses an
     upload with any article missing on the primary (missing_segments_primary)."""
