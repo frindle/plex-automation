@@ -42,11 +42,17 @@ def _load(path, kind):
         return None
 
 
+def _streams(path, *deeper):
+    r = subprocess.run(["nice", "-n", "19", "ffprobe", "-v", "error", *deeper, "-show_streams", "-of", "json", path],
+                       capture_output=True, text=True, timeout=120, check=True)
+    return json.loads(r.stdout).get("streams", [])
+
+
 def facts(path):
     """(class, [[audio codec, profile], ...]) or None when there is no video stream."""
-    r = subprocess.run(["nice", "-n", "19", "ffprobe", "-v", "error", "-show_streams", "-of", "json", path],
-                       capture_output=True, text=True, timeout=120, check=True)
-    ss = json.loads(r.stdout).get("streams", [])
+    ss = _streams(path)
+    if any(s.get("codec_name") == "dts" and not s.get("profile") for s in ss):  # the normal probe ends before some DTS profiles show
+        ss = _streams(path, "-probesize", "300M", "-analyzeduration", "120M")
     vs = [s for s in ss if s.get("codec_type") == "video" and not (s.get("disposition") or {}).get("attached_pic")]
     if not vs:
         return None
@@ -75,7 +81,8 @@ def facts(path):
     res = "hd" if int(s.get("height") or 0) <= 1088 else "uhd"  # the HEVC pack proved <= 1088 lines only
     cls = f"{cont}-{codec}-{bits}b-{hdr}-{dv}-{fld}-{cc}-v{nvt}-{res}"
     return cls, [[a.get("codec_name"), f"{a.get('channels')}ch" if a.get("codec_name") == "truehd" else
-                  a.get("profile") if a.get("codec_name") in formats.PROFILED else None]
+                  (a.get("profile") or ("?" if a.get("codec_name") == "dts" else None))  # "?": looked further, still no name
+                  if a.get("codec_name") in formats.PROFILED else None]
                  for a in ss if a.get("codec_type") == "audio"]
 
 
@@ -190,8 +197,9 @@ class ClassGate:
                 self.disk.pop(row["lib_path"], None)
                 continue
             e = self.cache.get(path)
-            # a TrueHD entry without its channel count (an older one, or a job's) is worked out again
-            fresh = e and e[0] == st.st_size and e[1] == st.st_mtime_ns and ["truehd", None] not in e[3]
+            # a TrueHD entry without its channel count or a DTS one without its profile (an older one, or a job's) is worked out again
+            fresh = (e and e[0] == st.st_size and e[1] == st.st_mtime_ns
+                     and ["truehd", None] not in e[3] and ["dts", None] not in e[3])
             if fresh and (e[2] not in self.allowed["classes"] or (e[4] == self.gate and len(e) > 6)):
                 continue
             if self.is_test(row["id"]):

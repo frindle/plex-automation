@@ -196,3 +196,26 @@ def test_a_truehd_entry_without_its_channel_count_is_worked_out_again(tmp_path, 
     monkeypatch.setattr(classgate, "rebuild_why", lambda p, c: None)
     assert cg.fill([row]) == 1 and cg.cache[str(f)][3] == [["truehd", "8ch"]]
     assert cg.fill([row]) == 0  # once only
+
+
+def test_a_dts_sound_the_normal_probe_cannot_name_is_probed_further(monkeypatch):
+    calls = []
+
+    def run(cmd, named, **k):
+        calls.append("-probesize" in cmd)
+        dts = {"codec_type": "audio", "codec_name": "dts", **({"profile": named} if named and calls[-1] else {})}
+        video = {"codec_type": "video", "codec_name": "hevc", "height": 1080}
+        return subprocess.CompletedProcess(cmd, 0, json.dumps({"streams": [video, dts]}), "")
+
+    for named, want in (("DTS-HD MA", "DTS-HD MA"), (None, "?")):
+        calls.clear()
+        monkeypatch.setattr(classgate.subprocess, "run", lambda cmd, named=named, **k: run(cmd, named))
+        assert classgate.facts("a.mp4")[1] == [["dts", want]] and calls == [False, True]
+
+
+def test_a_dts_entry_without_its_profile_is_worked_out_again_once(tmp_path, monkeypatch):
+    cg, row, f = make(tmp_path, entry=lambda e: [*e[:3], [["dts", None]], *e[4:]])
+    monkeypatch.setattr(classgate, "facts", lambda p: (CLS, [["dts", "?"]]))
+    monkeypatch.setattr(classgate, "rebuild_why", lambda p, c: None)
+    assert cg.fill([row]) == 1 and cg.cache[str(f)][3] == [["dts", "?"]]
+    assert cg.fill([row]) == 0 and not cg.ok(row)  # not each pass again, and a sound without a name opens nothing
