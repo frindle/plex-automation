@@ -422,6 +422,7 @@ def test_an_indexers_own_grab_cap_replaces_the_default():
 @pytest.mark.parametrize("title,res", [
     ("Movie.2020.2160p.WEB-DL", 2160), ("Movie 2020 4K UHD", 2160), ("Movie.2020.1080p.BluRay", 1080),
     ("Show.S01E02.720p.HDTV", 720), ("Movie.2020.DVDRip", 0), ("Movie.1080i.x", 1080),
+    ("Movie.2019.UHD.BluRay.1080p.HDR", 1080), ("Movie.2019.1080p.UHD.BluRay.HDR", 1080), ("Movie.2019.UHD.BluRay.x265", 2160),
     ("Movie.2020.x264-GRP", 0)])
 def test_parse_resolution(title, res):
     assert nz.parse_resolution(title) == res
