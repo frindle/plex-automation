@@ -34,7 +34,8 @@ from .nntp_stat import NntpUnavailable, ProviderCfg, _Conn
 
 RAR5_SIG = b"Rar!\x1a\x07\x01\x00"
 RAR4_SIG = b"Rar!\x1a\x07\x00"
-MAX_VOLUMES = 127  # shortcut: a bigger set has a 2-byte volume-number vint, parse it when one shows up
+MAX_VOLUMES = 2000  # the volume number is a vint of at most two bytes up to 16383: see _span
+FIRST_KEEP = 128  # first parts a file keeps in memory (~0.7 MB each); an older one is fetched again
 
 RAR_TAIL_MAX = 1 << 20  # bytes after L in a volume we fetch to rebuild it: an end header, not other files
 PAR2_MAX_PARTS = 64  # articles of a par2 index (~45 MB): a bigger one is not an index
@@ -270,8 +271,7 @@ class UsenetFile:
         self.ids: list[str] | None = None  # the file's parts, once found
         self.part = 0  # bytes per part (all but the last)
         self.vols: list[list[str]] | None = None  # a RAR5 set's volumes, once found
-        # shortcut: keeps whole first parts (one per volume touched, <= ~100 MB for 127), keep only headers if a long reader shows up
-        self.first: dict = {}  # message-id -> decoded first part of a probed file or volume
+        self.first: dict = {}  # message-id -> decoded first part of a probed file or volume (_keep)
         self.num: dict = {}  # message-id of a volume's first part -> its RAR5 header number (0-based)
         self.ordered = False  # the set was put in header-number order
         self.lay: dict = {}  # volume index -> (ids, part size, volume size, start, off, len)
@@ -427,9 +427,14 @@ class UsenetFile:
             return
         self._find_rar(entries)
 
+    def _keep(self, mid: str, part):
+        self.first[mid] = part
+        if len(self.first) > FIRST_KEEP:
+            del self.first[next(iter(self.first))]  # the oldest
+
     def _first(self, mid: str):
         if mid not in self.first:
-            self.first[mid] = self._part(mid)
+            self._keep(mid, self._part(mid))
         return self.first[mid]
 
     def _find_rar(self, entries):
@@ -483,18 +488,18 @@ class UsenetFile:
             if self.d1 != self.size:
                 raise CannotTell("rar data size")
         else:
-            self.h2, self.d2 = h2["doff"], h2["dsize"]
-            if self.d2 <= 0 or self.d1 + (v - 2) * self.d2 >= self.size:
+            self.h2, self.d2, self.numbered = h2["doff"], h2["dsize"], h2["vol"] is not None
+            if self.d2 <= 0 or self._span(v - 1)[0] >= self.size:
                 raise CannotTell("rar data size")
 
     def _reorder(self):
         """The posted names gave some volumes each other's; order them by their own RAR5 header
         numbers (first parts fetched side by side, only those not yet seen), once."""
         todo = [ids[0] for ids in self.vols if ids[0] not in self.num]
-        for i in range(0, len(todo), FILE_CONNS):  # each batch gets a fresh deadline: 127 volumes are many rounds
+        for i in range(0, len(todo), FILE_CONNS):  # each batch gets a fresh deadline: a long set is many rounds
             with self._deadline(time.monotonic() + max(c.timeout for c in self.cfgs)):
                 for mid, part in zip(todo[i:i + FILE_CONNS], self._parts(todo[i:i + FILE_CONNS])):
-                    self.first[mid] = part
+                    self._keep(mid, part)
                     self.num[mid] = rar_head(part[1])["vol"]
         self.ordered = True  # only now: a failed fetch leaves the reorder to be tried again
         by = {self.num.get(ids[0]): ids for ids in self.vols}
@@ -504,11 +509,14 @@ class UsenetFile:
         self._heads()  # lay keeps its entries: each was checked by its own number at its own position
 
     def _span(self, v: int):
-        """Predicted (start in the file, data offset in the volume, data length) of volume v."""
+        """Predicted (start in the file, data offset in the volume, data length) of volume v.
+        RAR5 volumes are all one size, and from number 128 on the number in the header takes a
+        second byte: one byte less of the file in each."""
         if v == 0:
             return 0, self.head1["doff"], self.d1
-        start = self.d1 + (v - 1) * self.d2
-        return start, self.h2, (self.d2 if v < len(self.vols) - 1 else self.size - start)
+        wide = self.numbered and v >= 128
+        start = self.d1 + (v - 1) * self.d2 - (v - 128 if wide else 0)
+        return start, self.h2 + wide, (self.d2 - wide if v < len(self.vols) - 1 else self.size - start)
 
     def _volume(self, v: int, lenient: bool = False):
         """Volume v's (ids, part size, volume size, start, data offset, data length), checked

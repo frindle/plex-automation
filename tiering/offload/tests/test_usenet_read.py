@@ -263,6 +263,27 @@ def test_a_stored_rar4_set_reads_across_volumes_in_either_naming(srv):
             u.close()
 
 
+@pytest.mark.parametrize("volume,small", [(rar_volume, 299), (rar4_volume, 300)])
+def test_a_set_of_more_than_128_volumes_reads_and_rebuilds(srv, monkeypatch, volume, small):
+    """RAR5 volumes are one size: from number 128 on the header is a byte longer, the piece a byte shorter."""
+    monkeypatch.setattr(ur, "FIRST_KEEP", 5)
+    pieces = [301] + [300] * 127 + [small] * 20 + [177]
+    data = os.urandom(sum(pieces))
+    raw = rar_set(srv, data, pieces, parts=1, volume=volume)
+    u = ur.UsenetFile(raw, srv.cfg(conns=8), len(data))
+    try:
+        edge = 301 + 127 * 300
+        for off, n in ((0, 10), (edge - 400, 800), (edge + 5 * small - 3, 6), (len(data) - 80, 80)):
+            assert u.read(off, n) == data[off:off + n], (off, n)
+        assert len(u.first) <= 5
+        vols = u.rar_volumes()
+        assert [(at, ln) for at, ln, _, _ in vols] == [(sum(pieces[:j]), n) for j, n in enumerate(pieces)]
+        for j, (at, ln, head, tail) in enumerate(vols, 1):
+            assert head + data[at:at + ln] + tail == volume(j, len(pieces), len(data), data[at:at + ln])
+    finally:
+        u.close()
+
+
 def test_a_single_volume_set_named_x_rar_reads(srv):
     for volume in (rar_volume, rar4_volume):
         srv.bodies.clear()
