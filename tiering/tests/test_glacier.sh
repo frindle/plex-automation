@@ -628,6 +628,20 @@ echo "$out" | grep -q 'evict left 2 unit(s) on disk1' && ok || bad "reports bloc
 echo "$out" | grep -q 'never-touch folder' && ok || bad "names the never-touch reason: $out"
 echo "$out" | grep -q 'link count does not match' && ok || bad "names the link-count reason: $out"
 
+setup evict_kept_old_copy_of_a_swap_stays
+evict_cfg
+mkf disk1 "$D/Movie/m.mkv" 300 5
+mkf disk1 "$D/Other/o.mkv" 300 5
+mkdir -p "$M/disk1/.stubs"; ln "$M/disk1/$D/Movie/m.mkv" "$M/disk1/.stubs/42.held"      # the swap kept its old copy by hard link
+printf 'seeding\t/%s/Movie\nseeding\t/%s/Other\n' "$D" "$D" >"$R/active.tsv"
+EXTRA_OVR="$EVICT_GATE_OVR"
+run --apply >/dev/null
+EXTRA_OVR=""; export EXTRA_OVR
+check "kept old copy stays on disk1" onglacier .stubs/42.held
+check "the torrent file it shares stays too" onglacier "$D/Movie/m.mkv"
+check "nothing of it on disk2" test ! -e "$M/disk2/.stubs"
+check "another torrent still moves" src disk2 "$D/Other/o.mkv"
+
 setup evict_hot_roots_move_databases_stay
 evict_cfg
 mkf disk1 data/Documents/notes.txt 100 3
