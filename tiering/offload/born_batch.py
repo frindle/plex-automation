@@ -20,6 +20,7 @@ recorded and their NZBs kept for a later --apply. Logs name ids, sizes and short
 from __future__ import annotations
 
 import argparse
+import gzip
 import json
 import logging
 import os
@@ -63,7 +64,8 @@ def _fetch(url, guid=None):
 def _download(url):
     # newznab's User-Agent: indexers behind Cloudflare answer urllib's default with 403 (error 1010)
     rq = urllib.request.Request(url, headers={"User-Agent": newznab.USER_AGENT})
-    return urllib.request.urlopen(rq, timeout=120).read()  # the NZB only, small
+    raw = urllib.request.urlopen(rq, timeout=120).read()  # the NZB only, small
+    return gzip.decompress(raw) if raw[:2] == b"\x1f\x8b" else raw
 
 
 def _save(path, data):

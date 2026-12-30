@@ -161,7 +161,7 @@ def test_provider_message_is_altmount_error_not_import_failed(world):
     ("something unheard of", "other")])
 def test_clean_stat_and_an_altmount_failure_strike_nothing(world, tmp_path, msg, word):
     """Review repro (blocker 1): our STAT finds every article, AltMount fails the import. A
-    good upload must not be struck by its content key: the next night it is grabbed again,
+    good upload must not be struck by its content key: the next night it is tried again,
     and imports once AltMount works."""
     another_upload(world, "exact2", "two")
     world.am.fail, world.am.fail_message = True, msg
@@ -179,7 +179,7 @@ def test_clean_stat_and_an_altmount_failure_strike_nothing(world, tmp_path, msg,
     wall.t += DAY
     world.am.fail = False  # AltMount works again
     r = run_keeping_strikes(world, tmp_path, wall=wall)
-    assert world.nz.gets[:2] == ["exact", "exact"]  # the same good upload, grabbed again
+    assert world.nz.gets.count("exact") == 1  # the same good upload again, from the kept NZB
     assert r.steps["import"]["ok"] is True
     # the same upload went to AltMount both nights (the other one only as a restore path)
     assert [u[1] for u in world.am.uploads[:2]] == [world.nzb, world.nzb]
@@ -195,11 +195,12 @@ def test_two_nights_of_doubt_strike_the_upload_and_the_next_listing_gets_its_tur
     assert q.doubt_uploads(client(world, tmp_path, wall), [key]) == 0  # night 1 over: a doubt
     wall.t += DAY
     r = run_keeping_strikes(world, tmp_path, wall=wall)
-    assert r.reasons == ["altmount_suspect"] and world.nz.gets == ["exact", "exact"]
+    assert r.reasons == ["altmount_suspect"] and world.nz.gets == ["exact"]
+    assert len(world.am.uploads) == 2  # tried both nights, downloaded once
     assert q.doubt_uploads(client(world, tmp_path, wall), [key]) == 1  # night 2 over: struck
     wall.t += DAY
     r = run_keeping_strikes(world, tmp_path, wall=wall)
-    assert world.nz.gets[:4] == ["exact", "exact", "exact", "exact2"]
+    assert world.nz.gets[:2] == ["exact", "exact2"]
     assert r.steps["nzb"]["struck_why"] == ["altmount_suspect"]
     assert r.steps["import"]["ok"] is True and len(world.am.uploads) == 3
     ix = client(world, tmp_path, wall)
@@ -225,7 +226,8 @@ def test_provider_trouble_is_import_unsure_and_not_struck(world, tmp_path):
     assert r.reasons == ["import_unsure"]
     assert "struck" not in r.steps["import"] and len(world.am.uploads) == 1
     run_keeping_strikes(world, tmp_path)
-    assert world.nz.gets == ["exact", "exact"]  # not struck: the same listing again
+    assert len(world.am.uploads) == 2  # not struck: the same listing again
+    assert world.nz.gets == ["exact"]  # downloaded once
 
 
 def test_archive_error_is_nzb_error(world, tmp_path, monkeypatch):

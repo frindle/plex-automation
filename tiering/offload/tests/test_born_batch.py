@@ -432,3 +432,11 @@ def test_keep_caps_an_untagged_movie_at_5_gb_more(world):
 def test_without_tag_or_keep_nothing_runs(world):
     with pytest.raises(SystemExit):
         bb.main(["--state", world.state], env=world.env, radarrs=[Radarr([])], db=world.db)
+
+
+def test_fetch_unpacks_a_gzip_body(monkeypatch):
+    class R:
+        def read(self):
+            return bb.gzip.compress(b"<nzb></nzb>")
+    monkeypatch.setattr(bb.urllib.request, "urlopen", lambda rq, timeout: R())
+    assert bb._download("https://indexer.invalid/x") == b"<nzb></nzb>"

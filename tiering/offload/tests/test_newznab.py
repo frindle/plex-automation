@@ -677,6 +677,25 @@ def test_a_broken_kept_file_is_downloaded_again(tmp_path, bad):
         assert len(s.gets) == 2
 
 
+def test_a_kept_nzb_is_read_without_the_lock_or_the_right_to_touch_it(tmp_path, monkeypatch):
+    store = nz.NzbStore(str(tmp_path / "s.json"))
+    raw = make_nzb(["a@x"])
+    store.fetch("http://h/1", "g", lambda: raw)
+
+    def no(*a, **k):
+        raise PermissionError
+    monkeypatch.setattr(nz.os, "utime", no)
+    monkeypatch.setattr(store, "_alone", no)
+    assert store.fetch("http://h/1", "g", no) == raw
+
+
+def test_a_url_guid_is_one_nzb_through_any_proxy(tmp_path):
+    store = nz.NzbStore(str(tmp_path / "s.json"))
+    raw = make_nzb(["a@x"])
+    store.fetch("http://site/1", "https://site/details/7", lambda: raw)
+    assert store.fetch("http://proxy/9", "https://site/details/7", lambda: b"") == raw
+
+
 def test_an_nzb_cut_off_on_the_way_is_not_kept(tmp_path):
     store = nz.NzbStore(str(tmp_path / "s.json"))
     raw = make_nzb(["a@x"])

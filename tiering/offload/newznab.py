@@ -733,16 +733,18 @@ class NzbStore:
         """The NZB behind ``link``: the kept bytes, else those of ``download()``."""
         if not self.dir:
             return download()
-        # hashed: the link holds the API key
-        name = hashlib.sha256(
-            f"{urllib.parse.urlsplit(link).hostname}|{guid or link}".encode()).hexdigest()
+        # a guid that is a URL names the NZB whatever proxy it is asked through; hashed: the link holds the API key
+        ident = guid if guid and "://" in guid else f"{urllib.parse.urlsplit(link).hostname}|{guid or link}"
+        name = hashlib.sha256(ident.encode()).hexdigest()
         path = os.path.join(self.dir, name + ".gz")
-        with self._alone(name[:2]):  # a second thread that wants the same NZB waits for it
-            raw = self._read(path)
-            if raw is None:
-                raw = download()
-                self._keep(path, raw)
-            return raw
+        raw = self._read(path)  # without the lock: a viewer never waits behind another download for a kept one
+        if raw is None:
+            with self._alone(name[:2]):  # a second thread that wants the same NZB waits for it
+                raw = self._read(path)
+                if raw is None:
+                    raw = download()
+                    self._keep(path, raw)
+        return raw
 
     @contextlib.contextmanager
     def _alone(self, slot: str):
@@ -763,7 +765,8 @@ class NzbStore:
         try:
             with gzip.open(path) as f:
                 raw = f.read()
-            os.utime(path)
+            with contextlib.suppress(OSError):  # not ours to touch: still the NZB
+                os.utime(path)
             return raw or None  # an empty file (a crash while writing) reads as nothing
         except (OSError, EOFError, zlib.error):
             return None

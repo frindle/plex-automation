@@ -240,7 +240,7 @@ def test_loose_import_failure_is_struck_and_not_grabbed_again(tmp_path):
         assert reasons == [["no_exact_nzb"]] * 4
         wall.t += nz.BAD_TTL_S  # the marks lapse: AltMount may import them now
         run_keeping_strikes(w, tmp_path, wall=wall)
-        assert w.nz.gets == ["obf", "obf2", "obf"]
+        assert w.nz.gets == ["obf", "obf2"] and len(w.am.uploads) == 3  # tried again, not downloaded again
     finally:
         w.close()
 
@@ -258,21 +258,21 @@ def test_altmount_trouble_strikes_nothing(tmp_path):
         w.am.close()
         r = run_keeping_strikes(w, tmp_path)
         assert r.reasons == ["import_unsure"] and "struck" not in r.steps["import"]
-        assert w.nz.gets == ["obf", "obf"]
+        assert w.nz.gets == ["obf"]
     finally:
         w.close()
 
 
 def test_exact_listing_import_failure_is_not_struck(tmp_path):
     """AltMount-only evidence is not proof the release is bad: an exact listing whose import
-    fails is grabbed again (the runner's two-night rule strikes it, not qualify)."""
+    fails is tried again (the runner's two-night rule strikes it, not qualify)."""
     w = World(tmp_path)
     try:
         w.am.fail, w.am.fail_message = True, "archive is password protected"
         r = run_keeping_strikes(w, tmp_path)
         assert r.reasons == ["altmount_suspect"] and "struck" not in r.steps["import"]
         run_keeping_strikes(w, tmp_path)
-        assert w.nz.gets == ["exact", "exact"]
+        assert w.nz.gets == ["exact"] and len(w.am.uploads) == 2
     finally:
         w.close()
 
@@ -383,7 +383,7 @@ def test_a_refuted_guess_stays_struck_longer_than_a_week(tmp_path):
         assert run_keeping_strikes(w, tmp_path, wall=wall).reasons == ["no_exact_nzb"]
         wall.t += q.LOOSE_REFUTED_TTL_S
         run_keeping_strikes(w, tmp_path, wall=wall)
-        assert w.nz.gets == ["obf", "obf"]
+        assert w.nz.gets == ["obf"] and len(w.am.uploads) == 2  # tried again, not downloaded again
     finally:
         w.close()
 
