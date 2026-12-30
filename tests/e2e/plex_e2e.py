@@ -1853,7 +1853,7 @@ def sc_l():
         params.update({"maxVideoBitrate": 8000, "videoResolution": "1920x1080", "videoQuality": 80})
     v = _Viewer()
     gone_at, got, tl = None, [], None
-    refused, listed, ended = [], [0], []  # mode 2: reads not answered in full; looks that found the session; session-ended answers
+    refused, listed, ended = [], [], []  # mode 2: reads not answered in full; each look for the session (found or not); session-ended answers
     blocked = {"since": None, "longest": 0.0, "stop": False}
     try:
         if direct == 2:
@@ -1870,9 +1870,8 @@ def sc_l():
             looked = [0.0]
 
             def look():  # Plex must list the viewer as a player of the row
-                if any((m.get("Session") or {}).get("id") == sid or (m.get("Player") or {}).get("machineIdentifier") == cid
-                       for m in plex.mc("/status/sessions").get("Metadata") or []):
-                    listed[0] += 1
+                listed.append(any((m.get("Session") or {}).get("id") == sid or (m.get("Player") or {}).get("machineIdentifier") == cid
+                                  for m in plex.mc("/status/sessions").get("Metadata") or []))
 
             def read(start, length):  # the request a direct-play client sends; asked again until it is whole
                 if time.time() - looked[0] > 10:
@@ -1954,8 +1953,8 @@ def sc_l():
         last_seen = time.time()
         if direct == 2:
             _, got = _direct_play(v, cues, a, size, end_s, read, budget_s=seg_budget)
+            v.got(time.time(), 0)  # a wait still open when the play ends (reads that died) is a stall; before the look: a slow list is no stall
             look()
-            v.got(time.time(), 0)  # a wait still open when the play ends (reads that died) is a stall
         # the loop below is the HLS viewer; direct play (2) has none of its state
         while direct != 2 and i < len(segs) and start_s + v.played < end_s:
             room = v.ahead(time.time())
@@ -2000,12 +1999,13 @@ def sc_l():
                      and all(w <= max_stall for _, w in v.stalls))
         if direct == 2:
             bound = float(os.environ.get("E2E_L_TIERFS_WAIT_S") or 30)
-            check(scn, v.first_frame is not None and v.first_frame - t0 <= bound,
+            # a start inside the lost stretch waits for the rebuild: no limit there, but a picture must come
+            check(scn, v.first_frame is not None and (lo <= a < hi or v.first_frame - t0 <= bound),
                   f"the first picture came within {bound:g}s ({'none' if v.first_frame is None else f'{v.first_frame - t0:.0f}s'})")
             check(scn, not refused, "Plex answered every read in full" + ("" if not refused else f" ({len(refused)} not: " + "; ".join(
                 f"{'HTTP ' if isinstance(w, int) else ''}{w}, {n} of {ln} bytes, at {sec}s" for w, n, ln, sec in refused[:5]) + ")"))
             check(scn, any(b0 < hi and b0 + n > lo for b0, n, _ in got), f"a read covered the lost stretch (bytes {lo} to {hi})")
-            check(scn, listed[0] > 0, f"Plex listed the viewer's session while it played ({listed[0]} look(s))")
+            check(scn, bool(listed) and listed[-1], f"Plex listed the viewer's session while it played, at the last look too ({sum(listed)} of {len(listed)} look(s))")
             check(scn, not ended, "Plex did not end the viewer's session" + (f": {ended[0]!r}" if ended else ""))
     finally:
         if direct != 2:
@@ -2015,12 +2015,12 @@ def sc_l():
         time.sleep(5)  # a read still blocked when the session stopped counts its wait as it ends
         if direct == 2:  # the player stops: it says where it was, once its reports have ended and before the resume point is put back
             if tl:
-                tl.join(15)
+                tl.join(10)
             room = v.buffered - v.played
             pos = v.played if v.last is None else v.played + min(time.time() - v.last, room)
             st, _ = plex.raw("/:/timeline", {"ratingKey": row["rating_key"], "key": f"/library/metadata/{row['rating_key']}",
                                              "state": "stopped", "time": int((start_s + pos) * 1000),
-                                             "duration": int(dur_s * 1000), "hasMDE": 1}, hdr, timeout=10)
+                                             "duration": int(dur_s * 1000), "hasMDE": 1}, hdr, timeout=5)
             say("INFO", scn, f"the player stopped at {start_s + pos:.0f}s (HTTP {st})")
         # here, not after the wait for the whole file: a job that ends early must not leave the title on deck (the runner restores those)
         was, seen = _int(md.get("viewOffset")), _int(md.get("viewCount"))

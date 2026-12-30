@@ -551,7 +551,7 @@ class LDirectChecks(unittest.TestCase):
     class Stop(Exception):
         pass
 
-    def run_l(self, script, answers, sessions=True, timeline_answer=b""):
+    def run_l(self, script, answers, sessions=True, timeline_answer=b"", cues=None, start="0", slow=0):
         import time
         from unittest import mock
         import plex_e2e as e
@@ -569,7 +569,9 @@ class LDirectChecks(unittest.TestCase):
 
             def mc(self, path):
                 cid = (self.hdr or {}).get("X-Plex-Client-Identifier")
-                return {"Metadata": [{"Player": {"machineIdentifier": cid}}]} if sessions and cid else {}
+                real_sleep(slow)
+                on = sessions.pop(0) if isinstance(sessions, list) else sessions
+                return {"Metadata": [{"Player": {"machineIdentifier": cid}}]} if on and cid else {}
         plex = FakePlex()
         md = {"duration": 3_600_000, "Media": [{"Part": [{"key": "/library/parts/1/2/f.mkv", "size": 1000}]}]}
         row = {"id": "r", "state": "offloaded", "rating_key": "5", "size": 1000, "head_len": 100}
@@ -587,11 +589,11 @@ class LDirectChecks(unittest.TestCase):
         def stop(*a):
             raise self.Stop
 
-        env = {"E2E_L_ID": "r", "E2E_L_DIRECT": "2", "E2E_L_FROM_S": "100", "E2E_L_TO_S": "200", "E2E_L_START_S": "0"}
+        env = {"E2E_L_ID": "r", "E2E_L_DIRECT": "2", "E2E_L_FROM_S": "100", "E2E_L_TO_S": "200", "E2E_L_START_S": start}
         with mock.patch.dict(os.environ, env), mock.patch.object(e, "Plex", lambda: plex), mock.patch.object(e, "row_of", lambda i: row), \
                 mock.patch.object(e, "_meta", lambda p, rk: md), mock.patch.object(e, "_dead_span", lambda i: (10, 20)), \
                 mock.patch.object(e, "events_size", lambda: 0), mock.patch.object(e, "tierfs_metrics", lambda: {}), \
-                mock.patch.object(e, "_mkv_cues", lambda r: [(0.0, 0), (3600.0, 1000)]), mock.patch.object(e, "_range_read", fake_range), \
+                mock.patch.object(e, "_mkv_cues", lambda r: cues or [(0.0, 0), (3600.0, 1000)]), mock.patch.object(e, "_range_read", fake_range), \
                 mock.patch.object(e, "_direct_play", fake_play), mock.patch.object(e, "waits_over", stop), mock.patch.object(e, "emit", lines.append), \
                 mock.patch.object(e.time, "sleep", lambda s: real_sleep(min(s, 0.02))):
             with self.assertRaises(self.Stop):
@@ -678,6 +680,39 @@ class LDirectChecks(unittest.TestCase):
         hdr = next(c[2] for c in calls if c[0] == "/:/timeline")
         self.assertEqual(reads[0][2], hdr["X-Plex-Client-Identifier"])
         self.assertEqual(reads[0][3], (hdr["X-Plex-Session-Identifier"],))
+
+    def test_a_session_gone_at_the_last_look_is_a_fail(self):
+        _, lines, _ = self.run_l(self.good, [], sessions=[True, False])
+        self.assertTrue(self.failed(lines, "listed the viewer"))
+        _, lines, _ = self.run_l(self.good, [], sessions=[False, True])  # found at the last look: enough
+        self.assertFalse(self.failed(lines, "listed the viewer"))
+
+    def test_a_start_inside_the_lost_stretch_may_wait_for_its_first_picture_but_must_get_one(self):
+        import time
+        cues = [(0.0, 0), (5.0, 15), (3600.0, 1000)]  # a start at 6 s is byte 15: inside the lost bytes 10 to 20
+
+        def late(v, read):
+            read(15, 5)
+            v.got(time.time() + 100, 30)
+            return 0, [(15, 5, "s")]
+        _, lines, _ = self.run_l(late, [], cues=cues, start="6")
+        self.assertFalse(self.failed(lines, "first picture"))
+
+        def never(v, read):
+            read(15, 5)
+            return 0, [(15, 5, "s")]
+        _, lines, _ = self.run_l(never, [], cues=cues, start="6")
+        self.assertTrue(self.failed(lines, "first picture"))
+
+    def test_a_slow_session_list_at_the_end_is_no_stall(self):
+        import time
+
+        def script(v, read):
+            read(0, 100)
+            v.got(time.time() - 11.8, 12)  # 0.2 s of media left when the play ends
+            return 0, [(0, 100, "s")]
+        _, lines, _ = self.run_l(script, [], slow=0.6)
+        self.assertTrue([ln for ln in lines if "stalls (play second, seconds): none" in ln], lines)
 
 
 if __name__ == "__main__":
