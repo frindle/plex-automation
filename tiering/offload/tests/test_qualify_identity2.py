@@ -184,6 +184,30 @@ def test_score_with_packs_raises_what_the_pack_search_raises():
         q.score_with_packs(row, Ix(), frozenset())
 
 
+def test_a_saved_pack_list_with_nothing_usable_asks_the_sites():
+    asked = []
+
+    class Ix:
+        def search(self, *, fresh=False, **kw):
+            if kw.get("episode") is not None:
+                return nz.SearchResult()
+            asked.append(fresh)
+            out = nz.SearchResult([nz.Release(PACK, "old", 0, "i", 1080, "l")])
+            out.saved = not fresh
+            if fresh:
+                out.append(nz.Release(PACK.replace("GRP", "ALT"), "new", 0, "i", 1080, "l"))
+            return out
+
+        def fetch_nzb_ids(self, rel):  # the old pack lacks the episode
+            name = EP.replace("GRP", "ALT").replace("E02", "E03" if rel.guid == "old" else "E02")
+            raw = pack_nzb([(name + ".mkv", ids(rel.guid, 12), 100)])
+            return nz.nzb_segment_ids(raw), raw
+
+    sc = q.score_with_packs({**ROW}, Ix(), frozenset({"own@x"}))
+    assert sc["count"] == 1 and "ALT" in sc["candidate"]["title"], sc
+    assert asked == [False, True]
+
+
 def test_weekly_restore_score_looks_in_season_packs(tmp_path):
     """A pack-only episode: the weekly restore check finds its restore path in the pack."""
     from test_weekly import Env

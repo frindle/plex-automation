@@ -3,6 +3,7 @@ import gzip
 import hashlib
 import os
 import threading
+import time
 
 import pytest
 
@@ -731,3 +732,73 @@ def test_without_a_place_to_keep_it_the_nzb_still_comes(tmp_path):
     (tmp_path / "nzb-cache").write_text("in the way")
     raw = make_nzb(["a@x"])
     assert nz.NzbStore(str(tmp_path / "s.json")).fetch("http://h/1", "g", lambda: raw) == raw
+
+
+# ---- search answers saved on disk
+
+def _site():
+    return FakeNewznab({"g1": {"title": "Movie.2020.1080p-A", "nzb": make_nzb(["a@x"])}})
+
+
+def _ask(c, **kw):
+    return c.search(title="Movie", imdb_id="tt1234567", **kw)
+
+
+def _saved_files(tmp_path):
+    return list(tmp_path.glob("nzb-cache/*" + nz._SEARCH_END))
+
+
+def test_a_saved_search_answer_is_used_for_days_without_asking(tmp_path):
+    now = [1_700_000_000.0]
+    with contextlib.closing(_site()) as s:
+        first = _ask(_kept(tmp_path, s, wall=lambda: now[0]))
+        now[0] += 5 * 86400
+        later = _kept(tmp_path, s, wall=lambda: now[0])
+        got = _ask(later)
+        assert list(got) == list(first) and got.saved and not first.saved
+        assert len(s.queries) == 1 and later.searches == 0
+        assert later.fetch_nzb(got[0]) == make_nzb(["a@x"])  # the key is back in the link
+        (kept,) = _saved_files(tmp_path)
+        assert b"nzkey" not in gzip.decompress(kept.read_bytes())
+        assert not _ask(later, fresh=True).saved and len(s.queries) == 2
+
+
+def test_a_saved_answer_that_does_not_settle_it_or_is_too_old_is_asked_again(tmp_path):
+    now = [1_700_000_000.0]
+    with contextlib.closing(_site()) as s:
+        _ask(_kept(tmp_path, s, wall=lambda: now[0]))
+        now[0] += nz.SEARCH_KEEP_S
+        got = _ask(_kept(tmp_path, s, wall=lambda: now[0]), enough=lambda rels: len(rels) > 1)
+        assert len(s.queries) == 2 and len(got) == 1 and not got.saved
+        now[0] += nz.SEARCH_SAVED_S
+        _ask(_kept(tmp_path, s, wall=lambda: now[0]))
+        assert len(s.queries) == 3
+
+
+def test_an_answer_with_a_link_that_lacks_our_key_is_not_saved(tmp_path):
+    with contextlib.closing(_site()) as s:
+        s.extra_items = ('<item><title>Movie.2020.1080p-B</title><guid>g2</guid>'
+                         '<enclosure url="http://127.0.0.1:1/get/g2?token=other" length="5"/></item>')
+        assert len(_ask(_kept(tmp_path, s))) == 2
+        assert not _saved_files(tmp_path)
+
+
+def test_a_broken_saved_answer_is_asked_again(tmp_path):
+    with contextlib.closing(_site()) as s:
+        _ask(_kept(tmp_path, s))
+        (kept,) = _saved_files(tmp_path)
+        kept.write_bytes(gzip.compress(b"not json"))
+        assert len(_ask(_kept(tmp_path, s))) == 1 and len(s.queries) == 2
+
+
+def test_a_saved_answer_goes_after_days_an_nzb_stays(tmp_path):
+    with contextlib.closing(_site()) as s:
+        c = _kept(tmp_path, s)
+        c.fetch_nzb(_ask(c)[0])
+        old = time.time() - nz.SEARCH_SAVED_S - 60
+        files = [f for f in (tmp_path / "nzb-cache").iterdir() if not f.name.startswith("lock-")]
+        assert len(files) == 2
+        for f in files:
+            os.utime(f, (old, old))
+        c._store._trim()
+        assert [f for f in files if f.exists()] == [f for f in files if not f.name.endswith(nz._SEARCH_END)]

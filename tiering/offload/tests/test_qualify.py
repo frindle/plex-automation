@@ -186,6 +186,26 @@ def test_resolution_floor(src, alt, expect):
         s.close()
 
 
+@pytest.mark.parametrize("news,count", [({}, 0), ({"new": "z@t"}, 1)])
+def test_a_saved_list_with_nothing_usable_is_no_answer_until_the_site_is_asked(tmp_path, news, count):
+    row = {"release_name": "Movie.2020.1080p.X-GRP", "title": "Movie", "year": 2020}
+    s = FakeNewznab({"old": {"title": "Movie.2020.1080p.WEB-DL-A", "nzb": make_nzb(sorted(IDS))}})
+    now = [1_700_000_000.0]
+
+    def score():
+        ix = nz.NewznabClient([nz.Indexer("one", s.url, "nzkey")], wall=lambda: now[0], grab_interval=0,
+                              min_interval=0, state_path=str(tmp_path / "nz.json"))
+        return q.score_restore(row, ix, frozenset(IDS))
+    try:
+        assert score()["count"] == 0 and len(s.queries) == 1
+        now[0] += 5 * 86400
+        s.releases.update({g: {"title": "Movie.2020.1080p.WEB-DL-B", "nzb": make_nzb([i])} for g, i in news.items()})
+        assert score()["count"] == count and len(s.queries) == 2
+        assert s.gets == ["old", *news]  # nothing is downloaded twice
+    finally:
+        s.close()
+
+
 def test_4k_source_tries_every_4k_alternative_before_1080p():
     # the 1080p name differs from ours and the 4K one shares it: resolution still wins
     s, ix = idx(("Movie.2020.1080p.WEB-DL-OTHER", make_nzb(["hd@t"])),

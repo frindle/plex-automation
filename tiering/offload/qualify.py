@@ -65,7 +65,7 @@ import xml.etree.ElementTree as ET
 from xml.etree.ElementTree import ParseError
 
 from .altmount import AltMountAuthError, AltMountError, ImportFailed, ImportTimeout
-from .newznab import (BadRelease, GrabBudgetSpent, IndexersUnavailable, ItemFailed, NewznabError, NotNzb, Release, archive_nzb, nzb_segment_ids, parse_resolution,
+from .newznab import (BadRelease, GrabBudgetSpent, IndexersUnavailable, ItemFailed, NewznabError, NotNzb, Release, SearchResult, archive_nzb, nzb_segment_ids, parse_resolution,
                       read_archived, title_matches, edition_of, english_kept, language_tags)
 from .newznab import (_after_title, _clean as _nz_clean, _DATE, fold, base_title, episode_nzb, episode_span,
                       pack_matches)
@@ -354,8 +354,8 @@ def _enough_for(row: dict, ident: dict):
     return enough
 
 
-def _search(indexers, ident: dict, enough=None):
-    kw = {}
+def _search(indexers, ident: dict, enough=None, fresh: bool = False):
+    kw = {"fresh": True} if fresh else {}
     daily = ident.get("series_type") == "daily" or (
         ident.get("air_date") and ident["season"] is None and ident["episode"] is None)
     if daily and ident.get("air_date"):
@@ -367,7 +367,7 @@ def _search(indexers, ident: dict, enough=None):
                            episode=ident["episode"], enough=enough, **kw)
 
 
-def _search_packs(indexers, ident: dict):
+def _search_packs(indexers, ident: dict, fresh: bool = False):
     """Season pack listings of the row's season (a search by season alone). The primary's answer
     settles it when it lists a pack of this show and season."""
     def enough(rels) -> bool:
@@ -375,7 +375,15 @@ def _search_packs(indexers, ident: dict):
                                 ident.get("alt_titles") or (), strict=getattr(r, "no_id", False))
                    for r in rels)
     return indexers.search(title=base_title(ident["title"] or ""), imdb_id=ident["imdb_id"],
-                           tvdb_id=ident["tvdb_id"], season=ident["season"], enough=enough)
+                           tvdb_id=ident["tvdb_id"], season=ident["season"], enough=enough,
+                           **({"fresh": True} if fresh else {}))
+
+
+def _newer(now, found) -> SearchResult:
+    """What ``now`` lists and the saved ``found`` did not; as complete as ``now``."""
+    new = SearchResult(r for r in now if r not in found)
+    new.failed, new.total = now.failed, now.total
+    return new
 
 
 def stat_status(path: str, providers, dead: dict | None = None) -> str:
@@ -839,6 +847,12 @@ def score_restore(row: dict, indexers, own_ids: frozenset | None,
         if candidate is None:
             candidate = verified[0]
     count = len(counted)
+    if not count and not unsure and getattr(found, "saved", False):
+        # an answer kept for days, and nothing in it is usable: ask the indexers, and try what is new since
+        now = _search(indexers, ident, _enough_for(row, ident), fresh=True)
+        sc = score_restore(row, indexers, own_ids, stop_at, _newer(now, found), verify, fit, packs, max_gone)
+        if sc["count"] or sc["unsure"]:
+            return sc
     downgrade = bool(count) and 0 < best < src_res
     if count:
         note = f"{count} alternative(s), best {best}p"
@@ -1028,6 +1042,10 @@ def score_with_packs(row: dict, indexers, own_ids, *, stop_at=None, found=None, 
     pk = pack_search() if pack_search else _search_packs(indexers, rid)
     sc2 = score_restore(row, indexers, own_ids, stop_at=stop_at, found=[], verify=verify, fit=fit,
                         packs=pk)
+    if not sc2["count"] and not sc2["unsure"] and getattr(pk, "saved", False):  # as in score_restore
+        pk = _newer(_search_packs(indexers, rid, fresh=True), pk)
+        sc2 = score_restore(row, indexers, own_ids, stop_at=stop_at, found=[], verify=verify, fit=fit,
+                            packs=pk)
     if not sc2["count"] and getattr(pk, "partial", False):
         sc2["unsure"] = sc2["partial"] = True  # an indexer was not asked: not a "no"
     return sc2 if (sc2["count"] or sc2["unsure"] or sc2["partial"]) else sc

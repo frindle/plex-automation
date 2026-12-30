@@ -103,6 +103,7 @@ def _no_grab_delay(monkeypatch):
 def no_kept_answers(monkeypatch):
     # for tests of budgets and spacing that send the same search again and again
     monkeypatch.setattr(newznab, "SEARCH_KEEP_S", 0.0)
+    monkeypatch.setattr(newznab, "SEARCH_SAVED_S", 0.0)
 
 
 @pytest.fixture(autouse=True)
