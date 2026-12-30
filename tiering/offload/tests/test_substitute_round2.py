@@ -635,12 +635,21 @@ def test_a_crash_in_a_local_swap_never_loses_the_original(tmp_path, monkeypatch,
     assert w.sub.journal_all(w.db) == {}
 
 
-def test_a_local_file_with_another_link_is_not_touched(tmp_path, monkeypatch):
+def test_a_local_file_a_torrent_shares_is_replaced_and_the_torrent_keeps_its_data(tmp_path, monkeypatch):
     w = local_world(tmp_path, monkeypatch)
-    os.link(w.lib, str(tmp_path / "lib" / "second-name.mkv"))
+    seed = str(tmp_path / "seeding.mkv")
+    os.link(w.lib, seed)
     r = w.sub.substitute_release(w.db, w.row, w.deps)
-    assert not r.ok and "one link" in r.reason
-    assert not os.path.islink(w.lib)
+    assert r.ok, r.reason
+    assert os.path.islink(w.lib) and os.stat(w.held).st_ino == w.ino == os.stat(seed).st_ino
+    assert w.sub.undo_substitute(w.db, TS.new_row(w)["id"], w.deps).ok
+    assert os.stat(w.lib).st_ino == w.ino and not os.path.lexists(w.held)
+    assert w.sub.substitute_release(w.db, w.st.get(w.db, OLD), w.deps).ok
+    with w.db:
+        w.db.execute("UPDATE files SET updated_ts=? WHERE id=?", (time.time() - 30 * 86400, OLD))
+    assert w.sub.prune_holds(w.db, w.deps) == 1 and not os.path.lexists(w.held)
+    with open(seed, "rb") as f:
+        assert f.read() == b"the local original"
 
 
 def test_a_forced_subtitle_track_of_ours_must_survive(tmp_path, monkeypatch):

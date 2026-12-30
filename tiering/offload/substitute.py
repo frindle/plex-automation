@@ -979,13 +979,14 @@ def _build(db, id, pick, d: Deps, born=None, nohash=False) -> ops.Result:
     if born:
         old_name = None
     elif local:
-        # a plain local file nobody else links to: it is moved to a hold, never deleted
+        # A plain local file: renamed to a hold, never written to, so other names it has (a torrent
+        # that still seeds it from the download folder) keep their data.
         try:
             ls = os.lstat(lib)
         except OSError as e:
             return fail(f"the local file cannot be read ({type(e).__name__})")
-        if not stat.S_ISREG(ls.st_mode) or ls.st_nlink != 1:
-            return fail("L is not a plain file with one link; not touching it")
+        if not stat.S_ISREG(ls.st_mode):
+            return fail("L is not a plain file; not touching it")
         old_ino, osize = ls.st_ino, ls.st_size
         old_name = None
         if _local_open(lib, d):
