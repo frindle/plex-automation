@@ -72,6 +72,9 @@ log = logging.getLogger(__name__)
 # half of the smallest article: an article cut by a chunk boundary leaves one side of >= 192 KB.
 ZERO_RUN = 128 * 1024
 SEARCH_COOLDOWN_S = 6 * 3600.0  # a row whose live search found nothing is not searched again sooner
+# replacements whose articles are gone that are tried for a file that is still whole; each costs one of the day's NZB
+# grabs. 7 days on the server: 947 grabs less for 8 of 291 replacements (homelab-dr 5469zzzn)
+MAX_GONE_WHOLE = 6
 SEARCH_FAULT_RETRY_S = 600.0  # a search that could not be done or checked may be tried again this soon
 DEAD_PREFIX = ".dead-"
 PROBE_LEN = 8 * 1024 * 1024  # the first bytes of a file that are probed for its run time and sound
@@ -735,6 +738,8 @@ def _choose(db, row, d: Deps, apply=True, avoid=frozenset(), only=None, late=Non
     if d.fit is not None:
         kw["fit"] = d.fit(accept=accept if d.probe else None,
                           hdr=bool(mine["hdr"]) if mine and mine.get("hdr") is not None else None)
+    if local and not d.donor:  # nothing to repair and nobody waits: our file is complete and stays
+        kw["max_gone"] = MAX_GONE_WHOLE
     try:
         sc = d.score(row, d.indexers, frozenset(own | planned_ids | bad_ids | avoid), stop_at=1, verify=verify, **kw)
     except Exception as e:  # noqa: BLE001  # no indexer answered, or any other fault

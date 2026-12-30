@@ -708,6 +708,11 @@ _CACHE_BYTES = 64 * 1024 * 1024
 # a popular title has more than 100 releases and the exact one can sit on page 2 (e2e 0442).
 SEARCH_PAGES = 3
 
+# A complete answer is kept this long: the replacement search that follows a refusal, and the
+# season pack search of a season's next episodes, ask the same again (homelab-dr 5469zzzm).
+SEARCH_KEEP_S = 6 * 3600.0
+_SEARCHES_KEPT = 64
+
 
 class NewznabClient:
     def __init__(self, indexers: list[Indexer], timeout: float = 30.0,
@@ -738,6 +743,7 @@ class NewznabClient:
         self._dropped_until: dict[str, float] = {}
         self._cache: collections.OrderedDict = collections.OrderedDict()  # link -> (ids, raw)
         self._cache_bytes = 0
+        self._answers: collections.OrderedDict = collections.OrderedDict()  # query -> (time, releases)
         self._last_grab: float | None = None
         self._lock = threading.RLock()
         self._wall = wall  # the clock that survives a restart (state_path only)
@@ -1199,8 +1205,15 @@ class NewznabClient:
         return out
 
     def _read_pages(self, ix: Indexer, p: dict, limit: int) -> list[Release]:
-        """Read up to SEARCH_PAGES pages of one query; each page spends one search."""
+        """Read up to SEARCH_PAGES pages of one query; each page spends one search. A query
+        answered in full within SEARCH_KEEP_S is not asked again."""
         out: list[Release] = []
+        key = (ix, *sorted((k, str(v)) for k, v in p.items() if k != "offset"))
+        with self._lock:
+            kept = self._answers.get(key)
+            if kept and self._clock() - kept[0] < SEARCH_KEEP_S:
+                self._answers.move_to_end(key)
+                return list(kept[1])
         for page in range(SEARCH_PAGES):
             if page:
                 p["offset"] = page * limit
@@ -1228,6 +1241,11 @@ class NewznabClient:
             out.extend(got)
             if sent < limit:  # a short page is the last one; an item that cannot be used still fills it
                 break
+        with self._lock:
+            self._answers.pop(key, None)
+            self._answers[key] = (self._clock(), tuple(out))
+            while len(self._answers) > _SEARCHES_KEPT:
+                self._answers.popitem(last=False)
         return out
 
     def search(self, *, enough=None, **kw) -> SearchResult:

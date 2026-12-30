@@ -84,6 +84,36 @@ def test_search_budget_spent_on_a_later_page_keeps_the_pages_read():
     assert spent == 2 and not getattr(got, "failed", 0)
 
 
+def test_a_complete_answer_is_not_asked_again_for_some_hours():
+    now = [1000.0]
+    s = FakeNewznab({"g1": {"title": "Show.S01.1080p.WEB-A", "nzb": make_nzb(["a@x"])}})
+    try:
+        c = nz.NewznabClient([nz.Indexer("one", s.url, "nzkey")], clock=lambda: now[0], sleep=lambda _: None)
+        first = c.search(tvdb_id=5, season=1)
+        first.clear()  # a caller's own list: what is kept does not change with it
+        assert [r.title for r in c.search(tvdb_id=5, season=1)] == ["Show.S01.1080p.WEB-A"]
+        assert c.searches == len(s.queries) == 1
+        c.search(tvdb_id=5, season=2)  # another question
+        assert c.searches == 2
+        now[0] += nz.SEARCH_KEEP_S
+        c.search(tvdb_id=5, season=1)
+        assert c.searches == 3
+    finally:
+        s.close()
+
+
+def test_an_answer_cut_short_is_asked_again():
+    rel = {f"g{i}": {"title": f"Movie.{i}", "nzb": make_nzb([f"{i}@x"])} for i in range(5)}
+    s = FakeNewznab(rel)
+    try:
+        c = nz.NewznabClient([nz.Indexer("one", s.url, "nzkey")], search_budget=2, sleep=lambda _: None)
+        assert len(c.search(title="Movie", imdb_id="tt1", limit=2)) == 4  # the third page had no budget
+        c.search_budget = 9
+        assert len(c.search(title="Movie", imdb_id="tt1", limit=2)) == 5
+    finally:
+        s.close()
+
+
 def test_search_budget_spent_on_the_first_page_still_raises():
     s = FakeNewznab({})
     try:
@@ -130,6 +160,7 @@ def test_a_complete_season_is_a_pack_of_the_season_it_names_only():
     assert not nz.pack_matches("Zorblax.Chronicles.Complete.S02.1080p", "Zorblax Chronicles", 5)
 
 
+@pytest.mark.usefixtures("no_kept_answers")
 def test_the_spacing_sleeps_do_not_hold_the_client_lock():
     s = FakeNewznab({"a": {"title": "Movie.2020.1080p-A", "nzb": make_nzb(["a@t"])},
                      "b": {"title": "Movie.2020.1080p-B", "nzb": make_nzb(["b@t"])}})
@@ -369,6 +400,7 @@ def test_load_indexers_refuses_two_indexers_of_one_name():
                          '{"name":"a","url":"http://i","apikey":"k2"}]')
 
 
+@pytest.mark.usefixtures("no_kept_answers")
 def test_an_indexers_own_search_cap_skips_only_that_indexer():
     rel = {"g1": {"title": "Movie.2020.1080p-A", "nzb": make_nzb(["a@x"])}}
     s1, s2 = FakeNewznab(rel), FakeNewznab(rel)
@@ -385,6 +417,7 @@ def test_an_indexers_own_search_cap_skips_only_that_indexer():
     assert [r.indexer for r in second] == ["one"]
 
 
+@pytest.mark.usefixtures("no_kept_answers")
 def test_a_skipped_indexer_is_logged_once_by_its_place_not_its_name(caplog):
     rel = {"g1": {"title": "Movie.2020.1080p-A", "nzb": make_nzb(["a@x"])}}
     s1, s2 = FakeNewznab(rel), FakeNewznab(rel)

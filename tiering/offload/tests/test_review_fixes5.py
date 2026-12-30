@@ -35,6 +35,7 @@ def _c(srv, mono, wall, sp, **kw):
     '{"spent": {"search|one": 5}}', '{"dropped": {"one": "soon"}}', '{"errors": {"one": "x"}}',
     "\x00\x01garbage",
 ])
+@pytest.mark.usefixtures("no_kept_answers")
 def test_P1_corrupt_state_file_is_ignored_and_rewritten(tmp_path, body):
     sp = tmp_path / "b.json"
     sp.write_text(body)

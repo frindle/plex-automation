@@ -615,7 +615,7 @@ def size_tier(rel, row: dict, limit: int | None, pack: bool = False) -> tuple:
 
 def score_restore(row: dict, indexers, own_ids: frozenset | None,
                   stop_at: int | None = None, found=None, verify=None,
-                  fit: Fit | None = None, packs=None) -> dict:
+                  fit: Fit | None = None, packs=None, max_gone: int | None = None) -> dict:
     """Count releases that could replace this file if the exact upload dies.
 
     ``own_ids`` is the set of message-ids of our NZB. A candidate whose NZB shares
@@ -640,6 +640,8 @@ def score_restore(row: dict, indexers, own_ids: frozenset | None,
     counts, so a show kept as season packs has a restore path.
 
     ``fit`` adds the live substitute's rules (see `Fit`); without it nothing here changes.
+
+    ``max_gone`` ends the loop once that many candidates' articles were gone (each cost a grab).
 
     Returns {count, floor, best, downgrade, below_floor, dead, partial, unsure, note,
     candidate, rejected, why}. ``downgrade`` is True when the best verified alternative is
@@ -819,6 +821,8 @@ def score_restore(row: dict, indexers, own_ids: frozenset | None,
             if not v:
                 dead += 1  # an alternative whose articles are gone is no restore path
                 drop(rel, "articles gone")
+                if why["articles gone"] == max_gone:
+                    break
                 continue
         if fit and fit.accept is not None:
             no = fit.accept(rel, raw)

@@ -124,7 +124,8 @@ def test_a_file_that_still_plays_never_takes_a_release_over_the_limit(tmp_path, 
     for f in ("same_cut", "class_kept"):
         monkeypatch.setattr(w.sub, f, lambda *a, **k: None)
 
-    def score(row, indexers, own, stop_at=1, verify=None, fit=None):
+    def score(row, indexers, own, stop_at=1, verify=None, fit=None, max_gone=None):
+        assert max_gone == (w.sub.MAX_GONE_WHOLE if row["state"] == "whole" else None)  # a repair tries them all
         no = fit.accept(None, _sized(gb)) if fit and fit.accept else None
         return {"candidate": None if no else {"title": "New", "nzb": _sized(gb), "resolution": 2160}, "note": no}
     w.deps.score, w.deps.fit = score, q.Fit

@@ -389,6 +389,7 @@ def test_N7c_default_budgets_and_interval_from_env(monkeypatch):
     assert (c.search_budget, c.min_interval) == (7, 0.5)
 
 
+@pytest.mark.usefixtures("no_kept_answers")
 def test_N7d_requests_to_one_indexer_are_spaced():
     s, _ = _idx(("Movie.2020.1080p.WEB-DL-OTHER", make_nzb(["z@t"])))
     sleeps = []
@@ -498,6 +499,7 @@ def test_N8_long_lived_client_budgets_roll_over_24_hours(tmp_path):
     assert all(oks), oks
 
 
+@pytest.mark.usefixtures("no_kept_answers")
 def test_N8b_budget_inside_the_window_still_binds():
     s, _ = _idx(("Movie.2020.1080p.WEB-DL-OTHER", make_nzb(["z@t"])))
     t = [0.0]

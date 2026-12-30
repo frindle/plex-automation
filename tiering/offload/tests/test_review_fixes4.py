@@ -286,6 +286,7 @@ def test_E5_grab_that_returns_an_error_page_counts_toward_drop():
     assert len(s.gets) <= 3, "an over-limit grab is noted as a success; the indexer is never dropped"
 
 
+@pytest.mark.usefixtures("no_kept_answers")
 def test_E6_budget_and_spacing_are_thread_safe():
     s = FakeNewznab({})
     c = Clock()
@@ -323,6 +324,7 @@ def test_E7_budgets_survive_a_restart(tmp_path):
     assert len(s.queries) <= 2
 
 
+@pytest.mark.usefixtures("no_kept_answers")
 def test_E7b_budgets_reset_after_the_window_and_a_429_drop_survives(tmp_path):
     s = FakeNewznab({})
     sp = str(tmp_path / "budget.json")

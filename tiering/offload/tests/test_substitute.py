@@ -95,7 +95,7 @@ def world(tmp_path, monkeypatch, *, planned=b"p1,p2", planned_stat="ok", found=b
     def read_nzb(p):
         return w.nzbs[p]
 
-    def score(row, indexers, own_ids, stop_at=None, verify=None):
+    def score(row, indexers, own_ids, stop_at=None, verify=None, max_gone=None):
         w.scored.append(frozenset(own_ids))
         if found is None:
             return {"candidate": None, "note": "no alternative release found", "unsure": False}

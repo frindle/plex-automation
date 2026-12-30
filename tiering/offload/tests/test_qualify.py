@@ -274,6 +274,18 @@ def test_duplicate_alternatives_on_two_indexers_count_once():
         s2.close()
 
 
+def test_max_gone_ends_the_tries_and_without_it_every_candidate_is_tried():
+    s, ix = idx(*[(f"Movie.2020.1080p.WEB-DL-G{i}", make_nzb([f"g{i}@t"])) for i in range(5)])
+    row = {"release_name": REL, "title": "Movie", "year": 2020}
+    try:
+        got = [q.score_restore(row, ix, frozenset(IDS), stop_at=1, verify=lambda raw: False, max_gone=n)
+               for n in (2, None)]
+        assert [r["why"]["articles gone"] for r in got] == [2, 5]
+        assert not any(r["count"] or r["unsure"] for r in got)
+    finally:
+        s.close()
+
+
 def test_tv_matches_episode_only():
     s, ix = idx(("Show.S01E02.1080p.WEB-A", make_nzb(["a@t"])),
                 ("Show.S01E03.1080p.WEB-B", make_nzb(["b@t"])),

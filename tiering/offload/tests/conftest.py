@@ -8,7 +8,7 @@ import sys
 import pytest
 
 import clipshim
-from tiering.offload import nntp_stat, ops, qualify, stitch
+from tiering.offload import newznab, nntp_stat, ops, qualify, stitch
 from tiering.offload import weekly  # noqa: F401  (loaded, so the fixture below can reach it)
 
 clipshim.install()
@@ -97,6 +97,12 @@ def _no_grab_delay(monkeypatch):
     # The real client spaces NZB grabs apart; tests do not wait for that.
     monkeypatch.setenv("NEWZNAB_GRAB_INTERVAL", "0")
     monkeypatch.setenv("NEWZNAB_MIN_INTERVAL_S", "0")
+
+
+@pytest.fixture
+def no_kept_answers(monkeypatch):
+    # for tests of budgets and spacing that send the same search again and again
+    monkeypatch.setattr(newznab, "SEARCH_KEEP_S", 0.0)
 
 
 @pytest.fixture(autouse=True)
