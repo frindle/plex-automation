@@ -401,13 +401,39 @@ def _rm_our_symlink(tmp: str, id: str, lib: str) -> None:
             os.unlink(tmp)
 
 
+class _Acc:
+    """What a sequential read adds up to besides the sha256: blake3 of head and tail and the
+    chunk list (blake3 per CHUNK_SIZE piece of the middle). Blocks come in order from 1 MiB marks."""
+
+    def __init__(self, size, head_len, tail_len):
+        self.head_len, self.mid_end = head_len, size - tail_len
+        self.hb, self.tb = blake3.blake3(), blake3.blake3()
+        self.chunks, self.cur, self.cur_len = [], None, 0
+
+    def feed(self, off, blk):
+        if off < self.head_len:
+            self.hb.update(blk)
+        elif off < self.mid_end:
+            if self.cur is None:
+                self.cur, self.cur_len = blake3.blake3(), 0
+            self.cur.update(blk)
+            self.cur_len += len(blk)
+            if self.cur_len >= CHUNK_SIZE or off + len(blk) >= self.mid_end:
+                self.chunks.append(self.cur.digest())
+                self.cur = None
+        else:
+            self.tb.update(blk)
+
+    def facts(self, sha256, dev, ino, size, mtime_ns) -> dict:
+        return {"sha256": sha256, "head_b3": self.hb.hexdigest(), "tail_b3": self.tb.hexdigest(),
+                "chunks": b"".join(self.chunks), "dev": dev, "ino": ino, "size": size, "mtime_ns": mtime_ns}
+
+
 def _scan(path, size, head_len, tail_len, tap=None, label="", stop=None) -> dict:
     """One sequential read: sha256 of the file, blake3 of head and tail, and
     the chunk list (blake3 per CHUNK_SIZE piece of the middle). Refuses if the
     file changed while it was read. tap.feed(off, block) sees every block."""
-    mid_end = size - tail_len
-    sha, hb, tb = hashlib.sha256(), blake3.blake3(), blake3.blake3()
-    chunks, cur, cur_len = [], None, 0
+    sha, acc = hashlib.sha256(), _Acc(size, head_len, tail_len)
     t0 = last = time.monotonic()
     with open(path, "rb") as f:
         s0 = os.fstat(f.fileno())
@@ -423,18 +449,7 @@ def _scan(path, size, head_len, tail_len, tap=None, label="", stop=None) -> dict
             sha.update(blk)
             if tap is not None:
                 tap.feed(off, blk)
-            if off < head_len:
-                hb.update(blk)
-            elif off < mid_end:
-                if cur is None:
-                    cur, cur_len = blake3.blake3(), 0
-                cur.update(blk)
-                cur_len += len(blk)
-                if cur_len >= CHUNK_SIZE or off + len(blk) >= mid_end:
-                    chunks.append(cur.digest())
-                    cur = None
-            else:
-                tb.update(blk)
+            acc.feed(off, blk)
             off += len(blk)
             now = time.monotonic()
             if now - last >= 60:
@@ -446,9 +461,7 @@ def _scan(path, size, head_len, tail_len, tap=None, label="", stop=None) -> dict
         raise OpsError(f"{path}: modified while it was being hashed")
     secs = time.monotonic() - t0
     log.info("scan %s: %.1f GB in %.0fs (%.0f MB/s)", label, size / 1e9, secs, size / 1e6 / max(secs, 1e-9))
-    return {"sha256": sha.hexdigest(), "head_b3": hb.hexdigest(), "tail_b3": tb.hexdigest(),
-            "chunks": b"".join(chunks), "dev": s0.st_dev, "ino": s0.st_ino,
-            "size": s0.st_size, "mtime_ns": s0.st_mtime_ns}
+    return acc.facts(sha.hexdigest(), s0.st_dev, s0.st_ino, s0.st_size, s0.st_mtime_ns)
 
 
 def _sha256_file(path, stop=None, pause=None) -> str:
@@ -1171,6 +1184,102 @@ def _offload_tap(plan, stub, id):
         return None, ""
 
 
+_PRESCANS: dict = {}  # id -> PreScan, from the runner's qualify to the offload that follows it
+
+
+class PreScan:
+    """_offload's scan (sums and kept files), collected during the read qualify makes of L anyway.
+    qualify calls begin, feed (every 1 MiB block in order) and end; _offload reuses it only when
+    prescan_check finds the same file and the same plan. Holds chunk hashes, never file contents."""
+
+    def __init__(self, id, stub, size, head_len, tail_len, plan, tap):
+        self.id, self.stub, self.size, self.head_len, self.tail_len = id, stub, size, head_len, tail_len
+        self.plan, self.tap, self.acc = plan, tap, _Acc(size, head_len, tail_len)
+        self.st = self.sha = self.bad = None
+        self.at, self.done = 0, False
+
+    def begin(self, s):
+        self.st = (s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns)
+        if s.st_size != self.size:
+            self.bad = "size differs"
+
+    def feed(self, off, blk):
+        if self.bad:
+            return
+        try:
+            if off != self.at or off % MIB:
+                self.bad = "blocks out of order"
+                return
+            if self.tap is not None:
+                self.tap.feed(off, blk)
+            self.acc.feed(off, blk)
+            self.at = off + len(blk)
+        except Exception as e:  # noqa: BLE001  # qualify's read goes on whatever this chokes on
+            self.bad = type(e).__name__
+
+    def end(self, sha256, s):
+        """The read is whole and the file was the same at its start and its end."""
+        if not self.bad and self.at == self.size and (s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns) == self.st:
+            self.sha, self.done = sha256, True
+
+    def close(self):
+        if self.tap is not None:
+            self.tap.close()
+
+
+def prescan_open(id, disk, size, head_frac, stub_root=None):
+    """A PreScan for qualify's read of the file at `disk`, or None when _offload could not take it over
+    (no stub root, a plan that refuses, a tap that does not open): it then reads for itself."""
+    try:
+        sr, why = _pick_stub_root(disk, stub_root)
+        lay = plan_layout(disk, size, head_frac)
+        if why:
+            return None
+        plan, why = _offload_plan(disk, size, lay.head_len, lay.tail_len)
+        if why:
+            return None
+        stub = os.path.join(str(sr), f"{id}{os.path.splitext(disk)[1]}")
+        subkeep.remove(stub, id)  # _offload leaves the names of an open tap alone
+        tap, why = _offload_tap(plan, stub, id)
+        # a tap that failed to open is no tap: _offload would try again, or keep less
+        if why or (tap is None and (plan["subs"] or plan["aud"] or plan["hdr"])) or (
+                tap is not None and plan["hdr"] and getattr(tap, "advisory", 1) is None):
+            if tap is not None:
+                tap.close()
+            return None
+        _PRESCANS[id] = ps = PreScan(id, stub, size, lay.head_len, lay.tail_len, plan, tap)
+        return ps
+    except Exception as e:  # noqa: BLE001  # nothing here may stop the demote
+        log.info("%s: no read shared with qualify: %s", id, e)
+        return None
+
+
+def prescan_drop(id):
+    """Whatever the runner is done with: close the taps, which leave nothing behind unless committed."""
+    ps = _PRESCANS.pop(id, None)
+    if ps is not None:
+        ps.close()
+
+
+def prescan_check(id, stub, size, head_len, tail_len, plan):
+    """The PreScan of `id` if _offload may use it instead of reading: qualify's read ended whole on the same
+    dev, ino, size and mtime_ns it began with, the stub still has them, and layout and plan are the same."""
+    ps = _PRESCANS.get(id)
+    if ps is None:
+        return None
+    try:
+        s = os.stat(stub)
+        now = (s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns)
+    except OSError:
+        now = None
+    if ps.done and now == ps.st and (ps.stub, ps.size, ps.head_len, ps.tail_len, ps.plan) == (
+            stub, size, head_len, tail_len, plan):
+        return ps
+    log.info("%s: qualify's read is not used (%s)", id, ps.bad or "not whole" if not ps.done else "file or plan changed")
+    prescan_drop(id)
+    return None
+
+
 def _offload(db, row, stub_root, manifest_dir, tierfs_mount, apply, open_check,
              open_timeout, open_poll, mount_wait, head_frac, after_step, _demote,
              path_map=None, laps=None, stop=None) -> Result:
@@ -1304,7 +1413,8 @@ def _offload(db, row, stub_root, manifest_dir, tierfs_mount, apply, open_check,
     if step < 3:
         # One read, of the linked stub, checked against the sha256 qualify wrote (the tie to the
         # Usenet release); the chunk list, head/tail hashes and kept subtitles come from that same read.
-        subkeep.remove(stub, id)  # one an earlier cycle left; this read writes a fresh one or none
+        if id not in _PRESCANS:  # else qualify's read holds them, and prescan_open cleared the old ones
+            subkeep.remove(stub, id)  # one an earlier cycle left; this read writes a fresh one or none
         from . import stitch
         if why := stitch.keep_cues(stub, stop):  # before the cut and the punch: a punched stub cannot be walked
             if stop is not None and stop():
@@ -1315,13 +1425,18 @@ def _offload(db, row, stub_root, manifest_dir, tierfs_mount, apply, open_check,
             if why:
                 return _abort_offload(db, id, why, lib, stub, manifest_dir, step, to_whole=True)
         cut = plan["cut"]
-        tap, why = _offload_tap(plan, stub, id)
+        ps = prescan_check(id, stub, size, head_len, tail_len, plan)
+        tap, why = (ps.tap, "") if ps else _offload_tap(plan, stub, id)
         if why:
             return _abort_offload(db, id, why, lib, stub, manifest_dir, step, to_whole=True)
         kept = None
         try:
             try:
-                sc = _scan(stub, size, head_len, tail_len, tap=tap, label=id[:8], stop=stop)
+                if ps:  # qualify read this very file whole a moment ago
+                    log.info("scan %s: from qualify's read", id[:8])
+                    sc = ps.acc.facts(ps.sha, *ps.st)
+                else:
+                    sc = _scan(stub, size, head_len, tail_len, tap=tap, label=id[:8], stop=stop)
             except (OpsError, OSError) as e:  # the stub is linked: back out, as for a sha mismatch
                 sc, scan_err = None, (str(e) if isinstance(e, OpsError) else f"read failed: {type(e).__name__}: {e}")
             bad = (scan_err if sc is None

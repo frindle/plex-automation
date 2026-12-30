@@ -6224,6 +6224,7 @@ class Runner:
         try:
             self._demote_inner(db, id, now)
         finally:
+            ops.prescan_drop(id)  # unused or refused: its taps leave nothing beside the stub
             with self.mu:
                 self.reading.discard(id)
                 read = id in self.own_read
@@ -6448,7 +6449,9 @@ class Runner:
             with self.mu:
                 self.own_read.add(id)
             from . import substitute as sub
-            q = self.deps.qualify({**row, "lib_path": disk, "bad_sources": st.kv_get(db, f"{sub.BAD_KEY}:{id}")})
+            # qualify's read of the file also makes the offload's scan, when nothing about the file or its plan changes
+            q = self.deps.qualify({**row, "lib_path": disk, "bad_sources": st.kv_get(db, f"{sub.BAD_KEY}:{id}"),
+                                   "prescan": lambda: ops.prescan_open(id, disk, ls.st_size, head_frac)})
             read = int(getattr(q, "read_bytes", 0) or 0)
             if read:  # a whole-upload read (a download) counts against the night's cap, whatever the verdict
                 with self.mu:

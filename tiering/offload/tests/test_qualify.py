@@ -541,6 +541,13 @@ def _beside_read(world, monkeypatch, read=None, plan=True):
     return seen
 
 
+def test_a_failing_prescan_opener_does_not_change_the_verdict_and_is_called_once(world, monkeypatch):
+    _beside_read(world, monkeypatch)
+    calls = []
+    r = world.run(row={**world.row, "prescan": lambda: calls.append(1) or 1 / 0})
+    assert r.ok and calls == [1]
+
+
 def test_restore_search_starts_before_the_own_read_ends(world, monkeypatch):
     seen = _beside_read(world, monkeypatch)
     r = world.run()
