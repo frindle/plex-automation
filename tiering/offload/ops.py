@@ -648,7 +648,7 @@ def scan_open_holders(path, ignore_comm=("tierfs",), ignore_unreadable=False) ->
             continue
         pid = int(name)
         try:
-            with open(f"/proc/{name}/comm") as f:
+            with open(f"/proc/{name}/comm", errors="replace") as f:  # cut at 15 bytes, maybe inside a character
                 comm = f.read().strip()
         except PermissionError:
             if not ignore_unreadable:
@@ -691,16 +691,27 @@ def scan_open_holders(path, ignore_comm=("tierfs",), ignore_unreadable=False) ->
     return holders
 
 
+# shortcut: the movers work 03:00-06:00, so an older run is taken for paused or stuck: what pauses it (a restore
+# without room, a parity check) can last for days and must not hold offloading that long. Tell a pause by its
+# files if a mover ever works longer than this.
+MOVER_MAX_S = 6 * 3600
+
+
 def mover_running(proc="/proc") -> str:
-    """The name of the box's mover (Unraid's, Mover Tuning's or the glacier mover) while one runs, a paused
-    one too; "" when none does. Needs the host's PID namespace, like scan_open_holders."""
+    """The name of the box's mover (Unraid's, Mover Tuning's or the glacier mover) while one runs that began
+    within MOVER_MAX_S, a paused one too; "" when none does. Needs the host's PID namespace, like scan_open_holders."""
+    with open(f"{proc}/uptime") as f:
+        oldest = (float(f.read().split()[0]) - MOVER_MAX_S) * os.sysconf("SC_CLK_TCK")
     for pid in filter(str.isdigit, os.listdir(proc)):
         try:
-            with open(f"{proc}/{pid}/comm") as f:  # cut at 15 characters
+            with open(f"{proc}/{pid}/comm", errors="replace") as f:  # cut at 15 bytes, maybe inside a character
                 if f.read().strip() not in ("bash", "mover", "mover.old", "age_mover", "glacier-mover.s"):
                     continue  # reading the cmdline of a stuck program can hang
             with open(f"{proc}/{pid}/cmdline", "rb") as f:
                 argv = f.read().split(b"\0")  # all are scripts: interpreter, path, arguments
+            with open(f"{proc}/{pid}/stat", "rb") as f:
+                if int(f.read().rpartition(b")")[2].split()[19]) < oldest:  # its start, in clock ticks since boot
+                    continue
         except OSError:
             continue  # process went away
         name = os.path.basename(argv[1]) if len(argv) > 1 else b""

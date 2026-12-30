@@ -842,13 +842,18 @@ def test_mover_running_knows_both_movers_by_their_process(tmp_path):
     glacier = "/boot/config/plugins/user.scripts/scripts/glacier-mover/glacier-mover.sh"
     tuning = "/usr/local/emhttp/plugins/ca.mover.tuning/"
 
-    def seen(comm, *argv):
+    def seen(comm, *argv, hours=1):
         d = tmp_path / "30"
         d.mkdir(exist_ok=True)
+        began = int((900000 - hours * 3600) * os.sysconf("SC_CLK_TCK"))
         (d / "comm").write_text(comm + "\n")
         (d / "cmdline").write_bytes(b"".join(a.encode() + b"\0" for a in argv))
+        (d / "stat").write_text(f"30 ({comm}) S {'1 ' * 18}{began} 0 0\n")  # field 22
         return ops.mover_running(str(tmp_path))
+    (tmp_path / "uptime").write_text("900000.25 1234.5\n")
     (tmp_path / "self").mkdir()
+    (tmp_path / "8").mkdir()  # a name the kernel cut inside a character
+    (tmp_path / "8" / "comm").write_bytes(("é" * 8).encode()[:15] + b"\n")
     (tmp_path / "7").mkdir()  # gone between the listing and the read
     for comm, *argv in (("kthreadd",), ("bash", "-bash"), ("bash", "bash", "/boot/config/plugins/dynamix/mover-guard.sh"),
                         ("bash", "bash", glacier), ("vim", "vim", glacier, "--apply"),
@@ -860,3 +865,5 @@ def test_mover_running_knows_both_movers_by_their_process(tmp_path):
                               ("mover", "mover", "/bin/bash", "/usr/local/sbin/mover", "start"),
                               ("mover.old", "mover.old", "/bin/bash", "/usr/local/sbin/mover.old", "start")):
         assert seen(comm, *argv) == want
+        assert seen(comm, *argv, hours=5.9) == want
+        assert seen(comm, *argv, hours=6.1) == ""  # paused for that long: by a stuck restore, or a parity check
