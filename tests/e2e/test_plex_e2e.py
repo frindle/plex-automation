@@ -414,5 +414,137 @@ class LtSourceBytes(unittest.TestCase):
         self.assertEqual(run(broken, None), ["FAIL"] * 6)          # not compared is never a pass
 
 
+def _el(eid, payload=b""):
+    return eid + b"\x01" + len(payload).to_bytes(7, "big") + payload
+
+
+def _mkv(points, scale=1_000_000):
+    """A minimal Matroska file: header, SeekHead to the Cues, Info with the timecode scale, a dummy cluster, the Cues."""
+    uint = lambda n: n.to_bytes(4, "big")  # noqa: E731
+    info = _el(b"\x15\x49\xa9\x66", _el(b"\x2a\xd7\xb1", uint(scale)))
+    clusters = _el(b"\x1f\x43\xb6\x75", b"c" * 50)
+    seek = lambda at: _el(b"\x11\x4d\x9b\x74", _el(b"\x4d\xbb", _el(b"\x53\xab", b"\x1c\x53\xbb\x6b") + _el(b"\x53\xac", uint(at))))  # noqa: E731
+    at = len(seek(0)) + len(info) + len(clusters)
+    cues = _el(b"\x1c\x53\xbb\x6b", b"".join(
+        _el(b"\xbb", _el(b"\xb3", uint(t)) + _el(b"\xb7", _el(b"\xf7", b"\x01") + _el(b"\xf1", uint(pos)))) for t, pos in points))
+    seg = seek(at) + info + clusters + cues
+    return _el(b"\x1a\x45\xdf\xa3") + b"\x18\x53\x80\x67\x01" + len(seg).to_bytes(7, "big") + seg, len(_el(b"\x1a\x45\xdf\xa3")) + 12
+
+
+class Clock:
+    def __init__(self):
+        self.t = 1000.0
+
+    def now(self):
+        return self.t
+
+    def sleep(self, s):
+        self.t += s
+
+
+class DirectViewer(unittest.TestCase):
+    MIBS = 1 << 20
+    CUES = [(float(i * 4), i * 4 * (1 << 20)) for i in range(100)]  # 1 MiB per second of play, a cue every 4 s
+
+    def run_viewer(self, read, end_s=60.0, start_s=20.0):
+        import plex_e2e as e
+        c, v = Clock(), e._Viewer()
+        end = self.CUES[-1][1]
+        pos, got = e._direct_play(v, self.CUES, int(start_s * self.MIBS), end, end_s, lambda a, n: read(c, a, n), c.now, c.sleep, 300)
+        return c, v, pos, got
+
+    def test_the_cues_of_the_file_give_the_seconds_of_its_bytes(self):
+        import plex_e2e as e
+        data, seg = _mkv([(0, 0), (4000, 900), (8000, 5000)])
+        self.assertEqual(e._mkv_cues(lambda a, n: data[a:a + n]), [(0.0, seg), (4.0, seg + 900), (8.0, seg + 5000)])
+        with self.assertRaises((ValueError, IndexError, KeyError, StopIteration)):
+            e._mkv_cues(lambda a, n: b"\0" * n)  # no index: no mapping, and the harness fails instead of guessing
+
+    def test_it_reads_the_bytes_of_the_start_on_at_1x_with_a_small_read_ahead(self):
+        calls = []
+
+        def read(c, a, n):
+            calls.append((c.now() - 1000, a, n))
+            return n, "x"
+        c, v, pos, got = self.run_viewer(read)
+        self.assertEqual(got[0][0], 20 * self.MIBS)  # the byte of second 20, not of the start of the file
+        self.assertTrue(all(g[0] + g[1] == h[0] for g, h in zip(got, got[1:])))  # one run of bytes, no gaps
+        for at, a, _ in calls:  # byte a is second a/MiB (1 MiB per second): never read more than 10 s + a piece ahead of the play
+            self.assertLessEqual(a / self.MIBS - 20, (at + 10 if at > 0 else 0) + 10 + 2 + 1e-6)
+        self.assertGreaterEqual(c.now() - 1000, 60 - 20 - 10 - 2 - 10)  # 1x: 40 s of play cannot be read in a flash
+        self.assertEqual(v.stalls, [])
+        self.assertLessEqual(pos, 72 * self.MIBS)  # end 60 s + 10 s ahead + one piece
+
+    def test_a_source_that_hangs_inside_the_lost_stretch_is_a_stall_and_the_play_does_not_get_through(self):
+        def late(c, a, n):  # the stretch from second 40: the first read of it comes 30 s late
+            if a >= 40 * self.MIBS and not getattr(late, "done", 0):
+                late.done = 1
+                c.sleep(30)
+            return n, "x"
+        _, v, _, _ = self.run_viewer(late)
+        self.assertTrue(v.stalls and max(w for _, w in v.stalls) > 5)  # the harness's limit is 5 s
+
+        def dead(c, a, n):
+            return (n, "x") if a < 40 * self.MIBS else (0, "")
+        _, v, pos, got = self.run_viewer(dead)
+        self.assertEqual(pos, 40 * self.MIBS)  # gave up at the stretch: playback never passes it, the check on "reached" fails
+        self.assertLess(20 + v.played, 40 + 1)
+
+    def test_bytes_that_are_not_those_of_the_file_are_named(self):
+        import hashlib
+        import tempfile
+        import plex_e2e as e
+        with tempfile.TemporaryDirectory() as d:
+            f = os.path.join(d, "f.mkv")
+            with open(f, "wb") as fh:
+                fh.write(b"a" * 100 + b"b" * 100)
+            row = {"state": "whole", "lib_path": f}
+            h = lambda b: hashlib.sha256(b).hexdigest()  # noqa: E731
+            self.assertEqual(e._unlike_reads(row, [(0, 100, h(b"a" * 100)), (100, 100, h(b"b" * 100))]), [])
+            self.assertEqual(e._unlike_reads(row, [(0, 100, h(b"a" * 100)), (100, 100, h(b"z" * 100))]), [100])  # the dead stretch's bytes
+            self.assertEqual(e._unlike_reads({"state": "offloaded", "lib_path": f}, [(0, 100, h(b"a" * 100))]), [0])  # not whole: not proven
+
+
+class LDirect(unittest.TestCase):
+    def run_l(self, direct, cues_fail=False):
+        from unittest import mock
+        import plex_e2e as e
+        calls = []
+
+        class FakePlex:
+            base = "http://x"
+            token = "t"
+
+            def raw(self, path, params=None, hdr=None, timeout=0):
+                calls.append((path, dict(params or {})))
+                return 404, b""
+
+            def mc(self, path):
+                return {}
+        md = {"duration": 3_600_000, "Media": [{"Part": [{"key": "/library/parts/1/2/f.mkv", "size": 1000}]}]}
+        row = {"id": "r", "state": "offloaded", "rating_key": "5", "size": 1000, "head_len": 100}
+        env = {"E2E_L_ID": "r", "E2E_L_DIRECT": str(direct), "E2E_L_FROM_S": "100", "E2E_L_TO_S": "200"}
+        with mock.patch.dict(os.environ, env), mock.patch.object(e, "Plex", FakePlex), mock.patch.object(e, "row_of", lambda i: row), \
+                mock.patch.object(e, "_meta", lambda p, rk: md), mock.patch.object(e, "_dead_span", lambda i: (10, 20)), \
+                mock.patch.object(e, "events_size", lambda: 0), mock.patch.object(e, "_mkv_cues", mock.Mock(side_effect=ValueError)), \
+                mock.patch.object(e, "_range_read", lambda *a: None):
+            e.RESULTS.clear()
+            e.sc_l()
+        return calls, list(e.RESULTS)
+
+    def test_mode_1_asks_for_the_stream_copy_transcode_as_before(self):
+        calls, _ = self.run_l(1)
+        path, params = calls[0]
+        self.assertTrue(path.endswith("/transcode/universal/decision"))
+        self.assertEqual((params["directPlay"], params["directStream"], params["directStreamAudio"], params["protocol"], "maxVideoBitrate" in params),
+                         (0, 1, 1, "hls", False))
+        self.assertTrue(calls[1][0].endswith("start.m3u8"))
+
+    def test_mode_2_sends_no_transcode_request_and_fails_without_an_index(self):
+        calls, results = self.run_l(2)
+        self.assertFalse([c for c in calls if "transcode" in c[0] and not c[0].endswith("/stop")])
+        self.assertIn(("FAIL", "L"), results)
+
+
 if __name__ == "__main__":
     unittest.main()

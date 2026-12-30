@@ -33,6 +33,7 @@ E2E_WINDOW_S (how long W samples the runner, default 120), E2E_ATTACH_S (how lon
 scenario's play of the try row before it starts its own, default 0: set it when W runs beside S).
 """
 import array
+import bisect
 import collections
 import contextlib
 import hashlib
@@ -1710,6 +1711,99 @@ def _dead_span(id):
         return 0, 0
 
 
+def _lin(xs, ys, x):
+    """y at x on the line through the points (xs, ys), both rising; held at the ends."""
+    i = bisect.bisect_right(xs, x)
+    if i == 0 or i == len(xs):
+        return ys[-1 if i else 0]
+    return ys[i - 1] + (ys[i] - ys[i - 1]) * (x - xs[i - 1]) / (xs[i] - xs[i - 1])
+
+
+def _ebml(b, i=0, end=None):
+    """The elements (id, data start, data end) of one level of EBML in b[i:end]; the end of the last may lie past b."""
+    end = len(b) if end is None else end
+    try:
+        while i < end:
+            n = 9 - b[i].bit_length()
+            eid, i = int.from_bytes(b[i:i + n], "big"), i + n
+            m = 9 - b[i].bit_length()
+            size, i = int.from_bytes(b[i:i + m], "big") & ((1 << 7 * m) - 1), i + m
+            if size == (1 << 7 * m) - 1:  # unknown size: to the end
+                size = end - i
+            yield eid, i, i + size
+            i += size
+    except IndexError:  # a header cut by the end of b
+        return
+
+
+def _mkv_cues(read):
+    """[(second, byte)] from the Matroska file's own index (the Cues the SeekHead points at); `read(start, length)` gives
+    bytes. Raises ValueError, IndexError or KeyError when the file has none or it cannot be read."""
+    head = read(0, 1 << 16)
+    seg = next(s for e, s, _ in _ebml(head) if e == 0x18538067)
+    top = {e: (s, f) for e, s, f in _ebml(head, seg)}
+    scale = 1_000_000
+    for e, s, f in _ebml(head, *top[0x1549A966]):
+        if e == 0x2AD7B1:
+            scale = int.from_bytes(head[s:f], "big")
+    at = None
+    for e, s, f in _ebml(head, *top[0x114D9B74]):
+        k = {x: head[a:z] for x, a, z in _ebml(head, s, f)}
+        if e == 0x4DBB and int.from_bytes(k[0x53AB], "big") == 0x1C53BB6B:
+            at = seg + int.from_bytes(k[0x53AC], "big")
+    s, f = next((s, f) for _, s, f in _ebml(read(at, 16)))
+    if f > 32 * MIB:
+        raise ValueError("the Cues are too big")
+    blob = read(at, f)
+    pts = {}
+    for e, s1, f1 in _ebml(blob, s, f):
+        if e != 0xBB:
+            continue
+        sub = {x: (a, z) for x, a, z in _ebml(blob, s1, f1)}
+        t = int.from_bytes(blob[slice(*sub[0xB3])], "big")
+        for x, a, z in _ebml(blob, *sub[0xB7]):
+            if x == 0xF1:
+                pts.setdefault(seg + int.from_bytes(blob[a:z], "big"), t * scale / 1e9)
+    out = []
+    for b, t in sorted(pts.items()):
+        if not out or t > out[-1][0]:
+            out.append((t, b))
+    if len(out) < 2:
+        raise ValueError("fewer than two cue points")
+    return out
+
+
+def _direct_play(v, cues, a, b, end_s, read, clock=time.time, sleep=time.sleep, budget_s=900, ahead_s=10.0, chunk_s=2.0):
+    """A direct-play viewer: reads the file from byte `a` to `b` in pieces of about `chunk_s` of play (the cues say how
+    many bytes), never more than `ahead_s` ahead of what it has played, until `end_s` (play seconds) is played. `read(start,
+    length)` gives (bytes got, their sha256); a piece that does not come whole is asked again for `budget_s`. Returns the
+    byte reached and (start, length, sha256) of every piece, for `v`'s stalls."""
+    ts, bs = [c[0] for c in cues], [c[1] for c in cues]
+    t0, pos, got = _lin(bs, ts, a), a, []
+    while pos < b and t0 + v.played < end_s:
+        room = v.ahead(clock())
+        if room > ahead_s:
+            sleep(min(room - ahead_s, 1))
+            continue
+        nxt = min(b, pos + 8 * MIB, max(pos + 65536, int(_lin(ts, bs, _lin(bs, ts, pos) + chunk_s))))
+        give_up, n, sha = clock() + budget_s, 0, ""
+        while n != nxt - pos and clock() < give_up:
+            n, sha = read(pos, nxt - pos)
+            if n != nxt - pos:
+                sleep(2)
+        if n != nxt - pos:
+            break
+        v.got(clock(), _lin(bs, ts, nxt) - _lin(bs, ts, pos))
+        got.append((pos, n, sha))
+        pos = nxt
+    return pos, got
+
+
+def _unlike_reads(row, got):
+    """Start of every read in `got` (start, length, sha256) whose bytes differ from the same bytes of the file now."""
+    return [st for st, n, sha in got if _local_sha(row, st, n) != sha]
+
+
 def sc_l():
     """L: a stretch of a row is gone from Usenet (the runner's test-dead file lists it) and a server
     transcode plays through it at 1x like a viewer, with no player: the live stitch must rebuild the
@@ -1717,7 +1811,9 @@ def sc_l():
     E2E_L_FROM_S and E2E_L_TO_S (the stretch in play seconds; default from the test-dead bytes),
     E2E_L_START_S (where the play starts; default 60 s before the end of the head), E2E_L_STALL_S
     (longest wait a viewer may see after the start, default 5), E2E_L_DIRECT (1: stream copy, the
-    default; 0: a re-encode), E2E_L_WHOLE_S (how long to wait for the row to be whole after, default
+    default; 0: a re-encode; 2: no conversion, a player that reads the part itself, from the cue
+    at or before the start, 1x; for the files Plex refuses to convert, such as Dolby Vision profile 5
+    (the bytes it read must be those of the rebuilt file)), E2E_L_WHOLE_S (how long to wait for the row to be whole after, default
     2400), E2E_L_ORIGINAL (a copy of the file before the offload: the seam's decode may give only the
     errors that its own does too, and the stretch is compared with it: picture and sound), E2E_L_SOURCE (torrent: the row's verified torrent copy must bring the
     stretch, so the torrent starts, no rebuild runs and the file is byte-identical to the release after).
@@ -1744,7 +1840,7 @@ def sc_l():
     max_stall = float(os.environ.get("E2E_L_STALL_S") or 5)
     direct = _int(os.environ.get("E2E_L_DIRECT"), 1)
     say("INFO", scn, f"play {start_s:.0f}s to {end_s:.0f}s; head ends near {head_s:.0f}s; lost stretch "
-        f"{from_s:.0f}s to {to_s:.0f}s ({(hi - lo) >> 20} MiB); {'stream copy' if direct else 're-encode'}")
+        f"{from_s:.0f}s to {to_s:.0f}s ({(hi - lo) >> 20} MiB); {'direct play' if direct == 2 else 'stream copy' if direct else 're-encode'}")
     t0, ev0 = time.time(), events_size()
     sid = "e2e-l-" + uuid.uuid4().hex[:18]
     hdr = {"X-Plex-Client-Identifier": "e2e-harness-live-" + sid[-8:], "X-Plex-Session-Identifier": sid,
@@ -1756,29 +1852,53 @@ def sc_l():
     if not direct:
         params.update({"maxVideoBitrate": 8000, "videoResolution": "1920x1080", "videoQuality": 80})
     v = _Viewer()
-    gone_at = None
+    gone_at, got = None, []
     blocked = {"since": None, "longest": 0.0, "stop": False}
     try:
-        plex.raw(base + "decision", params, hdr, timeout=60)
-        st, body = plex.raw(base + "start.m3u8", params, hdr, timeout=120)
-        variants = _hls_lines(body)
-        if not check(scn, st == 200 and bool(variants), f"the server started a transcode session (HTTP {st})"):
-            return
-        vpath = variants[0] if variants[0].startswith("/") else base + variants[0]
-        vdir = vpath.split("?")[0].rsplit("/", 1)[0] + "/"
-        segs, wait_end = [], time.time() + _wait_s()
-        while time.time() < wait_end and not segs:
-            st, body = plex.raw(vpath, None, hdr, timeout=60)
-            segs = _hls_segments(body) if st == 200 else []
-            if not segs:
-                time.sleep(2)
-        if not check(scn, bool(segs), f"the media playlist lists segments ({len(segs)})"):
-            return
-        # Plex may list the whole file even when the session starts at `offset`: asking for segment 0 then
-        # restarts the transcode at the start of the file, and the play never comes near the stretch
-        i, acc = first_segment(segs, dur_s, start_s)
-        say("INFO", scn, f"the playlist holds {len(segs)} segments ({sum(d for d, _ in segs):.0f}s); the play starts at "
-            f"segment {i} ({acc:.0f}s)")
+        if direct == 2:
+            cid, size = hdr["X-Plex-Client-Identifier"], _int(row["size"])
+            part = _part(md)
+
+            def read(start, length):  # the request a direct-play client sends
+                out = {}
+                _range_read(plex, part["key"], start, length, out, cid)
+                return (out.get("n", 0), out.get("sha")) if out.get("status") == 206 else (0, "")
+
+            def index_read(start, length):
+                out = {"buf": bytearray()}
+                _range_read(plex, part["key"], start, length, out, cid)
+                return bytes(out["buf"])
+            try:
+                cues = _mkv_cues(index_read)
+            except (ValueError, IndexError, KeyError, StopIteration, AttributeError, TypeError) as e:
+                check(scn, False, f"the file's index (Matroska cues) is readable through Plex: {type(e).__name__}")
+                return
+            if cues[-1][0] < dur_s:
+                cues.append((dur_s, size))
+            # a player seeks to the cue at or before the start
+            k = max(bisect.bisect_right([c[0] for c in cues], start_s) - 1, 0)
+            start_s, a = cues[k]
+        else:
+            plex.raw(base + "decision", params, hdr, timeout=60)
+            st, body = plex.raw(base + "start.m3u8", params, hdr, timeout=120)
+            variants = _hls_lines(body)
+            if not check(scn, st == 200 and bool(variants), f"the server started a transcode session (HTTP {st})"):
+                return
+            vpath = variants[0] if variants[0].startswith("/") else base + variants[0]
+            vdir = vpath.split("?")[0].rsplit("/", 1)[0] + "/"
+            segs, wait_end = [], time.time() + _wait_s()
+            while time.time() < wait_end and not segs:
+                st, body = plex.raw(vpath, None, hdr, timeout=60)
+                segs = _hls_segments(body) if st == 200 else []
+                if not segs:
+                    time.sleep(2)
+            if not check(scn, bool(segs), f"the media playlist lists segments ({len(segs)})"):
+                return
+            # Plex may list the whole file even when the session starts at `offset`: asking for segment 0 then
+            # restarts the transcode at the start of the file, and the play never comes near the stretch
+            i, acc = first_segment(segs, dur_s, start_s)
+            say("INFO", scn, f"the playlist holds {len(segs)} segments ({sum(d for d, _ in segs):.0f}s); the play starts at "
+                f"segment {i} ({acc:.0f}s)")
 
         def watch_tierfs():  # a transcode blocked on tierfs is a stall to come, whatever the segments say
             while not blocked["stop"]:
@@ -1810,7 +1930,10 @@ def sc_l():
         threading.Thread(target=report_timeline, name="e2e-l-timeline", daemon=True).start()
         seg_budget = _int(os.environ.get("E2E_SWAP_BUDGET_S"), 900)
         last_seen = time.time()
-        while i < len(segs) and start_s + v.played < end_s:
+        if direct == 2:
+            _, got = _direct_play(v, cues, a, size, end_s, read, budget_s=seg_budget)
+        # the loop below is the HLS viewer; direct play (2) has none of its state
+        while direct != 2 and i < len(segs) and start_s + v.played < end_s:
             room = v.ahead(time.time())
             if room > 30:
                 time.sleep(min(room - 30, 10))
@@ -1894,6 +2017,10 @@ def sc_l():
                  f"{time.time() - t0:.0f}s after the start)"):
         _end(scn, id, t0, ev0)
         return
+    if direct == 2:  # what the viewer was given while the stretch was rebuilt is what the file holds now
+        bad = _unlike_reads(r, got)
+        check(scn, bool(got) and not bad, f"the {sum(n for _, n, _ in got) >> 20} MiB the viewer read ({len(got)} reads) are the "
+              f"bytes of the rebuilt file" + (f": the read at byte {bad[0]} differs ({len(bad)} of {len(got)})" if bad else ""))
     if tor and row.get("sha256"):
         check(scn, _local_sha(r, 0, r["size"]) == row["sha256"], "the file is byte-identical to the release (sha256)")
     n, first = _decode_errors(r["lib_path"], from_s - 20, (to_s - from_s) + 40, os.environ.get("E2E_L_ORIGINAL"))
@@ -2485,6 +2612,8 @@ def _range_read(plex, key, start, length, out, client):
             zero += 0 if any(b) else 1
             h.update(b)
             n += len(b)
+            if out.get("buf") is not None:  # the caller wants the bytes too (a small read: the index)
+                out["buf"] += b
     except (OSError, http.client.HTTPException) as e:
         out["error"] = type(e).__name__
     finally:
