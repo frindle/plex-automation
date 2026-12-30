@@ -552,6 +552,7 @@ build_evict_candidates() {
     function extof(b,   e) { if (index(b, ".") == 0) return ""; e = b; sub(/^.*\./, "", e); return e }
     function why(rel, hot,   n, a, i, j, b, e) {
       n = split(tolower(rel), a, "/")
+      if (a[n] ~ /\.held$/) return "kept old copy of a swap"       # moving it would make the swap impossible to undo
       if (n >= 2 && (a[2] in nv)) return "never-touch folder"
       for (i = 1; i <= n; i++) {
         for (j = 1; j <= nxc; j++) if (index(a[i], xc[j])) return "never-touch folder"
