@@ -1,6 +1,8 @@
 """Offload by file class instead of by path list. fill() works out a few files' class per pass
 (ffprobe plus the rebuild gate, cached by size+mtime); ok() is cache-only and says whether a
-row's class and sound are allowed. The promote jobs write ALLOWED after all six tests passed;
+row's class and sound are allowed. The promote jobs write ALLOWED after all six tests passed
+({"classes": [...], "audio_class": {class: [[codec, profile], ...] more sounds}, "sound_only": {class not in
+"classes": [[codec, profile], ...] its only sounds}, "gate": tag});
 the cache has the job format (path -> [size, mtime_ns, class, audio, gate tag, gate refusal])."""
 import hashlib
 import json
@@ -100,12 +102,17 @@ def file_why(path):
     return not_proven(*(facts(path) or ("no picture", [])))
 
 
+def _sound_why(allowed, cls, audio):
+    return formats.audio_why(audio, formats.PROVEN.get(cls, []) + allowed["audio_class"].get(cls, []),
+                             allowed.get("sound_only", {}).get(cls))
+
+
 def not_proven(cls, audio):
     g = ClassGate({})
     g.refresh()
     if cls not in g.allowed["classes"]:
         return f"format not proven: {cls}"
-    return formats.audio_why(audio, formats.PROVEN.get(cls, []) + g.allowed["audio_class"].get(cls, []))
+    return _sound_why(g.allowed, cls, audio)
 
 
 class ClassGate:
@@ -127,8 +134,14 @@ class ClassGate:
         cl = a.get("classes") if a else None
         ac = a.get("audio_class") if a else None
         ok = bool(cl) and isinstance(cl, list) and a.get("gate") == self.gate
+        full = {c for c in cl if isinstance(c, str)} | set(formats.PROVEN) if ok else set()
+        so = a.get("sound_only") if ok else None
+        # a class tested without a file of every sound: open for the tested sounds only. Kept out of "classes", so
+        # a job that drops this key closes the class; a class in both is fully proven
+        only = {k: v for k, v in so.items() if isinstance(v, list) and k not in full} if isinstance(so, dict) else {}
         self.allowed = {
-            "classes": {c for c in cl if isinstance(c, str)} | set(formats.PROVEN) if ok else set(),
+            "classes": full | set(only),
+            "sound_only": only,
             "audio_class": {k: v for k, v in ac.items() if isinstance(v, list)} if ok and isinstance(ac, dict) else {},
         }
         try:
@@ -183,7 +196,7 @@ class ClassGate:
         cls = e[2]
         if e[4] != self.gate or e[5] or cls not in self.allowed["classes"]:
             return False
-        if formats.audio_why(e[3], formats.PROVEN.get(cls, []) + self.allowed["audio_class"].get(cls, [])):
+        if _sound_why(self.allowed, cls, e[3]):
             return False
         if len(e) < 7 or self.clock() - e[6] < SETTLE:  # a job's entry has no time yet: fill() stamps it
             return False
@@ -202,7 +215,7 @@ class ClassGate:
         if not e or len(e) < 7 or not self.allowed or not self.allowed["classes"] or e[4] != self.gate:
             return False
         return bool(e[5] or e[2] not in self.allowed["classes"]
-                    or formats.audio_why(e[3], formats.PROVEN.get(e[2], []) + self.allowed["audio_class"].get(e[2], [])))
+                    or _sound_why(self.allowed, e[2], e[3]))
 
     def fill(self, rows, limit=2):
         """Work out the class (and the rebuild gate for an allowed class) of up to `limit` files. A file with no

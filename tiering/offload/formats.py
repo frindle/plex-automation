@@ -13,8 +13,11 @@ AUDIO_OK = {("ac3", None), ("aac", "LC"), ("dts", "DTS"), ("opus", None), ("mp3"
 PROFILED = ("aac", "dts", "eac3", "truehd")  # codecs whose profile counts; for TrueHD its channel count ("8ch"): 7.1 and 5.1 are encoded differently
 
 
-def audio_why(audio, extra=()):
-    """audio: [[codec, profile], ...] as classgate stores it. None when every track is proven."""
+def audio_why(audio, extra=(), only=None):
+    """audio: [[codec, profile], ...] as classgate stores it. None when every track is proven.
+    only: the sounds a class was tested with when no file of it has every proven sound: nothing else passes in it."""
     ok = AUDIO_OK | {tuple(x) for x in extra}
+    if only is not None:
+        ok &= {tuple(x) for x in only if isinstance(x, list)}
     bad = sorted({f"{c}/{p}" for c, p in audio if (c, p if c in PROFILED else None) not in ok})
     return f"audio not proven: {','.join(bad)}" if bad else None

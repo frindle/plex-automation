@@ -266,3 +266,23 @@ def test_file_why_judges_one_file_by_the_allowed_file_of_the_running_code(tmp_pa
     (tmp_path / "a.json").write_text(json.dumps({**allowed, "gate": "another deploy"}))
     got[0] = (CLS, [])
     assert "format not proven" in classgate.file_why("x")
+
+
+def test_a_class_tested_without_every_sound_opens_for_its_tested_sounds_only(tmp_path):
+    cls = "mkv-hevc-10b-sdr-none-int-nocc-v1-hd"  # not in formats.PROVEN, which is fully open
+    lim = {"classes": ["other"], "gate": classgate.gate_tag(), "sound_only": {cls: [["ac3", None]]}}
+    ent = lambda c, p: lambda e: [*e[:2], cls, [[c, p]], *e[4:]]  # noqa: E731
+    cg, row, _ = make(tmp_path, allowed=lim, entry=ent("ac3", None))
+    assert cg.ok(row) and not cg.closed(row)
+    cg, row, _ = make(tmp_path, allowed=lim, entry=ent("aac", "LC"))  # proven in other classes, not tested in this one
+    assert not cg.ok(row) and cg.closed(row)
+    cg, row, _ = make(tmp_path, allowed={**lim, "classes": [cls]}, entry=ent("aac", "LC"))  # fully proven since: the whole list wins
+    assert cg.ok(row)
+    cg, row, _ = make(tmp_path, allowed={**lim, "sound_only": {cls: "ac3"}}, entry=ent("ac3", None))  # a broken entry closes the class
+    assert not cg.ok(row)
+
+
+def test_a_sound_limit_never_admits_a_sound_that_is_not_proven():
+    assert formats.audio_why([["ac3", None]], only=[["ac3", None]]) is None
+    assert formats.audio_why([["ac3", None], ["eac3", None]], only=[["ac3", None]]) == "audio not proven: eac3/None"
+    assert formats.audio_why([["truehd", "8ch"]], only=[["truehd", "8ch"], "x"]) == "audio not proven: truehd/8ch"
