@@ -109,6 +109,7 @@ SOUNDS = [(re.compile("(?i)" + rx), name, gate) for rx, name, gate in (  # gate:
     (r"truehd", "TrueHD", None), (r"dts[ .:-]?x(?![a-z0-9])", "DTS:X", ("dts", "DTS-HD MA + DTS:X")), (r"dts[ .:-]?hd", "DTS-HD", ("dts", "DTS-HD MA")),
     (r"ddp|dd\+|e[ .-]?ac-?3", "DD+", ("eac3", None)), (r"(?<![a-z0-9])aac", "AAC", ("aac", "LC")), (r"flac", "FLAC", ("flac", None)),
     (r"opus", "Opus", ("opus", None)), (r"(?<![a-z0-9])dts", "DTS", ("dts", "DTS")), (r"(?<![a-z0-9])(?:dd|ac-?3)(?![a-z+])", "DD", ("ac3", None)))]
+HDR10P_MAY_GO = {"silo"}  # the owner, 12-31: here HDR10+ may go when Dolby Vision and HDR10 stay
 UHD_HDR = {"DV + HDR10": "hdr10-dv8", "HDR10+": "hdr10-none", "HDR10": "hdr10-none", "SDR 10 bit": "sdr-none"}  # best first: the format it promises
 
 def uhd_says(t):
@@ -137,6 +138,7 @@ def uhd_unfit(t, size, hours, rec, gate):
     if why: return why
     lost, unk, _ = judge(rec, [t, 2160, size], N.edition_of, N.language_tags)
     lost = [x for x in lost if not (atmos and x == "no Atmos")]
+    if hdr == "DV + HDR10" and (rec["title"] or "").lower() in HDR10P_MAY_GO: lost = [x for x in lost if x != "no HDR10+"]
     return "worse than ours: " + ", ".join(lost + unk) if lost or unk else None
 
 def uhd_picks(eps, title, gate, group=None):

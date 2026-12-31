@@ -117,6 +117,15 @@ def test_which_2160p_release_suits_an_episode(rest, gb, why):
     assert P.uhd_unfit(t, gb * 1e9, 50 / 60, EP, gate) == why
 
 
+
+def test_hdr10_plus_may_go_for_the_named_show_only_while_dolby_vision_and_hdr10_stay():
+    from offload import pickrules as P
+    ask = lambda title, rest: P.uhd_unfit(f"{title}.S01E01.2160p.WEB-DL.DDP5.1.Atmos.{rest}.H.265-A", 11e9, 50 / 60,  # noqa: E731
+                                          {**EP, "title": title, "ours": {**EP["ours"], "videoDynamicRangeType": "DV HDR10Plus"}}, lambda *_: None)
+    assert ask("Show", "DV.HDR") == "worse than ours: no HDR10+"
+    assert ask("Silo", "DV.HDR") is None
+    assert "no DV" in ask("Silo", "HDR10")
+
 def test_ddpa_says_atmos_for_the_shows_only():
     from offload import pickrules as P
     ours = {**REC, "ours": {**REC["ours"], "audioCodec": "EAC3 Atmos"}}
