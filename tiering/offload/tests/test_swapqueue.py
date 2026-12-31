@@ -588,6 +588,9 @@ def test_the_real_live_against_fake_services(tmp_path, monkeypatch):
     assert L.run(0, args, row) == 0 and seen[1][1].plex_idle() is True
     st.log_event(db, "r1", "substitute_failed", {"why": "it cannot be rebuilt"})
     assert L.refused("r1", time.time()) is True and L.refused("r2", time.time()) is False
+    from offload import substitute
+    st.log_event(db, "r3", "substitute_failed", {"reason": f"{substitute.OTHER_FILM}: another cut: its run time differs by 300 s"})
+    assert L.refused("r3", time.time()) is True  # a film upgrade that fails the bar of proof (a) before the swap
 
     def says(text, rc=1):
         def main(args, deps=None, radarrs=None):

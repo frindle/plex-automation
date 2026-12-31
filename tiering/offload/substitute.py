@@ -443,6 +443,7 @@ def same_cut(own: dict, new: dict, d: Deps, donor: bool = False, subs_kept: bool
 
 
 UNFIT = "not a copy the show's 2160p tag may bring"  # about the release itself: the same one is refused again
+OTHER_FILM = "not our film's cut, sound or HDR"  # as UNFIT, for a film upgrade: what `swapproof.compare` says
 
 
 def uhd_why(own: dict, new: dict, d: Deps) -> str | None:
@@ -1120,6 +1121,16 @@ def _build(db, id, pick, d: Deps, born=None, nohash=False) -> ops.Result:
         why = uhd_why(mine, new, d)
         if why:
             return fail(f"{UNFIT}: {why}")
+    elif upgrade and row.get("kind") == "movie" and d.probe:  # the bar of proof (a), before the swap: after it a miss costs an undo and a halt
+        from . import swapproof
+        mine = own_facts(row, d)
+        try:
+            new = _probe(d, _read_region(d.reader, remote, 0, min(d.probe_len, size), "start"))
+        except Exception as e:  # noqa: BLE001  # remote faults, missing segments: asked again later
+            return fail(f"the new release cannot be imported or read ({type(e).__name__}: {e})")
+        why = mine.get("duration_s") and swapproof.compare(mine, new, d)  # ours unread: no refusal, proof (a) is asked as before
+        if why:
+            return fail(f"{OTHER_FILM}: {why}")
     if local and not _swap_room(db, d, size, take=True):
         return fail(READS_SPENT)
     nid = id if born else ops.new_id(db)

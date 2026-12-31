@@ -95,6 +95,29 @@ def test_a_different_cut_sound_or_hdr_is_undone(w, new):
     assert w.undone == ["new1"] and w.alerts == ["swap_proof_failed"] and not w.decoded
 
 
+@pytest.mark.parametrize("held", [None, {**OWN, "duration_s": None}])  # no probe result; no run time and none from the arr
+def test_an_original_whose_head_cannot_be_probed_is_later_with_one_alert_never_undone(w, held):
+    w.facts.pop(b"HELD") if held is None else w.facts.update({b"HELD": held})
+    assert w.sweep() == "done" and w.sweep(3601) == "done"
+    assert not w.undone and w.alerts == ["swap_proof_original"] and not w.decoded
+    assert not w.sp.get(w.db, "new1").get("a") and os.path.exists(w.held)
+
+
+@pytest.mark.parametrize("play_ms,res", [(7200000, "done"), (6000000, "failed")])
+def test_an_original_whose_head_gives_no_run_time_is_held_to_the_arrs(w, play_ms, res):
+    w.facts[b"HELD"] = {**OWN, "duration_s": None}
+    with w.db:
+        w.db.execute("UPDATE files SET play_ms=? WHERE id='old1'", (play_ms,))
+    assert w.sweep() == res and bool(w.sp.get(w.db, "new1").get("a")) == (res == "done")
+    assert w.undone == ([] if res == "done" else ["new1"]) and w.alerts == ([] if res == "done" else ["swap_proof_failed"])
+
+
+def test_a_new_file_whose_head_cannot_be_probed_is_still_undone(w):
+    w.facts.pop(b"NEWW")
+    w.facts.pop(b"HELD")  # the new file's fault comes first
+    assert w.sweep() == "failed" and w.undone == ["new1"] and w.alerts == ["swap_proof_failed"]
+
+
 def test_one_bad_place_is_not_enough_three_an_hour_apart_undo(w):
     w.spots = lambda path, t: "bad"
     assert w.sweep() == "done" and not w.undone

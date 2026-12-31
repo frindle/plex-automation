@@ -5,6 +5,7 @@ Per swap (the new row `nid`, one record `swap_proof:<nid>` bound to this upload 
     least as many channels, HDR as ours) and SPOTS places over the part that is not on disk, read through the
     mount and decoded for a moment (`decode_spot`, on the GPU where there is one); about BOOK bytes, booked in
     their own day's ledger. Failed: the swap is undone. Not answered (Plex, mount, provider): later, nothing undone.
+    The original's own head not probed, or with no run time (then the arr's `play_ms`): later too, one alert.
 (b) from 6 days after the swap: one STAT of every article, strict: every checker has every article (a checker is
     itself a pool, `nntp_stat.Checker`: there when any of its providers has it). An article that no checker has:
     the original stays and an alert goes out; still on none 6 h later: the swap is undone. Only some checkers lack
@@ -92,6 +93,7 @@ def spot_frames(out: bytes) -> int:
 
 
 NO_ANSWER = "the mount did not answer"
+NO_ORIGINAL = "the original's head cannot be probed, or gives no run time"
 
 
 def spot_verdict(rc, out: bytes, err: bytes, path) -> str:
@@ -129,13 +131,23 @@ def prove_a(db, nid, u, new, d, book, decode):
     if not stub or not d.probe:
         return "later", "nothing to compare with"
     try:
-        mine = sub._probe(d, original_head(db, u, d))
         with open(stub, "rb") as f:
             theirs = sub._probe(d, f.read(min(d.probe_len, new.get("head_len") or d.probe_len)))
     except (OSError, subprocess.TimeoutExpired):
         return "later", "a file could not be read"
     except sub._Unprobeable:
         return "bad", "its head cannot be probed"
+    try:  # a fault of the original is not the new file's: nothing is undone for it
+        mine = sub._probe(d, original_head(db, u, d))
+    except (OSError, subprocess.TimeoutExpired):
+        return "later", "a file could not be read"
+    except sub._Unprobeable:
+        return "later", NO_ORIGINAL
+    if not mine.get("duration_s"):  # the rule of `substitute.own_facts`: the run time the arr measured
+        ms = (st.get(db, u.get("old")) or {}).get("play_ms")
+        if not ms:
+            return "later", NO_ORIGINAL
+        mine = {**mine, "duration_s": int(ms) / 1000.0}
     why = compare(mine, theirs, d)
     if why:
         return "bad", why
@@ -325,6 +337,9 @@ def _heavy(db, d, book, alert, now, decode, stop):
         v, why = prove_a(db, nid, u, new, d, book, decode)
         if v == "bad":
             return undo(why)
+        if why == NO_ORIGINAL and not r.get("orig_alerted"):  # asked again every hour, told once
+            r["orig_alerted"] = True
+            alert("swap_proof_original", nid, why=why + "; the original stays")
         if v == "bad_spot":
             r["bad_n"] = r.get("bad_n", 0) + 1
             if r["bad_n"] >= BAD_SPOT_TRIES:
