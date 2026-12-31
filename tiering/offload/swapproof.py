@@ -4,7 +4,7 @@ Per swap (the new row `nid`, one record `swap_proof:<nid>` bound to this upload 
 (a) right after the swap: the new file against the held original (same run time, English sound with at
     least as many channels, HDR as ours) and SPOTS places over the part that is not on disk, read through the
     mount and decoded for a moment (`decode_spot`, on the GPU where there is one); about BOOK bytes, booked in
-    the day's ledger. Failed: the swap is undone. Not answered (Plex, mount, provider): later, nothing undone.
+    their own day's ledger. Failed: the swap is undone. Not answered (Plex, mount, provider): later, nothing undone.
 (b) from 6 days after the swap: one STAT of every article, strict: every checker has every article (a checker is
     itself a pool, `nntp_stat.Checker`: there when any of its providers has it). An article that no checker has:
     the original stays and an alert goes out; still on none 6 h later: the swap is undone. Only some checkers lack
@@ -23,6 +23,8 @@ from . import state as st
 log = logging.getLogger(__name__)
 
 KEY = "swap_proof"
+LEDGER = "swap_proof_bytes"  # its own day's ledger: the proofs must not use up the limit for new copies
+DAY_CAP = 30_000_000_000
 DAY = 86400
 HOLD_S = 7 * DAY  # the original goes at the earliest this long after its swap
 STAT_AT_S = 6 * DAY  # (b) runs in the 24 h before
@@ -32,8 +34,6 @@ BAD_SPOT_TRIES = 3  # a spot that does not decode is tried this often, an hour a
 LATER_S = 3600
 SPOTS = 12
 BOOK = 300_000_000  # 12 spots of about 25 MB each for a remux
-LEDGER = "swap_proof_bytes"  # its own day's ledger: the proofs must not use up the limit for new copies
-DAY_CAP = 30_000_000_000
 MIN_FRAMES = 30  # of the 2 s decoded: a zero-filled stretch gives one picture, a real one 47 or 48
 SPOT_S = 2  # seconds of picture decoded at each place
 
@@ -80,9 +80,9 @@ def compare(mine: dict, new: dict, d) -> str | None:
     return sub.hdr_kept(mine.get("hdr"), new.get("hdr"))
 
 
-def spot_cmd(path, t, hw=True) -> list:
+def spot_cmd(path, t) -> list:
     from . import stitch
-    return ["ffmpeg", "-nostdin", "-v", "error", "-nostats", "-progress", "pipe:1", *(stitch.hw_dec() if hw else []), "-ss", f"{t:.1f}", "-i", path,
+    return ["ffmpeg", "-nostdin", "-v", "error", "-nostats", "-progress", "pipe:1", *stitch.hw_dec(), "-ss", f"{t:.1f}", "-i", path,
             "-t", str(SPOT_S), "-map", "0:v:0", "-an", "-f", "null", "-"]
 
 
@@ -93,9 +93,10 @@ def spot_frames(out: bytes) -> int:
 
 def spot_verdict(rc, out: bytes, err: bytes, path) -> str:
     """"ok" (exit code 0 and MIN_FRAMES pictures decoded) / "bad" / "later" (the mount did not answer). stderr is
-    not the verdict: healthy files print lines at exit 0."""
-    if rc == 0:
-        return "ok" if spot_frames(out) >= MIN_FRAMES else "bad"
+    not the verdict while the pictures are there: healthy files print lines at exit 0. A refused read (the mount's daily
+    budget for background reads is spent) ends with exit 0 too, with no picture and an input/output error."""
+    if rc == 0 and spot_frames(out) >= MIN_FRAMES:
+        return "ok"
     err = err.decode("utf-8", "replace").lower()
     if not os.access(path, os.R_OK) or any(w in err for w in ("input/output", "transport endpoint", "timed out", "no such file")):
         return "later"
@@ -103,18 +104,12 @@ def spot_verdict(rc, out: bytes, err: bytes, path) -> str:
 
 
 def decode_spot(path, t, timeout=180) -> str:
-    """A couple of seconds of picture at second `t`, hardware decoding where the machine has it. "bad" only when
-    software decoding of the same 2 s fails too: a GPU that cannot decode a codec says nothing about the file."""
-    from . import stitch
-    for hw in ((True, False) if stitch.hw_dec() else (False,)):
-        try:
-            p = subprocess.run(spot_cmd(path, t, hw), capture_output=True, timeout=timeout)
-        except (OSError, subprocess.TimeoutExpired):
-            return "later"
-        v = spot_verdict(p.returncode, p.stdout, p.stderr, path)
-        if v != "bad":
-            return v
-    return v
+    """A couple of seconds of picture at second `t`, hardware decoding where the machine has it."""
+    try:
+        p = subprocess.run(spot_cmd(path, t), capture_output=True, timeout=timeout)
+    except (OSError, subprocess.TimeoutExpired):
+        return "later"
+    return spot_verdict(p.returncode, p.stdout, p.stderr, path)
 
 
 def original_head(db, u, d) -> bytes:

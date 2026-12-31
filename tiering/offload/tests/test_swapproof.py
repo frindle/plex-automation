@@ -449,28 +449,10 @@ def test_a_record_without_swapped_counts_from_the_first_sight(w):
     assert w.sp.proven(w.db, "new1", u, new, w.t) is True
 
 
-def _run(w, monkeypatch, hw, results):
-    """decode_spot with fake ffmpeg answers (hardware first when `hw`): (rc, frames) in order; the commands are kept."""
-    from offload import stitch
-    cmds = []
-    monkeypatch.setattr(stitch, "hw_dec", lambda: ["-hwaccel", "vaapi"] if hw else [])
-
-    def run(cmd, **kw):
-        cmds.append(cmd)
-        rc, n = results[len(cmds) - 1]
-        return NS(returncode=rc, stdout=f"frame={n}\n".encode(), stderr=b"")
-    monkeypatch.setattr(w.sp.subprocess, "run", run)
-    return cmds
-
-
-def test_a_gpu_that_cannot_decode_does_not_make_a_bad_spot(w, monkeypatch):
-    cmds = _run(w, monkeypatch, True, [(1, 0), (0, 48)])
-    assert w.sp.decode_spot(str(w.stub), 5.0) == "ok"
-    assert "-hwaccel" in cmds[0] and "-hwaccel" not in cmds[1]
-
-
-def test_a_spot_bad_in_software_too_is_bad(w, monkeypatch):
-    cmds = _run(w, monkeypatch, True, [(0, 1), (0, 1)])  # a zero-filled stretch: one picture
-    assert w.sp.decode_spot(str(w.stub), 5.0) == "bad" and len(cmds) == 2
-    cmds = _run(w, monkeypatch, False, [(0, 1)])
-    assert w.sp.decode_spot(str(w.stub), 5.0) == "bad" and len(cmds) == 1  # no GPU: nothing to retry
+def test_a_refused_read_is_no_broken_file(w):
+    """12-31: the mount's daily budget for background reads was spent; ffmpeg ended with exit 0, no picture and an
+    input/output error, and 15 good swaps were undone."""
+    p, eio = str(w.stub), b"[in#0/matroska,webm] Error during demuxing: Input/output error"
+    assert w.sp.spot_verdict(0, b"frame=0\n", eio, p) == "later"
+    assert w.sp.spot_verdict(0, b"frame=1\n", b"", p) == "bad"  # a zero-filled stretch
+    assert w.sp.spot_verdict(0, b"frame=48\n", eio, p) == "ok"  # the pictures were there
