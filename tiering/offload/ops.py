@@ -764,7 +764,10 @@ def _pick_stub_root(lib, stub_root):
     matched by st_dev against the directory of the resolved disk path."""
     if stub_root:
         return str(stub_root), ""
-    roots = [r.strip() for r in os.environ.get("TIERFS_STUB_ROOTS", "").split(",") if r.strip()]
+    try:
+        roots = paths.stub_roots(os.environ.get("TIERFS_STUB_ROOTS", ""))
+    except ValueError as e:
+        return "", f"bad TIERFS_STUB_ROOTS: {e}"
     if not roots:
         return "", "stub_root not given and TIERFS_STUB_ROOTS unset"
     try:
