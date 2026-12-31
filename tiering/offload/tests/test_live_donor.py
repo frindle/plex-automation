@@ -8,6 +8,7 @@ import subprocess
 import sys
 import threading
 from fractions import Fraction
+from types import SimpleNamespace
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -253,6 +254,16 @@ def test_a_4k_scope_donor_is_fitted_and_its_framing_proved(tools):
     assert rep["donor"]["framing"] < 0.05 and tools["filters"] == [("cropdetect",)]
 
 
+def test_a_donor_of_our_size_is_fitted_when_only_ours_is_cropped_by_its_container(tools):
+    cut = {"side_data_type": "Frame Cropping", "crop_top": 0, "crop_bottom": 0, "crop_left": 120, "crop_right": 120}
+    ours = {**OURS, "sample_aspect_ratio": "16:15", "side_data_list": [cut]}
+    tools["areas"].update(o=(3600, 2160, 120, 0))
+    tools["grey"].update(o=frames(1, t0=596.5), r=frames(1, t0=598.0))
+    donor = {"width": 3840, "height": 2160}
+    assert st.donor_fit("o", "r", 600.0, 1.5, (3840, 2160), ours, donor, {}) == {"fit": (3600, 2160), "post_vf": "pad=3840:2160:120:0:black"}
+    assert st.donor_fit("o", "r", 600.0, 1.5, (3840, 2160), ours, {**donor, "side_data_list": [cut]}, {}) == {}
+
+
 def test_a_donor_whose_picture_differs_from_ours_is_refused(tools):
     tools["areas"].update(o=(1920, 800, 0, 140), r=(3840, 1600, 0, 280))
     tools["grey"].update(o=frames(1, t0=596.5), r=frames(2, t0=598.0))
@@ -487,6 +498,37 @@ def test_active_area_is_none_when_cropdetect_says_nothing_and_whole_when_it_over
     monkeypatch.setattr(st, "run", lambda c, **k: subprocess.CompletedProcess(c, 0, b"", out.pop(0)))
     out[:] = [b"", b"crop=0:0:0:0", b"crop=4000:2000:0:0", b"crop=1800:1080:61:0"]
     assert [st.active_area("f", 0, 5, 1920, 1080) for _ in range(4)] == [None, None, (1920, 1080, 0, 0), (1800, 1080, 60, 0)]
+
+
+NO_CROP = ["-apply_cropping", "codec", "-i"]
+
+
+@pytest.mark.parametrize("shown, want", [
+    (b"Advanced Video options:\n-apply_cropping[:<stream_spec>]  select the cropping to apply\n", NO_CROP),  # 7.1 and newer
+    (b"AVCodecContext AVOptions:\n  -apply_cropping    <boolean>    .D.V....... (default true)\n", ["-i"]),  # older: only the codec's own switch
+])
+def test_a_decode_leaves_the_containers_cropping_to_the_player(monkeypatch, shown, want):
+    asked = []
+    monkeypatch.setattr(st, "_CODED", None)
+    monkeypatch.setattr(st, "run", lambda c, **k: asked.append(c) or subprocess.CompletedProcess(c, 0, shown, b""))
+    assert st.coded_in("a.mkv") == st.coded_in("a.mkv") == [*want, "a.mkv"] and len(asked) == 1
+
+
+def test_every_picture_read_and_encode_takes_the_whole_coded_frame(monkeypatch):
+    from tiering.offload import mp4stitch as m4
+    cmds = _crop_runs(monkeypatch, [b"crop=3600:2160:120:0", b""])
+    monkeypatch.setattr(st, "_CODED", NO_CROP[:2])
+    monkeypatch.setattr(st, "intel_node", lambda: "d")
+    assert st.active_area("in", 0, 5, 3840, 2160) == (3600, 2160, 120, 0)
+    st.grey_frames("in", 0, 5)
+    v = dict(enc="hevc_qsv", fps=Fraction(24), w=3840, h=2160, pix_fmt="yuv420p10le", primaries="bt709", trc="bt709", space="bt709",
+             range="tv", hdr={"master": None, "cll": None}, x264=[], x265=[], preset=None)
+    for gpu in (True, False):
+        monkeypatch.setattr(st, "gpu_frames", lambda v, gpu=gpu: gpu)
+        cmds += [st.video_cmd(v, "in", 1.0, 2.0, 4e6, 8e6, 8e6, [], "out.mkv"), m4._dec_cmd(SimpleNamespace(gpu=gpu, v=v, repl="in"), 1.0, 24)]
+    assert len(cmds) == 6
+    for c in cmds:
+        assert c[c.index("-i") - 2:c.index("-i") + 2] == [*NO_CROP, "in"], c
 
 
 def _crop_runs(monkeypatch, outs):
