@@ -61,7 +61,7 @@ from . import ops
 from . import paths
 from . import probe as probe_mod
 from . import sha256resume
-from .newznab import nzb_named_resolution
+from .newznab import nzb_named_resolution, parse_resolution
 from . import qualify
 from . import state as st
 from . import subkeep
@@ -1132,7 +1132,8 @@ def _build(db, id, pick, d: Deps, born=None, nohash=False) -> ops.Result:
             new = {**_probe(d, _read_region(d.reader, remote, 0, min(d.probe_len, size), "start")), "size": size}
         except Exception as e:  # noqa: BLE001  # remote faults, missing segments: asked again later
             return fail(f"the new release cannot be imported or read ({type(e).__name__}: {e})")
-        why = (avi_why if avi and new.get("res") != 2160 else uhd_why)(mine, new, d)
+        # by its name too: the show's 2160p tag asked for it as that
+        why = (avi_why if avi and 2160 not in (new.get("res"), parse_resolution(title)) else uhd_why)(mine, new, d)
         if why:
             return fail(f"{UNFIT}: {why}")
     elif upgrade and row.get("kind") == "movie" and d.probe:  # the bar of proof (a), before the swap: after it a miss costs an undo and a halt

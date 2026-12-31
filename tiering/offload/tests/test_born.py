@@ -52,9 +52,9 @@ def born_world(tmp_path, monkeypatch, raw=GOOD, stat="ok", blockers=None, base=T
     return w
 
 
-def run(w, apply=True):
+def run(w, apply=True, title="Movie.2000.2160p.Remux"):
     from offload import born
-    return born.born_import(w.db, w.raw, "Movie.2000.2160p.Remux", w.movie, w.pairs, w.deps, apply=apply)
+    return born.born_import(w.db, w.raw, title, w.movie, w.pairs, w.deps, apply=apply)
 
 
 def nothing_left(w):
@@ -588,7 +588,7 @@ class Sonarr(QRadarr):
         return got[path] if path in got else super().get(path)
 
 
-def episode(tmp_path, monkeypatch, sonarr, *extra, new=UHD, proven=None, sound=None, base=R2.local_world):
+def episode(tmp_path, monkeypatch, sonarr, *extra, new=UHD, proven=None, sound=None, base=R2.local_world, name="Show.S02E07.2160p-GRP"):
     import json
     from offload import born, classgate, switch_live
     w = born_world(tmp_path, monkeypatch, base=base)
@@ -600,7 +600,7 @@ def episode(tmp_path, monkeypatch, sonarr, *extra, new=UHD, proven=None, sound=N
     monkeypatch.setattr(classgate, "file_why", lambda stub: proven)
     monkeypatch.setattr(switch_live, "default_map", lambda *a: sound or {"ok": True, "new_s": 304.0, "why": "ok"})
     (tmp_path / "e.nzb").write_bytes(GOOD)
-    (tmp_path / "e.json").write_text(json.dumps({**REL, "sceneName": "Show.S02E07.2160p-GRP"}))
+    (tmp_path / "e.json").write_text(json.dumps({**REL, "sceneName": name}))
     rc = born.main(["--nzb", str(tmp_path / "e.nzb"), "--sonarr", "0", "--episode-id", "7", *extra], env=h.env, deps=w.deps,
                    radarrs=[sonarr], sleep=lambda s: None)
     return rc, w

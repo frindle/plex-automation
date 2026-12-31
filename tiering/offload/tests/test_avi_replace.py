@@ -130,7 +130,7 @@ class Sonarr(TB.Sonarr):
 
 def episode(tmp_path, monkeypatch, **kw):
     monkeypatch.setattr(TB, "OURS", OURS)
-    return TB.episode(tmp_path, monkeypatch, Sonarr(tags=[]), new={**NEW, **kw.pop("new", {})}, base=avi_world, **kw)
+    return TB.episode(tmp_path, monkeypatch, Sonarr(tags=[]), new={**NEW, **kw.pop("new", {})}, base=avi_world, **{"name": "Show.S02E07.1080p-GRP", **kw})
 
 
 def test_an_avi_episode_becomes_an_mkv_passes_the_proofs_comparison_and_can_be_undone(tmp_path, monkeypatch):
@@ -150,6 +150,7 @@ def test_an_avi_episode_becomes_an_mkv_passes_the_proofs_comparison_and_can_be_u
     ({"new": {"audio": ["spa"], "audio_tracks": [{"lang": "spa", "channels": 6}]}}, "not English"),
     ({"new": {"audio_tracks": [{"lang": "eng", "channels": 1}, {"lang": "spa", "channels": 6}]}}, "channels"),
     ({"new": {"res": 2160}}, "not HEVC 2160"),
+    ({"name": "Show.S02E07.2160p-GRP"}, "h264 1080, not HEVC 2160"),  # sold as 2160p, and it is not
     ({"proven": "format not proven: x"}, "format not proven"),
     ({"sound": {"ok": False, "why": "no match"}}, "not our episode's"),
 ])
@@ -170,5 +171,5 @@ def test_an_avi_film_is_held_to_the_same_bar(tmp_path, monkeypatch, proven):
     w.deps.probe = lambda b: NEW if b and TB.TS.DATA.startswith(b[:9]) else OURS
     monkeypatch.setattr(classgate, "file_why", lambda stub: proven)
     monkeypatch.setattr(switch_live, "default_map", lambda *a: {"ok": True, "new_s": 300.0, "why": "ok"})
-    r = TB.run(w)
+    r = TB.run(w, title="Movie.2000.1080p.WEB-GRP")
     assert r.ok is (proven is None) and os.listdir(tmp_path / "lib") == ["Movie.avi" if proven else "Movie.mkv"], r.reason
