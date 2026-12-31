@@ -25,11 +25,32 @@ from tiering.offload import runner  # noqa: E402
 
 # ---------------------------------------------------------------- qualify: step 1 only
 
-def _qualify(w, ix, kw=None, **row):
+class Spy:
+    """A STAT checker that counts its calls (on which thread, and when they end) and can be slow or fail."""
+
+    def __init__(self, inner, delay=0.0, raises=None):
+        self.inner, self.cfgs, self.cfg, self.delay, self.raises = inner, inner.cfgs, inner.cfg, delay, raises
+        self.home, self.calls, self.ended = threading.get_ident(), [], 0
+
+    def __call__(self, path):
+        self.calls.append((threading.get_ident() == self.home, path))  # True: on the caller's own thread
+        if self.raises:
+            raise self.raises
+        res = self.inner(path)
+        time.sleep(self.delay)
+        self.ended += 1
+        return res
+
+    def close(self):
+        self.inner.close()
+
+
+def _qualify(w, ix, kw=None, wrap=None, **row):
     reader = am.WebDavReader(w.dav.url, "u", "p")
     importer = am.ImportClient(w.am.url, APIKEY, reader=reader, mount_path="/mnt/am",
                                poll_interval=0, sleep=lambda s: None)
     p, s = ns.Checker(w.prim.cfg()), ns.Checker(w.sec.cfg())
+    p = wrap(p) if wrap else p
     try:
         return q.qualify({**w.row, **row}, reader=reader, importer=importer, indexers=ix,
                          stat_primary=p, stat_secondary=s, archive_dir=w.archive, **(kw or {}))
@@ -88,6 +109,8 @@ def _rig(tmp_path, monkeypatch, n=2, clock_t=NOON, **kw):
     def qual(row):
         calls.append((row["id"], bool(row.get("ahead"))))
         a = answer.get(row["id"], answer["default"])
+        if callable(a):
+            a = a(row)
         if isinstance(a, Exception):
             raise a
         return a
@@ -138,7 +161,7 @@ def test_a_changed_file_or_an_old_verdict_is_looked_up_again(tmp_path, monkeypat
     r = w.runner
     r._ahead_batch()
     assert len(calls) == 1
-    w.state.rows["m0"]["mtime_ns"] = 7  # L was replaced
+    os.utime(w.state.rows["m0"]["lib_path"], ns=(7, 7))  # L was replaced
     r._ahead_batch()
     assert len(calls) == 2
     r._ahead_batch()
@@ -195,7 +218,7 @@ def test_an_error_in_the_look_ahead_leaves_the_demotes_running(tmp_path, monkeyp
             time.sleep(0.01)
         r.stop.set()
         t.join(5)
-    assert [x.getMessage() for x in caplog.records if "look-ahead" in x.getMessage()] == ["look-ahead failed: RuntimeError"]
+    assert [x.getMessage() for x in caplog.records if "qualify failed" in x.getMessage()] == ["look-ahead: qualify failed: RuntimeError"]
     r.stop.clear()
     answer["default"] = Q(True, [], {"nzb_path": "/n.nzb", "remote_path": "r", "sha256": "ff" * 32})
     w.clock.t = NIGHT
@@ -209,7 +232,6 @@ import hashlib  # noqa: E402
 import json  # noqa: E402
 
 from test_qualify_par2 import SIZE, build_par2, make  # noqa: E402
-from tiering.offload import nntp_stat  # noqa: E402
 from tiering.offload import par2  # noqa: E402
 from tiering.offload import usenet_read as ur  # noqa: E402
 
@@ -217,7 +239,6 @@ KW = {"full_read": False}  # the PAR2 vets the NZB, as the live setting does
 
 
 def _par2_world(tmp_path, monkeypatch, fetches):
-    monkeypatch.setattr(nntp_stat, "SAMPLE_SPREAD", 5)
     real = ur.UsenetFile.par2_index
 
     def counted(self, *a, **k):
@@ -227,41 +248,88 @@ def _par2_world(tmp_path, monkeypatch, fetches):
     return make(tmp_path, monkeypatch)
 
 
-def test_the_demote_after_a_look_ahead_makes_no_full_stat_and_no_par2_fetch(tmp_path, monkeypatch):
+def _marked(w, tmp_path, **kw):
+    """The look-ahead has run: the NZB, its plan and the 'all articles there' mark are kept."""
+    ix = _client(w, tmp_path)
+    assert _qualify(w, ix, KW, ahead=True, **kw).ok
+    return ix
+
+
+def test_the_full_stat_runs_once_beside_the_read_and_is_in_before_the_offload(tmp_path, monkeypatch):
     fetches = []
     w = _par2_world(tmp_path, monkeypatch, fetches)
     try:
-        assert _qualify(w, _client(w, tmp_path), KW, ahead=True).ok
-        base = (w.prim.stats, w.sec.stats, len(fetches))
-        assert base[2] >= 1 and base[0] >= 43 and base[1] >= 43, "the look-ahead did both, in full"
-        assert _qualify(w, _client(w, tmp_path), KW).ok
-        assert len(fetches) == base[2], "the plan came from the kept file"
-        assert w.prim.stats - base[0] <= 15 and w.sec.stats - base[1] <= 15, "a sample, not all 43 articles"
+        _marked(w, tmp_path)
+        n, sec = len(fetches), w.sec.stats
+        spy, t0 = None, time.time()
+
+        def wrap(c):
+            nonlocal spy
+            spy = Spy(c, delay=1.5)  # longer than the read
+            return spy
+        r = _qualify(w, _client(w, tmp_path), KW, wrap)
+        assert r.ok and len(fetches) == n, "the plan came from the kept file"
+        mine = [c[0] for c in spy.calls if c[1] == r.fields["nzb_path"]]  # (the restore step STATs its own NZBs too)
+        assert mine == [False], "one full STAT of this NZB, beside the read and not on the nzb step's thread"
+        assert spy.ended == len(spy.calls) and time.time() - t0 >= 1.5, "finished before the verdict"
+        assert w.sec.stats - sec >= 43, "the secondary keeps its full STAT"
     finally:
         w.close()
 
 
-def test_a_missing_article_in_the_sample_leads_to_the_full_stat_and_the_same_refusal(tmp_path, monkeypatch):
-    fetches = []
-    w = _par2_world(tmp_path, monkeypatch, fetches)
+def test_an_article_that_vanished_after_the_look_ahead_refuses_the_offload(tmp_path, monkeypatch):
+    w = _par2_world(tmp_path, monkeypatch, [])
     try:
-        assert _qualify(w, _client(w, tmp_path), KW, ahead=True).ok
-        w.prim.ids.discard("s0@t")  # the first article of the media file: always in the sample
-        w.sec.ids.discard("s0@t")
-        before = w.prim.stats
+        _marked(w, tmp_path)
+        w.prim.ids.discard("s10@t")  # in the middle: only a full STAT sees it
         r = _qualify(w, _client(w, tmp_path), KW)
-        assert w.prim.stats - before >= 43, "the sample found it, then the full STAT ran"
+        assert not r.ok and r.reasons == ["missing_segments_primary"]
     finally:
         w.close()
-    (tmp_path / "c").mkdir()
-    w2 = _par2_world(tmp_path / "c", monkeypatch, [])  # the same, with nothing kept
+
+
+def test_an_old_mark_or_another_provider_set_does_not_spare_the_nzb_steps_own_stat(tmp_path, monkeypatch):
+    w = _par2_world(tmp_path, monkeypatch, [])
     try:
-        w2.prim.ids.discard("s0@t")
-        w2.sec.ids.discard("s0@t")
-        control = _qualify(w2, _client(w2, tmp_path / "c"), KW)
+        _marked(w, tmp_path)
+        spies = []
+
+        def wrap(c):
+            spies.append(Spy(c))
+            return spies[-1]
+        q_ = lambda **kw: _qualify(w, _client(w, tmp_path), KW, wrap, **kw)  # noqa: E731
+        assert q_().ok and spies[-1].calls[0][0] is False  # the control: a fresh mark, beside the read
+        real = q.qualify
+        monkeypatch.setattr(q, "qualify", lambda row, **kw: real(row, clock=lambda: time.time() + 3 * 86400, **kw))
+        assert q_().ok and spies[-1].calls[0][0] is True, "expired: the STAT is the nzb step's, as before"
+        monkeypatch.setattr(q, "qualify", real)
+
+        def other(c):  # the secondary's provider set as the primary: no mark under that key
+            spies.append(Spy(ns.Checker(w.sec.cfg())))
+            return spies[-1]
+        assert _qualify(w, _client(w, tmp_path), KW, other).ok and spies[-1].calls[0][0] is True
     finally:
-        w2.close()
-    assert not r.ok and r.reasons == control.reasons
+        w.close()
+
+
+def test_a_failed_or_partial_stat_leaves_no_mark(tmp_path, monkeypatch):
+    (tmp_path / "ok").mkdir()
+    w = _par2_world(tmp_path, monkeypatch, [])
+    try:
+        ix = _client(w, tmp_path)
+        key = q._stat_mark(w.nzb, ns.Checker(w.prim.cfg()))
+        assert ix.kept_json(key) is None
+        _qualify(w, ix, KW, lambda c: Spy(c, raises=ns.NntpUnavailable("busy", "x")), ahead=True)
+        assert ix.kept_json(key) is None, "no answer"
+        w.prim.ids.discard("s10@t")
+        _qualify(w, ix, KW, ahead=True)
+        assert ix.kept_json(key) is None, "an article missing"
+        w.prim.ids.add("s10@t")
+        ok = _client(w, tmp_path / "ok")  # a client of its own: the missing run struck the upload in the first
+        assert _qualify(w, ok, KW, ahead=True).ok
+        assert ok.kept_json(key)["total"] >= 43, "every article there"
+    finally:
+        w.close()
 
 
 def test_a_changed_head_or_size_ignores_the_kept_plan(tmp_path, monkeypatch):
@@ -322,17 +390,6 @@ def test_a_plan_read_back_gives_the_same_verdict(tmp_path):
     assert q._plan_load({"kind": "par2"}) is None and q._plan_load(None) is None
 
 
-def test_the_sample_has_both_ends_of_every_file_and_stays_small(tmp_path):
-    ids = [f"a{i}@t" for i in range(1000)]
-    p = tmp_path / "x.nzb"
-    segs = "".join(f"<segment bytes='1' number='{i}'>{m}</segment>" for i, m in enumerate(ids))
-    p.write_bytes((f"<nzb><file subject='a'><segments>{segs}</segments></file><file subject='b'><segments>"
-                   "<segment bytes='1' number='1'>b0@t</segment><segment bytes='1' number='2'>b1@t</segment>"
-                   "</segments></file></nzb>").encode())
-    s = nntp_stat.sample_nzb_ids(str(p), 100)
-    assert {"a0@t", "a999@t", "b0@t", "b1@t"} <= set(s) and len(s) <= 110 and len(s) == len(set(s))
-
-
 # ---------------------------------------------------------------- runner: par2 refusal, replacement, players
 
 def test_a_par2_refusal_found_ahead_is_recorded_as_the_demote_does(tmp_path, monkeypatch):
@@ -340,12 +397,14 @@ def test_a_par2_refusal_found_ahead_is_recorded_as_the_demote_does(tmp_path, mon
     res = Q(False, ["par2_unproven"])
     res.steps = {"hash": {"ok": False, "why": "no match: first 16 KiB differ"}}
     answer["m1"] = res
-    w.state.rows["m1"]["mtime_ns"] = 9
+    ls = os.stat(w.state.rows["m1"]["lib_path"])
     w.run()
     w.runner._ahead_batch()
-    assert w.state.kv["par2_miss"]["m1"] == [NOON, 1000000000, 9, runner.PAR2_PROOF]
-    w.run()
-    assert "m1" not in w.runner.ahead_ids, "the plan leaves it out: no slot"
+    assert w.state.kv["par2_miss"]["m1"] == [NOON, ls.st_size, ls.st_mtime_ns, runner.PAR2_PROOF]
+    w.runner.nzb_ahead.clear()
+    calls.clear()
+    w.runner._ahead_batch()
+    assert [c for c in calls if c[0] == "m1"] == [], "known for this file: not looked up again"
 
 
 def _episode_rig(tmp_path, monkeypatch):
@@ -398,3 +457,67 @@ def test_waits_while_a_player_is_on_an_offloaded_file(tmp_path, monkeypatch):
     w.runner.stop.set()
     t.join(3)
     assert not t.is_alive()
+
+
+# ---------------------------------------------------------------- the gates, the race, the holds, the kv lock
+
+def test_no_look_up_while_the_gate_is_not_free_or_the_arr_has_a_grab(tmp_path, monkeypatch):
+    w, ids, calls, _ = _rig(tmp_path, monkeypatch)
+    w.run()
+    w.gate_answer = "busy"
+    w.runner._ahead_batch()
+    assert calls == []
+    w.gate_answer = "free"
+    w.runner.ahead_retry.clear()
+    monkeypatch.setattr(w.runner, "_grab_pending", lambda row, fresh=False: True)
+    w.runner._ahead_batch()
+    assert calls == []
+
+
+def test_a_file_a_demote_took_meanwhile_records_nothing(tmp_path, monkeypatch):
+    w, ids, calls, answer = _rig(tmp_path, monkeypatch, n=1)
+
+    def taken(row):
+        w.runner.demote_taken.add(row["id"])
+        return Q(False, ["no_exact_nzb"])
+    answer["m0"] = taken
+    w.run()
+    w.runner._ahead_batch()
+    assert len(calls) == 1 and not w.state.evlog
+    assert not {"nzb_miss", "nzb_ahead", "par2_miss"} & set(w.state.kv)
+
+
+def test_one_error_or_unsure_holds_the_look_ahead_and_does_not_try_all_the_rest(tmp_path, monkeypatch):
+    for res in (RuntimeError("boom"), Q(False, ["stat_unsure"])):
+        (tmp_path / type(res).__name__).mkdir()
+        w, ids, calls, answer = _rig(tmp_path / type(res).__name__, monkeypatch, n=5)
+        answer["default"] = res
+        w.run()
+        w.runner._ahead_batch()
+        assert len(calls) == 1 and w.runner.ahead_hold > w.clock()
+
+
+def test_the_kv_write_of_an_older_snapshot_never_lands_after_a_newer_one(tmp_path, monkeypatch):
+    w, ids, calls, _ = _rig(tmp_path, monkeypatch, n=1)
+    r = w.runner
+    first_in, go = threading.Event(), threading.Event()
+    real = r._kv_set
+
+    def slow(db, key, value):
+        if "a" in value and "b" not in value:
+            first_in.set()
+            go.wait(3)  # the older snapshot is slow to write
+        real(db, key, value)
+    monkeypatch.setattr(r, "_kv_set", slow)
+    r.nzb_miss["a"] = 1.0
+    t1 = threading.Thread(target=r._kv_set_copy, args=(None, "nzb_miss", r.nzb_miss))
+    t1.start()
+    first_in.wait(3)
+    r.nzb_miss["b"] = 2.0
+    t2 = threading.Thread(target=r._kv_set_copy, args=(None, "nzb_miss", r.nzb_miss))
+    t2.start()
+    time.sleep(0.3)
+    go.set()
+    t1.join(5)
+    t2.join(5)
+    assert w.state.kv["nzb_miss"] == {"a": 1.0, "b": 2.0}

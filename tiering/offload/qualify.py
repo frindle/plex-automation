@@ -70,7 +70,7 @@ from .newznab import (BadRelease, GrabBudgetSpent, IndexersUnavailable, ItemFail
                       read_archived, title_matches, edition_of, english_kept, language_tags)
 from .newznab import (_after_title, _clean as _nz_clean, _DATE, fold, base_title, episode_nzb, episode_span,
                       pack_matches)
-from .nntp_stat import SOFT as _SOFT, NntpUnavailable, ProviderCfg, iter_nzb_ids, sample_nzb_ids
+from .nntp_stat import SOFT as _SOFT, NntpUnavailable, ProviderCfg, iter_nzb_ids
 from .usenet_read import CannotTell, UsenetFile
 from . import par2 as par2_mod
 from . import probe as probe_mod
@@ -1523,7 +1523,13 @@ def _outage(why: str) -> bool:
     return "provider" in why and "not on any provider" not in why
 
 
-STAT_KEEP_S = 2 * 86400  # an NZB that had every article is only sampled for this long (== runner.AHEAD_TTL)
+STAT_KEEP_S = 2 * 86400  # a full STAT that found every article lets the nzb step go on without its own, this long (== runner.AHEAD_TTL)
+
+
+def _stat_mark(raw: bytes, checker) -> str:
+    """Name of the kept "all articles there" mark: the upload and the checker's own provider set (host, port, login)."""
+    who = ",".join(sorted(f"{c.host}:{c.port}:{c.user}" for c in getattr(checker, "cfgs", ()) if isinstance(c, ProviderCfg)))
+    return hashlib.sha256(f"stat|{who}|{content_key(raw)}".encode()).hexdigest()
 
 
 def _plan_dump(plan: dict) -> dict:
@@ -1944,24 +1950,17 @@ def _qualify(row: dict, noted: list, *, laps: list, reader, importer, indexers, 
 
     stat_ok: dict = {}  # content key -> the primary's answer for an NZB that had every article
     kept_get, kept_put = getattr(indexers, "kept_json", None), getattr(indexers, "keep_json", None)
+    skipped: set = set()  # content keys whose STAT the nzb step left to run beside the read (a fresh mark)
+    beside: list = []  # [thread, out]: that STAT, begun after the nzb step
 
-    def stat_fast(label, fn, raw, path):
-        """``fn(path)``, but only a spread sample of the articles when this very NZB had every one on this
-        checker within STAT_KEEP_S (kept by an earlier full STAT, the look-ahead's too). A sample that
-        lacks any article is not an answer: the full STAT is, as ever."""
-        name = hashlib.sha256(f"stat|{label}|{content_key(raw)}".encode()).hexdigest() if raw and kept_get and kept_put else None
-        mark = name and kept_get(name)
-        if isinstance(mark, dict) and 0 <= clock() - float(mark.get("t") or 0) < STAT_KEEP_S and hasattr(fn, "check_ids"):
-            try:
-                res = fn.check_ids(sample_nzb_ids(path))
-                if res["total"] and not res["missing"]:
-                    return {"total": int(mark["total"]), "missing": 0, "sampled": res["total"]}
-            except (NntpUnavailable, ParseError, KeyError, TypeError, ValueError, OSError):
-                pass  # no answer from the sample: the full STAT decides
-        res = fn(path)
-        if name and res["total"] and not res["missing"]:
-            kept_put(name, {"t": clock(), "total": res["total"]})
-        return res
+    def mark_fresh(raw) -> bool:
+        """The look-ahead's (or an earlier try's) full STAT found every article on this checker within STAT_KEEP_S."""
+        m = kept_get(_stat_mark(raw, stat_primary)) if kept_get and kept_put and raw else None
+        return isinstance(m, dict) and 0 <= clock() - float(m.get("t") or 0) < STAT_KEEP_S
+
+    def mark_note(raw, res) -> None:
+        if kept_put and kept_get and raw and res["total"] and not res["missing"]:  # a failed or partial STAT leaves none
+            kept_put(_stat_mark(raw, stat_primary), {"t": clock(), "total": res["total"]})
 
     def stat_once(raw):
         os.makedirs(archive_dir, exist_ok=True)
@@ -1969,7 +1968,9 @@ def _qualify(row: dict, noted: list, *, laps: list, reader, importer, indexers, 
         try:
             with os.fdopen(fd, "wb") as f:
                 f.write(raw)
-            return timed("stat", stat_fast, "primary", stat_primary, raw, tmp)
+            res = timed("stat", stat_primary, tmp)
+            mark_note(raw, res)
+            return res
         finally:
             try:
                 os.unlink(tmp)
@@ -1981,6 +1982,9 @@ def _qualify(row: dict, noted: list, *, laps: list, reader, importer, indexers, 
         when at least MISSING_STRIKE_FRACTION of the NZB's articles are missing twice running
         (one 430 is not enough), else None. A provider that cannot be asked fails open (None)."""
         if stat_primary is None:
+            return None
+        if not ahead and mark_fresh(raw):  # not waited for here: the full STAT runs beside the read, judged at step 4
+            skipped.add(content_key(raw))
             return None
         try:
             res = stat_once(raw)
@@ -2224,12 +2228,20 @@ def _qualify(row: dict, noted: list, *, laps: list, reader, importer, indexers, 
     fields["nzb_path"] = nzb_path
     lap("nzb")
     if ahead:  # the NZB is found, kept, its plan made and its articles there; the whole-file proof comes at the offload
-        for label, fn in present((("secondary", stat_secondary),)):
-            try:
-                timed("stat", stat_fast, label, fn, nzb_bytes, nzb_path)  # kept when complete; a miss is the offload's to find
-            except Exception:  # noqa: BLE001
-                pass
         return QualifyResult(True, [], fields, steps, 0)
+    if stat_primary is not None and nzb_bytes and content_key(nzb_bytes) in skipped \
+            and content_key(nzb_bytes) not in stat_ok:
+        out: dict = {}
+
+        def run_beside():
+            try:
+                out["res"] = stat_primary(nzb_path)
+                mark_note(nzb_bytes, out["res"])
+            except BaseException as e:  # noqa: BLE001  # judged at step 4, as a STAT there would be
+                out["err"] = e
+        t = threading.Thread(target=run_beside, daemon=True)
+        t.start()
+        beside.append((t, out))
 
     # 2. import: one NZB, one import. A failed import is not followed by another tonight.
     try:
@@ -2465,8 +2477,13 @@ def _qualify(row: dict, noted: list, *, laps: list, reader, importer, indexers, 
     for label, fn in present((("secondary", stat_secondary), ("primary", stat_primary))):
         try:
             # the primary already counted this very NZB before the import: not asked again
-            res = (stat_ok.get(content_key(nzb_bytes)) if label == "primary" and nzb_bytes else None) \
-                or stat_fast(label, fn, nzb_bytes, nzb_path)
+            res = (stat_ok.get(content_key(nzb_bytes)) if label == "primary" and nzb_bytes else None)
+            if res is None and label == "primary" and beside:  # the full STAT begun beside the read: in before this is judged
+                beside[0][0].join()
+                if "err" in beside[0][1]:
+                    raise beside[0][1]["err"]
+                res = beside[0][1]["res"]
+            res = res or fn(nzb_path)
         except NntpUnavailable as e:
             if e.kind == "busy":  # no link came free (the shared budget is full): not the provider's fault
                 return fail(f"stat_{label}", "stat_unsure", kind="busy")  # "_unsure": not tonight, nothing recorded

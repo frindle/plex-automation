@@ -1440,6 +1440,7 @@ class Runner:
         self._repair_mu = threading.Lock()  # exact repairs run one at a time: each reads and writes a whole file
         self.nzb_miss: dict = {}  # id -> when qualify found no exact NZB for it (kept in kv)
         self.nzb_ahead: dict = {}  # id -> [size, mtime_ns, when] of a file whose nzb step was done ahead (kept in kv)
+        self.kv_mu = threading.Lock()  # _kv_set_copy: snapshot and write in order
         self.ahead_ids: list = []  # the next files in line (plan order), for the look-ahead
         self.ahead_hold = 0.0  # the look-ahead asks no indexer before this
         self.ahead_retry: dict = {}  # id -> not before: a file the look-ahead could not settle
@@ -5632,7 +5633,7 @@ class Runner:
         # the same list when demotes may not run: the look-ahead works it (below); a refused file takes no slot
         todo = [r for r in dcands if r["id"] not in waiting and r["id"] not in self.req_active and (
             r["id"] not in tried or (r["state"] == "offloading" and r["id"] in self.resume_ok))
-            and not self._nzb_missed(r["id"], now) and not self._par2_missed(r, now)]
+            and not self._nzb_missed(r["id"], now)]
         rblock = self._demote_block(now, promotes_planned=planned, req=True) if self.req_active else ""
         if rblock != self.last_req_block:
             log.info("requested demotes skipped: %s", rblock) if rblock else log.info("requested demotes may run")
@@ -6074,9 +6075,10 @@ class Runner:
             return "?"
 
     def _kv_set_copy(self, db, key, d):
-        with self.mu:
-            snap = dict(d)  # other workers change it
-        self._kv_set(db, key, snap)
+        with self.kv_mu:  # snapshot and write are one step: an older snapshot never lands after a newer one
+            with self.mu:
+                snap = dict(d)  # other workers change it
+            self._kv_set(db, key, snap)
 
     def _demote_take(self):
         """The first queued id whose disk has a free demote slot (TIERING_DEMOTE_PER_DISK), as (id, disk key) with the slot
@@ -6137,10 +6139,10 @@ class Runner:
             self._spawn(lambda: self._replace_one(id, "no_exact_nzb"))
         return True
 
-    def _par2_missed(self, row, now) -> bool:
-        miss = self.par2_miss.get(str(row["id"]))  # as _demote_inner asks, with the row's size and mtime
+    def _par2_missed(self, id, sig, now) -> bool:
+        miss = self.par2_miss.get(str(id))  # as _demote_inner asks, with the file's own size and mtime
         return miss is not None and not self.cfg.qualify_full_read and now < miss[0] + PAR2_MISS_DAYS * DAY \
-            and miss[1:] == [int(row.get("size") or 0), row.get("mtime_ns"), PAR2_PROOF]
+            and miss[1:] == [*sig, PAR2_PROOF]
 
     def _nzb_missed(self, id, now) -> bool:
         miss = self.nzb_miss.get(str(id))
@@ -6165,16 +6167,28 @@ class Runner:
                         or any(self.clock() - t < WATCHED_TTL for t in self.watched.values()))  # a player waits on an offloaded file
 
     def _ahead_row(self, db, id, now):
-        """The row when its nzb step is still to do ahead: no verdict yet for this size and mtime."""
-        if id in self.demote_taken or id in self.demote_running or self.ahead_retry.get(id, 0.0) > now \
-                or self.disk.get(id) is None or self._nzb_missed(id, now) or str(id) in self.damaged:
+        """(row, [size, mtime_ns]) when its nzb step is still to do ahead: the file is one the demote would take
+        (the checks it makes before qualify) and has no fresh verdict for its size and mtime."""
+        disk = self.disk.get(id)
+        if disk is None or id in self.demote_taken or id in self.demote_running or self.ahead_retry.get(id, 0.0) > now \
+                or self._nzb_missed(id, now):
             return None
         row = self.state.get(db, id)
-        v = self.nzb_ahead.get(str(id))
-        if row is None or row["state"] != "whole" or not self._may_demote(row) or self._wanted(row) or (
-                v and v[:2] == [int(row.get("size") or 0), row.get("mtime_ns")] and now - v[2] < AHEAD_TTL):
+        if row is None or row["state"] != "whole" or not self._may_demote(row) or self._wanted(row):
             return None
-        return row
+        try:
+            ls = os.lstat(disk)
+        except OSError:
+            return None
+        sig = [ls.st_size, ls.st_mtime_ns]
+        v = self.nzb_ahead.get(str(id))
+        if os.path.islink(disk) or ls.st_nlink != 1 or self.damaged.get(str(id)) == sig or self._par2_missed(id, sig, now) \
+                or (v and v[:2] == sig and now - v[2] < AHEAD_TTL):
+            return None
+        if self.deps.gate(disk) != "free" or self._grab_pending(row):  # asked again after a delay, not every batch
+            self.ahead_retry[id] = now + UNSURE_RETRY
+            return None
+        return row, sig
 
     def _ahead_batch(self):
         """The nzb step (search, NZB into the store, our STAT of its articles; nothing of the file is read,
@@ -6192,7 +6206,7 @@ class Runner:
                     continue
                 with self.mu:
                     ids = [i for i in self.ahead_ids if i not in seen]
-                pick = next(((i, r) for i in ids if (r := self._ahead_row(db, i, now)) is not None), None)
+                pick = next(((i, *r) for i in ids if (r := self._ahead_row(db, i, now)) is not None), None)
                 if pick is None:
                     break
                 seen.add(pick[0])
@@ -6205,10 +6219,19 @@ class Runner:
             if n:
                 log.info("look-ahead: %s", ", ".join(f"{k} {v}" for k, v in sorted(n.items())))
 
-    def _ahead_one(self, db, id, row, now) -> str:
-        """ready, refused or unsure. A refusal is recorded by the demote's own code (_note_par2_miss,
+    def _ahead_one(self, db, id, row, sig, now) -> str:
+        """ready, refused, unsure or taken. A refusal is recorded by the demote's own code (_note_par2_miss,
         _note_nzb_miss); a no_exact_nzb that would start a replacement is only kept (see _demote_inner)."""
-        q = self.deps.qualify({**row, "lib_path": self.disk[id], "ahead": True})
+        try:
+            q = self.deps.qualify({**row, "lib_path": self.disk[id], "ahead": True})
+        except Exception as e:  # noqa: BLE001  # a site or provider in trouble: not asked again at once
+            log.warning("look-ahead: qualify failed: %s", type(e).__name__)
+            self.ahead_hold = now + 300.0
+            self.ahead_retry[id] = now + UNSURE_RETRY
+            return "unsure"
+        cur = self.state.get(db, id)
+        if id in self.demote_taken or id in self.demote_running or cur is None or cur["state"] != "whole":
+            return "taken"  # a demote has the file meanwhile: its own step records what it finds
         reasons = list(q.reasons)
         bad = {k: v for k, v in (getattr(q, "steps", None) or {}).items() if isinstance(v, dict) and not v.get("ok", True)}
         torrent_may = reasons == ["no_exact_nzb"] and ((cfg := torrent.load_cfg()) and cfg.offload or id in torrent.OFFLOAD_IDS)
@@ -6217,15 +6240,14 @@ class Runner:
         if q.ok or torrent_may or held:  # a torrent copy is the demote's own step to find
             with self.mu:
                 self.nzb_ahead = {k: v for k, v in self.nzb_ahead.items() if now - v[2] < AHEAD_TTL}
-                self.nzb_ahead[str(id)] = [int(row.get("size") or 0), row.get("mtime_ns"), now] + (["refused"] if held else [])
+                self.nzb_ahead[str(id)] = [*sig, now] + (["refused"] if held else [])
             self._kv_set_copy(db, "nzb_ahead", self.nzb_ahead)
             return "ready" if q.ok else "unsure"
-        if self._note_par2_miss(db, id, q, bad, now, int(row.get("size") or 0), row.get("mtime_ns")) \
-                | self._note_nzb_miss(db, id, row, q, bad, now):
+        if self._note_par2_miss(db, id, q, bad, now, *sig) | self._note_nzb_miss(db, id, row, q, bad, now):
             self.state.log_event(db, id, "qualify_failed", {"reasons": reasons, "steps": bad})
             return "refused"
         self.ahead_retry[id] = now + UNSURE_RETRY  # unsure or an error: nothing recorded
-        if reasons == ["nzb_unsure"] and (bad.get("nzb") or {}).get("why") not in ("grab_failed", "grab_cap"):  # the indexers', not the row's
+        if any(str(r).endswith("_unsure") for r in reasons):
             self.ahead_hold = now + max(300.0, min(UNSURE_RETRY, getattr(q, "back_in", None) or UNSURE_RETRY))
         return "unsure"
 
