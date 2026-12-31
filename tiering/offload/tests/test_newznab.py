@@ -813,7 +813,7 @@ def _season_site(titles, attrs=None):
 
 
 def _ep(c, n, **kw):
-    return c.search(title="Show", tvdb_id=5, season=1, episode=n, by_season=True, **kw)
+    return c.search(title="Show", tvdb_id=5, season=1, episode=n, by_season=5, **kw)
 
 
 def test_one_season_search_answers_every_episode_by_attributes_and_by_name(tmp_path):
@@ -849,7 +849,7 @@ def test_an_incomplete_season_answer_never_decides_for_an_episode(tmp_path):
     with contextlib.closing(_season_site([f"Show.S01E0{n}.1080p-A" for n in range(1, 8)])) as s:
         s.match = lambda q: "ep" not in q or q["ep"] == "7"
         c = _kept(tmp_path, s)
-        assert c.search(title="Show", tvdb_id=5, season=1, episode=7, by_season=True, limit=2)
+        assert c.search(title="Show", tvdb_id=5, season=1, episode=7, by_season=3, limit=2)
         assert [q.get("ep") for q in s.queries] == [None, None, None, "7", "7", "7"]  # three season pages, then the episode's own
 
 
@@ -869,7 +869,7 @@ def test_a_second_site_that_is_down_is_a_failure_not_a_missing_episode(tmp_path)
         b.fail = True
         c = nz.NewznabClient([nz.Indexer("one", a.url, "nzkey"), nz.Indexer("two", b.url, "nzkey")],
                              grab_interval=0, min_interval=0, state_path=str(tmp_path / "st.json"))
-        got = c.search(title="Show", tvdb_id=5, season=1, episode=1, by_season=True, enough=lambda r: False)
+        got = c.search(title="Show", tvdb_id=5, season=1, episode=1, by_season=5, enough=lambda r: False)
         assert [r.title for r in got] == ["Show.S01E01.1080p-A"] and got.failed == 1 and got.partial
 
 
@@ -893,3 +893,35 @@ def test_qualify_asks_by_season_only_from_three_waiting_not_fresh():
         ix = Ix()
         ql._search(ix, ident, fresh=fresh, season_wait=wait)
         assert ("by_season" in ix.kw) is want
+
+
+def test_a_season_is_read_to_as_many_pages_as_it_has_waiting_files_up_to_ten(tmp_path):
+    with contextlib.closing(_season_site([f"Show.S01E{n:02d}.1080p-A" for n in range(1, 10)])) as s:
+        s.match = lambda q: "ep" not in q
+        c = _kept(tmp_path, s)
+        got = c.search(title="Show", tvdb_id=5, season=1, episode=9, by_season=5, limit=2)
+        assert [r.title for r in got] == ["Show.S01E09.1080p-A"] and c.searches == 5  # 5 pages of 2: 9 listings, last short
+
+
+def test_an_answer_incomplete_at_the_limit_is_not_paid_for_again_by_the_other_episodes(tmp_path):
+    with contextlib.closing(_season_site([f"Show.S01E{n:02d}.1080p-A" for n in range(1, 10)])) as s:
+        s.match = lambda q: "ep" not in q
+        c = _kept(tmp_path, s)
+        for n in (1, 2):
+            c.search(title="Show", tvdb_id=5, season=1, episode=n, by_season=3, limit=2)
+        later = _kept(tmp_path, s)  # and after a restart
+        later.search(title="Show", tvdb_id=5, season=1, episode=3, by_season=3, limit=2)
+        seasons = [q for q in s.queries if "q" not in q and "tvdbid" in q and "ep" not in q]
+        assert len(seasons) == 3  # one read of 3 pages, then nothing more
+
+
+def test_an_answer_read_with_fewer_pages_is_asked_again_once_for_a_season_question(tmp_path):
+    with contextlib.closing(_season_site([f"Show.S01E{n:02d}.1080p-A" for n in range(1, 10)])) as s:
+        s.match = lambda q: "ep" not in q
+        c = _kept(tmp_path, s)
+        c.search(tvdb_id=5, season=1, limit=2)  # the pack search: 3 pages, incomplete
+        assert len(s.queries) == 3
+        c.search(title="Show", tvdb_id=5, season=1, episode=9, by_season=5, limit=2)
+        assert len(s.queries) == 8  # asked again, to its 5 pages
+        c.search(title="Show", tvdb_id=5, season=1, episode=8, by_season=5, limit=2)
+        assert len(s.queries) == 8

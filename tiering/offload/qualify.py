@@ -361,7 +361,7 @@ SEASON_WAITING = 3  # waiting episodes of one season from which one season searc
 def _search(indexers, ident: dict, enough=None, fresh: bool = False, season_wait: int = 0):
     kw = {"fresh": True} if fresh else {}
     if season_wait >= SEASON_WAITING and not fresh:
-        kw["by_season"] = True
+        kw["by_season"] = season_wait
     daily = ident.get("series_type") == "daily" or (
         ident.get("air_date") and ident["season"] is None and ident["episode"] is None)
     if daily and ident.get("air_date"):

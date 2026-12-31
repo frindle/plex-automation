@@ -546,3 +546,14 @@ def test_an_nzb_that_vanished_after_a_fresh_mark_is_struck_and_the_next_listing_
         assert open(again.fields["nzb_path"], "rb").read() != w.nzb
     finally:
         w.close()
+
+
+def test_the_look_ahead_hands_on_how_many_episodes_of_the_season_wait(tmp_path, monkeypatch):
+    w = World(tmp_path, monkeypatch, clock_t=NOON)
+    for i, (rk, season) in enumerate([(0, 1), (1, 1), (2, 1), (3, 2)]):
+        w.row(f"e{i}", rk, w.movie(i), kind="episode", tvdb_id="77", season=season, episode=i + 1)
+    got = {}
+    w.runner.deps.qualify = lambda row: (got.update({row["id"]: row.get("season_wait")}), Q(True))[1]
+    w.run()
+    w.runner._ahead_batch()
+    assert got == {"e0": 3, "e1": 3, "e2": 3, "e3": 1}
