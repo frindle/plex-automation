@@ -22,6 +22,20 @@ def _ours(name):
 
 
 @pytest.fixture(autouse=True)
+def _holds_proven(request, monkeypatch):
+    """prune_holds deletes only a proven swap's original; the tests of the hold's own rules do not set the proof up.
+    test_swapproof does."""
+    import importlib
+    if request.module.__name__.endswith("test_swapproof"):
+        return
+    for name in ("tiering.offload.swapproof", "offload.swapproof"):
+        try:
+            monkeypatch.setattr(importlib.import_module(name), "proven", lambda *a: True)
+        except ImportError:
+            pass
+
+
+@pytest.fixture(autouse=True)
 def _whole_library_in_one_night(monkeypatch):
     """Tests use a handful of rows: a night's share is all of them. The tests of the spread set their own."""
     for name in ("tiering.offload.weekly", "offload.weekly"):

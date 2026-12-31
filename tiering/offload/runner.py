@@ -2347,7 +2347,29 @@ class Runner:
 
     def _on_lost(self, db, lost, info, page=False):
         """Called by a check, once, with the rows it confirmed lost (`page`: a play-screen open's)."""
-        self._hand_lost(db, self._night_swaps(db, lost, info, page), info, page)
+        self._hand_lost(db, self._night_swaps(db, self._undo_lost(db, lost), info, page), info, page)
+
+    def _undo_lost(self, db, lost):
+        """A swap's new upload that vanished while its original is still held: the original goes back, no backup
+        swap and no re-download for it. Returns the rows left for those."""
+        if not self.cfg.apply:
+            return lost
+        from . import substitute as sub, wiring
+        rest = []
+        for lr in lost:
+            u = sub._one(db, sub.UNDO_KEY, lr["id"])
+            if not (u and u.get("local") and u.get("held") and os.path.lexists(u["held"])):
+                rest.append(lr)
+                continue
+            try:
+                res = sub.undo_substitute(db, lr["id"], wiring.substitute_deps(self.cfg))
+            except Exception as e:  # noqa: BLE001  # the row goes the old way
+                log.error("%s: the swap was not undone (%s)", lr["id"], type(e).__name__)
+                res = None
+            self._once("swap_upload_lost", lr["id"], undone=bool(res and res.ok))
+            if not (res and res.ok):
+                rest.append(lr)
+        return rest
 
     def _hand_lost(self, db, lost, info, page=False):
         """`page`: somebody just opened the play screen of a lost file no backup took over. Its restore

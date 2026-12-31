@@ -1870,6 +1870,7 @@ def prune_holds(db, d: Deps) -> int:
     original row's `updated_ts`, which the proof moves). Only the very file that was moved there
     (its inode) is removed, and the undo record goes with it: after this, undo is not possible.
     A hold whose substitute is not proven or is gone stays. Returns how many were removed."""
+    from . import swapproof
     grace = hold_grace_days()
     if grace <= 0:
         return 0
@@ -1885,6 +1886,8 @@ def prune_holds(db, d: Deps) -> int:
                                  and new.get("lib_path") != u.get("new_share"))
         if orphan and _line_held(db, nid):
             continue  # another release took its place and is not proven yet: this hold may be the only whole copy
+        if not swapproof.proven(db, nid, u, new, time.time()):
+            continue  # only a new file that plays (spots decoded, every article there) and 7 days after its swap
         if not orphan and (new is None or old is None
                            or new["state"] not in ("offloaded", "promoting", "whole")
                            or _unproven(db, nid, u, new)):
