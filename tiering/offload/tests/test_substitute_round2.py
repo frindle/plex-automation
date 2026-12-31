@@ -647,6 +647,8 @@ def test_a_local_file_a_torrent_shares_is_replaced_and_the_torrent_keeps_its_dat
     assert w.sub.substitute_release(w.db, w.st.get(w.db, OLD), w.deps).ok
     with w.db:
         w.db.execute("UPDATE files SET updated_ts=? WHERE id=?", (time.time() - 30 * 86400, OLD))
+    assert w.sub.prune_holds(w.db, w.deps) == 0 and os.path.lexists(w.held)  # a torrent has it: it waits for its label
+    w.st.kv_set(w.db, f"swap_proof:{TS.new_row(w)['id']}", {"torrent": {"hash": "h"}})
     assert w.sub.prune_holds(w.db, w.deps) == 1 and not os.path.lexists(w.held)
     with open(seed, "rb") as f:
         assert f.read() == b"the local original"

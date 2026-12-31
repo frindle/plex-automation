@@ -76,7 +76,7 @@ def w(tmp_path, monkeypatch):
 
 def test_proof_a_reads_twelve_places_off_the_disk_and_books_200_mb(w):
     assert w.sweep() == "done"
-    assert w.booked == [200_000_000] and len(w.decoded) == 12
+    assert w.booked == [w.sp.BOOK] == [300_000_000] and len(w.decoded) == 12
     assert all(p == "/mnt/t/new.stub" for p, _ in w.decoded)
     ts = [t for _, t in w.decoded]
     assert min(ts) > 7201 * 0.1 and max(ts) < 7201 * 0.9  # only the part that is not on disk
@@ -112,11 +112,23 @@ def test_a_place_that_decodes_the_second_time_is_proven(w):
     assert w.sp.get(w.db, "new1")["a"] and not w.undone
 
 
-def test_between_two_tries_the_articles_are_asked_and_gone_ones_undo(w):
+def test_between_two_tries_gone_articles_undo_only_the_second_time_6_hours_later(w):
     w.spots = lambda path, t: "bad"
     w.sweep()
     w.stats[0] = "gone"
-    assert w.sweep(3601) == "failed" and w.undone == ["new1"] and len(w.decoded) == 1
+    assert w.sweep(3601) == "done" and not w.undone and w.alerts == ["swap_proof_missing"]
+    assert w.sweep(3601) is None  # the stamp's 6 hours are not over
+    assert w.sweep(6 * 3600) == "failed" and w.undone == ["new1"] and len(w.decoded) == 1
+
+
+def test_gone_once_then_found_again_does_not_undo(w):
+    w.spots = lambda path, t: "bad"
+    w.sweep()
+    w.stats[0] = "gone"
+    w.sweep(3601)
+    w.stats[0] = "ok"
+    w.sweep(6 * 3600)
+    assert not w.undone and not w.sp.get(w.db, "new1").get("missing")
 
 
 def test_between_two_tries_unchecked_articles_wait(w):
@@ -236,8 +248,10 @@ def test_decode_spot_judges_by_exit_code_and_frames_not_stderr(monkeypatch, tmp_
     def run(cmd, **kw):
         return NS(returncode=run.rc, stderr=run.err, stdout=run.out)
     monkeypatch.setattr(sp.subprocess, "run", run)
-    run.rc, run.err, run.out = 0, b"[hevc] some healthy warning", b"frame=12\nprogress=end\n"
+    run.rc, run.err, run.out = 0, b"[hevc] some healthy warning", b"frame=48\nprogress=end\n"
     assert sp.decode_spot(str(f), 12.0) == "ok"
+    run.out = b"frame=29\nprogress=end\n"
+    assert sp.decode_spot(str(f), 12.0) == "bad"  # zero-filled data gives a picture or two, not 30
     run.out = b"frame=0\nprogress=end\n"
     assert sp.decode_spot(str(f), 12.0) == "bad"
     run.rc, run.err, run.out = 1, b"error while decoding MB", b""
@@ -303,11 +317,10 @@ def test_english_is_asked_when_ours_has_it(w):
 def test_an_undo_that_is_refused_keeps_the_record_and_alerts_once(w, monkeypatch):
     monkeypatch.setattr(w.sub, "undo_substitute", lambda db, nid, d, apply=True: NS(ok=False))
     w.facts[b"NEWW"] = {**NEW, "duration_s": 100.0}
-    assert w.sweep() == "done" and w.alerts == ["swap_proof_undo_refused"]
+    assert w.sweep() == "failed" and w.alerts == ["swap_proof_undo_refused"]  # the queue halts whatever happens to the undo
     r = w.sp.get(w.db, "new1")
     assert r["failed"] and r["next"] > w.t
-    w.sweep(3601)
-    assert w.alerts == ["swap_proof_undo_refused"]  # one alert; it is tried again each hour
+    assert w.sweep(3601) == "done" and w.alerts == ["swap_proof_undo_refused"]  # one alert; tried again each hour
 
 
 def test_a_kill_inside_the_undo_still_ends_in_the_halt_and_the_alert(w, monkeypatch):
@@ -325,7 +338,8 @@ def test_a_kill_inside_the_undo_still_ends_in_the_halt_and_the_alert(w, monkeypa
 def test_no_undo_while_somebody_plays_it(w):
     w.facts[b"NEWW"] = {**NEW, "duration_s": 100.0}
     w.d.idle_of = lambda row: False
-    assert w.sweep() == "done" and not w.undone and w.alerts == []
+    assert w.sweep() == "failed" and not w.undone and w.alerts == []  # the halt does not wait for the viewer
+    assert w.sweep(3601) == "done" and not w.undone
     w.d.idle_of = lambda row: True
     assert w.sweep(3601) == "failed" and w.undone == ["new1"]
 
@@ -384,9 +398,52 @@ def test_decode_spot_on_a_real_clip(tmp_path):
     if not shutil.which("ffmpeg"):
         pytest.skip("no ffmpeg")
     clip = tmp_path / "clip.y4m"  # raw pictures written by hand: nothing is encoded
-    clip.write_bytes(b"YUV4MPEG2 W16 H16 F10:1 Ip A1:1 C420jpeg\n" + (b"FRAME\n" + bytes(16 * 16 * 3 // 2)) * 60)
+    clip.write_bytes(b"YUV4MPEG2 W16 H16 F30:1 Ip A1:1 C420jpeg\n" + (b"FRAME\n" + bytes(16 * 16 * 3 // 2)) * 150)
     assert sp.decode_spot(str(clip), 2.0) == "ok"
     bad = tmp_path / "bad.mkv"
     bad.write_bytes(b"not a video at all" * 100)
     assert sp.decode_spot(str(bad), 2.0) == "bad"
     assert sp.decode_spot(str(tmp_path / "gone.mkv"), 2.0) == "later"
+
+
+def test_a_replacement_of_a_lost_upload_is_never_undone_only_alerted(w):
+    w.st.upsert(w.db, {"id": "old1", "stub_path": str(w.held)})
+    u = w.sub._one(w.db, w.sub.UNDO_KEY, "new1")
+    w.sub._put(w.db, w.sub.UNDO_KEY, "new1", {**u, "local": False, "held": None})  # not an upgrade either: no nohash
+    w.facts[b"NEWW"] = {**NEW, "duration_s": 100.0}
+    assert w.sweep() == "done" and not w.undone and w.alerts == ["swap_proof_no_undo"]
+    w.sweep(DAY + 1)
+    assert w.alerts == ["swap_proof_no_undo"] and not w.undone
+    w.sub._put(w.db, w.sub.UNDO_KEY, "new1", {**u, "local": False, "held": None, "nohash": True})  # an upgrade: healthy original
+    w.sp.put(w.db, "new1", {})
+    assert w.sweep(DAY + 1) == "failed" and w.undone == ["new1"]
+
+
+def test_a_hold_a_torrent_has_stays_until_its_label_is_recorded(w):
+    w.age(8)
+    os.link(w.held, w.tmp / "dl.mkv")
+    assert prune(w) == 0 and w.held.exists()  # proven, but linked: free only once the torrent has its label
+    assert prune(w, torrent={"hash": "h1", "at": w.t}) == 1 and not w.held.exists()
+
+
+def test_a_linked_hold_without_a_label_alerts_after_10_days(w):
+    os.link(w.held, w.tmp / "dl.mkv")
+    w.sweep()
+    w.age(6)
+    w.sweep()
+    assert w.sp.get(w.db, "new1")["b"]
+    w.sweep(11 * DAY)
+    w.sweep(3601)
+    assert w.alerts == ["swap_unproven"]
+
+
+def test_a_record_without_swapped_counts_from_the_first_sight(w):
+    u = w.sub._one(w.db, w.sub.UNDO_KEY, "new1")
+    u.pop("swapped")
+    w.sub._put(w.db, w.sub.UNDO_KEY, "new1", u)
+    new = w.st.get(w.db, "new1")
+    w.sweep()
+    w.sp.put(w.db, "new1", {**w.sp.get(w.db, "new1"), "a": w.t, "b": w.t, "first": w.t - 3 * DAY})
+    assert w.sp.proven(w.db, "new1", u, new, w.t) is False
+    w.sp.put(w.db, "new1", {**w.sp.get(w.db, "new1"), "first": w.t - 8 * DAY})
+    assert w.sp.proven(w.db, "new1", u, new, w.t) is True

@@ -499,7 +499,10 @@ class Queue:
                 return None
             if rc == "unread":  # a try (the 20 h gap), the bytes back, no halt
                 self.unbook(t0, need)
-                self.put(key, q=None, why="the release could not be read (AltMount or a provider did not answer)")
+                n = self.recs[key].get("unread", 0) + 1
+                failed = [x for x in self.recs[key].get("failed", []) if x != norm(r["title"])]
+                self.put(key, q=None, why="the release could not be read (AltMount or a provider did not answer)",
+                         unread=n % 2, failed=[*failed, norm(r["title"])] if n >= 2 else failed)  # twice: the other listings next
                 return None
             if rc == 1 and L.refused(row["id"], t0):  # never again, and not a try
                 self.unbook(t0, need)
