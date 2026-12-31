@@ -25,3 +25,15 @@ def test_the_queue_takes_mp4_rows_but_not_other_containers(monkeypatch):
     t = swapqueue.Live.test_row
     assert t(None, {"id": "a", "lib_path": "/l/a.MP4"}) is False
     assert t(None, {"id": "a", "lib_path": "/l/a.avi"}) is True
+
+
+def test_an_undo_with_another_extension_queues_a_plex_record_for_the_restored_name(tmp_path, monkeypatch):
+    import test_substitute_round2 as R2
+    w, nid, _ = R2._renamed_promoted(tmp_path, monkeypatch)
+    with w.db:
+        w.db.execute("UPDATE files SET rating_key='200' WHERE id=?", (nid,))
+    w.deps.plex = NS(snapshot=lambda rk: {"viewCount": 2, "viewOffset": 0} if rk == "200" else None)
+    assert w.sub.undo_substitute(w.db, nid, w.deps).ok
+    rec = w.sub._one(w.db, w.sub.PLEX_KEY, R2.OLD)
+    assert rec["path"] == w.mkv and rec["rk"] == "200" and rec["state"]["viewCount"] == 2
+    assert w.sub._one(w.db, w.sub.PLEX_KEY, nid) is None

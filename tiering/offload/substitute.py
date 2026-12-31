@@ -1771,6 +1771,8 @@ def _undo_complete(db, rec, d: Deps) -> str | None:
     state = _link_state(rec)
     if state == "unknown":
         return "L cannot be read; journal kept, asked again"
+    # another extension: the restored name may be a new Plex item; the substitute item's state is taken before the row moves
+    watch = _watch_snapshot(d, st.get(db, nid) or {}) if rec["new_share"] != rec["share"] else None
     if state == "other":
         try:
             if not _sweep_tmp(rec):  # the original came out of its hold: it goes back first
@@ -1823,6 +1825,8 @@ def _undo_complete(db, rec, d: Deps) -> str | None:
                      lambda cur: {**(cur or {}), str(old_id): {"was": was, "since": time.time()}}, {})
     _del(db, UNDO_KEY, nid)
     _del(db, PLEX_KEY, nid)
+    if watch:  # settle_plex looks the restored name up and puts the state on the row that is back
+        _put(db, PLEX_KEY, old_id, {"path": rec["new_share"], "ts": d.clock(), **watch})
     _del(db, ARR_KEY, nid)
     old = st.get(db, old_id) or {}
     _arr_track(db, d, old_id, rec["new_share"], old.get("size") or 0, old.get("kind"))
