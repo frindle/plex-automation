@@ -535,6 +535,7 @@ class Deluge:
                           keys or STATUS_KEYS) or {}
 
 
+ARR_LABELS = {"radarr", "sonarr", "radarr-upgrade", "radarr-upgrade-recent", "sonarr-upgrade", "sonarr-upgrade-recent"}
 LIBRARY_ROOT = "/data/Media"  # Deluge's name for the library: a torrent saved there seeds from the library itself
 
 
@@ -547,13 +548,14 @@ def disk_of(path, gate_pairs):
 
 
 def torrent_of_file(path, torrents, gate_pairs):
-    """(hash, seeding_time, label) of the torrent that has this very file, or None. `torrents` is Deluge's
+    """(hash, seeding_time, label) of the one torrent that has this very file (none or several: None). `torrents` is Deluge's
     core.get_torrents_status with label, save_path, seeding_time and files. A file of the same size is a candidate;
     only the same inode (st_dev, st_ino) decides. A torrent saved in the library is never one."""
     try:
         s = os.stat(path)
     except OSError:
         return None
+    found = []
     for h, t in (torrents or {}).items():
         sp = str(t.get("save_path") or "")
         if sp == LIBRARY_ROOT or sp.startswith(LIBRARY_ROOT + "/"):
@@ -567,8 +569,9 @@ def torrent_of_file(path, torrents, gate_pairs):
             except OSError:
                 x = None
             if x and (x.st_dev, x.st_ino) == (s.st_dev, s.st_ino):
-                return h, t.get("seeding_time") or 0, t.get("label") or ""
-    return None
+                found.append((h, t.get("seeding_time") or 0, t.get("label") or ""))
+                break
+    return found[0] if len(found) == 1 else None
 
 
 # --- seeding the held bytes, reading the rest ------------------------------------------------

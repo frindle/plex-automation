@@ -1783,8 +1783,9 @@ def _undo_complete(db, rec, d: Deps) -> str | None:
 def _unproven(db, nid, u, new) -> bool:
     """The substitute is not proven: no sha256 yet, or for a no-hash swap (an upgrade) the grace
     days since the swap are not over; or the arr has not taken the new file."""
-    if _one(db, ARR_KEY, nid) is not None:
-        return True
+    from . import swapproof
+    if _one(db, ARR_KEY, nid) is not None or not swapproof.proven(db, nid, u, new, time.time()):
+        return True  # the new file's own proof (spots decoded, articles there, 7 days) comes first, whatever the swap was
     if u.get("nohash"):
         g = hold_grace_days()
         return g <= 0 or time.time() - float(u.get("swapped") or 0) < g * 86400

@@ -5,8 +5,9 @@ Per swap (the new row `nid`, one record `swap_proof:<nid>` bound to this upload 
     least as many channels, HDR as ours) and SPOTS places over the part that is not on disk, read through the
     mount and decoded for a moment (`decode_spot`, on the GPU where there is one); about BOOK bytes, booked in
     the day's ledger. Failed: the swap is undone. Not answered (Plex, mount, provider): later, nothing undone.
-(b) from 6 days after the swap: one STAT of every article. Missing: the original stays and an alert goes out;
-    still missing 6 h later: the swap is undone.
+(b) from 6 days after the swap: one STAT of every article, strict (every provider has every one). An article on
+    no provider: the original stays and an alert goes out; still on none 6 h later: the swap is undone. Only some
+    providers lack one: the original stays, one alert, asked again.
 `substitute.prune_holds` deletes a hold only when `proven` (a and b recorded for this upload, 7 days passed).
 Run by the swap queue (`Queue.proof_step`), one heavy step per call.
 """
@@ -26,6 +27,7 @@ HOLD_S = 7 * DAY  # the original goes at the earliest this long after its swap
 STAT_AT_S = 6 * DAY  # (b) runs in the 24 h before
 ALERT_S = 10 * DAY  # no proof by then: one alert
 STILL_MISSING_S = 6 * 3600
+BAD_SPOT_TRIES = 3  # a spot that does not decode is tried this often, an hour apart, with a STAT between
 LATER_S = 3600
 SPOTS = 12
 BOOK = 200_000_000
@@ -48,46 +50,67 @@ def proven(db, nid, u, new, now) -> bool:
 
 
 def compare(mine: dict, new: dict, d) -> str | None:
-    """Why the new file is not the original's cut, English sound or HDR; None when it is."""
+    """Why the new file is not the original's cut, sound or HDR; None when it is. English (with at least our
+    channels) is asked only when ours has English, after `assume_lang`; else every language of ours (`audio_covered`)."""
     from . import substitute as sub
     a, b = mine.get("duration_s"), new.get("duration_s")
     if not a or not b:
         return "a run time cannot be read"
     if abs(a - b) > max(d.runtime_tol_s, a * d.runtime_tol_frac):
         return f"another cut: its run time differs by {int(abs(a - b))} s"
-    eng = lambda f: max([t.get("channels") or 0 for t in sub._tracks(f) if t.get("lang") == sub.ENG] or [0])  # noqa: E731
-    if not eng(new) or eng(new) < eng(mine):
-        return "its English sound is missing or has fewer channels"
+    if not sub._tracks(new):
+        return "no sound track was found in it"
+    own, new2 = sub.assume_lang(mine, new)
+    eng = lambda f: [t for t in sub._tracks(f) if t.get("lang") == sub.ENG]  # noqa: E731
+    if eng(own):
+        if not eng(new2):
+            return "it has no English sound"
+        oc, nc = max(t.get("channels") or 0 for t in eng(own)), max(t.get("channels") or 0 for t in eng(new2))
+        if oc and nc and nc < oc:
+            return "its English sound has fewer channels"
+    else:
+        zero = lambda f: [{**t, "channels": t.get("channels") or 0} for t in sub._tracks(f)]  # noqa: E731  # unread = no bar
+        bad = sub.audio_covered(zero(own), zero(new2))
+        if bad:
+            return bad
     return sub.hdr_kept(mine.get("hdr"), new.get("hdr"))
 
 
 def decode_spot(path, t, timeout=180) -> str:
-    """"ok" / "bad" (the bytes do not decode) / "later" (the mount did not answer). A couple of seconds of
-    picture at second `t`, hardware decoding where the machine has it."""
+    """"ok" (exit code 0 and at least one picture decoded) / "bad" / "later" (the mount did not answer). A couple
+    of seconds of picture at second `t`, hardware decoding where the machine has it. stderr is not the verdict:
+    healthy files print lines at exit 0."""
     from . import stitch
-    cmd = ["ffmpeg", "-nostdin", "-v", "error", *stitch.hw_dec(), "-ss", f"{t:.1f}", "-i", path,
+    cmd = ["ffmpeg", "-nostdin", "-v", "error", "-nostats", "-progress", "pipe:1", *stitch.hw_dec(), "-ss", f"{t:.1f}", "-i", path,
            "-t", str(SPOT_S), "-map", "0:v:0", "-an", "-f", "null", "-"]
     try:
         p = subprocess.run(cmd, capture_output=True, timeout=timeout)
     except (OSError, subprocess.TimeoutExpired):
         return "later"
-    if p.returncode == 0 and not p.stderr.strip():
-        return "ok"
+    if p.returncode == 0:
+        frames = [int(x[6:]) for x in p.stdout.decode("utf-8", "replace").split() if x.startswith("frame=") and x[6:].isdigit()]
+        return "ok" if frames and frames[-1] > 0 else "bad"
     err = p.stderr.decode("utf-8", "replace").lower()
     if not os.access(path, os.R_OK) or any(w in err for w in ("input/output", "transport endpoint", "timed out", "no such file")):
         return "later"
     return "bad"
 
 
+def original_head(db, u, d) -> bytes:
+    """The first bytes of the original: the hold, or (an original that was offloaded) its stub's head."""
+    p = u.get("held") if u.get("local") else (st.get(db, u.get("old")) or {}).get("stub_path")
+    with open(p or "", "rb") as f:
+        return f.read(d.probe_len)
+
+
 def prove_a(db, nid, u, new, d, book, decode):
-    """("ok", "") / ("bad", why) / ("later", why)"""
+    """("ok", "") / ("bad", why: the file is another) / ("bad_spot", why) / ("later", why)"""
     from . import substitute as sub
-    held, stub = u.get("held"), new.get("stub_path")
-    if not held or not stub or not d.probe:
+    stub = new.get("stub_path")
+    if not stub or not d.probe:
         return "later", "nothing to compare with"
     try:
-        with open(held, "rb") as f:
-            mine = sub._probe(d, f.read(d.probe_len))
+        mine = sub._probe(d, original_head(db, u, d))
         with open(stub, "rb") as f:
             theirs = sub._probe(d, f.read(min(d.probe_len, new.get("head_len") or d.probe_len)))
     except (OSError, subprocess.TimeoutExpired):
@@ -107,7 +130,7 @@ def prove_a(db, nid, u, new, d, book, decode):
     for k in range(SPOTS):
         r = decode(path, dur * (lo + (hi - lo) * (k + 0.5) / SPOTS))
         if r != "ok":
-            return r, f"place {k + 1} of {SPOTS} did not decode" if r == "bad" else "the mount did not answer"
+            return ("bad_spot", f"place {k + 1} of {SPOTS} did not decode") if r == "bad" else ("later", "the mount did not answer")
     return "ok", ""
 
 
@@ -122,43 +145,59 @@ def sweep(db, d, book, alert, now, decode=decode_spot, stop=None, torrents=None,
 
 
 def _relabels(db, now, torrents, relabel, pairs):
-    """After (a), once per swap: the torrent that has the held original's inode is labelled `superseded` (its own
-    clean-up keeps its 21 days of seeding). A pack only when every file of it that has another name is the held
-    original of a swap that passed (a). No match, no answer, a pack not yet through: asked again in an hour."""
+    """After (a) and (b), once per swap: the one torrent that has the held original's inode, when its label is an
+    arr's, is labelled `superseded` (its own clean-up keeps its 21 days of seeding). A pack only when every file of it
+    that has another name is the held original of a proven swap. A hold with one name has no torrent. Deluge is
+    asked once for all. No match, no answer, a pack not yet through: asked again in an hour."""
     from . import substitute as sub, torrent
-    held = {}
-    for nid, u in sub.undo_all(db).items():
+    undo = sub.undo_all(db)
+    held, todo = {}, []
+    for nid, u in undo.items():
+        r = get(db, nid)
         try:
             s = os.stat(u.get("held") or "")
         except OSError:
             continue
-        if get(db, nid).get("a"):
+        if r.get("a") and r.get("b") and u.get("local"):
             held[(s.st_dev, s.st_ino)] = nid
-    got = None
-    for (dev, ino), nid in held.items():
-        r = get(db, nid)
-        if r.get("torrent") or r.get("torrent_next", 0) > now:
-            continue
-        r["torrent_next"] = now + LATER_S
-        try:
-            got = got if got is not None else torrents()
-            hit = torrent.torrent_of_file(sub.undo_all(db)[nid]["held"], got, pairs)
-            if hit is None:
-                r["torrent_why"] = "no torrent has this file (same size and inode)"
-            elif any(not _in(held, torrent.disk_of(os.path.join(str(got[hit[0]].get("save_path") or ""), str(f.get("path") or "")), pairs))
-                     for f in got[hit[0]].get("files") or []):
-                r["torrent_why"] = "a pack: a file with another name is not a swapped and proven movie yet"
-            elif hit[2] == "superseded" or relabel(hit[0]):
+            if not r.get("torrent") and r.get("torrent_next", 0) <= now:
+                r["torrent_next"] = now + LATER_S
+                if s.st_nlink == 1:
+                    r["torrent_why"] = "the hold has one name"
+                    put(db, nid, r)
+                else:
+                    todo.append((nid, r))
+    if not todo:
+        return
+    try:
+        got = torrents()
+    except Exception as e:  # noqa: BLE001  # Deluge did not answer
+        for nid, r in todo:
+            put(db, nid, {**r, "torrent_why": f"no answer ({type(e).__name__})"})
+        return
+    for nid, r in todo:
+        hit = torrent.torrent_of_file(undo[nid]["held"], got, pairs)
+        if hit is None:
+            r["torrent_why"] = "no single torrent has this file (same size and inode)"
+        elif hit[2] not in torrent.ARR_LABELS and hit[2] != "superseded":
+            r["torrent_why"] = "its label is not an arr's"
+        elif any(not _in(held, torrent.disk_of(os.path.join(str(got[hit[0]].get("save_path") or ""), str(f.get("path") or "")), pairs))
+                 for f in got[hit[0]].get("files") or []):
+            r["torrent_why"] = "a pack: a file with another name is not a swapped and proven movie yet"
+        else:
+            try:
+                ok = hit[2] == "superseded" or relabel(hit[0])
+            except Exception as e:  # noqa: BLE001
+                ok, r["torrent_why"] = False, f"no answer ({type(e).__name__})"
+            if ok:
                 r.update(torrent={"hash": hit[0], "at": now}, torrent_why=None)
             else:
-                r["torrent_why"] = "the torrent was not relabelled"
-        except Exception as e:  # noqa: BLE001  # Deluge or the route did not answer
-            r["torrent_why"] = f"no answer ({type(e).__name__})"
+                r["torrent_why"] = r.get("torrent_why") or "the torrent was not relabelled"
         put(db, nid, r)
 
 
 def _in(held, disk) -> bool:
-    """The file has no other name, or it is the held original of a swap that passed (a)."""
+    """The file has no other name, or it is the held original of a proven swap."""
     try:
         s = os.stat(disk)
     except (OSError, TypeError):
@@ -166,53 +205,99 @@ def _in(held, disk) -> bool:
     return s.st_nlink == 1 or (s.st_dev, s.st_ino) in held
 
 
+def _stat(d, new):
+    try:
+        return d.stat_verdict(new["nzb_path"])  # "ok" (every provider has every article), "gone", "partial", "unchecked"
+    except Exception as e:  # noqa: BLE001
+        log.info("swapproof: stat failed (%s)", type(e).__name__)
+        return "unchecked"
+
+
 def _heavy(db, d, book, alert, now, decode, stop):
-    from . import ops, substitute as sub
+    from . import substitute as sub
+    undo_all = sub.undo_all(db)
+    for nid, r in st.kv_list(db, KEY + ":").items():  # a kill inside an undo that went through: the halt and the alert still come
+        if isinstance(r, dict) and r.get("undoing") and nid not in undo_all:
+            st.kv_del(db, f"{KEY}:{nid}")
+            alert("swap_proof_failed", nid, why=r["undoing"], undone=True)
+            return "failed"
     todo = []
-    for nid, u in sub.undo_all(db).items():
+    for nid, u in undo_all.items():
         new = st.get(db, nid)
-        if not (u.get("local") and u.get("held")) or new is None or new["state"] not in ("offloaded", "whole"):
-            continue
+        up = new.get("nzb_path") if new else None
         r = get(db, nid)
-        if r.get("upload") != new.get("nzb_path"):  # another upload: its proof starts over
-            r = {"upload": new.get("nzb_path"), "first": now}
+        if r and r.get("upload") != up:  # another upload: its proof starts over
+            r = {"first": r.get("first")}
+        r.setdefault("first", now)
+        r["upload"] = up
         age = now - float(u.get("swapped") or now)
-        if not (r.get("a") and r.get("b")) and not r.get("alerted") and min(now - float(r.get("first") or now), age) >= ALERT_S:
-            r["alerted"] = True
+        if not (r.get("a") and r.get("b")) and not r.get("alerted") and min(now - float(r["first"]), age) >= ALERT_S:
+            r["alerted"] = True  # whatever the row's state: a hold that can never be proven is somebody's to look at
             alert("swap_unproven", nid, why="no proof 10 days after the swap; the original stays")
         put(db, nid, r)
-        if r.get("next", 0) <= now and not (r.get("a") and r.get("b")) and (not r.get("a") or age >= STAT_AT_S):
-            todo.append((float(u.get("swapped") or 0), nid, u, new, r))
+        orig = (u.get("local") and u.get("held")) or (not u.get("local") and (st.get(db, u.get("old")) or {}).get("stub_path"))
+        if not orig or new is None or new["state"] not in ("offloaded", "whole") or r.get("next", 0) > now:
+            continue
+        if r.get("failed") or (not r.get("a")) or (not r.get("b") and age >= STAT_AT_S):
+            todo.append((0 if r.get("failed") else 1, float(u.get("swapped") or 0), nid, u, new, r))
     if not todo or (stop and stop.is_set()):
         return None
-    _, nid, u, new, r = min(todo, key=lambda x: x[0])
+    _, _, nid, u, new, r = min(todo, key=lambda x: x[:2])
 
     def undo(why):
+        idle = getattr(d, "idle_of", None)
+        if idle and not idle(new):  # somebody plays it: not now
+            r.update(failed=why, next=now + LATER_S)
+            put(db, nid, r)
+            return "done"
+        r.update(failed=why, undoing=why)
+        put(db, nid, r)
         res = sub.undo_substitute(db, nid, d)
-        alert("swap_proof_failed", nid, why=why, undone=bool(res.ok))
-        st.kv_del(db, f"{KEY}:{nid}")
-        return "failed"
+        if res.ok:
+            st.kv_del(db, f"{KEY}:{nid}")
+            alert("swap_proof_failed", nid, why=why, undone=True)
+            return "failed"
+        r.update(undoing=None, next=now + LATER_S)  # refused: the swap stays, the other swaps go on
+        if not r.get("undo_alerted"):
+            r["undo_alerted"] = True
+            alert("swap_proof_undo_refused", nid, why=why)
+        put(db, nid, r)
+        return "done"
+    if r.get("failed"):
+        return undo(r["failed"])
     if not r.get("a"):
+        if r.get("bad_n"):  # a spot did not decode before: the articles are asked about first
+            v = _stat(d, new)
+            if v == "gone":
+                return undo("articles of the new file are on no provider")
+            if v == "unchecked":
+                r["next"] = now + LATER_S
+                put(db, nid, r)
+                return "done"
         v, why = prove_a(db, nid, u, new, d, book, decode)
         if v == "bad":
             return undo(why)
-        r.update(a=now if v == "ok" else None, next=now + (0 if v == "ok" else LATER_S), why=why)
+        if v == "bad_spot":
+            r["bad_n"] = r.get("bad_n", 0) + 1
+            if r["bad_n"] >= BAD_SPOT_TRIES:
+                return undo(why)
+            r.update(next=now + LATER_S, why=why)
+        else:
+            r.update(a=now if v == "ok" else None, next=now + (0 if v == "ok" else LATER_S), why=why)
     else:
-        try:
-            got = d.stat_raw(ops._read_restore_nzb(new["nzb_path"]))  # every article, on every provider
-        except Exception as e:  # noqa: BLE001
-            got = "unchecked"
-            log.info("swapproof: %s: stat failed (%s)", nid, type(e).__name__)
-        if got == "ok":
-            r.update(b=now, missing=None, next=0)
-        elif got == "missing":
+        v = _stat(d, new)
+        if v == "ok":
+            r.update(b=now, missing=None, partial=None, next=0)
+        elif v == "gone":
             if not r.get("missing"):
                 r.update(missing=now, next=now + STILL_MISSING_S)
-                alert("swap_proof_missing", nid, why="articles of the new file are missing; the original stays")
+                alert("swap_proof_missing", nid, why="articles of the new file are on no provider; the original stays")
             else:
-                put(db, nid, r)
-                return undo("articles of the new file are still missing")
+                return undo("articles of the new file are still on no provider")
         else:
             r["next"] = now + LATER_S
+            if v == "partial" and not r.get("partial"):  # a provider lacks some: kept, asked again
+                r["partial"] = now
+                alert("swap_proof_partial", nid, why="a provider lacks articles of the new file; the original stays")
     put(db, nid, r)
     return "done"

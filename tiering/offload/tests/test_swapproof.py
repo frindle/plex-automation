@@ -37,9 +37,8 @@ class W:
         sub._put(self.db, sub.UNDO_KEY, "new1", {"old": "old1", "local": True, "held": str(self.held),
                                                  "old_ino": os.lstat(self.held).st_ino, "swapped": self.t, "new_share": "/lib/a.mkv"})
         self.d = NS(probe=lambda b: self.facts[b[:4]], probe_len=64, runtime_tol_s=10, runtime_tol_frac=0.01,
-                    tierfs_mount="/mnt/t", stat_raw=lambda raw: self.stats[0])
+                    tierfs_mount="/mnt/t", stat_verdict=lambda path: self.stats[0])
         monkeypatch.setattr(sub, "undo_substitute", lambda db, nid, d, apply=True: self.undone.append(nid) or NS(ok=True))
-        monkeypatch.setattr("offload.ops._read_restore_nzb", lambda p: b"nzb")
 
     def book(self, n):
         self.booked.append(n)
@@ -96,9 +95,36 @@ def test_a_different_cut_sound_or_hdr_is_undone(w, new):
     assert w.undone == ["new1"] and w.alerts == ["swap_proof_failed"] and not w.decoded
 
 
-def test_a_place_that_does_not_decode_is_undone(w):
-    w.spots = lambda path, t: "bad" if len(w.decoded) == 5 else "ok"
-    assert w.sweep() == "failed" and w.undone == ["new1"] and not w.sp.get(w.db, "new1")
+def test_one_bad_place_is_not_enough_three_an_hour_apart_undo(w):
+    w.spots = lambda path, t: "bad"
+    assert w.sweep() == "done" and not w.undone
+    assert w.sweep(60) is None  # not yet an hour
+    assert w.sweep(3600) == "done" and not w.undone and w.sp.get(w.db, "new1")["bad_n"] == 2
+    assert w.sweep(3601) == "failed" and w.undone == ["new1"] and w.alerts == ["swap_proof_failed"]
+
+
+def test_a_place_that_decodes_the_second_time_is_proven(w):
+    n = []
+    w.spots = lambda path, t: "bad" if not n and len(w.decoded) == 5 and not n.append(1) else "ok"
+    w.sweep()
+    assert not w.sp.get(w.db, "new1").get("a")
+    w.sweep(3601)
+    assert w.sp.get(w.db, "new1")["a"] and not w.undone
+
+
+def test_between_two_tries_the_articles_are_asked_and_gone_ones_undo(w):
+    w.spots = lambda path, t: "bad"
+    w.sweep()
+    w.stats[0] = "gone"
+    assert w.sweep(3601) == "failed" and w.undone == ["new1"] and len(w.decoded) == 1
+
+
+def test_between_two_tries_unchecked_articles_wait(w):
+    w.spots = lambda path, t: "bad"
+    w.sweep()
+    w.stats[0] = "unchecked"
+    w.sweep(3601)
+    assert len(w.decoded) == 1 and not w.undone
 
 
 def test_a_mount_that_does_not_answer_is_later_not_undone(w):
@@ -128,7 +154,7 @@ def test_stat_only_in_the_day_before_the_deletion(w):
 def test_missing_articles_keep_the_original_and_undo_if_they_stay_missing(w):
     w.sweep()
     w.age(6)
-    w.stats[0] = "missing"
+    w.stats[0] = "gone"
     w.sweep()
     assert w.alerts == ["swap_proof_missing"] and not w.undone and not w.sp.get(w.db, "new1").get("b")
     w.sweep(3600)  # not yet asked again
@@ -141,7 +167,7 @@ def test_missing_articles_keep_the_original_and_undo_if_they_stay_missing(w):
 def test_missing_then_found_again_is_proven(w):
     w.sweep()
     w.age(6)
-    w.stats[0] = "missing"
+    w.stats[0] = "gone"
     w.sweep()
     w.stats[0] = "ok"
     w.age(6)
@@ -201,77 +227,166 @@ def test_a_lost_upload_with_a_hold_is_undone_not_swapped_for_a_backup(w, monkeyp
     assert runner.Runner._undo_lost(me, w.db, lost) == lost
 
 
-def test_decode_spot_answers(monkeypatch, tmp_path):
+def test_decode_spot_judges_by_exit_code_and_frames_not_stderr(monkeypatch, tmp_path):
     from offload import stitch, swapproof as sp
     f = tmp_path / "m.mkv"
     f.write_bytes(b"x")
-    monkeypatch.setattr(stitch, "hw_dec", lambda: ["-hwaccel", "vaapi"])
-    seen = []
+    monkeypatch.setattr(stitch, "hw_dec", lambda: [])
 
     def run(cmd, **kw):
-        seen.append(cmd)
-        return NS(returncode=run.rc, stderr=run.err)
+        return NS(returncode=run.rc, stderr=run.err, stdout=run.out)
     monkeypatch.setattr(sp.subprocess, "run", run)
-    run.rc, run.err = 0, b""
-    assert sp.decode_spot(str(f), 12.0) == "ok" and "vaapi" in seen[0] and "-ss" in seen[0]
-    run.rc, run.err = 1, b"error while decoding MB"
+    run.rc, run.err, run.out = 0, b"[hevc] some healthy warning", b"frame=12\nprogress=end\n"
+    assert sp.decode_spot(str(f), 12.0) == "ok"
+    run.out = b"frame=0\nprogress=end\n"
+    assert sp.decode_spot(str(f), 12.0) == "bad"
+    run.rc, run.err, run.out = 1, b"error while decoding MB", b""
     assert sp.decode_spot(str(f), 12.0) == "bad"
     run.err = b"Input/output error"
     assert sp.decode_spot(str(f), 12.0) == "later"
-    assert sp.decode_spot(str(tmp_path / "gone.mkv"), 1.0) == "later"
 
 
-def test_the_torrent_of_the_original_is_labelled_once_after_proof_a(w):
-    w.torrent("dl.mkv")
-    w.spots = lambda path, t: "later"
+def test_some_providers_lacking_articles_keep_the_original_with_one_alert(w):
     w.sweep()
-    assert w.labelled == []  # (a) is not in yet
-    w.spots = lambda path, t: "ok"
-    w.sweep(7200)
-    assert w.labelled == ["h1"] and w.sp.get(w.db, "new1")["torrent"]["hash"] == "h1"
-    w.sweep(7200)
+    w.age(6)
+    w.stats[0] = "partial"
+    w.sweep()
+    w.sweep(3601)
+    assert w.alerts == ["swap_proof_partial"] and not w.undone and not w.sp.get(w.db, "new1").get("b")
+    w.stats[0] = "ok"
+    w.sweep(3601)
+    assert w.sp.get(w.db, "new1")["b"]
+
+
+def test_stat_verdict_gone_only_when_an_article_is_on_no_provider():
+    from offload.swapqueue import stat_verdict as v
+    ok = {"status": "ok", "missing_ids": []}
+    assert v({"a": ok, "b": ok}) == "ok"
+    assert v({"a": {"status": "missing", "missing_ids": ["x"]}, "b": ok}) == "partial"
+    assert v({"a": {"status": "missing", "missing_ids": ["x"]}, "b": {"status": "missing", "missing_ids": ["y"]}}) == "partial"
+    assert v({"a": {"status": "missing", "missing_ids": ["x", "y"]}, "b": {"status": "missing", "missing_ids": ["y"]}}) == "gone"
+    assert v({"a": ok, "b": {"status": "unchecked", "missing_ids": None}}) == "unchecked"
+
+
+def test_an_offloaded_original_is_proven_from_its_stub_and_blocks_the_stub_pruning(w):
+    w.st.upsert(w.db, {"id": "old1", "stub_path": str(w.held)})  # offloaded: no hold, the old stub is the original
+    u = w.sub._one(w.db, w.sub.UNDO_KEY, "new1")
+    w.sub._put(w.db, w.sub.UNDO_KEY, "new1", {**u, "local": False, "held": None, "nohash": True})
+    new = w.st.get(w.db, "new1")
+    assert w.sub._unproven(w.db, "new1", w.sub._one(w.db, w.sub.UNDO_KEY, "new1"), new)  # the time alone no longer lets it go
+    w.sweep()
+    assert w.sp.get(w.db, "new1")["a"] and len(w.decoded) == 12
+    w.age(8)
+    w.sweep()
+    assert w.sp.get(w.db, "new1")["b"]
+    u = w.sub._one(w.db, w.sub.UNDO_KEY, "new1")
+    assert w.sub._unproven(w.db, "new1", u, new) is False
+
+
+def test_the_original_without_english_asks_for_its_own_languages(w):
+    w.facts[b"HELD"] = {**OWN, "audio_tracks": [{"lang": "deu", "channels": 6}], "audio": ["deu"]}
+    w.facts[b"NEWW"] = {**NEW, "audio_tracks": [{"lang": "deu", "channels": 6}], "audio": ["deu"]}
+    assert w.sweep() == "done" and w.sp.get(w.db, "new1")["a"]
+
+
+def test_sound_without_label_or_channel_count_is_not_a_failure(w):
+    w.facts[b"HELD"] = {**OWN, "audio_tracks": [{"lang": None, "channels": None}], "audio": [None]}
+    w.facts[b"NEWW"] = {**NEW, "audio_tracks": [{"lang": None, "channels": None}], "audio": [None]}
+    assert w.sweep() == "done" and w.sp.get(w.db, "new1")["a"]
+
+
+def test_english_is_asked_when_ours_has_it(w):
+    w.facts[b"NEWW"] = {**NEW, "audio_tracks": [{"lang": "deu", "channels": 8}], "audio": ["deu"]}
+    assert w.sweep() == "failed"
+
+
+def test_an_undo_that_is_refused_keeps_the_record_and_alerts_once(w, monkeypatch):
+    monkeypatch.setattr(w.sub, "undo_substitute", lambda db, nid, d, apply=True: NS(ok=False))
+    w.facts[b"NEWW"] = {**NEW, "duration_s": 100.0}
+    assert w.sweep() == "done" and w.alerts == ["swap_proof_undo_refused"]
+    r = w.sp.get(w.db, "new1")
+    assert r["failed"] and r["next"] > w.t
+    w.sweep(3601)
+    assert w.alerts == ["swap_proof_undo_refused"]  # one alert; it is tried again each hour
+
+
+def test_a_kill_inside_the_undo_still_ends_in_the_halt_and_the_alert(w, monkeypatch):
+    def killed(db, nid, d, apply=True):
+        w.sub._del(db, w.sub.UNDO_KEY, nid)  # the undo went through, the process died before it told anyone
+        raise KeyboardInterrupt
+    monkeypatch.setattr(w.sub, "undo_substitute", killed)
+    w.facts[b"NEWW"] = {**NEW, "duration_s": 100.0}
+    with pytest.raises(KeyboardInterrupt):
+        w.sweep()
+    assert w.sweep(5) == "failed" and w.alerts == ["swap_proof_failed"]
+    assert w.sweep(5) is None
+
+
+def test_no_undo_while_somebody_plays_it(w):
+    w.facts[b"NEWW"] = {**NEW, "duration_s": 100.0}
+    w.d.idle_of = lambda row: False
+    assert w.sweep() == "done" and not w.undone and w.alerts == []
+    w.d.idle_of = lambda row: True
+    assert w.sweep(3601) == "failed" and w.undone == ["new1"]
+
+
+def test_an_alert_after_10_days_whatever_the_new_row_is(w):
+    w.st.upsert(w.db, {"id": "new1", "state": "failed"})
+    w.sweep()
+    w.sweep(11 * DAY)
+    w.sweep(3601)
+    assert w.alerts == ["swap_unproven"]
+
+
+def test_the_torrent_is_labelled_only_after_b_once_and_never_after_an_undo(w):
+    w.torrent("dl.mkv")
+    w.sweep()  # (a)
+    w.sweep(10)
+    assert w.labelled == []  # (b) is not in
+    w.age(6)
+    w.sweep()
     assert w.labelled == ["h1"]
 
 
-def test_same_size_but_another_inode_is_untouched(w):
-    w.torrent("dl.mkv", link=False)
+def test_two_torrents_with_the_file_or_a_label_that_is_not_an_arr_are_untouched(w):
+    w.torrent("dl.mkv")
+    os.link(w.held, w.tmp / "dl2.mkv")
+    w.tors["h2"] = {**w.tors["h1"], "files": [{"path": "dl2.mkv", "size": 4}]}
+    w.sweep()
+    w.age(6)
     w.sweep()
     w.sweep(3601)
-    assert w.labelled == [] and "no torrent" in w.sp.get(w.db, "new1")["torrent_why"]
-
-
-def test_a_torrent_saved_in_the_library_is_untouched(w):
-    w.torrent("dl.mkv", save="/data/Media")
-    w.pairs = [(str(w.tmp), "/data/Media")]
-    w.sweep()
+    assert w.labelled == []
+    w.tors.pop("h2")
+    w.tors["h1"]["label"] = "keep"
     w.sweep(3601)
     assert w.labelled == []
 
 
-def test_a_pack_with_a_file_not_swapped_is_untouched(w):
-    other = w.tmp / "other.mkv"
-    other.write_bytes(b"zz")
-    os.link(other, w.tmp / "other.lib")  # another movie's library name
-    w.torrent("dl.mkv", files=[{"path": "dl.mkv", "size": 4}, {"path": "other.mkv", "size": 2}])
+def test_a_hold_with_one_name_has_no_torrent_and_deluge_is_asked_once_for_all(w):
+    calls = []
+    w.tors = {}
+    w.deluge = lambda: calls.append(1) or {}
+    w.sweep()
+    w.age(6)
     w.sweep()
     w.sweep(3601)
-    assert w.labelled == [] and "pack" in w.sp.get(w.db, "new1")["torrent_why"]
-    os.unlink(w.tmp / "other.lib")  # no other name: only the swapped movie's file is shared
+    assert calls == []  # one name: nothing to ask
+    os.link(w.held, w.tmp / "x.link")
     w.sweep(3601)
-    assert w.labelled == ["h1"]
-
-
-def test_deluge_silent_is_later(w):
-    w.tors = OSError("no answer")
-    w.sweep()
-    assert w.labelled == [] and "no answer" in w.sp.get(w.db, "new1")["torrent_why"]
-    w.torrent("dl.mkv")
     w.sweep(3601)
-    assert w.labelled == ["h1"]
+    assert len(calls) == 2  # once per sweep, an hour apart
 
 
-def test_torrent_of_file_is_one_small_function(w):
-    from offload import torrent
-    w.torrent("dl.mkv")
-    assert torrent.torrent_of_file(str(w.held), w.tors, w.pairs) == ("h1", 5, "radarr")
-    assert torrent.torrent_of_file(str(w.tmp / "nothere"), w.tors, w.pairs) is None
+def test_decode_spot_on_a_real_clip(tmp_path):
+    import shutil
+    from offload import swapproof as sp
+    if not shutil.which("ffmpeg"):
+        pytest.skip("no ffmpeg")
+    clip = tmp_path / "clip.y4m"  # raw pictures written by hand: nothing is encoded
+    clip.write_bytes(b"YUV4MPEG2 W16 H16 F10:1 Ip A1:1 C420jpeg\n" + (b"FRAME\n" + bytes(16 * 16 * 3 // 2)) * 60)
+    assert sp.decode_spot(str(clip), 2.0) == "ok"
+    bad = tmp_path / "bad.mkv"
+    bad.write_bytes(b"not a video at all" * 100)
+    assert sp.decode_spot(str(bad), 2.0) == "bad"
+    assert sp.decode_spot(str(tmp_path / "gone.mkv"), 2.0) == "later"

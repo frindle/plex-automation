@@ -589,6 +589,18 @@ def test_the_real_live_against_fake_services(tmp_path, monkeypatch):
     st.log_event(db, "r1", "substitute_failed", {"why": "it cannot be rebuilt"})
     assert L.refused("r1", time.time()) is True and L.refused("r2", time.time()) is False
 
+    def says(text, rc=1):
+        def main(args, deps=None, radarrs=None):
+            born.log.info("%s", text)
+            return rc
+        monkeypatch.setattr(born, "main", main)
+        return L.run(0, args, row)
+    assert says("the new release cannot be imported or read (ImportFailed: x)") == "unread"  # the upgrade path's wording
+    assert says("it cannot be imported or read") == "unread"
+    assert says("the local file is open; deferred") == "later"
+    assert says("the movie's row is failed, not swappable") == 1
+    assert says("fine", rc=0) == 0
+
 
 def test_a_running_mover_holds_the_queue(w, monkeypatch):
     from offload import ops
@@ -670,6 +682,8 @@ def test_a_restart_inside_the_quality_step_is_found_again(tmp_path, monkeypatch)
 
 def test_a_failed_proof_halts_the_queue_once(w, monkeypatch):
     from offload import swapproof
+    from offload import substitute as sub
+    sub._put(w.db, sub.UNDO_KEY, "n1", {"old": "o1"})  # a swap that waits for its proof
     calls = []
     monkeypatch.setattr(swapproof, "sweep", lambda db, d, book, alert, now, **kw: calls.append(book(7)) or "failed")
     q = w.queue()
@@ -682,7 +696,29 @@ def test_a_failed_proof_halts_the_queue_once(w, monkeypatch):
 
 
 def test_a_proof_step_takes_the_round_before_any_swap(w, monkeypatch):
-    from offload import swapproof
+    from offload import substitute as sub, swapproof
+    sub._put(w.db, sub.UNDO_KEY, "n1", {"old": "o1"})
     monkeypatch.setattr(swapproof, "sweep", lambda *a, **k: "done")
     q = w.queue()
     assert q.round() is False and not q.recs
+
+
+def test_an_unread_release_is_a_try_without_the_halt_and_gives_the_bytes_back(tmp_path, monkeypatch):
+    w = W(tmp_path, monkeypatch, gb=1000)
+    w.live.run_rcs = ["unread", "unread", "unread"]
+    q = w.queue()
+    w.drain(q)
+    assert [q.recs[k]["tries"] for k in ("0-1", "0-2", "0-3")] == [1, 1, 1]
+    assert q.halt["streak"] == [] and not q.halt["halted"] and w.alerts == [] and w.booked() == 0
+
+
+def test_the_proof_sweep_runs_without_a_plan_when_a_hold_waits(tmp_path, monkeypatch):
+    from offload import substitute as sub, swapproof
+    w = W(tmp_path, monkeypatch)
+    os.remove(os.path.join(w.tmp, "plan.json"))
+    calls = []
+    monkeypatch.setattr(swapproof, "sweep", lambda db, d, book, alert, now, **kw: calls.append(book(5)) or None)
+    q = w.queue()
+    assert q.round() is False and calls == []  # no plan and no hold: nothing runs
+    sub._put(w.db, sub.UNDO_KEY, "n1", {"old": "o1"})
+    assert q.round() is False and calls == [True] and w.booked() == 5
