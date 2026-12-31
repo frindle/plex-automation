@@ -1453,6 +1453,7 @@ class Runner:
         self._repair_mu = threading.Lock()  # exact repairs run one at a time: each reads and writes a whole file
         self.nzb_miss: dict = {}  # id -> when qualify found no exact NZB for it (kept in kv)
         self.nzb_ahead: dict = {}  # id -> [size, mtime_ns, when] of a file whose nzb step was done ahead (kept in kv)
+        self.serving = False  # run_forever with apply: only there may demotes start in the daily break
         self._watch_mu = threading.Lock()  # one question to Plex at a time (not self.mu)
         self._watch_cache: tuple = (None, "")
         self._watch_said = None
@@ -1704,6 +1705,11 @@ class Runner:
             json.dump(self.night, fh)
         os.replace(tmp, self._night_file())
 
+    def _break_busy(self) -> bool:
+        """A requested test row is active, or a player waited on an offloaded file lately (tierfs want)."""
+        with self.mu:
+            return bool(self.req_active) or any(self.clock() - t < WATCHED_TTL for t in self.watched.values())
+
     def _break_watched(self) -> str:
         """Why no demote may start in the daily break, "" when nobody is watching: any session of any user (paused
         too), or no answer from Plex, counts as watching. Asked at most every BREAK_WATCH_TTL s, never under self.mu;
@@ -1865,8 +1871,9 @@ class Runner:
         reservation is not counted against itself. others False: no reservation is counted
         (a row past its qualify was counted at admission). req: for a requested row: the requests' own
         night, at any hour, with no weekly check and no register of the night."""
-        if not req and night_start(now, self.cfg.window) is None and self._break_watched():
-            return "outside the demote window"  # in the break only while nobody watches Plex
+        if not req and night_start(now, self.cfg.window) is None and (
+                not self.serving or self._break_busy() or self._break_watched()):
+            return "outside the demote window"  # in the break only in the serving process, while nobody watches Plex
         if not self.complete:
             return "a Plex read failed this pass"
         n = self.req_night if req else self._tonight(now)
@@ -1885,14 +1892,14 @@ class Runner:
             return ""
         if own is None and (mover := ops.mover_running()):  # Penn 12-30: the movers' hours come first; the file in hand finishes
             return f"a mover is running ({mover})"
-        if self._weekly_due(now):
+        if self._weekly_due(now) and not self._weekly_parked(now):
             if not self.weekly_running or self.weekly_trouble is None:
                 return "the weekly check has not finished"
             if self.weekly_trouble:
                 return f"the running check found trouble ({self.weekly_trouble})"
         if self.deps.register is not None and \
-                not (self.register_state["start"] == night_of(now, self.cfg.window)
-                     and self.register_state["ok"]):
+                not (self.register_state["start"] in (night_of(now, self.cfg.window), next_night_start(now, self.cfg.window))
+                     and self.register_state["ok"]):  # in the break from the lead on, last night's or tonight's
             return "tonight's register did not succeed"
         return ""
 
@@ -2018,12 +2025,18 @@ class Runner:
         slack = min(3600.0, every * 0.1)
         return self.weekly_running or now - self.weekly_last >= every - slack
 
+    def _weekly_parked(self, now) -> bool:
+        """A due check that waits for the night (it was tried in this process and runs daily): it holds nothing
+        until the window opens, so the demotes of the break are not held for it."""
+        return not self.weekly_running and self.weekly_tried and self.cfg.check_every_h >= 24 \
+            and night_start(now, self.cfg.window) is None
+
     def _weekly(self, db, now):
         """Start the nightly check when the last start is a day old: on start-up, and at
         the start of the demote window. It runs on its own thread; demotes wait."""
         if not self._weekly_due(now) or self.weekly_running or now < self.weekly_retry_at:
             return
-        if self.weekly_tried and self.cfg.check_every_h >= 24 and night_start(now, self.cfg.window) is None:
+        if self._weekly_parked(now):
             return  # a daily check waits for the night; a more frequent one starts when due
         self.weekly_tried = True
         self.weekly_running = True
@@ -5221,7 +5234,10 @@ class Runner:
             return
         start = next_night_start(now, self.cfg.window)
         if now < start - REGISTER_LEAD:
-            return
+            # a start-up in the break: the night that counts is registered once, with the usual tries
+            if not self.serving or self.register_state["start"] not in (None, night_of(now, self.cfg.window)):
+                return
+            start = night_of(now, self.cfg.window)
         st = self.register_state
         if st["start"] != start:
             st = self.register_state = {"start": start, "ok": False, "tries": 0, "retry_at": 0.0}
@@ -6203,9 +6219,10 @@ class Runner:
     def _ahead_busy(self) -> bool:
         """A promote, restore, replacement or swap is on the search sites and NNTP: it goes first."""
         with self.mu:
-            return bool(self.promote_todo or self.promote_running or self.restore_running or self.replacing
-                        or self.switching or self._lost_running or self.req_active
-                        or any(self.clock() - t < WATCHED_TTL for t in self.watched.values()))  # a player waits on an offloaded file
+            if self.promote_todo or self.promote_running or self.restore_running or self.replacing \
+                    or self.switching or self._lost_running:
+                return True
+        return self._break_busy()
 
     def _ahead_row(self, db, id, now):
         """(row, [size, mtime_ns]) when its nzb step is still to do ahead: the file is one the demote would take
@@ -6834,6 +6851,7 @@ class Runner:
                                          if self.clock() - t > STUCK_AFTER)}
 
     def run_forever(self):
+        self.serving = self.cfg.apply
         if self.cfg.apply and self.cfg.events:
             threading.Thread(target=self.follow_forever, daemon=True).start()
         guard = threading.Thread(target=self._arr_guard_forever, daemon=True)

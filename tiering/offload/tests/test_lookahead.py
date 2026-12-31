@@ -383,7 +383,7 @@ def test_a_plan_read_back_gives_the_same_verdict(tmp_path):
         good = tmp_path / "good"
         good.write_bytes(data)
         bad = tmp_path / "bad"
-        bad.write_bytes(b"\1" + data[1:])
+        bad.write_bytes(bytes([data[0] ^ 1]) + data[1:])  # always another first byte
         for path in (good, bad):
             assert q.hash_local_par2(str(path), SIZE, back) == q.hash_local_par2(str(path), SIZE, plan)
         assert q.hash_local_par2(str(good), SIZE, back)[1] == "ok"
