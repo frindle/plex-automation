@@ -39,7 +39,7 @@ from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Callable
 
-from . import alerting, backups, bgreads, classgate, escalate, fmtwatch, hotset, needs, ops, paths, plex_watch, plexdone, stitch, subkeep, torrent, windows
+from . import alerting, backups, bgreads, classgate, escalate, fmtwatch, hotset, needs, newznab, ops, paths, plex_watch, plexdone, stitch, subkeep, torrent, windows
 
 log = logging.getLogger("tiering.runner")
 
@@ -1495,6 +1495,7 @@ class Runner:
         self.reader_seen: dict = {}  # id -> (time, a reader holds the stub open)
         self.played_devs: tuple = (0.0, frozenset())  # (time, disks) a live Plex session plays from, set each pass
         self.promote_dev: dict = {}  # id -> disk of a running promote
+        self.promote_key: dict = {}  # id -> the demote key of the disk a planned promote writes to
         self.paced: dict = {}  # id -> when a promote last read from a disk someone plays from
         self.watched: dict = {}  # id -> last want or live-session sighting: its promote goes first, wide
         self.page_fix: set = set()  # lost files whose play screen was opened: their promote rebuilds with no viewer yet
@@ -1899,10 +1900,29 @@ class Runner:
             self._kv_set_copy(db, "nzb_miss", self.nzb_miss)
             self._kv_set_copy(db, "nzb_ahead", self.nzb_ahead)
 
-    def _demote_block(self, now, promotes_planned: bool = False, own=None, others: bool = True, req: bool = False) -> str:
-        """Why demotes may not run right now, or "" when they may. promotes_planned:
-        this pass planned a promote, which blocks its demotes even when the promote
-        has already finished by the time this is asked. own: a running demote's id, whose
+    def _promote_disks(self, planned=()) -> set:
+        """The demote keys a promote (planned, queued or running) holds: the disk it writes to. "?" = every disk: that
+        disk is unknown, the promote is urgent (a viewer keeps all of Usenet), or a qualify may read whole uploads back."""
+        with self.mu:
+            ids = {*planned, *self.promote_todo, *self.promote_running}
+        # a test row's promote (its test plays and watches it) never holds the night's demotes
+        return {"?" if self.cfg.qualify_full_read or self._urgent(i) else self.promote_key.get(i, "?")
+                for i in ids if not (self.test_marked.get(i, {}).get("row") or _test_row(i))}
+
+    @staticmethod
+    def _disk_held(held, key) -> bool:
+        return bool(held) and (key == "?" or not held.isdisjoint(("?", key)))
+
+    def _search_held(self, id, now) -> bool:
+        """The search sites could not answer a moment ago and this row would ask them. One whose NZB the look-ahead
+        found within SEARCH_KEEP_S does not (its answers and NZB are saved), a requested row waits for its own only."""
+        v = self.nzb_ahead.get(str(id))
+        return now < self.night.get("indexers_hold", 0.0) and id not in self.req_active \
+            and not (v and len(v) == 3 and now - v[2] < newznab.SEARCH_KEEP_S)
+
+    def _demote_block(self, now, own=None, others: bool = True, req: bool = False, key="") -> str:
+        """Why demotes may not run right now, or "" when they may. key: the disk the demote reads
+        from ("?" = unknown); without it only a promote that holds every disk counts. own: a running demote's id, whose
         reservation is not counted against itself. others False: no reservation is counted
         (a row past its qualify was counted at admission). req: for a requested row: the requests' own
         night, at any hour, with no weekly check and no register of the night."""
@@ -1914,12 +1934,11 @@ class Runner:
         n = self.req_night if req else self._tonight(now)
         if n["failed"]:
             return "a demote or promote failed tonight" + (f" ({n['why']})" if n.get("why") else "")
-        if now < n.get("indexers_hold", 0.0):  # a requested row waits for its own search only, not for the night's
+        if req and now < n.get("indexers_hold", 0.0):  # the requests' own; the night's holds single rows (_search_held)
             return "the indexers could not answer a qualify"
         if not self.history_ok:
             return "the Plex play history looks wiped or truncated"
-        # a test row's promote (its test plays and watches it) never holds the night's demotes
-        if promotes_planned or any(not (self.test_marked.get(i, {}).get("row") or _test_row(i)) for i in (*self.promote_todo, *self.promote_running)):
+        if self._disk_held(self._promote_disks(), key):
             return "a promote is pending"
         if n["bytes"] + (self._reserved(own) if others else 0) >= self.cfg.demote_bytes_per_night:
             return "the night's byte cap is reached"
@@ -5678,11 +5697,13 @@ class Runner:
         for a, r in pjobs:
             log.info("plan: promote %s rk=%s id=%s (%s)", r["lib_path"], a.rating_key,
                      r["id"], a.reason)
+        pkeys = {r["id"]: self._demote_key(f[0]) if len(f := self._find_disk(r)) == 1 else "?" for _, r in pjobs}
         with self.mu:
             self.complete = complete
             self.desired_rks = set(desired)
             self.live_rks = {str(s_.get("ratingKey")) for s_ in data["sessions"] or []}
             self.promote_todo = deque(r["id"] for _, r in pjobs)
+            self.promote_key = pkeys
             self._rows = {r["id"]: r for _, r in pjobs}
         if cfg.apply:
             self._spawn_promote_workers()
@@ -5709,7 +5730,7 @@ class Runner:
                 log.warning("exact-copy admission failed: %s", type(e).__name__)
         if cfg.only_paths or cfg.only_spec or self.only_blocked:  # before disk, qualify or anything remote: others never offload
             kept = [r for r in dcands if self._may_demote(r)]
-            if self.classgate and cfg.only_paths and not self.only_blocked and self._demote_block(now) == "":
+            if self.classgate and cfg.only_paths and not self.only_blocked and self._demote_block(now, key="?") == "":
                 on = {r["id"] for r in kept}  # listed files need no class: they would hold a new format's files up for days
                 self.classgate.fill_bg(r for r in dcands if r["state"] == "whole" and r["id"] not in on)
             if not cfg.apply:
@@ -5738,9 +5759,11 @@ class Runner:
             if r not in dcands and r["id"] in self.req_active:  # it may have ended meanwhile
                 self._req_set(self.req_active[r["id"]], r["id"], "refused", "no single disk path")
         # a promote sitting in its retry delay (or held as lost) cannot start: it must not block demotes
-        planned = any(self.retry_after.get(r["id"], 0) <= now and r["id"] not in self.lost_hold
-                      and not _test_row(r["id"]) for _, r in pjobs)
-        block = self._demote_block(now, promotes_planned=planned)
+        # one planned now holds its disk this pass even when it has already finished
+        held = self._promote_disks(r["id"] for _, r in pjobs if self.retry_after.get(r["id"], 0) <= now
+                                   and r["id"] not in self.lost_hold)
+        pending = "a promote is pending" if "?" in held else ""
+        block = self._demote_block(now) or pending
         n = self._tonight(now)
         tried = n.setdefault("tried", []) if n is not None else []
         with self.mu:  # nzb_/import_unsure rows wait out their retry delay
@@ -5750,7 +5773,7 @@ class Runner:
         todo = [r for r in dcands if r["id"] not in waiting and r["id"] not in self.req_active and (
             r["id"] not in tried or (r["state"] == "offloading" and r["id"] in self.resume_ok))
             and (r["state"] == "offloading" or not self._nzb_missed(r["id"], now))]  # a resume is not a new search
-        rblock = self._demote_block(now, promotes_planned=planned, req=True) if self.req_active else ""
+        rblock = (self._demote_block(now, req=True) or pending) if self.req_active else ""
         if rblock != self.last_req_block:
             log.info("requested demotes skipped: %s", rblock) if rblock else log.info("requested demotes may run")
             self.last_req_block = rblock
@@ -5760,12 +5783,15 @@ class Runner:
         rtodo = [] if rblock else [r for r in dcands if r["id"] in self.req_active and r["id"] not in rtried | rwait]
         # Said once when the reason changes, not on every pass (a failure early in the night
         # otherwise repeats its line every minute until morning).
-        if block != self.last_block:
-            if block:
-                log.info("demotes skipped: %s", block)
+        said = block or "; ".join(
+            [f"on {k}: a promote is pending" for k in sorted(map(str, held))]
+            + ["files that need a search: the indexers could not answer a qualify"] * (now < self.night.get("indexers_hold", 0.0)))
+        if said != self.last_block:
+            if said:
+                log.info("demotes skipped: %s", said)
             elif self.last_block is not None:
                 log.info("demotes may run again (was: %s)", self.last_block)
-            self.last_block = block
+            self.last_block = said
         heads, skipped = {}, collections.Counter()
         for r in todo:
             if r["state"] == "offloading":
@@ -5798,7 +5824,7 @@ class Runner:
                 if r["state"] == "whole" and r.get("kind") == "episode" and r.get("tvdb_id") and r.get("season") is not None)
         if block:
             todo = []
-        todo = rtodo + todo
+        todo = [r for r in rtodo + todo if not self._disk_held(held, disk_key[r["id"]])]
         if not cfg.apply:
             used = n["bytes"] if n else 0
             for r in todo:
@@ -6205,6 +6231,8 @@ class Runner:
         taken; waits while every queued disk is busy; None when the queue is empty or stopped."""
         while not self.stop.is_set():
             with self.mu:
+                now = self.clock()  # a row held for its search leaves the line: a later pass lists it again
+                self.demote_todo = deque(i for i in self.demote_todo if not self._search_held(i, now))
                 ids = list(self.demote_todo)
             if not ids:
                 return None
@@ -6593,7 +6621,7 @@ class Runner:
                         now = self.clock()
                         skip = ""
                         with self._start_mu:  # the cap check and the reservation are one step
-                            block = self._demote_block(now, req=id in self.req_active)
+                            block = self._demote_block(now, req=id in self.req_active, key=key)
                             if not block:
                                 size = int((self.state.get(db, id) or {}).get("size") or 0)
                                 skip = self._over_cap(db, id, now, size)
@@ -6704,7 +6732,7 @@ class Runner:
             with self.mu:
                 n["indexers_hold"] = now + wait
                 self._save_night()
-            log.info("demotes paused %d min: the indexers could not answer (%s)", wait // 60, rwhy)
+            log.info("demotes that need a search paused %d min: the indexers could not answer (%s)", wait // 60, rwhy)
             return
         # grab_failed counts the row's own failed nights; grab_cap (qualify fetched its last
         # NZB with listings left) is the row's own too: the next night, not the indexers' hold
@@ -6719,7 +6747,7 @@ class Runner:
             start, tries, _ = self.unsure_retry.get(id, (n["start"], 0, 0.0))
             tries = (tries if start == n["start"] else 0) + 1
             last = tries >= UNSURE_TRIES
-            if who == "indexers" and not self._budget_only(q):  # the other candidates would meet the same indexers: wait out the retry delay
+            if who == "indexers" and not self._budget_only(q):  # the others that search would meet the same indexers: wait out the retry delay
                 n["indexers_hold"] = now + wait
                 self._save_night()
             if last:
@@ -7004,7 +7032,7 @@ class Runner:
             if hs.get("path"):  # which proof ran (par2, par2-rar, full) and why a fallback: the morning report counts them
                 st.log_event(db, id, "qualify", {k: hs[k] for k in ("path", "why") if k in hs})
             row = st.get(db, id)
-            block = self._demote_block(self.clock(), own=id, others=False, req=id in self.req_active)  # qualify takes a while
+            block = self._demote_block(self.clock(), own=id, others=False, req=id in self.req_active, key=self._demote_key(disk))  # qualify takes a while
             if block or self._wanted(row) or not self._may_demote(row):
                 log.info("demote %s dropped after qualify: %s", id, block or "wanted again, or not allowed any more")
                 return

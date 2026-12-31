@@ -1835,7 +1835,7 @@ def test_a_restart_in_the_window_does_not_qualify_tonights_rows_again(w):
     _restart(w)
     assert sorted(w.runner.night["tried"]) == ["a", "b"] and w.runner.night["prelink"] == {"a": "odd file"}
     w.runner.complete = True
-    assert "indexers" in w.runner._demote_block(w.clock() + 60)
+    assert w.runner._search_held("a", w.clock() + 60)
     w.clock.t += 1000  # past the hold
     w.run()
     assert sorted(w.ops("qualify")) == ["a", "b"]

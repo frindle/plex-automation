@@ -6,7 +6,10 @@ import threading
 import time
 from collections import deque
 
+import pytest
+
 from test_runner import GB, World, Res
+from offload import newznab
 from offload.runner import Runner
 
 
@@ -234,7 +237,7 @@ def test_a_blocked_worker_puts_its_id_back_at_the_head(tmp_path, monkeypatch):
     r = Rig(tmp_path, monkeypatch, ["a", "b"], demote_concurrency=2)
     calls = []
 
-    def block(self, now, promotes_planned=False, own=None, others=True):
+    def block(self, now, **kw):
         calls.append(1)
         return "" if len(calls) == 1 else "the night's byte cap is reached"  # the plan pass, then workers
     monkeypatch.setattr(Runner, "_demote_block", block)
@@ -426,3 +429,59 @@ def test_a_taken_row_queued_again_is_not_taken_twice(tmp_path, monkeypatch):
     rn.stop.clear()
     rn.demote_taken.discard("m0")
     assert rn._demote_take() == ("m0", "a")
+
+
+@pytest.mark.parametrize("case", ["nobody", "viewer", "full read"])
+def test_a_promote_holds_its_own_disk_and_a_viewers_holds_every_disk(tmp_path, monkeypatch, case):
+    r = Rig(tmp_path, monkeypatch, ["a", "a", "b"], demote_concurrency=2, qualify_full_read=case == "full read")
+    r.w.state.rows["m0"]["state"] = "promoting"
+    if case == "viewer":
+        r.w.runner.watched["m0"] = r.w.clock()
+    r.w.run()
+    assert r.w.ops("promote") == ["m0"]
+    assert r.order == (["m2"] if case == "nobody" else [])
+    r.w.runner.watched.clear()
+    r.w.run()
+    assert "m1" in r.order, "the promote is over: its disk goes on"
+
+
+def test_a_promote_that_starts_later_stops_only_its_own_disk(tmp_path, monkeypatch):
+    r = Rig(tmp_path, monkeypatch, ["a", "b"], demote_concurrency=2)
+    run, qualify = r.w.runner, r.w._qualify
+
+    def begins(row, *a, **kw):  # a promote on disk a starts while both rows are being qualified
+        run.promote_key["p"] = "a"
+        run.promote_running.add("p")
+        return qualify(row)
+    run.deps.qualify = begins
+    r.w.run()
+    assert r.order == ["m1"]
+    now = r.w.clock()
+    assert [run._demote_block(now, key=k) for k in ("a", "b", "?", "")] == ["a promote is pending", "", "a promote is pending", ""]
+    run.promote_key.clear()  # its disk is unknown: every disk waits
+    assert run._demote_block(now, key="b") == run._demote_block(now) == "a promote is pending"
+
+
+def test_an_unanswered_search_holds_only_the_rows_that_would_search(tmp_path, monkeypatch):
+    r = Rig(tmp_path, monkeypatch, ["a", "a", "a", "b", "b"], demote_concurrency=2)
+    run, now = r.w.runner, r.w.clock()
+    run._tonight(now)["indexers_hold"] = now + 900
+    r.w.state.kv_set(None, "nzb_ahead", {"m1": [1, 1, now - 60], "m2": [1, 1, now - 60, "refused"], "m3": [1, 1, now - 60],
+                                         "m4": [1, 1, now - newznab.SEARCH_KEEP_S]})
+    r.w.run()
+    assert sorted(r.order) == sorted(r.w.ops("qualify")) == ["m1", "m3"], "found ahead: no search, no wait"
+    r.w.clock.t += 901
+    r.w.run()
+    assert {"m0", "m4"} <= set(r.order)
+
+
+def test_a_row_past_its_qualify_is_not_dropped_for_another_rows_search(tmp_path, monkeypatch):
+    r = Rig(tmp_path, monkeypatch, ["a"], demote_concurrency=2)
+    run, qualify = r.w.runner, r.w._qualify
+
+    def unanswered(row, *a, **kw):
+        run.night["indexers_hold"] = r.w.clock() + 900
+        return qualify(row)
+    run.deps.qualify = unanswered
+    r.w.run()
+    assert r.order == ["m0"]
