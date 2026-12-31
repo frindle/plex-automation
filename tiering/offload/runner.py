@@ -88,6 +88,7 @@ PAR2_PROOF = 2  # raised when the proof learns to read more posts: rows an older
 BREAK_WATCH_TTL = 60.0  # the answer of Plex about sessions is kept this long (the daily break only)
 BREAK_WATCH_WAIT = 5.0  # and waited for this long: no answer counts as somebody watching
 EXACT_NAME_TTL = 3600.0  # a looked-up release name, the arr's movie list and the kept torrents' names are read again after this
+TWIN_TORRENTS = "/state/reach-scan/twin-torrents"  # the reach scan's kept .torrent files (names read only)
 EXACT_NIGHTLY = 120  # whole movies the report does not call as-is that a night's gate admits to the live check, largest first (Runner._exact_admit)
 AHEAD_BRAKE = 6  # refusals in a row for missing articles only: the provider is in trouble, not the files
 AHEAD_FILES = 450  # files in line the look-ahead works on: a night's tries (about a minute each, the cap and the pace allow ~8 h of them)
@@ -6299,22 +6300,34 @@ class Runner:
                     for m in c.get("/api/v3/movie") or []:
                         f = m.get("movieFile") if isinstance(m, dict) else None
                         if f and f.get("path"):
-                            idx[arrs._local(f["path"])] = (i, m["id"])
+                            idx[arrs._local(f["path"])] = (i, m["id"], f.get("id"), f.get("sceneName"), f.get("originalFilePath"))
                 self.arr_index = (self.clock(), idx)
             hit = self.arr_index[1].get(clean_path(str(row["lib_path"])))
         if hit is None:
             return []
+        from . import qualify as Q
+        ident, orig = Q.identity(row), str(hit[4] or "").replace("\\", "/")
+        own = [str(hit[3] or ""), *((os.path.splitext(os.path.basename(orig))[0], os.path.basename(os.path.dirname(orig))) if orig else ())]
+        if good := [c for c in own if Q._has_group(c) and Q._matches(c, ident, strict=True)]:
+            return good  # the file record itself says it: no history call
         base = os.path.basename(str(row["lib_path"]))
         ev = arrs.radarrs[hit[0]].get("/api/v3/history/movie", movieId=hit[1])
+        # the event of this very file: by its file id where the event says one, else by the name it was imported under
         return [str(e.get("sourceTitle")) for e in ev or [] if isinstance(e, dict) and e.get("sourceTitle")
                 and str(e.get("eventType") or "").lower() in ("downloadfolderimported", "moviefolderimported")
-                and os.path.basename(str((e.get("data") or {}).get("importedPath") or "")) == base]
+                and ((e.get("data") or {}).get("fileId") not in (None, "") and str((e["data"]).get("fileId")) == str(hit[2])
+                     or (e.get("data") or {}).get("fileId") in (None, "")
+                     and os.path.basename(str((e.get("data") or {}).get("importedPath") or "")) == base)]
 
     def _torrent_names(self, row):
         with self.exact_mu:
             if self.clock() - self.tor_index[0] > EXACT_NAME_TTL:
                 cfg = torrent.load_cfg() or torrent.Cfg()
-                self.tor_index = (self.clock(), torrent.kept_names(cfg.torrent_dir))
+                idx: dict = {}
+                for d in (cfg.torrent_dir, TWIN_TORRENTS):  # the kept twins, and the reach scan's copies
+                    for size, names in torrent.kept_names(d).items():
+                        idx.setdefault(size, []).extend(n for n in names if n not in idx.get(size, ()))
+                self.tor_index = (self.clock(), idx)
             return list(self.tor_index[1].get(int(row.get("size") or 0), ()))
 
     def _par2_missed(self, id, sig, now) -> bool:

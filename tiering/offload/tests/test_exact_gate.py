@@ -208,15 +208,15 @@ def _named(w, **kw):
 
 
 class Radarr:
-    def __init__(self, lib, history, boom=False):
-        self.lib, self.history, self.boom, self.asked = lib, history, boom, []
+    def __init__(self, lib, history, boom=False, **file):
+        self.lib, self.history, self.boom, self.file, self.asked = lib, history, boom, file, []
 
     def get(self, path, **params):
         self.asked.append(path)
         if self.boom:
             raise RuntimeError("down")
         if path == "/api/v3/movie":
-            return [{"id": 7, "movieFile": {"path": self.lib}}, {"id": 8, "movieFile": {"path": "/other.mkv"}}]
+            return [{"id": 7, "movieFile": {"path": self.lib, "id": 55, **self.file}}, {"id": 8, "movieFile": {"path": "/other.mkv"}}]
         assert path == "/api/v3/history/movie" and params == {"movieId": 7}
         return self.history
 
@@ -230,8 +230,33 @@ def _arrs(w, client):
     w.runner.deps.arrs = lambda: Arrs()
 
 
-def _event(kind, source, imported=None):
-    return {"eventType": kind, "sourceTitle": source, "data": {"importedPath": imported} if imported else {}}
+def _event(kind, source, imported=None, file_id=None):
+    return {"eventType": kind, "sourceTitle": source,
+            "data": {**({"importedPath": imported} if imported else {}), **({"fileId": file_id} if file_id else {})}}
+
+
+def test_the_movie_file_record_names_it_before_any_history_call(tmp_path, monkeypatch):
+    for file in ({"sceneName": SCENE}, {"originalFilePath": f"Movie.2020.1080p.BluRay.x264-GRP/{SCENE}.mkv"},
+                 {"originalFilePath": "Movie.2020.1080p.BluRay.x264-GRP/x.mkv"}, {"sceneName": "Movie (2020) Bluray-1080p"}):
+        w = _w(tmp_path / str(len(file["originalFilePath"]) if "originalFilePath" in file else 0) / str(len(str(file))), monkeypatch)
+        row = _named(w)
+        c = Radarr(row["lib_path"], [_event("downloadFolderImported", "Movie.2020.1080p.BluRay.x264-HIST", "/x/" + os.path.basename(row["lib_path"]))], **file)
+        _arrs(w, c)
+        got = w.runner._exact_row(row)["release_name"]
+        if "Bluray-1080p" in str(file.get("sceneName")):
+            assert got.endswith("-HIST") and "/api/v3/history/movie" in c.asked  # no group in it: the history is asked
+        else:
+            assert got == SCENE and "/api/v3/history/movie" not in c.asked, file
+
+
+def test_the_history_event_is_the_one_of_the_files_own_id_where_it_says_one(tmp_path, monkeypatch):
+    w = _w(tmp_path, monkeypatch)
+    row = _named(w)
+    base = "/x/" + os.path.basename(row["lib_path"])
+    c = Radarr(row["lib_path"], [_event("downloadFolderImported", "Movie.2020.1080p.BluRay.x264-OLD", base, file_id=54),
+                                 _event("downloadFolderImported", SCENE, "/y/other-name.mkv", file_id=55)])
+    _arrs(w, c)
+    assert w.runner._exact_row(row)["release_name"] == SCENE
 
 
 def test_the_name_comes_from_the_arrs_import_history_and_is_kept(tmp_path, monkeypatch):
@@ -284,13 +309,18 @@ def test_the_name_comes_from_a_kept_torrent_of_exactly_the_size_and_nothing_else
     _torrent(d, SCENE, row["size"])
     _torrent(d, "Movie.2020.1080p.WEB-DL.x264-WRONGSIZE", row["size"] + 1)
     _torrent(d, "Other.Film.2020.1080p.BluRay.x264-OTHER", row["size"], multi=True)  # same size, another film
+    twins = tmp_path / "twins"
+    twins.mkdir()
+    _torrent(twins, "Movie.2020.1080p.BluRay.x264-TWIN", row["size"])
     (d / "broken.torrent").write_bytes(b"not bencode")
     t = sys.modules[type(w.runner).__module__].torrent  # the runner's own copy of the module
     monkeypatch.setattr(t, "load_cfg", lambda: t.Cfg(torrent_dir=str(d)))
+    monkeypatch.setattr(sys.modules[type(w.runner).__module__], "TWIN_TORRENTS", str(twins))
     _arrs(w, Radarr(row["lib_path"], []))
     with caplog.at_level(logging.DEBUG):
         got = w.runner._exact_row(row)
-    assert got["release_name"] == SCENE
+    assert got["release_name"] in (SCENE, "Movie.2020.1080p.BluRay.x264-TWIN")
+    assert "Movie.2020.1080p.BluRay.x264-TWIN" in w.runner.tor_index[1][row["size"]], "the second folder is read too"
     assert PASSKEY not in caplog.text and PASSKEY not in json.dumps(got) and "tracker" not in json.dumps(got)
     assert sorted(torrent.kept_names(str(d))[row["size"]]) == sorted([SCENE, "Other.Film.2020.1080p.BluRay.x264-OTHER"])
 
