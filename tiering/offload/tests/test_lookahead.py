@@ -13,7 +13,8 @@ sys.path.insert(0, HERE)
 sys.path.insert(0, os.path.join(HERE, "..", ".."))
 
 from fakes_intake import APIKEY  # noqa: E402
-from test_qualify import World as QWorld  # noqa: E402
+from fakes_intake import make_nzb  # noqa: E402
+from test_qualify import IDS, World as QWorld  # noqa: E402
 from test_runner import NIGHT, NOON, Q, World  # noqa: E402
 
 from tiering.offload import altmount as am  # noqa: E402
@@ -430,6 +431,7 @@ def test_a_no_exact_nzb_episode_is_kept_ahead_and_recorded_with_its_replacement_
     w.runner.join()
     assert ("m1", False) not in calls, "no second search"
     assert started == ["m1"] and w.state.kv["nzb_miss"].keys() == {"m1"}
+    assert w.state.kv["nzb_miss"]["m1"] == NOON, "the 7 days count from the look-up, not from the demote's turn"
     assert [e[1] for e in w.state.evlog if e[0] == "m1"] == ["qualify_failed"]
 
 
@@ -521,3 +523,26 @@ def test_the_kv_write_of_an_older_snapshot_never_lands_after_a_newer_one(tmp_pat
     t1.join(5)
     t2.join(5)
     assert w.state.kv["nzb_miss"] == {"a": 1.0, "b": 2.0}
+
+
+def test_an_nzb_that_vanished_after_a_fresh_mark_is_struck_and_the_next_listing_is_taken(tmp_path):
+    w = QWorld(tmp_path)
+    try:
+        ids2 = [f"two{i}@t" for i in range(len(IDS))]
+        second = make_nzb(ids2, seg_bytes=len(w.content) * 21 // 20 // len(IDS) + 1)
+        w.nz.releases["exact2"] = {"title": w.nz.releases["exact"]["title"], "nzb": second}
+        w.prim.ids.update(ids2)
+        w.sec.ids.update(ids2)
+        ix = _client(w, tmp_path)
+        assert _qualify(w, ix, ahead=True).ok
+        key = q._stat_mark(w.nzb, ns.Checker(w.prim.cfg()))
+        assert ix.kept_json(key)["t"] > 0
+        w.prim.ids.discard(IDS[10])  # taken down after the look-ahead
+        r = _qualify(w, _client(w, tmp_path))
+        assert not r.ok and r.reasons == ["missing_segments_primary"]
+        assert _client(w, tmp_path).kept_json(key)["t"] == 0, "the mark is ended"
+        again = _qualify(w, _client(w, tmp_path))
+        assert again.ok, again.reasons  # the first upload is struck: the next listing had its turn
+        assert open(again.fields["nzb_path"], "rb").read() != w.nzb
+    finally:
+        w.close()

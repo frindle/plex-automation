@@ -2492,6 +2492,13 @@ def _qualify(row: dict, noted: list, *, laps: list, reader, importer, indexers, 
             return fail(f"stat_{label}", f"stat_unavailable_{label}", kind=type(e).__name__)
         info = {"total": res["total"], "missing": res["missing"]}
         if res["missing"] or res["total"] == 0:
+            if label == "primary" and nzb_bytes and content_key(nzb_bytes) in skipped and res["missing"]:
+                # the nzb step went on on a fresh mark and the articles are gone now: the mark ends and the
+                # upload is struck as gone_nzb strikes it, so the next listing gets its turn
+                if kept_put:
+                    kept_put(_stat_mark(nzb_bytes, stat_primary), {"t": 0, "total": 0})
+                if res["total"] and res["missing"] / res["total"] >= MISSING_STRIKE_FRACTION:
+                    strike_upload(scoped(grabbed) if grabbed is not None else None, nzb_bytes, why="missing_segments_primary")
             return fail(f"stat_{label}", f"missing_segments_{label}", **info)
         steps[f"stat_{label}"] = {"ok": True, **info}
     now = clock()

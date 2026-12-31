@@ -434,7 +434,9 @@ def test_without_tag_or_keep_nothing_runs(world):
         bb.main(["--state", world.state], env=world.env, radarrs=[Radarr([])], db=world.db)
 
 
-def test_fetch_unpacks_a_gzip_body(monkeypatch):
+def test_fetch_unpacks_a_gzip_body(monkeypatch, _forget_lazy_imports):
+    from offload import born_batch as bb  # as the fixture does: no module-level import
+
     class R:
         def read(self):
             return bb.gzip.compress(b"<nzb></nzb>")

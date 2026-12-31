@@ -6124,13 +6124,13 @@ class Runner:
             return True
         return False
 
-    def _note_nzb_miss(self, db, id, row, q, bad, now) -> bool:
+    def _note_nzb_miss(self, db, id, row, q, bad, now, at=None) -> bool:
         # every listing was read and struck (for a week too): asking again sooner spends searches on them
         all_bad = list(q.reasons) == ["nzb_bad"] and (bad.get("nzb") or {}).get("partial") is False
         if not (all_bad or list(q.reasons) == ["no_exact_nzb"]):
             return False
         with self.mu:
-            self.nzb_miss[str(id)] = now
+            self.nzb_miss[str(id)] = at or now  # the 7 days count from the last real search
         self._kv_set_copy(db, "nzb_miss", self.nzb_miss)
         if not all_bad and self._replace_on() and row.get("kind") != "movie":
             # shortcut: whole movies wait (Penn 2026-12-28), until every format can be offloaded
@@ -6602,7 +6602,7 @@ class Runner:
                 q = types.SimpleNamespace(reasons=["no_exact_nzb"])
                 log.info("demote %s skipped: qualify failed: no_exact_nzb (found ahead)", id)
                 st.log_event(db, id, "qualify_failed", {"reasons": list(q.reasons)})
-                self._note_nzb_miss(db, id, row, q, {}, now)
+                self._note_nzb_miss(db, id, row, q, {}, now, at=v[2])
                 return
             # a peek: qualify takes its own count at its whole-file read. With that read switched
             # off no qualify makes one (a row is proven by its PAR2 or refused), so a counter the
