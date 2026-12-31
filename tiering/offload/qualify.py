@@ -345,17 +345,21 @@ def _matches(rel_title: str, ident: dict, strict: bool = False, imdb: int | None
                          strict=strict, year_slack=slack)
 
 
-def _enough_for(row: dict, ident: dict):
+def _enough_for(row: dict, ident: dict, indexers=None):
     """When the primary indexer's answer settles a search of ``row``: it lists the row's own release
     by name and a candidate of the quality floor or better under another name (what the exact-NZB
     and restore steps read). A listing of the own name alone may be our own upload, which restore
-    excludes, so then the backup indexers are asked too."""
+    excludes, so then the backup indexers are asked too. With ``indexers`` (qualify's own search, which
+    the exact-NZB step reads) the own-name listing must be one that step can take (``_takeable``)."""
     name, floor = release_name_of(row), resolution_floor(source_resolution(row))
+
+    def named(r) -> bool:
+        return _same_name(r.title, name) if indexers is None else _takeable(indexers, r, name, int(row.get("size") or 0))
 
     def enough(rels) -> bool:
         ok = [r for r in rels if _matches(r.title, ident, getattr(r, "no_id", False), getattr(r, "imdb", None))
               and not getattr(r, "fallback", False)]
-        return (any(_same_name(r.title, name) for r in ok)
+        return (any(named(r) for r in ok)
                 and any(r.resolution >= floor and not _same_name(r.title, name) for r in ok))
     return enough
 
@@ -1093,6 +1097,15 @@ def _same_name(title: str, name: str) -> bool:
     return _clean(title) == _clean(name) or _nz_clean(title) == _nz_clean(name)
 
 
+def _takeable(indexers, rel, name: str, local_size: int | None) -> bool:
+    """Is ``rel`` a listing named like the release that the exact-NZB step can take: its size within the
+    sane ratio of ours, and not struck? Only such a one lets a search stop before the backup indexers
+    (a wrong-size or struck listing on the primary hid a healthy one on a backup)."""
+    is_bad = getattr(indexers, "is_bad", None)
+    return (_same_name(rel.title, name) and size_in_ratio(getattr(rel, "size", 0), local_size)
+            and not (is_bad and is_bad(rel)))
+
+
 def _named_listings(indexers, name: str, local_size: int | None) -> list:
     """Listings named like ``name`` found by searching the indexers for the name itself, or []
     (also when they cannot be asked: the id search already gave the verdict). Best effort."""
@@ -1101,7 +1114,7 @@ def _named_listings(indexers, name: str, local_size: int | None) -> list:
         return []
     try:
         found = ask(re.sub(r"[ ._]+", " ", bare_name(name)).strip(),
-                    enough=lambda rels: any(_same_name(r.title, name) for r in rels))
+                    enough=lambda rels: any(_takeable(indexers, r, name, local_size) for r in rels))
         return list(_find_exact(found, name, local_size))
     except _ERRORS:
         return []
@@ -1894,7 +1907,7 @@ def _qualify(row: dict, noted: list, *, laps: list, reader, importer, indexers, 
     def searched():
         """The one search of this qualify, shared by the exact-NZB and restore steps."""
         if not memo:
-            memo.append(timed("search", _search, indexers, identity(row), _enough_for(row, identity(row)), False,
+            memo.append(timed("search", _search, indexers, identity(row), _enough_for(row, identity(row), indexers), False,
                               int(row.get("season_wait") or 0)))
         return memo[0]
 
