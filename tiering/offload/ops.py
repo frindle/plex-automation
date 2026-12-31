@@ -2727,8 +2727,8 @@ def _articles_gone(db, id, row) -> bool:
     try:
         ok, gone = float(row.get("last_stat_ok_ts") or 0), False
         for e in st.events(db, id):  # oldest first
-            if e["kind"] == "offloaded":
-                gone = False  # a new upload: new articles
+            if e["kind"] in ("offloaded", "articles_back", "lost_recovered"):
+                gone = False  # a new upload: new articles; or a later look found the pieces there again
             elif e["kind"] == "articles_gone" and float(e["ts"]) > ok:
                 gone = True
         return gone

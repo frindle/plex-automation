@@ -2184,14 +2184,43 @@ class Runner:
         run_weekly(only=) writes no report and no attempts file and the cursor is the worker's, so
         the two runs share only rows (guarded writes of the same fields) and the backup list."""
         now = self.clock()
-        ids = {r["id"] for r in self.state.list_files(db, "offloaded")
-               if str(r.get("rating_key")) == str(rk) and now - float(r.get("last_check_ts") or 0) > PAGE_CHECK_FRESH}
+        mine = [r for s in ("offloaded", "promoting") for r in self.state.list_files(db, s)
+                if str(r.get("rating_key")) == str(rk)]
+        # a loss a check already confirmed (and handed on) waits for no new STAT, and is not handed on again
+        known = {r["id"] for r in mine if self._page_known(db, r) and self._head_start(r["id"])}
+        if known:
+            log.info("play-screen open: %d row(s) with a known loss, the rebuild is prepared now", len(known))
+        ids = {r["id"] for r in mine if r["state"] == "offloaded" and r["id"] not in known
+               and now - float(r.get("last_check_ts") or 0) > PAGE_CHECK_FRESH}
         if not ids:
             return False
         log.info("play-screen open: checking %d offloaded row(s) now", len(ids))
         self.deps.weekly(db, only=ids,
                          lost_hook=lambda lost, info: self._on_lost(db, lost, info, page=True))
         return True
+
+    def _page_known(self, db, r) -> bool:
+        """A check confirmed pieces of this row gone and nothing found them again since; no swap runs or
+        waits for it, and no backup could take over (that swap stays the STAT's to start, as before)."""
+        return (ops._articles_gone(db, r["id"], r) and r["id"] not in self.night_swaps
+                and not (r["state"] == "offloaded" and self._replace_on() and self._page_backup(db, r)))
+
+    def _head_start(self, id) -> bool:
+        """A play-screen open starts a lost file's restore with the live rebuild now, as if the player already
+        waited. True when it runs. Only a few at once, never a row a test owns (the test measures its own
+        start), and never while anybody plays anything, a test's play too: the GPU and the line are theirs.
+        A viewer who comes later is given way to (`_urgent`)."""
+        if (len(self.page_fix) >= PAGE_FIX_MAX or self.live_rks or self._watched_running(but=id)
+                or _test_row(id) or self.test_marked.get(id, {}).get("row")):
+            return False
+        self.page_fix.add(id)  # without it a gone chunk fails the row: nobody watches it yet
+        try:
+            self._want({"id": id, "ts": self.clock(), "page": True})
+        except Exception as e:  # noqa: BLE001  # no thread: the caller's flow still has the row
+            log.warning("head start of %s failed: %s", id, type(e).__name__)
+        if id not in self.promote_running:  # no promote started: none will take it out again
+            self.page_fix.discard(id)
+        return id in self.page_fix
 
     # ---- lost files and the automatic re-download
 
@@ -2403,16 +2432,8 @@ class Runner:
         """`page`: somebody just opened the play screen of a lost file no backup took over. Its restore
         with the live rebuild starts now, as if the player already waited: a head start on the play button."""
         if page and not info.get("provider_trouble") and len(lost) <= self.cfg.redownload_max:
-            for id in [lr["id"] for lr in lost]:  # first: the re-download flow leaves a watched row alone
-                if len(self.page_fix) >= PAGE_FIX_MAX:
-                    break
-                self.page_fix.add(id)  # without it a gone chunk fails the row: nobody watches it yet
-                try:
-                    self._want({"id": id, "ts": self.clock(), "page": True})
-                except Exception as e:  # noqa: BLE001  # no thread: the row still goes to the flow below
-                    log.warning("head start of %s failed: %s", id, type(e).__name__)
-                if id not in self.promote_running:  # no promote started: none will take it out again
-                    self.page_fix.discard(id)
+            for lr in lost:  # first: the re-download flow leaves a watched row alone
+                self._head_start(lr["id"])
         rd = self.redownloader()
         if rd is None:
             for lr in lost:
