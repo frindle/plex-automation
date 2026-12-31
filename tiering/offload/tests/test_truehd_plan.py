@@ -457,3 +457,12 @@ def test_a_quiet_interval_does_not_send_the_truehd_blocks_back_to_the_whole_enco
     S, _log, rep = plan(tmp_path, monkeypatch, orig, donor)
     assert S is not None and thd in [t["number"] for t, _i in S.aux_enc] and S.aux_blocks, rep
 
+
+
+def test_an_end_that_cannot_be_joined_is_refused_before_any_sound_is_made(tmp_path, monkeypatch, av1_ffmpeg):
+    """each refused end is another try one cue on: with the sound encoded first a viewer waited 197 s for 15 of them (Turbo)"""
+    orig, donor = files(tmp_path, monkeypatch, FIVE_ONE % 0.3)
+    real = st.junction_at_b
+    monkeypatch.setattr(st, "junction_at_b", lambda *a, **k: (*real(*a, **k)[:3], "the end cannot be joined"))
+    S, log, rep = plan(tmp_path, monkeypatch, orig, donor)
+    assert S is None and "the end cannot be joined" in json.dumps(rep) and log == []
