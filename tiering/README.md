@@ -4,7 +4,7 @@ Nightly Unraid User Script with two phases that share one nightly cap (`PHASES`,
 - **evict**: moves what keeps disk1 awake (the data of every torrent that is not paused, plus `EVICT_HOT_ROOTS`) from disk1 to disk2, so disk1 can spin down;
 - **fill**: moves the least-recently-opened media from disk2/disk3 to disk1 until disk1 is ~98% full. Data of seeding or queued torrents stays where it is.
 
-disk1 = glacier, disk2 = warm (seeding, hot data), disk3 stays empty and asleep until disk2 fills. Up-moves (Unspin) and cache-to-array down-moves (Mover Tuning) are separate plugins; this only does glacier.
+disk1 = glacier, disk2 = warm (seeding, hot data), disk3 stays empty and asleep until disk2 fills. These are today's roles. When the disk swap makes disk3 the active disk (and later disk4), the roles move with the wrapper's exports (`GLACIER`, `GLACIER_DISKS`, `SRC_DISKS`, `EVICT_TO`) and the webhook's `GLACIER_COLD_DISKS` follows ("disk1 disk2", then "disk1 disk2 disk3"); the new active disk must also join `TIERING_PATH_MAP`, `TIERING_GATE_PATH_MAP` and `TIERFS_STUB_ROOTS` before offload goes on. Up-moves (Unspin) and cache-to-array down-moves (Mover Tuning) are separate plugins; this only does glacier.
 
 Dry run unless called with `--apply`. Pure bash plus stock Unraid tools (rsync, find, awk, sort, sha256sum, fuser/lsof, curl). No python3 on the host.
 
