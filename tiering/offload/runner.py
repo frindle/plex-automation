@@ -1553,6 +1553,7 @@ class Runner:
         self.gone_next: dict = {}  # id -> when its missing L is looked up in the arrs again
         self.only_follow: dict = {}  # path -> allowlist entry it descends from (state.note_only_follow)
         self.replacing: set = set()  # rows a slow replacement is still loading for (slowpull.open_rows)
+        self.two_names: set = set()  # ids the pass would offload but for a second hard link (seededout)
         self.heartbeat_path = cfg.db + ".heartbeat"
         self.classgate = classgate.ClassGate(
             cfg.path_map, lambda i: bool(self.test_marked.get(i, {}).get("row") or _test_row(i))
@@ -6819,8 +6820,11 @@ class Runner:
                 log.warning("demote %s skipped: cannot stat L (%s)", id, type(e).__name__)
                 return
             if os.path.islink(disk) or ls.st_nlink != 1:
+                if not os.path.islink(disk):
+                    self.two_names.add(id)  # wanted for offload, held back by a second name: seededout frees it
                 log.info("demote %s skipped: L is a symlink or has other hardlinks", id)
                 return
+            self.two_names.discard(id)
             why = self.deps.rebuild_blockers(disk) if self.deps.rebuild_blockers else None
             if why:
                 # offloaded, a lost stretch of it could not be rebuilt seamlessly: it stays local

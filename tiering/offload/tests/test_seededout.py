@@ -1,4 +1,5 @@
 import os
+import re
 import threading
 from types import SimpleNamespace
 
@@ -48,11 +49,14 @@ def env(tmp_path, monkeypatch):
     monkeypatch.setattr(so, "BIG", 10)
     monkeypatch.setattr(so, "MIN_LISTED", 1)
     monkeypatch.setattr(so, "KEEP_TOP", 0)
-    cfg = SimpleNamespace(path_map=[("/data/Media", str(tmp_path / "disk1/data/Media"))],
-                          gate_path_map=[(str(tmp_path / "disk1/data/Media"), "/data/Media")], db=str(tmp_path / "t.db"))
+    monkeypatch.setattr(so, "DL_ROOT", re.compile(re.escape(str(tmp_path.resolve())) + r"/disk\d+/data/Downloads/"))
+    tmp_path = tmp_path.resolve()
+    cfg = SimpleNamespace(path_map=[("/data/Media", str(tmp_path / f"disk{n}/data/Media")) for n in (1, 2)],
+                          gate_path_map=[(str(tmp_path / f"disk{n}/data/Media"), "/data/Media") for n in (1, 2)], db=str(tmp_path / "t.db"))
     db = st.open_db(cfg.db)
     for d in ("Media", "Downloads"):
-        (tmp_path / "disk1/data" / d).mkdir(parents=True)
+        for n in (1, 2):
+            (tmp_path / f"disk{n}/data" / d).mkdir(parents=True)
     alerts = []
 
     class E(SimpleNamespace):
@@ -71,8 +75,8 @@ def env(tmp_path, monkeypatch):
             self.d.listed["h-" + name] = t
             return lib, dl
 
-        def run(self):
-            return so.run_once(cfg, db, lambda r: True, self.d, lambda *a, **k: alerts.append((a, k)), threading.Event(), sleep=lambda s: None)
+        def run(self, two=None):
+            return so.run_once(cfg, db, lambda r: True, self.d, lambda *a, **k: alerts.append((a, k)), threading.Event(), sleep=lambda s: None, two=two)
 
     return E(d=Fake({}), db=db, alerts=alerts, cfg=cfg)
 
@@ -155,3 +159,90 @@ def test_the_top_uploaders_stay(env, monkeypatch):
     env.movie("k.mkv", total_uploaded=900)
     env.movie("l.mkv", total_uploaded=5)
     assert env.run() == 1 and env.d.removed == ["h-l.mkv"]
+
+
+def test_the_rows_and_library_files_are_read_again_right_before_a_removal(env):
+    env.movie("n.mkv")
+    env.d.listed["h-n.mkv"]["_hook"] = True
+    real = env.d._call
+
+    def call(m, *a):
+        if a and a[0].get("id"):  # the second look, one torrent
+            env.db.execute("UPDATE files SET state='offloading' WHERE id='n.mkv'")
+            env.db.commit()
+        return real(m, *a)
+
+    env.d._call = call
+    assert env.run() == 0 and env.d.removed == []
+
+
+def test_a_library_file_that_lost_its_second_name_before_the_removal_stays(env):
+    lib, dl = env.movie("o.mkv")
+    real = env.d._call
+
+    def call(m, *a):
+        if a and a[0].get("id"):
+            os.unlink(dl)  # the library file now has one name; the torrent's file is gone
+        return real(m, *a)
+
+    env.d._call = call
+    assert env.run() == 0 and env.d.removed == []
+
+
+def test_a_path_on_two_disks_is_not_judged(env, tmp_path):
+    lib, dl = env.movie("p.mkv")
+    (tmp_path / "disk2/data/Downloads/p.mkv").write_bytes(b"x" * 100)
+    assert env.run() == 0 and env.d.removed == []
+
+
+def test_a_downloads_path_through_a_symlink_or_outside_downloads_stays(env, tmp_path, monkeypatch):
+    lib, dl = env.movie("q.mkv")
+    assert env.run() == 1
+    real = tmp_path / "disk1/data/Downloads/real"
+    real.mkdir()
+    lib, dl = env.movie("r.mkv")
+    os.rename(dl, real / "r.mkv")
+    os.symlink(real, tmp_path / "disk1/data/Downloads/lnk")
+    env.d.listed["h-r.mkv"]["files"][0]["path"] = "lnk/r.mkv"
+    env.d.listed["h-r.mkv"]["_paths"] = [str(real / "r.mkv")]
+    assert env.run() == 0
+    os.rename(real / "r.mkv", dl)
+    env.d.listed["h-r.mkv"]["files"][0]["path"] = "r.mkv"
+    monkeypatch.setattr(so, "DL_ROOT", re.compile("/nowhere/"))
+    assert env.run() == 0
+
+
+def test_a_cross_seeded_file_stays(env):
+    lib, dl = env.movie("s.mkv")
+    env.d.listed["h-other"] = dict(env.d.listed["h-s.mkv"], label="", seeding_time=0, files=[{"path": "s.mkv", "size": 100}])
+    assert env.run() == 0 and env.d.removed == []
+    env.d.listed["h-other"]["files"] = [{"path": "t.mkv", "size": 100}]
+    os.link(lib, lib.parent.parent / "Downloads" / "t.mkv")  # the same inode under another name
+    assert env.run() == 0 and env.d.removed == []
+
+
+def test_only_files_the_runner_wants_to_offload_go(env):
+    env.movie("u.mkv")
+    assert env.run(two=set()) == 0 and env.d.removed == []
+    two = {"u.mkv"}
+    assert env.run(two=two) == 1 and not two
+
+
+def test_a_small_video_that_is_not_a_library_file_keeps_the_torrent(env, tmp_path):
+    env.movie("v.mkv")
+    (tmp_path / "disk1/data/Downloads/extra.mkv").write_bytes(b"e")
+    env.d.listed["h-v.mkv"]["files"].append({"path": "extra.mkv", "size": 1})
+    assert env.run() == 0
+    env.d.listed["h-v.mkv"]["files"][1]["path"] = "readme.txt"
+    assert env.run() == 1
+
+
+def test_a_library_file_on_the_second_disk_is_found(env, tmp_path):
+    lib = tmp_path / "disk2/data/Media/w.mkv"
+    lib.write_bytes(b"x" * 100)
+    dl = tmp_path / "disk2/data/Downloads/w.mkv"
+    os.link(lib, dl)
+    st.upsert(env.db, {"id": "w", "lib_path": "/data/Media/w.mkv", "size": 100, "state": "whole"})
+    env.d.listed["h-w"] = {"label": "radarr", "save_path": "/data/Downloads", "progress": 100, "is_finished": True,
+                           "seeding_time": 30 * DAYS, "files": [{"path": "w.mkv", "size": 100}], "_paths": [str(dl)]}
+    assert env.run() == 1
