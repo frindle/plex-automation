@@ -34,6 +34,9 @@ KEEP_STATE_DAYS = 4
 # Something failed, or a person must act. Dynamic kinds in the tiering code are listed expanded:
 # {promote,demote}_{failed,lock_held} and auto_switch_{no_player_control,no_restore_path,mapping_failed,unconfirmed}.
 ERROR_KINDS = frozenset({
+    'seeded_out_stopped',
+    'swap_proof_failed', 'swap_proof_missing', 'swap_proof_no_undo', 'swap_proof_undo_refused', 'swap_unproven',
+    'swap_queue_halt', 'swap_queue_plan', 'swap_queue_quality', 'swap_upload_lost',
     'altmount_suspect', 'altmount_unreachable',
     'arr_detach_unrecorded', 'arr_detached_stuck', 'arr_guard_unmatched', 'arr_import_stuck',
     'auto_switch_mapping_failed', 'auto_switch_no_player_control', 'auto_switch_no_restore_path',
@@ -64,6 +67,16 @@ ERROR_KINDS = frozenset({
 
 # What the owner reads for each error kind in the email (no id, title, path or reason ever goes in these).
 PHRASES = {
+    'seeded_out_stopped': "automatic removal of seeded-out torrents stopped itself: a check after a removal failed",
+    'swap_proof_failed': "a replaced file failed its check and the original was put back",
+    'swap_proof_missing': "a replaced file has pieces no Usenet provider holds (the original stays)",
+    'swap_proof_no_undo': "a replaced file failed its check and the original could not be put back by itself",
+    'swap_proof_undo_refused': "a replaced file failed its check and putting the original back was refused",
+    'swap_unproven': "a replaced file is still unproven 10 days after the swap (the original stays)",
+    'swap_queue_halt': "the replacement queue stopped itself",
+    'swap_queue_plan': "the plan of the replacement queue cannot be read",
+    'swap_queue_quality': "the quality of a replaced file could not be set in Radarr or Sonarr",
+    'swap_upload_lost': "a replaced file's release disappeared from Usenet",
     'altmount_suspect': "AltMount failed an upload our own checks passed (title skipped tonight, not retried)",
     'altmount_unreachable': "AltMount could not be reached during the nightly offload (runner retried)",
     'arr_detach_unrecorded': "a title was detached from its arr but the detach was not recorded (runner dropped the tracking)",
@@ -129,6 +142,7 @@ PHRASES = {
 # Done, recovered, by design, or retrying on its own.
 INFO_KINDS = frozenset({
     'alert_test',
+    'swap_proof_partial',  # one provider lacks articles, another has them: the original stays and the proof is tried again
     'needs_you_closed',
     'auto_switch',
     'background_replace', 'background_replace_failed',  # a failed try changes nothing and is retried in 6 hours
