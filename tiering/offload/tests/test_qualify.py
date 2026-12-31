@@ -233,6 +233,47 @@ def test_a_saved_list_sends_one_qualify_to_the_site_once(tmp_path):
         assert asked[0] == asked[1] > 1
 
 
+class _TwoSites:
+    """``search_name`` as the client runs it: the second site is asked only while ``enough`` is false."""
+
+    def __init__(self, one, two, struck=()):
+        self.one, self.two, self.struck, self.asked = one, two, struck, 0
+
+    def is_bad(self, rel):
+        return rel.guid in self.struck
+
+    def search_name(self, text, enough=None):
+        self.asked = 1 if enough(self.one) else 2
+        return self.one + self.two * (self.asked - 1)
+
+
+def _untakeable(size, struck):
+    """Site one lists our name in a way the exact step cannot take, and another release; site two has a good one."""
+    name = SAVED_ROW["release_name"]
+    bad, good = nz.Release(name, "g1", size, "one", 1080), nz.Release(name, "g2", 1040, "two", 1080)
+    other = nz.Release("Movie.2020.1080p.WEB-DL-A", "o", 900, "one", 1080)
+    return {**SAVED_ROW, "size": 1000}, bad, good, other, _TwoSites([bad, other], [good], struck)
+
+
+UNTAKEABLE = pytest.mark.parametrize("size,struck", [(620, ()), (1000, ("g1",))])  # the size of another cut; an upload already struck
+
+
+@UNTAKEABLE
+def test_a_listing_of_our_name_that_cannot_be_taken_does_not_end_the_search_by_id_at_the_first_site(size, struck):
+    row, bad, good, other, ix = _untakeable(size, struck)
+    enough = q._enough_for(row, q.identity(row), ix)
+    assert enough([good, other]) and not enough([bad, other])
+    assert q._enough_for(row, q.identity(row))([bad, other]), "a search no exact step reads ends as before"
+
+
+@UNTAKEABLE
+def test_a_listing_of_our_name_that_cannot_be_taken_does_not_end_the_search_by_name_at_the_first_site(size, struck):
+    row, bad, good, other, ix = _untakeable(size, struck)
+    assert good in q._named_listings(ix, row["release_name"], 1000) and ix.asked == 2
+    ix.one = [good]
+    assert q._named_listings(ix, row["release_name"], 1000) == [good] and ix.asked == 1, "a good one still ends it"
+
+
 def test_4k_source_tries_every_4k_alternative_before_1080p():
     # the 1080p name differs from ours and the 4K one shares it: resolution still wins
     s, ix = idx(("Movie.2020.1080p.WEB-DL-OTHER", make_nzb(["hd@t"])),

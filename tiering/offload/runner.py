@@ -6279,9 +6279,9 @@ class Runner:
 
     def _exact_names(self, row) -> list:
         """The names an admitted movie whose own has no release group may have been released under (at most
-        EXACT_NAMES, each with a group and fitting title and year), best first: the movie file's own record, Radarr's
-        import event of this file, a kept .torrent of exactly its size, the name before a rename, a grab of about its
-        size. Computed on demand and kept in memory; nothing is written to the row."""
+        EXACT_NAMES, each with a group), best first: the movie file's own record, Radarr's import event of this file, a
+        kept .torrent of exactly its size; then, only with a fitting title and year, the name before a rename and a grab
+        of about its size. Computed on demand and kept in memory; nothing is written to the row."""
         from . import qualify as Q
         if not self.classgate or row.get("kind") != "movie" or row["id"] not in self.classgate.extra \
                 or Q._has_group(Q.release_name_of(row)):
@@ -6299,8 +6299,9 @@ class Runner:
             except Exception as e:  # noqa: BLE001
                 log.info("release name lookup failed: %s", type(e).__name__)
                 mid, done = [], False
-            for c in (*first, *mid, *later):
-                if c not in names and Q._has_group(c) and Q._matches(c, ident, strict=True):
+            bound = (*first, *mid)  # this very file's (its record, its import, a torrent of exactly its size): a year or title off drops none
+            for c in (*bound, *later):
+                if c not in names and Q._has_group(c) and (c in bound or Q._matches(c, ident, strict=True)):
                     names.append(c)
             hit = (self.clock(), names[:EXACT_NAMES])
             if done:
@@ -6344,7 +6345,8 @@ class Runner:
         from . import qualify as Q
         ident, orig = Q.identity(row), str(hit[4] or "").replace("\\", "/")
         own = [str(hit[3] or ""), *((os.path.splitext(os.path.basename(orig))[0], os.path.basename(os.path.dirname(orig))) if orig else ())]
-        if good := [c for c in own if Q._has_group(c) and Q._matches(c, ident, strict=True)]:
+        own = [c for c in own if Q._has_group(c)]
+        if good := [c for c in own if Q._matches(c, ident, strict=True)]:
             return good, []  # the file record itself says it: no history call
         base, size = os.path.basename(str(row["lib_path"])), int(row.get("size") or 0)
         ev = [e for e in arrs.radarrs[hit[0]].get("/api/v3/history/movie", movieId=hit[1]) or [] if isinstance(e, dict)]
@@ -6355,7 +6357,7 @@ class Runner:
                  and data(e).get("fileId") not in (None, "") and str(data(e)["fileId"]) == str(hit[2])]
         by_base = [e for e in ev if kind(e) in ("downloadfolderimported", "moviefolderimported")
                    and data(e).get("fileId") in (None, "") and os.path.basename(str(data(e).get("importedPath") or "")) == base]
-        first = [str(e["sourceTitle"]) for e in by_id + by_base if e.get("sourceTitle")]
+        first = own + [str(e["sourceTitle"]) for e in by_id + by_base if e.get("sourceTitle")]
         before = []  # a rename's old name: its file stem, then its folder
         for e in ev:
             if kind(e) == "moviefilerenamed" and mine(e):

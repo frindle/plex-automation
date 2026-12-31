@@ -273,12 +273,45 @@ def test_the_name_comes_from_the_arrs_import_history_and_is_kept(tmp_path, monke
     assert w.runner._exact_row(row)["release_name"] == SCENE and len(c.asked) == n, "kept in memory"
 
 
-def test_a_name_that_does_not_fit_the_title_and_year_or_has_no_group_is_not_used(tmp_path, monkeypatch):
-    for source in ("Other.Film.2020.1080p.BluRay-GRP", "Movie.2018.1080p.BluRay-GRP", "Movie (2020) Bluray-1080p"):
-        w = _w(tmp_path / hashlib.sha1(source.encode()).hexdigest()[:8], monkeypatch)
+def test_a_rename_or_grab_name_must_fit_the_title_and_year_and_no_name_goes_without_a_group(tmp_path, monkeypatch):
+    w = _w(tmp_path, monkeypatch)
+    row = _named(w)
+    _arrs(w, Radarr(row["lib_path"], [_ev("grabbed", "Movie.2018.1080p.BluRay.x264-GRAB", size=row["size"]),
+                                 _ev("movieFileRenamed", fileId=55, sourceRelativePath="Other.Film.2020.1080p.BluRay.x264-OLD.mkv"),
+                                 _event("downloadFolderImported", GROUPLESS, file_id=55)]))
+    assert w.runner._exact_row(row) == row
+
+
+def _bound(tmp_path, monkeypatch, source):
+    """The names a movie gets when ``source`` alone names this very file, once with the year of another release date and
+    once with the title of another country."""
+    for n, off in enumerate(("Movie.2018.1080p.BluRay.x264-GRP", "Ein.Film.2020.1080p.BluRay.x264-GRP")):
+        w = _w(tmp_path / str(n), monkeypatch)
+        mod = sys.modules[type(w.runner).__module__]  # the runner's own copy of the module
         row = _named(w)
-        _arrs(w, Radarr(row["lib_path"], [_event("downloadFolderImported", source, "/x/" + os.path.basename(row["lib_path"]))]))
-        assert w.runner._exact_row(row) == row, source
+        d = tmp_path / str(n) / "torrents"
+        d.mkdir()
+        monkeypatch.setattr(mod.torrent, "load_cfg", lambda d=d: mod.torrent.Cfg(torrent_dir=str(d)))
+        monkeypatch.setattr(mod, "TWIN_TORRENTS", str(d / "none"))
+        if source == "torrent":
+            _torrent(d, off, row["size"])
+        c = Radarr(row["lib_path"], [_event("downloadFolderImported", off, file_id=55)] if source == "import" else [],
+                   **({"originalFilePath": f"{off}/x.mkv"} if source == "record" else {}))
+        _arrs(w, c)
+        assert w.runner._exact_names(row) == [off], (source, off)
+        assert "/api/v3/history/movie" in c.asked, "a record that fits only by its group still has the history asked"
+
+
+def test_the_files_own_record_names_it_whatever_the_title_and_year(tmp_path, monkeypatch):
+    _bound(tmp_path, monkeypatch, "record")
+
+
+def test_the_import_event_of_the_files_own_id_names_it_whatever_the_title_and_year(tmp_path, monkeypatch):
+    _bound(tmp_path, monkeypatch, "import")
+
+
+def test_a_kept_torrent_of_exactly_the_size_names_it_whatever_the_title_and_year(tmp_path, monkeypatch):
+    _bound(tmp_path, monkeypatch, "torrent")
 
 
 def test_only_an_admitted_movie_without_a_group_is_looked_up(tmp_path, monkeypatch):
@@ -308,7 +341,7 @@ def test_the_name_comes_from_a_kept_torrent_of_exactly_the_size_and_nothing_else
     d.mkdir()
     _torrent(d, SCENE, row["size"])
     _torrent(d, "Movie.2020.1080p.WEB-DL.x264-WRONGSIZE", row["size"] + 1)
-    _torrent(d, "Other.Film.2020.1080p.BluRay.x264-OTHER", row["size"], multi=True)  # same size, another film
+    _torrent(d, "Other.Film.2020.1080p.BluRay.x264-OTHER", row["size"], multi=True)  # another title: the exact size binds it
     twins = tmp_path / "twins"
     twins.mkdir()
     _torrent(twins, "Movie.2020.1080p.BluRay.x264-TWIN", row["size"])
@@ -319,7 +352,7 @@ def test_the_name_comes_from_a_kept_torrent_of_exactly_the_size_and_nothing_else
     _arrs(w, Radarr(row["lib_path"], []))
     with caplog.at_level(logging.DEBUG):
         got = w.runner._exact_row(row)
-    assert got["release_name"] in (SCENE, "Movie.2020.1080p.BluRay.x264-TWIN")
+    assert sorted(w.runner._exact_names(row)) == sorted([SCENE, "Other.Film.2020.1080p.BluRay.x264-OTHER", "Movie.2020.1080p.BluRay.x264-TWIN"])
     assert "Movie.2020.1080p.BluRay.x264-TWIN" in w.runner.tor_index[1][row["size"]], "the second folder is read too"
     assert PASSKEY not in caplog.text and PASSKEY not in json.dumps(got) and "tracker" not in json.dumps(got)
     assert sorted(torrent.kept_names(str(d))[row["size"]]) == sorted([SCENE, "Other.Film.2020.1080p.BluRay.x264-OTHER"])
