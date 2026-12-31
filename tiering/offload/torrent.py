@@ -566,12 +566,27 @@ ARR_LABELS = {"radarr", "sonarr", "radarr-upgrade", "radarr-upgrade-recent", "so
 LIBRARY_ROOT = "/data/Media"  # Deluge's name for the library: a torrent saved there seeds from the library itself
 
 
-def disk_of(path, gate_pairs):
-    """A path in Deluge's namespace as a disk path (the reverse of runner.gate_path), None when no entry covers it."""
+def disk_candidates(path, gate_pairs):
+    """Every disk path a path in Deluge's namespace can have. The pairs name the library only ('/mnt/disk1/data/Media' for
+    '/data/Media'); the other shares lie beside it on the same disk, so the common tail of a pair is cut ('/mnt/disk1'
+    for '') and every disk is a candidate."""
+    out = []
     for disk, deluge in gate_pairs:
-        if path == deluge or path.startswith(deluge + "/"):
-            return disk + path[len(deluge):]
-    return None
+        dc, vc = disk.strip("/").split("/"), deluge.strip("/").split("/")
+        k = 0
+        while k < min(len(dc), len(vc)) and dc[-1 - k] == vc[-1 - k]:
+            k += 1
+        droot, vroot = "".join("/" + x for x in dc[:len(dc) - k]), "".join("/" + x for x in vc[:len(vc) - k])
+        if path == vroot or path.startswith(vroot + "/"):
+            c = droot + path[len(vroot):]
+            if c not in out:
+                out.append(c)
+    return out
+
+
+def disk_of(path, gate_pairs, exists=os.path.lexists):
+    """The disk path of a path in Deluge's namespace: the first disk that has it, else None."""
+    return next((c for c in disk_candidates(path, gate_pairs) if exists(c)), None)
 
 
 def torrent_of_file(path, torrents, gate_pairs):

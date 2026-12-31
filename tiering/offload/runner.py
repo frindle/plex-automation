@@ -7079,6 +7079,8 @@ class Runner:
             threading.Thread(target=slowpull.forever, args=(self.cfg, self.stop), daemon=True).start()
             from . import swapqueue  # idles without /state/swap-queue/plan.json
             threading.Thread(target=swapqueue.forever, args=(self.cfg, self.stop), daemon=True).start()
+            from . import seededout  # torrents that seeded out and hold a library file's second name
+            threading.Thread(target=seededout.forever, args=(self,), daemon=True).start()
         if self.cfg.apply:  # a look-ahead of its own, never joined: a stop does not wait for it
             threading.Thread(target=self._ahead_forever, daemon=True).start()
         while not self.stop.is_set():
