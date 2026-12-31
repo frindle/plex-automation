@@ -35,6 +35,9 @@ TRIES = 3
 HALT_AFTER = 3  # failed imports in a row (different movies)
 IDLE_S = 60.0
 LISTINGS = 3
+DISK1 = "/mnt/disk1/"
+LATER_S = 3600  # a swap that was deferred, a quality that was not set
+QUALITY_TRIES = 3
 
 
 def norm(s) -> str:
@@ -79,6 +82,18 @@ class Live:
             g = self.gate(p)
             return "" if g == "free" else f"a torrent seeds from this very file, or Deluge did not answer ({g})"
         return "the file was not found on a disk"
+
+    def multi(self, row) -> str:
+        """A file on disk1 with more than one name (a torrent or a download shares it) is left out."""
+        from . import paths
+        for p in paths.disk_paths(row["lib_path"], self.cfg.path_map):
+            try:
+                n = os.lstat(p).st_nlink
+            except OSError:
+                continue
+            if n != 1 and p.startswith(DISK1) and not os.path.islink(p):
+                return f"on disk1 with {n} names (a torrent or a download shares it): left out"
+        return ""
 
     def idle(self, row) -> bool:
         from . import slowpull
@@ -146,12 +161,76 @@ class Live:
         return born_batch._fetch(r["downloadUrl"], r.get("guid"))
 
     def run(self, i, args, row):
-        from . import born
-        return born.main(args, deps=self.deps(i, row), radarrs=self.radarrs)
+        """born.main's rc; "later" for a deferral that is no failure (file open, Plex, the runner stopping), "unread"
+        when the release could not be read (AltMount, a provider): a try, no halt."""
+        from . import born, ops, substitute as sub
+        seen = []
+
+        class H(logging.Handler):
+            def emit(self, rec):
+                seen.append(rec.getMessage())
+        h, old = H(), born.log.level
+        born.log.addHandler(h)
+        born.log.setLevel(logging.INFO)
+        try:
+            rc = born.main(args, deps=self.deps(i, row), radarrs=self.radarrs)
+        finally:
+            born.log.removeHandler(h)
+            born.log.setLevel(old)
+        if rc != 1:
+            return rc
+        said = lambda ws: any(w in x for x in seen for w in ws)  # noqa: E731
+        if said(("cannot be imported or read", "a stretch cannot be read")):  # also "the new release cannot be ..."
+            return "unread"  # a try, but not a broken import
+        return "later" if said((sub.LOCAL_OPEN, sub.READS_SPENT, sub.STOPPED, ops._BUSY)) else rc
+
+    def torrents(self):
+        """Deluge's status of every torrent, asked by the service itself."""
+        from . import torrent
+        return torrent.Deluge(torrent.load_cfg())._call("core.get_torrents_status", {}, ["label", "save_path", "seeding_time", "files"])
+
+    def relabel(self, h) -> bool:
+        import urllib.parse
+        import urllib.request
+        api = os.environ.get("TIERING_API", "").rstrip("/")
+        if not api:
+            return False
+        q = urllib.parse.urlencode({"hash": h, "label": "superseded"})
+        with urllib.request.urlopen(urllib.request.Request(f"{api}/torrent-relabel?{q}", data=b"", method="POST"), timeout=30) as r:
+            return r.status == 200
+
+    def proof_deps(self):
+        from . import qualify, slowpull, wiring
+        if getattr(self, "_pd", None):
+            return self._pd
+        d = self._pd = wiring.substitute_deps(self.cfg)
+        c = wiring.clients(dict(os.environ))
+        providers = qualify.present((("secondary", c.stat_secondary), ("primary", c.stat_primary)))
+        d.stat_verdict = lambda path: stat_verdict(qualify.stat_detail(path, providers, {}))
+        d.idle_of = lambda row: slowpull._plex_idle(dict(row))  # an undo waits while somebody plays it
+        return d
+
+    def quality_args(self, i, mid, new_row, q):
+        """--quality-only for an import that is done: the new row's own NZB, the release fields kept in the record."""
+        side = os.path.join(self.tmp, f"{mid}-quality.json")
+        with open(side, "w") as f:
+            json.dump(q["json"], f)
+        return ["--nzb", new_row["nzb_path"], "--movie-id", str(mid), "--radarr", str(i), "--release-json", side, "--quality-only"]
 
     def refused(self, rid, since):  # the import said this release can never be rebuilt
         return any("cannot be rebuilt" in e[0] or "not .mkv" in e[0] for e in self.db.execute(
             "select detail from events where id=? and kind='substitute_failed' and ts>=?", (rid, since - 1)))
+
+
+def stat_verdict(detail: dict) -> str:
+    """qualify.stat_detail -> "ok" (every provider has every article), "gone" (an article is on no provider: the
+    ones every provider lacks), "partial" (some lack some) or "unchecked" (a provider was not asked)."""
+    if not detail or any(v.get("status") == "unchecked" or v.get("nzb_bad") for v in detail.values()):
+        return "unchecked"
+    if all(v.get("status") == "ok" for v in detail.values()):
+        return "ok"
+    sets = [set(v.get("missing_ids") or ()) for v in detail.values()]
+    return "gone" if all(v.get("status") == "missing" for v in detail.values()) and set.intersection(*sets) else "partial"
 
 
 def gate_ok() -> bool:
@@ -222,6 +301,17 @@ class Queue:
         st.kv_update(self.db, LEDGER, add)
         return bool(fits)
 
+    def unbook(self, t0, n) -> None:
+        """Give back a booking whose download did not happen (the newest one of that size since t0)."""
+        def drop(cur):
+            rows = list(cur or [])
+            for k in range(len(rows) - 1, -1, -1):
+                if rows[k][1] == n and rows[k][0] >= t0:
+                    del rows[k]
+                    break
+            return rows
+        st.kv_update(self.db, LEDGER, drop)
+
     def search(self, force) -> bool:
         """Spend one of the day's searches; False when they are used up (a swap's re-check is never blocked)."""
         fits = []
@@ -265,6 +355,9 @@ class Queue:
                 return "no", "another row", None, GOOD_S
             if L.test_row(row):
                 return "no", "test row or no .mkv", None, GOOD_S
+            why = L.multi(row)
+            if why:
+                return "no", why, None, GOOD_S  # in status.json
             why = L.shared(row)
             if why:
                 return "waits", why, None, WAITS_S
@@ -338,11 +431,20 @@ class Queue:
     def save_halt(self):
         st.kv_set(self.db, HALT, self.halt)
 
-    def swap(self, movies, cap, mt):
-        """Swap the next ready movie if its bytes fit. "swapped" (an import ran), "checked" (only the re-check), or None."""
+    def sync_halt(self, mt):
         if self.halt.get("mt") != mt:  # a changed plan starts again, and the streak with it
             self.halt = {"mt": mt, "streak": [], "halted": False}
             self.save_halt()
+
+    def stop_swaps(self, why):
+        self.halt["halted"] = True
+        self.save_halt()
+        self.alert("swap_queue_halt", "queue", why=why)
+
+    def swap(self, movies, cap, mt):
+        """Swap the next ready movie if its bytes fit. "swapped" (an import went through), "checked" (the thread
+        idles: only a re-check, or an import that did not), or None."""
+        self.sync_halt(mt)
         if self.halt["halted"]:
             return None
         key = next((k for k in movies if self.tryable(k)), None)
@@ -361,51 +463,63 @@ class Queue:
         finally:
             self.live.drop(pick[1])
         if ok is None:
-            return "swapped"  # the limit, a stop or a changed plan: neither a failure nor a success
+            return "checked"  # refused, deferred, the limit, a stop or a changed plan: not a failure, not a success
         h = self.halt
         if ok:
             h["streak"] = []
-        else:
+        else:  # only a broken import counts
             h["streak"] = [*(k for k in h["streak"] if k != key), key]
             if len(h["streak"]) >= HALT_AFTER:
-                h["halted"] = True
-                self.alert("swap_queue_halt", "queue", why=f"{HALT_AFTER} failed imports in a row, swapping is stopped")
+                self.stop_swaps(f"{HALT_AFTER} failed imports in a row, swapping is stopped")
         self.save_halt()
-        return "swapped"
+        return "swapped" if ok else "checked"
 
     def import_(self, key, e, cap, pick, mt):
-        """True: imported. False: failed. None: not started (limit used up, stop, plan changed)."""
+        """True: imported. False: a broken import. None: not a failure (not started, deferred, refused)."""
         L = self.live
         for _ in range(LISTINGS):
             r, args, need, m, i, row = pick
             now = self.plan()
             if self.stop.is_set() or now[2] != mt or now[0].get(key) != e:  # before EVERY booking
                 return None
+            t0 = self.clock()
             if not self.book(need, cap):
                 return None
-            t1 = self.clock()
             tries = self.recs[key].get("tries", 0) + 1
-            self.put(key, tries=tries, tried=t1)  # noted first: a kill counts as a try
+            q = {"json": {"quality": r["quality"], "releaseGroup": r.get("releaseGroup"), "sceneName": r["title"]},
+                 "old": row["id"], "n": 0, "next": 0}
+            self.put(key, tries=tries, tried=t0, q=q)  # noted first: a kill counts as a try, and the quality is still to set
             try:
                 rc = L.run(i, args, row)
             except Exception as x:  # noqa: BLE001  # the type only
                 rc = type(x).__name__
-            if rc == 1 and L.refused(row["id"], t1):  # never again, and not a try
-                self.put(key, tries=tries - 1, refused=[*self.recs[key].get("refused", []), norm(r["title"])])
+            if rc == "later":  # later again: no try, and nothing downloaded to count
+                self.unbook(t0, need)
+                self.put(key, tries=tries - 1, tried=0, q=None, why="deferred: the file is open, or Plex or AltMount did not answer")
+                return None
+            if rc == "unread":  # a try (the 20 h gap), the bytes back, no halt
+                self.unbook(t0, need)
+                self.put(key, q=None, why="the release could not be read (AltMount or a provider did not answer)")
+                return None
+            if rc == 1 and L.refused(row["id"], t0):  # never again, and not a try
+                self.unbook(t0, need)
+                self.put(key, tries=tries - 1, q=None, refused=[*self.recs[key].get("refused", []), norm(r["title"])])
                 state, why, pick, ttl = self.check(key, e, force=True)
-                if state != "ready":
+                if state != "ready":  # this movie is marked; the queue goes on
                     self.put(key, state=state if state != "outage" else "waits", why=why, next=self.clock() + ttl)
-                    return False
+                    return None
                 continue
             if rc in (0, 3):
                 break
             failed = [x for x in self.recs[key].get("failed", []) if x != norm(r["title"])]
-            self.put(key, why=f"import rc {rc}", failed=[*failed, norm(r["title"])])  # the next try takes the next listing
+            self.put(key, why=f"import rc {rc}", q=None, failed=[*failed, norm(r["title"])])  # the next try takes the next listing
             return False
         else:
             return False
-        if rc == 3 and L.run(i, args + ["--quality-only"], row):
-            log.info("swapqueue: %s imported, quality not set yet", key)
+        if rc == 0 or not L.run(i, args + ["--quality-only"], row):
+            self.put(key, q=None)
+        else:  # imported, Radarr's quality not set: tried again later (quality_step), an alert after three tries
+            self.put(key, q={**q, "n": 1, "next": self.clock() + LATER_S})
         try:
             n = L.row_of(L.movie(i, e["movie"])[0].get("movieFile") or m["movieFile"])
         except Exception as x:  # noqa: BLE001
@@ -415,17 +529,68 @@ class Queue:
         self.put(key, state="done" if good else "check", why="" if good else "imported, but the result is not as expected")
         return good
 
+    def proof_status(self, movies):
+        """Where a swap's torrent stands, in status.json beside the movie."""
+        from . import substitute as sub, swapproof
+        for key, e in movies.items():
+            for nid, u in sub.undo_all(self.db).items():
+                if u.get("old") == e["row"]:
+                    r = swapproof.get(self.db, nid)
+                    t = "relabelled" if r.get("torrent") else r.get("torrent_why")
+                    if t != self.recs.get(key, {}).get("torrent"):
+                        self.put(key, torrent=t)
+
+    def quality_step(self):
+        """An import that is done but whose quality Radarr does not have (rc 3, or a restart inside the step):
+        again every hour, an alert after QUALITY_TRIES. True when it ran one."""
+        L = self.live
+        for key, r in self.recs.items():
+            q = r.get("q")
+            if not q or q["next"] > self.clock():
+                continue
+            i, mid = (int(x) for x in key.split("-"))
+            try:
+                m = L.movie(i, mid)[0]
+                n = L.row_of(m["movieFile"]) if m and m.get("movieFile") else None
+                if not n or n["state"] != "offloaded" or n["id"] == q["old"]:
+                    self.put(key, q=None)  # the import did not happen: nothing to set
+                    continue
+                rc = L.run(i, L.quality_args(i, mid, n, q), None)
+            except Exception as x:  # noqa: BLE001
+                rc = type(x).__name__
+            if rc == 0:
+                self.put(key, q=None)
+                return True
+            q = {**q, "n": q["n"] + 1, "next": self.clock() + LATER_S}
+            if q["n"] >= QUALITY_TRIES and not q.get("alerted"):
+                q["alerted"] = True
+                self.alert("swap_queue_quality", key, why="Radarr's quality is still not set after three tries")
+            self.put(key, q=q)
+            return True
+        return False
+
     # -- one round
     def round(self) -> bool:
         """True when it did work worth going on with at once (an import); False: the thread idles."""
         movies, cap, mt = self.plan()
-        if not movies or self.stop.is_set():
+        from . import ops, substitute as sub, swapproof
+        if self.stop.is_set() or not (movies or sub.undo_all(self.db)):  # a hold still waits for its proof without a plan
             return False
         if self.live is None:
             self.live = Live(self.cfg, self.db)
-        from . import ops
         if ops.mover_running():
             return False  # the movers' hours come first
+        if movies:
+            self.sync_halt(mt)
+        proof = sub.undo_all(self.db) and swapproof.sweep(
+            self.db, self.live.proof_deps(), lambda n: self.book(n, cap or float("inf")), self.alert, self.clock(),
+            stop=self.stop, torrents=self.live.torrents, relabel=self.live.relabel, pairs=getattr(self.cfg, "gate_path_map", ()))
+        if movies:
+            self.proof_status(movies)
+        if proof == "failed" and movies:  # the new file did not play: undone, and nothing more is swapped
+            self.stop_swaps("a swap failed its proof and was undone, swapping is stopped")
+        if proof or not movies or self.quality_step():
+            return False
         if self.clock() < self.outage_until:
             return False  # no swap either: its re-check would turn a ready one into a waiting one
         did = self.swap(movies, cap, mt)

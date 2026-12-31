@@ -29,6 +29,7 @@ class Live:
         self.tags, self.sizes, self.watch, self.shared_why = {}, {}, set(), {}
         self.dry_rc, self.run_rcs, self.refused_now, self.swapped = {}, [], False, set()
         self.runs, self.dries, self.on_dry, self.searches = [], [], None, 0
+        self.multi_why = {}
         self.empty, self.unchecked, self.bad_fetch, self.no_swap, self.extra, self.dropped = set(), set(), set(), set(), False, []
 
     def movie(self, i, mid):
@@ -44,6 +45,21 @@ class Live:
 
     def test_row(self, row):
         return False
+
+    def multi(self, row):
+        return self.multi_why.get(row["id"], "")
+
+    def proof_deps(self):
+        return object()
+
+    def torrents(self):
+        return {}
+
+    def relabel(self, h):
+        return True
+
+    def quality_args(self, i, mid, new_row, q):
+        return ["--movie-id", str(mid), "--quality-only"]
 
     def shared(self, row):
         return self.shared_why.get(row["id"], "")
@@ -78,7 +94,7 @@ class Live:
         rc = self.run_rcs.pop(0) if self.run_rcs else 0
         if isinstance(rc, BaseException):
             raise rc
-        if rc in (0, 3) and int(row["id"][3:]) not in self.no_swap:
+        if rc in (0, 3) and row is not None and int(row["id"][3:]) not in self.no_swap:
             self.swapped.add(int(row["id"][3:]))
         return rc
 
@@ -434,7 +450,7 @@ def test_second_release_after_a_refusal(w):
     w.live.refused_now = True
     w.drain(q)
     assert [r[-1] for r in w.live.runs] == ["Rel.1", "Rel.1b"] and q.recs["0-1"]["state"] == "done"
-    assert q.recs["0-1"]["tries"] == 1 and w.booked() == 60 * GB
+    assert q.recs["0-1"]["tries"] == 1 and w.booked() == 30 * GB  # the refused one is given back
 
 
 def test_a_failed_release_is_tried_last_next_time(w):
@@ -573,6 +589,18 @@ def test_the_real_live_against_fake_services(tmp_path, monkeypatch):
     st.log_event(db, "r1", "substitute_failed", {"why": "it cannot be rebuilt"})
     assert L.refused("r1", time.time()) is True and L.refused("r2", time.time()) is False
 
+    def says(text, rc=1):
+        def main(args, deps=None, radarrs=None):
+            born.log.info("%s", text)
+            return rc
+        monkeypatch.setattr(born, "main", main)
+        return L.run(0, args, row)
+    assert says("the new release cannot be imported or read (ImportFailed: x)") == "unread"  # the upgrade path's wording
+    assert says("it cannot be imported or read") == "unread"
+    assert says("the local file is open; deferred") == "later"
+    assert says("the movie's row is failed, not swappable") == 1
+    assert says("fine", rc=0) == 0
+
 
 def test_a_running_mover_holds_the_queue(w, monkeypatch):
     from offload import ops
@@ -583,3 +611,114 @@ def test_a_running_mover_holds_the_queue(w, monkeypatch):
     monkeypatch.setattr(ops, "mover_running", lambda: "")
     w.drain(q)
     assert q.recs
+
+
+def test_a_refusal_marks_the_movie_and_is_not_counted(w):
+    w.live.run_rcs = [1, 1, 1]
+    w.live.refused_now = True
+    q = w.queue()
+    w.drain(q)
+    assert len(w.live.runs) == 3 and q.halt["streak"] == [] and not q.halt["halted"] and w.alerts == []
+    assert {r["state"] for r in q.recs.values()} == {"no"} and w.booked() == 0  # given back: nothing was downloaded
+
+
+def test_a_deferral_is_later_again_without_a_try_or_bytes(w):
+    w.plan["movies"] = w.plan["movies"][:1]
+    w.write()
+    w.live.run_rcs = ["later"]
+    q = w.queue()
+    w.drain(q)
+    assert q.halt["streak"] == [] and q.recs["0-1"]["state"] == "done" and q.recs["0-1"]["tries"] == 1
+    assert len(w.live.runs) == 2 and w.booked() == 30 * GB  # the deferred booking was given back
+
+
+def test_the_thread_idles_after_a_failure_and_goes_on_after_a_swap(tmp_path, monkeypatch):
+    w = W(tmp_path, monkeypatch, gb=1000)
+    q = w.queue()
+    w.live.run_rcs = [2, 0]
+    assert q.round() is False  # the first check
+    assert q.round() is False  # the swap that failed: idle
+    q.round()
+    assert q.round() is True  # the second one went through
+
+
+def test_a_file_on_disk1_with_more_names_is_left_out(w):
+    w.live.multi_why["row1"] = "on disk1 with 2 names: left out"
+    q = w.queue()
+    w.drain(q)
+    assert q.recs["0-1"]["state"] == "no" and "left out" in q.recs["0-1"]["why"]
+    with open(os.path.join(w.tmp, "status.json")) as f:
+        assert "left out" in json.load(f)["0-1"]["why"]
+
+
+def test_quality_not_set_is_tried_again_and_alerted_after_three(tmp_path, monkeypatch):
+    w = W(tmp_path, monkeypatch, n=1, gb=1000)
+    w.live.run_rcs = [3, 2, 2, 2]  # the import, its quality-only, then two more tries
+    q = w.queue()
+    w.drain(q)
+    assert q.recs["0-1"]["q"]["n"] == 1 and w.alerts == []
+    q = w.queue()  # a restart keeps it
+    for _ in range(2):
+        w.t[0] += 3601
+        w.drain(q, 3)
+    assert q.recs["0-1"]["q"]["n"] == 3 and w.alerts == ["swap_queue_quality"]
+    w.t[0] += 3601
+    w.drain(q, 3)  # the fourth succeeds (default rc 0)
+    assert q.recs["0-1"]["q"] is None and w.alerts == ["swap_queue_quality"]
+
+
+def test_a_restart_inside_the_quality_step_is_found_again(tmp_path, monkeypatch):
+    w = W(tmp_path, monkeypatch, n=1, gb=1000)
+    q = w.queue()
+    w.live.run_rcs = [KeyboardInterrupt()]
+    with pytest.raises(KeyboardInterrupt):
+        w.drain(q)
+    assert q.recs["0-1"]["q"]  # noted before the import
+    w.live.swapped.add(1)  # the swap had finished, the kill came inside the quality step
+    q = w.queue()
+    w.drain(q, 3)
+    assert q.recs["0-1"]["q"] is None and w.live.runs[-1][-1] == "--quality-only"
+
+
+def test_a_failed_proof_halts_the_queue_once(w, monkeypatch):
+    from offload import swapproof
+    from offload import substitute as sub
+    sub._put(w.db, sub.UNDO_KEY, "n1", {"old": "o1"})  # a swap that waits for its proof
+    calls = []
+    monkeypatch.setattr(swapproof, "sweep", lambda db, d, book, alert, now, **kw: calls.append(book(7)) or "failed")
+    q = w.queue()
+    assert q.round() is False
+    assert q.halt["halted"] and w.alerts == ["swap_queue_halt"] and calls == [True]
+    monkeypatch.setattr(swapproof, "sweep", lambda *a, **k: None)
+    w.drain(q)
+    assert not w.live.runs  # nothing more is swapped; the checks go on
+    assert q.recs["0-1"]["state"] == "ready"
+
+
+def test_a_proof_step_takes_the_round_before_any_swap(w, monkeypatch):
+    from offload import substitute as sub, swapproof
+    sub._put(w.db, sub.UNDO_KEY, "n1", {"old": "o1"})
+    monkeypatch.setattr(swapproof, "sweep", lambda *a, **k: "done")
+    q = w.queue()
+    assert q.round() is False and not q.recs
+
+
+def test_an_unread_release_is_a_try_without_the_halt_and_gives_the_bytes_back(tmp_path, monkeypatch):
+    w = W(tmp_path, monkeypatch, gb=1000)
+    w.live.run_rcs = ["unread", "unread", "unread"]
+    q = w.queue()
+    w.drain(q)
+    assert [q.recs[k]["tries"] for k in ("0-1", "0-2", "0-3")] == [1, 1, 1]
+    assert q.halt["streak"] == [] and not q.halt["halted"] and w.alerts == [] and w.booked() == 0
+
+
+def test_the_proof_sweep_runs_without_a_plan_when_a_hold_waits(tmp_path, monkeypatch):
+    from offload import substitute as sub, swapproof
+    w = W(tmp_path, monkeypatch)
+    os.remove(os.path.join(w.tmp, "plan.json"))
+    calls = []
+    monkeypatch.setattr(swapproof, "sweep", lambda db, d, book, alert, now, **kw: calls.append(book(5)) or None)
+    q = w.queue()
+    assert q.round() is False and calls == []  # no plan and no hold: nothing runs
+    sub._put(w.db, sub.UNDO_KEY, "n1", {"old": "o1"})
+    assert q.round() is False and calls == [True] and w.booked() == 5

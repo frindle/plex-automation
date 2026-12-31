@@ -562,6 +562,45 @@ class Deluge:
                           keys or STATUS_KEYS) or {}
 
 
+ARR_LABELS = {"radarr", "sonarr", "radarr-upgrade", "radarr-upgrade-recent", "sonarr-upgrade", "sonarr-upgrade-recent"}
+LIBRARY_ROOT = "/data/Media"  # Deluge's name for the library: a torrent saved there seeds from the library itself
+
+
+def disk_of(path, gate_pairs):
+    """A path in Deluge's namespace as a disk path (the reverse of runner.gate_path), None when no entry covers it."""
+    for disk, deluge in gate_pairs:
+        if path == deluge or path.startswith(deluge + "/"):
+            return disk + path[len(deluge):]
+    return None
+
+
+def torrent_of_file(path, torrents, gate_pairs):
+    """(hash, seeding_time, label) of the one torrent that has this very file (none or several: None). `torrents` is Deluge's
+    core.get_torrents_status with label, save_path, seeding_time and files. A file of the same size is a candidate;
+    only the same inode (st_dev, st_ino) decides. A torrent saved in the library is never one."""
+    try:
+        s = os.stat(path)
+    except OSError:
+        return None
+    found = []
+    for h, t in (torrents or {}).items():
+        sp = str(t.get("save_path") or "")
+        if sp == LIBRARY_ROOT or sp.startswith(LIBRARY_ROOT + "/"):
+            continue
+        for f in t.get("files") or []:
+            if f.get("size") != s.st_size:
+                continue
+            d = disk_of(os.path.join(sp, str(f.get("path") or "")), gate_pairs)
+            try:
+                x = os.stat(d) if d else None
+            except OSError:
+                x = None
+            if x and (x.st_dev, x.st_ino) == (s.st_dev, s.st_ino):
+                found.append((h, t.get("seeding_time") or 0, t.get("label") or ""))
+                break
+    return found[0] if len(found) == 1 else None
+
+
 # --- seeding the held bytes, reading the rest ------------------------------------------------
 
 def _local_path(cfg, twin, base=None):

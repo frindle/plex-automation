@@ -1783,8 +1783,9 @@ def _undo_complete(db, rec, d: Deps) -> str | None:
 def _unproven(db, nid, u, new) -> bool:
     """The substitute is not proven: no sha256 yet, or for a no-hash swap (an upgrade) the grace
     days since the swap are not over; or the arr has not taken the new file."""
-    if _one(db, ARR_KEY, nid) is not None:
-        return True
+    from . import swapproof
+    if _one(db, ARR_KEY, nid) is not None or not swapproof.proven(db, nid, u, new, time.time()):
+        return True  # the new file's own proof (spots decoded, articles there, 7 days) comes first, whatever the swap was
     if u.get("nohash"):
         g = hold_grace_days()
         return g <= 0 or time.time() - float(u.get("swapped") or 0) < g * 86400
@@ -1870,6 +1871,7 @@ def prune_holds(db, d: Deps) -> int:
     original row's `updated_ts`, which the proof moves). Only the very file that was moved there
     (its inode) is removed, and the undo record goes with it: after this, undo is not possible.
     A hold whose substitute is not proven or is gone stays. Returns how many were removed."""
+    from . import swapproof
     grace = hold_grace_days()
     if grace <= 0:
         return 0
@@ -1885,6 +1887,8 @@ def prune_holds(db, d: Deps) -> int:
                                  and new.get("lib_path") != u.get("new_share"))
         if orphan and _line_held(db, nid):
             continue  # another release took its place and is not proven yet: this hold may be the only whole copy
+        if not swapproof.proven(db, nid, u, new, time.time()):
+            continue  # only a new file that plays (spots decoded, every article there) and 7 days after its swap
         if not orphan and (new is None or old is None
                            or new["state"] not in ("offloaded", "promoting", "whole")
                            or _unproven(db, nid, u, new)):
