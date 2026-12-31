@@ -5,9 +5,10 @@ Per swap (the new row `nid`, one record `swap_proof:<nid>` bound to this upload 
     least as many channels, HDR as ours) and SPOTS places over the part that is not on disk, read through the
     mount and decoded for a moment (`decode_spot`, on the GPU where there is one); about BOOK bytes, booked in
     the day's ledger. Failed: the swap is undone. Not answered (Plex, mount, provider): later, nothing undone.
-(b) from 6 days after the swap: one STAT of every article, strict (every provider has every one). An article on
-    no provider: the original stays and an alert goes out; still on none 6 h later: the swap is undone. Only some
-    providers lack one: the original stays, one alert, asked again.
+(b) from 6 days after the swap: one STAT of every article, strict: every checker has every article (a checker is
+    itself a pool, `nntp_stat.Checker`: there when any of its providers has it). An article that no checker has:
+    the original stays and an alert goes out; still on none 6 h later: the swap is undone. Only some checkers lack
+    one: the original stays, one alert, asked again.
 `substitute.prune_holds` deletes a hold only when `proven` (a and b recorded for this upload, 7 days passed).
 Run by the swap queue (`Queue.proof_step`), one heavy step per call.
 """
@@ -30,7 +31,8 @@ STILL_MISSING_S = 6 * 3600
 BAD_SPOT_TRIES = 3  # a spot that does not decode is tried this often, an hour apart, with a STAT between
 LATER_S = 3600
 SPOTS = 12
-BOOK = 200_000_000
+BOOK = 300_000_000  # 12 spots of about 25 MB each for a remux
+MIN_FRAMES = 30  # of the 2 s decoded: a zero-filled stretch gives one picture, a real one 47 or 48
 SPOT_S = 2  # seconds of picture decoded at each place
 
 
@@ -46,7 +48,7 @@ def proven(db, nid, u, new, now) -> bool:
     """(a) and (b) are recorded for this row and this upload, and 7 days have passed since the swap."""
     r = get(db, nid)
     return bool(new and r.get("a") and r.get("b") and r.get("upload") == new.get("nzb_path")
-                and now - float(u.get("swapped") or now) >= HOLD_S)
+                and now - float(u.get("swapped") or r.get("first") or now) >= HOLD_S)  # no `swapped` (before 12-17): since first seen
 
 
 def compare(mine: dict, new: dict, d) -> str | None:
@@ -88,10 +90,10 @@ def spot_frames(out: bytes) -> int:
 
 
 def spot_verdict(rc, out: bytes, err: bytes, path) -> str:
-    """"ok" (exit code 0 and at least one picture decoded) / "bad" / "later" (the mount did not answer). stderr is
+    """"ok" (exit code 0 and MIN_FRAMES pictures decoded) / "bad" / "later" (the mount did not answer). stderr is
     not the verdict: healthy files print lines at exit 0."""
     if rc == 0:
-        return "ok" if spot_frames(out) > 0 else "bad"
+        return "ok" if spot_frames(out) >= MIN_FRAMES else "bad"
     err = err.decode("utf-8", "replace").lower()
     if not os.access(path, os.R_OK) or any(w in err for w in ("input/output", "transport endpoint", "timed out", "no such file")):
         return "later"
@@ -216,6 +218,19 @@ def _in(held, disk) -> bool:
     return s.st_nlink == 1 or (s.st_dev, s.st_ino) in held
 
 
+def _linked(u) -> bool:
+    """A hold with another name (a torrent has it): it costs no space, and waits for its torrent's label."""
+    try:
+        return bool(u.get("local") and u.get("held") and os.lstat(u["held"]).st_nlink > 1)
+    except OSError:
+        return False
+
+
+def hold_free(db, nid, u) -> bool:
+    """prune_holds may delete this hold: it has no other name, or its torrent was labelled."""
+    return not _linked(u) or bool(get(db, nid).get("torrent"))
+
+
 def _stat(d, new):
     try:
         return d.stat_verdict(new["nzb_path"])  # "ok" (every provider has every article), "gone", "partial", "unchecked"
@@ -241,26 +256,36 @@ def _heavy(db, d, book, alert, now, decode, stop):
             r = {"first": r.get("first")}
         r.setdefault("first", now)
         r["upload"] = up
-        age = now - float(u.get("swapped") or now)
-        if not (r.get("a") and r.get("b")) and not r.get("alerted") and min(now - float(r["first"]), age) >= ALERT_S:
-            r["alerted"] = True  # whatever the row's state: a hold that can never be proven is somebody's to look at
-            alert("swap_unproven", nid, why="no proof 10 days after the swap; the original stays")
+        age = now - float(u.get("swapped") or r["first"])
+        stuck = not (r.get("a") and r.get("b")) or (_linked(u) and not r.get("torrent"))  # proven, but a torrent still has it
+        if stuck and not r.get("alerted") and min(now - float(r["first"]), age) >= ALERT_S:
+            r["alerted"] = True  # whatever the row's state: a hold that can never go is somebody's to look at
+            alert("swap_unproven", nid, why="no proof, or its torrent not labelled, 10 days after the swap; the original stays")
         put(db, nid, r)
         orig = (u.get("local") and u.get("held")) or (not u.get("local") and (st.get(db, u.get("old")) or {}).get("stub_path"))
         if not orig or new is None or new["state"] not in ("offloaded", "whole") or r.get("next", 0) > now:
             continue
         if r.get("failed") or (not r.get("a")) or (not r.get("b") and age >= STAT_AT_S):
-            todo.append((0 if r.get("failed") else 1, float(u.get("swapped") or 0), nid, u, new, r))
+            todo.append((0 if r.get("failed") else 1, float(u.get("swapped") or r["first"]), nid, u, new, r))
     if not todo or (stop and stop.is_set()):
         return None
     _, _, nid, u, new, r = min(todo, key=lambda x: x[:2])
 
     def undo(why):
-        idle = getattr(d, "idle_of", None)
-        if idle and not idle(new):  # somebody plays it: not now
-            r.update(failed=why, next=now + LATER_S)
+        """The first time a proof fails the answer is "failed" (the queue halts), whatever happens to the undo."""
+        first = not r.get("told")
+        if not (u.get("local") and u.get("held") or u.get("nohash")):  # a replacement of a lost upload: its original is no way back
+            r.update(failed=None, next=now + DAY)
+            if not r.get("undo_alerted"):
+                r["undo_alerted"] = True
+                alert("swap_proof_no_undo", nid, why=why)
             put(db, nid, r)
             return "done"
+        idle = getattr(d, "idle_of", None)
+        if idle and not idle(new):  # somebody plays it: not now
+            r.update(failed=why, next=now + LATER_S, told=True)
+            put(db, nid, r)
+            return "failed" if first else "done"
         r.update(failed=why, undoing=why)
         put(db, nid, r)
         res = sub.undo_substitute(db, nid, d)
@@ -268,19 +293,25 @@ def _heavy(db, d, book, alert, now, decode, stop):
             st.kv_del(db, f"{KEY}:{nid}")
             alert("swap_proof_failed", nid, why=why, undone=True)
             return "failed"
-        r.update(undoing=None, next=now + LATER_S)  # refused: the swap stays, the other swaps go on
+        r.update(undoing=None, next=now + LATER_S, told=True)  # refused: the swap stays
         if not r.get("undo_alerted"):
             r["undo_alerted"] = True
             alert("swap_proof_undo_refused", nid, why=why)
         put(db, nid, r)
-        return "done"
+        return "failed" if first else "done"
     if r.get("failed"):
         return undo(r["failed"])
     if not r.get("a"):
         if r.get("bad_n"):  # a spot did not decode before: the articles are asked about first
             v = _stat(d, new)
-            if v == "gone":
-                return undo("articles of the new file are on no provider")
+            if v == "gone":  # twice, 6 h apart, as in (b)
+                if r.get("missing"):
+                    return undo("articles of the new file are on no provider")
+                r.update(missing=now, next=now + STILL_MISSING_S)
+                alert("swap_proof_missing", nid, why="articles of the new file are on no provider; the original stays")
+                put(db, nid, r)
+                return "done"
+            r["missing"] = None
             if v == "unchecked":
                 r["next"] = now + LATER_S
                 put(db, nid, r)

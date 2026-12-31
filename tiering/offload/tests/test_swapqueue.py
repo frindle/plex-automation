@@ -722,3 +722,19 @@ def test_the_proof_sweep_runs_without_a_plan_when_a_hold_waits(tmp_path, monkeyp
     assert q.round() is False and calls == []  # no plan and no hold: nothing runs
     sub._put(w.db, sub.UNDO_KEY, "n1", {"old": "o1"})
     assert q.round() is False and calls == [True] and w.booked() == 5
+
+
+def test_after_the_second_unread_the_other_listing_is_tried(tmp_path, monkeypatch):
+    w = W(tmp_path, monkeypatch, n=1, gb=1000)
+    w.live.extra = True
+    w.live.run_rcs = ["unread", "unread"]
+    q = w.queue()
+    w.drain(q)
+    w.t[0] += 21 * 3600
+    w.drain(q)
+    assert q.recs["0-1"]["failed"] == ["rel1"]
+    w.t[0] += 21 * 3600
+    q.recs["0-1"]["state"] = "waits"  # the next check
+    q.recs["0-1"]["next"] = 0
+    w.drain(q)
+    assert w.live.runs[-1][-1] == "Rel.1b" and q.recs["0-1"]["state"] == "done"

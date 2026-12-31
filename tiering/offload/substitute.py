@@ -1887,8 +1887,8 @@ def prune_holds(db, d: Deps) -> int:
                                  and new.get("lib_path") != u.get("new_share"))
         if orphan and _line_held(db, nid):
             continue  # another release took its place and is not proven yet: this hold may be the only whole copy
-        if not swapproof.proven(db, nid, u, new, time.time()):
-            continue  # only a new file that plays (spots decoded, every article there) and 7 days after its swap
+        if not swapproof.proven(db, nid, u, new, time.time()) or not swapproof.hold_free(db, nid, u):
+            continue  # a new file that plays (spots decoded, every article there), 7 days after its swap; a hold a torrent has waits for its label
         if not orphan and (new is None or old is None
                            or new["state"] not in ("offloaded", "promoting", "whole")
                            or _unproven(db, nid, u, new)):
