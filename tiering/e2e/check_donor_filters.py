@@ -11,6 +11,7 @@ sys.path.insert(0, "/app")
 from offload import stitch as st  # noqa: E402
 
 st.need_filters(("cropdetect", "zscale", "tonemap"))
+assert st.coded_in("x") == ["-apply_cropping", "codec", "-i", "x"], "this ffmpeg would cut a file's container cropping off its decodes"
 tmp = tempfile.mkdtemp()
 o, r = os.path.join(tmp, "o.mkv"), os.path.join(tmp, "r.mkv")
 pat = "testsrc=s=1280x536:r=24:d=6,lutyuv=y=val*0.6+80"  # no near-black inside the picture: only the bars crop

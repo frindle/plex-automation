@@ -131,6 +131,12 @@ def _no_reread_pause(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _no_container_cropping(monkeypatch):
+    # not asked of the real ffmpeg in the middle of a test that fakes it; test_live_donor covers the question
+    monkeypatch.setattr(stitch, "_CODED", [])
+
+
+@pytest.fixture(autouse=True)
 def _short_mismatch_pause(monkeypatch):
     # one immediate re-read of a wrong chunk, as before the pauses; tests of the pauses set their own
     monkeypatch.setattr(ops, "MISMATCH_PAUSES", (0.0,))

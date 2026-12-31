@@ -1679,6 +1679,12 @@ def _sar(st):
         return 1.0
 
 
+def _cropping(st):
+    """(top, bottom, left, right) the container tells the player to cut off this video"""
+    sd = next((s for s in st.get("side_data_list") or [] if s.get("side_data_type") == "Frame Cropping"), {})
+    return tuple(int(sd.get("crop_" + k) or 0) for k in ("top", "bottom", "left", "right"))
+
+
 def side_by_side(*fs, most=None):
     """the results of calls that each wait for an ffmpeg or a file of their own (ours and the donor's picture): a viewer
     waits. most: so many at a time"""
@@ -1704,7 +1710,7 @@ def active_area(path, start, dur, w, h, keys=True, vi=0, step=1):
     # rate, keyframes alone being few (smoke 1900). The frames in the window are what count
     # a non-zero exit is accepted when crop lines were read: VA-API fails the packet straddling the zeroed stretch (EIO), fatal in ffmpeg 7
     r = run(["ffmpeg", "-nostdin", "-v", "info", "-nostats", "-max_error_rate", "1"] + (["-skip_frame", "nokey"] if keys else []) +
-            hw_dec() + (["-hwaccel_output_format", "vaapi"] if gpu else []) + ["-ss", "%.3f" % max(0.0, start), "-t", "%.3f" % dur, "-i", path,
+            hw_dec() + (["-hwaccel_output_format", "vaapi"] if gpu else []) + ["-ss", "%.3f" % max(0.0, start), "-t", "%.3f" % dur, *coded_in(path),
              "-map", "0:v:%d" % vi, "-an", "-sn", "-dn", "-vf",
              ("select='not(mod(n,%d))',%s,format=yuv420p," % (step, GPU_DOWN % "") if gpu else "") + "cropdetect=limit=0.094:round=2:skip=0:reset=0",
              "-f", "null", "-"], check=False)
@@ -1834,7 +1840,7 @@ def donor_gpu_blocker(rv):
 
 
 def donor_fit(src, repl, cA, voff, osz, ovs, rv, rep, vo=0, vr=0):
-    """v's extra filters (donor_vf) for a replacement of another picture size than ours or HDR for our SDR
+    """v's extra filters (donor_vf) for a replacement of another picture size or container cropping than ours or HDR for our SDR
     file, with the framing proved on the frames before the gap: {} for one of our size and transfer, so its
     commands are unchanged. Refuse: an SDR picture for our HDR one, framed otherwise, or not proved."""
     if why := donor_gpu_blocker(rv):  # before any frame of it is read
@@ -1860,10 +1866,11 @@ def donor_fit(src, repl, cA, voff, osz, ovs, rv, rep, vo=0, vr=0):
         raise Refuse("its picture is %s, ours %s: another kind of HDR" % (r_trc, o_trc))
     tone = tonemap_vf(rv, ovs.get("pix_fmt") or "yuv420p") if r_trc in HDR_TRC and o_trc not in HDR_TRC else None
     rsz = (int(rv.get("width") or 0), int(rv.get("height") or 0))
-    if rsz == tuple(osz) and not tone:
+    same = rsz == tuple(osz) and _cropping(rv) == _cropping(ovs)  # cropped otherwise: another picture area in the same frame
+    if same and not tone:
         return {}
-    need_filters((("zscale", "tonemap") if tone else ()) + (("cropdetect",) if rsz != tuple(osz) else ()))
-    if rsz == tuple(osz):
+    need_filters((("zscale", "tonemap") if tone else ()) + (() if same else ("cropdetect",)))
+    if same:
         rep["donor"] = {"tonemap": r_trc}
         return {"pre_vf": tone}
     if not all(rsz):
@@ -3095,6 +3102,19 @@ def hw_dec() -> list:
     return ["-hwaccel", "vaapi", "-hwaccel_device", intel_node()]
 
 
+_CODED: list | None = None
+
+
+def coded_in(path) -> list:
+    """the input `path` of a video decode, its frames in the size the stream codes (ffprobe's width and height). ffmpeg 7.1
+    and newer also cuts off what the container tells the player to hide (Matroska PixelCrop, MP4 clap): a rebuilt stretch
+    plays under that same cropping, so it needs the whole coded picture. Older ones neither do that nor know the value"""
+    global _CODED
+    if _CODED is None:
+        _CODED = ["-apply_cropping", "codec"] if b"\n-apply_cropping" in run(["ffmpeg", "-hide_banner", "-h", "long"]).stdout else []
+    return [*_CODED, "-i", path]
+
+
 def qsv_args(s) -> list:
     lp, bf, refs, bs = s
     return (["-low_power", str(lp), "-bf", str(bf)] + (["-refs", str(refs)] if refs else [])
@@ -4025,7 +4045,7 @@ def grey_frames(path, start, dur, vf="", vi=0, keys=False, size=None, big=False)
     # a non-zero exit is accepted when whole frames in the window were read (the decoder fails past it, see active_area)
     r = run(["ffmpeg", "-nostdin", "-v", "info", "-nostats", "-max_error_rate", "1", "-copyts", "-start_at_zero"] +
             (["-skip_frame", "nokey"] if keys else hw_dec()) + (["-hwaccel_output_format", "vaapi"] if gpu else []) +
-            ["-ss", "%.3f" % max(0.0, start), "-t", "%.3f" % dur, "-i", path, "-map", "0:v:%d" % vi, "-an", "-sn", "-dn", "-fps_mode", "passthrough",
+            ["-ss", "%.3f" % max(0.0, start), "-t", "%.3f" % dur, *coded_in(path), "-map", "0:v:%d" % vi, "-an", "-sn", "-dn", "-fps_mode", "passthrough",
              "-vf", (GPU_DOWN % "w=trunc(iw/16)*2:h=trunc(ih/16)*2:" + "," if gpu else "") + (vf + "," if vf else "") +
              "scale=%d:%d:flags=area,format=gray,showinfo" % (gw, gh),
              "-f", "rawvideo", "-"], check=False)
@@ -6161,7 +6181,7 @@ def video_cmd(v, src, ss, dur, bps, maxrate, bufsize, keys, out, frames=None):
     gf = gpu_frames(v)
     dec = ["-hwaccel", "vaapi", "-hwaccel_device", "va", "-hwaccel_output_format", "vaapi"] if gf else hw_dec()
     a = ["ffmpeg", "-nostdin", "-v", "error", "-y"] + (qsv_device_args(gf) if qsv else []) + dec + [
-         "-ss", "%.6f" % ss, "-t", "%.6f" % dur, *(src if isinstance(src, list) else ["-i", src]),
+         "-ss", "%.6f" % ss, "-t", "%.6f" % dur, *(src if isinstance(src, list) else coded_in(src)),
          "-map", "0:v:%d" % v.get("vidx", 0), "-an", "-sn", "-dn",
          "-vf", gpu_video_filter(v, pf) if gf else video_filter(v),
          "-c:v", v["enc"], *([] if gf else ["-pix_fmt", pf]),  # hw frames: -pix_fmt breaks format negotiation

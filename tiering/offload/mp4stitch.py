@@ -957,7 +957,7 @@ def _dec_cmd(S, ss, n, fps=None, pad=None, raw=None):
         fmt = sx.qsv_pix_fmt(S.v["pix_fmt"])
         return ["ffmpeg", "-nostdin", "-v", "error"] + sx.qsv_device_args(True) + [
             "-hwaccel", "vaapi", "-hwaccel_device", "va", "-hwaccel_output_format", "vaapi", "-ss", "%.6f" % max(0.0, ss),
-            "-i", S.repl, "-map", "0:v:0", "-an", "-sn", "-dn", "-vf", sx.gpu_video_filter(v, fmt) + ",hwdownload,format=" + fmt,
+            *sx.coded_in(S.repl), "-map", "0:v:0", "-an", "-sn", "-dn", "-vf", sx.gpu_video_filter(v, fmt) + ",hwdownload,format=" + fmt,
             "-frames:v", str(n)] + (["-y", "-f", "rawvideo", raw] if raw else ["-pix_fmt", S.v["pix_fmt"], "-strict", "-1", "-f", "yuv4mpegpipe", "-"])
     vf = sx.video_filter(v) + (",pad=%d:%d:%d:%d" % pad if pad else "")
     # a donor whose matrix or range differs from ours: scale_vaapi would convert it wrongly; ffmpeg's own scaler converts it to
@@ -965,7 +965,7 @@ def _dec_cmd(S, ss, n, fps=None, pad=None, raw=None):
     tags = [x for f, k in (("-colorspace", "space"), ("-color_range", "range")) if v.get(k) not in (None, "unknown") for x in (f, v[k])
             ] if sx.tag_gap(v)[1] else []
     raw_fmt = sx.qsv_pix_fmt(S.v["pix_fmt"]) if gpu and raw else S.v["pix_fmt"]
-    return ["ffmpeg", "-nostdin", "-v", "error"] + sx.hw_dec() + ["-ss", "%.6f" % max(0.0, ss), "-i", S.repl, "-map", "0:v:0", "-an",
+    return ["ffmpeg", "-nostdin", "-v", "error"] + sx.hw_dec() + ["-ss", "%.6f" % max(0.0, ss), *sx.coded_in(S.repl), "-map", "0:v:0", "-an",
             "-sn", "-dn", "-vf", vf, "-frames:v", str(n), "-pix_fmt", raw_fmt, "-strict", "-1"] + tags + (
             ["-y", "-f", "rawvideo", raw] if gpu and raw else ["-f", "yuv4mpegpipe", "-"])
 
