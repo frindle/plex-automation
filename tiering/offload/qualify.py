@@ -73,6 +73,7 @@ from .newznab import (_after_title, _clean as _nz_clean, _DATE, fold, base_title
 from .nntp_stat import SOFT as _SOFT, NntpUnavailable, ProviderCfg, iter_nzb_ids
 from .usenet_read import CannotTell, UsenetFile
 from . import par2 as par2_mod
+from . import paths
 from . import probe as probe_mod
 from . import rar_peek
 from . import torrent
@@ -1523,6 +1524,7 @@ def _outage(why: str) -> bool:
     return "provider" in why and "not on any provider" not in why
 
 
+PLAN_VERSION = 2  # in the key of a kept PAR2 plan: raise it when what a plan holds (or how it is made) changes
 STAT_KEEP_S = 2 * 86400  # a full STAT that found every article lets the nzb step go on without its own, this long (== runner.AHEAD_TTL)
 
 
@@ -1560,24 +1562,25 @@ def par2_plan(usenet, lib_path: str, size: int, store=None, key: str | None = No
     if not (key and get and put):
         return _par2_plan(usenet, lib_path, size)
     try:
-        with open(lib_path, "rb") as f:
+        with paths.fopen_noatime(lib_path) as f:  # no time stamp written to the array, no read for the idle clock
             md = hashlib.md5(f.read(16 << 10)).hexdigest()
     except OSError:
         return _par2_plan(usenet, lib_path, size)  # fails as ever
-    name = hashlib.sha256(f"par2|{key}|{size}|{md}".encode()).hexdigest()
+    name = hashlib.sha256(f"par2|v{PLAN_VERSION}|{key}|{size}|{md}".encode()).hexdigest()
     plan = _plan_load(get(name))
     if plan is not None:
         if plan["kind"] == "par2-rar":
             _check_volumes(plan["vols"], plan["descs"], lib_path)
-        return plan
-    plan = _par2_plan(usenet, lib_path, size)
-    put(name, _plan_dump(plan))
+    else:
+        plan = _par2_plan(usenet, lib_path, size)
+        put(name, _plan_dump(plan))
+    plan["kept_as"] = name  # the hash step drops it again when the file does not prove against it
     return plan
 
 
 def _check_volumes(vols, descs, lib_path: str) -> None:
     known = {(d.length, d.md16k) for d in descs}
-    with open(lib_path, "rb") as f:  # each volume's length and start, before L is read whole
+    with paths.fopen_noatime(lib_path) as f:  # each volume's length and start, before L is read whole
         for start, ln, head, tail in vols:
             f.seek(start)
             top = (head + f.read(min(ln, 16 << 10)) + tail)[:16 << 10]
@@ -1594,7 +1597,7 @@ def _par2_plan(usenet, lib_path: str, size: int):
     description, two, or any doubt is a Par2Skip."""
     try:
         slice_size, descs = par2_mod.parse(usenet.par2_index())
-        with open(lib_path, "rb") as f:
+        with paths.fopen_noatime(lib_path) as f:
             md16k = hashlib.md5(f.read(16 << 10)).digest()
     except par2_mod.Par2Error as e:
         raise Par2Skip(f"par2 unreadable: {e}") from None
@@ -2397,6 +2400,10 @@ def _qualify(row: dict, noted: list, *, laps: list, reader, importer, indexers, 
             except OSError as e:
                 return fail("hash", "local_unreadable", error=type(e).__name__)
             lap("read")
+            if sink is not None and verdict != "ok":
+                sink.done = False  # a read that did not prove the file is not the offload's scan
+            if verdict != "ok" and plan.get("kept_as") and kept_put:
+                kept_put(plan["kept_as"], {})  # a plan that did not prove the file is made again next time
             fields["sha256"] = local
             if verdict == "mismatch":
                 # L differs from what the PAR2 describes: L may be the damaged one (a zero-filled
@@ -2490,6 +2497,14 @@ def _qualify(row: dict, noted: list, *, laps: list, reader, importer, indexers, 
             return fail(f"stat_{label}", f"stat_unavailable_{label}", kind=e.kind)
         except _ERRORS as e:
             return fail(f"stat_{label}", f"stat_unavailable_{label}", kind=type(e).__name__)
+        again = None
+        if label == "primary" and nzb_bytes and content_key(nzb_bytes) in skipped and res["total"] and res["missing"]:
+            try:  # as the nzb step does: one miss is not enough, the full STAT is asked once more
+                again = fn(nzb_path)
+            except (NntpUnavailable, *_ERRORS):
+                again = None
+            if again is not None and again["total"] and not again["missing"]:
+                res, again = again, None  # the second answer is complete: the first was a blip
         info = {"total": res["total"], "missing": res["missing"]}
         if res["missing"] or res["total"] == 0:
             if label == "primary" and nzb_bytes and content_key(nzb_bytes) in skipped and res["missing"]:
@@ -2497,7 +2512,8 @@ def _qualify(row: dict, noted: list, *, laps: list, reader, importer, indexers, 
                 # upload is struck as gone_nzb strikes it, so the next listing gets its turn
                 if kept_put:
                     kept_put(_stat_mark(nzb_bytes, stat_primary), {"t": 0, "total": 0})
-                if res["total"] and res["missing"] / res["total"] >= MISSING_STRIKE_FRACTION:
+                if again is not None and again["total"] and again["missing"] / again["total"] >= MISSING_STRIKE_FRACTION \
+                        and res["missing"] / res["total"] >= MISSING_STRIKE_FRACTION:
                     strike_upload(scoped(grabbed) if grabbed is not None else None, nzb_bytes, why="missing_segments_primary")
             return fail(f"stat_{label}", f"missing_segments_{label}", **info)
         steps[f"stat_{label}"] = {"ok": True, **info}

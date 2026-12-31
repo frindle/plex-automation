@@ -87,6 +87,7 @@ PAR2_MISS_DAYS = 7.0  # a row qualify refused with par2_unproven is qualified ag
 PAR2_PROOF = 2  # raised when the proof learns to read more posts: rows an older one refused are asked again at once
 BREAK_WATCH_TTL = 60.0  # the answer of Plex about sessions is kept this long (the daily break only)
 BREAK_WATCH_WAIT = 5.0  # and waited for this long: no answer counts as somebody watching
+AHEAD_BRAKE = 6  # refusals in a row for missing articles only: the provider is in trouble, not the files
 AHEAD_FILES = 450  # files in line the look-ahead works on: a night's tries (about a minute each, the cap and the pace allow ~8 h of them)
 AHEAD_TTL = 2 * DAY  # a verdict ahead is worked again after this (the search answers are kept 6 days, the NZBs 30)
 NZB_MISS_DAYS = 7.0  # a row the indexers have no exact NZB for (qualify: no_exact_nzb) is searched again after this long, not every night
@@ -5688,7 +5689,7 @@ class Runner:
         # the same list when demotes may not run: the look-ahead works it (below); a refused file takes no slot
         todo = [r for r in dcands if r["id"] not in waiting and r["id"] not in self.req_active and (
             r["id"] not in tried or (r["state"] == "offloading" and r["id"] in self.resume_ok))
-            and not self._nzb_missed(r["id"], now)]
+            and (r["state"] == "offloading" or not self._nzb_missed(r["id"], now))]  # a resume is not a new search
         rblock = self._demote_block(now, promotes_planned=planned, req=True) if self.req_active else ""
         if rblock != self.last_req_block:
             log.info("requested demotes skipped: %s", rblock) if rblock else log.info("requested demotes may run")
@@ -6254,6 +6255,7 @@ class Runner:
         demote records it, so it is not searched twice; a good or unsure answer only warms the saved
         search answers and the NZB store the demote's own step then finds. Ends on a hold or a stop."""
         db, n, seen, last = self._open(), collections.Counter(), set(), self.clock()
+        pending, streak = [], 0  # refusals for missing articles are recorded only once something else follows them
         try:
             while not self.stop.is_set():
                 now = self.clock()
@@ -6268,16 +6270,35 @@ class Runner:
                 if pick is None:
                     break
                 seen.add(pick[0])
-                n[self._ahead_one(db, *pick, now)] += 1
+                label = self._ahead_one(db, *pick, now, pending)
+                if label == "missing":
+                    streak += 1
+                    if streak >= AHEAD_BRAKE:
+                        log.warning("look-ahead: %d refusals in a row for missing articles: held for an hour, none recorded", streak)
+                        pending.clear()
+                        self.ahead_hold = now + 3600.0
+                        break
+                    continue
+                streak = 0
+                if k := self._ahead_flush(db, pending):
+                    n["refused"] += k
+                n[label] += 1
                 if self.clock() - last >= 3600:
                     log.info("look-ahead: %s", ", ".join(f"{k} {v}" for k, v in sorted(n.items())))
                     n.clear()
                     last = self.clock()
         finally:
-            if n:
+            if k := self._ahead_flush(db, pending):
+                n["refused"] += k
+            if +n:
                 log.info("look-ahead: %s", ", ".join(f"{k} {v}" for k, v in sorted(n.items())))
 
-    def _ahead_one(self, db, id, row, sig, now) -> str:
+    def _ahead_flush(self, db, pending) -> int:
+        done = [self._ahead_record(db, *p) for p in pending]
+        pending.clear()
+        return sum(1 for d in done if d)
+
+    def _ahead_one(self, db, id, row, sig, now, pending=None) -> str:
         """ready, refused, unsure or taken. A refusal is recorded by the demote's own code (_note_par2_miss,
         _note_nzb_miss); a no_exact_nzb that would start a replacement is only kept (see _demote_inner)."""
         try:
@@ -6301,13 +6322,22 @@ class Runner:
                 self.nzb_ahead[str(id)] = [*sig, now] + (["refused"] if held else [])
             self._kv_set_copy(db, "nzb_ahead", self.nzb_ahead)
             return "ready" if q.ok else "unsure"
-        if self._note_par2_miss(db, id, q, bad, now, *sig) | self._note_nzb_miss(db, id, row, q, bad, now):
-            self.state.log_event(db, id, "qualify_failed", {"reasons": reasons, "steps": bad})
+        if pending is not None and reasons in (["nzb_bad"], ["no_exact_nzb"]) \
+                and "missing_segments_primary" in ((bad.get("nzb") or {}).get("struck_why") or ()):
+            pending.append((id, row, q, bad, now, sig))  # recorded when something else follows (see _ahead_batch)
+            return "missing"
+        if self._ahead_record(db, id, row, q, bad, now, sig):
             return "refused"
         self.ahead_retry[id] = now + UNSURE_RETRY  # unsure or an error: nothing recorded
         if any(str(r).endswith("_unsure") for r in reasons):
             self.ahead_hold = now + max(300.0, min(UNSURE_RETRY, getattr(q, "back_in", None) or UNSURE_RETRY))
         return "unsure"
+
+    def _ahead_record(self, db, id, row, q, bad, now, sig) -> bool:
+        if self._note_par2_miss(db, id, q, bad, now, *sig) | self._note_nzb_miss(db, id, row, q, bad, now):
+            self.state.log_event(db, id, "qualify_failed", {"reasons": list(q.reasons), "steps": bad})
+            return True
+        return False
 
     def _over_cap(self, db, id, now, size) -> str:
         """With several workers: "skip" when the row does not fit under the night's cap even alone
