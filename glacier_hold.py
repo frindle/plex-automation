@@ -62,7 +62,7 @@ HOLD_LABEL = 'glacier-hold'
 DEFAULT_WINDOW = '22:00-06:00'
 INDEX_MAX_AGE_DAYS = 3
 # The cold (sleeping) disks: ONE setting, GLACIER_COLD_DISKS, space separated. The first is the spin disk (the one a
-# unit with no listing is assumed to be on). Default = today's roles; after the active disk moves, e.g. "disk1 disk2".
+# unit with no listing is assumed to be on). Default = today's roles; after the active disk moves to disk3: "disk2 disk1".
 COLD_DISKS = tuple(os.environ.get('GLACIER_COLD_DISKS', '').split()) or ('disk1', 'disk3')
 SPIN_DISK = COLD_DISKS[0]
 WATCHED_STATES = ('downloading', 'importpending')   # arr states in which an import is still ahead

@@ -133,7 +133,7 @@ services:
       GLACIER_PATH_MAP: "${GLACIER_PATH_MAP:-/data:data}"
       GLACIER_SPIN_DIR: "/glacier-spin"
       # The cold disks, space separated; the first is the spin disk. One setting: change it when the active disk moves
-      # (disk2 -> disk3: "disk1 disk2", then "disk1 disk2 disk3"), then recreate this container. Today's roles by default.
+      # (disk2 -> disk3: "disk2 disk1"), then recreate this container. Today's roles by default.
       GLACIER_COLD_DISKS: "${GLACIER_COLD_DISKS:-disk1 disk3}"
       GLACIER_WINDOW: "${GLACIER_WINDOW:-22:00-06:00}"
       GLACIER_TZ: "${GLACIER_TZ:-}"
