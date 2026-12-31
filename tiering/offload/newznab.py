@@ -752,6 +752,20 @@ class NzbStore:
                     self._keep(path, raw)
         return raw
 
+    def kept_json(self, name: str):
+        """What keep_json kept under this hex name, None when nothing readable is there."""
+        raw = self.dir and self._read(os.path.join(self.dir, name + ".json.gz"))
+        try:
+            return json.loads(raw) if raw else None
+        except ValueError:
+            return None
+
+    def keep_json(self, name: str, obj) -> None:
+        """Keep a small JSON beside the NZBs (same retention and size cap)."""
+        if self.dir:
+            os.makedirs(self.dir, mode=0o700, exist_ok=True)
+            self._write(os.path.join(self.dir, name + ".json.gz"), json.dumps(obj).encode())
+
     @contextlib.contextmanager
     def _alone(self, slot: str):
         fd = None
@@ -1155,12 +1169,20 @@ class NewznabClient:
             self._save_state()
 
     def has_room(self) -> bool:
-        """False once any indexer has used half its search or grab budget in the window: the runner's
-        look-ahead stops there, the other half is for restores, swaps and the demotes themselves."""
+        """False once less than 15 % of any indexer's search or grab budget is left in the window: the runner's
+        look-ahead does the demotes' own searches only earlier, so it stops there and leaves that rest
+        to restores and swaps."""
         with self._sync():
             now = self._clock()
-            return all(sum(1 for t in self._spent.get((k, ix.name), ()) if now - t < WINDOW_S) * 2
-                       < self._budget(k, ix.name) for ix in self.indexers for k in ("search", "grab"))
+            return all((b := self._budget(k, ix.name)) - sum(1 for t in self._spent.get((k, ix.name), ())
+                                                              if now - t < WINDOW_S) > 0.15 * b
+                       for ix in self.indexers for k in ("search", "grab"))
+
+    def kept_json(self, name: str):
+        return self._store.kept_json(name)
+
+    def keep_json(self, name: str, obj) -> None:
+        self._store.keep_json(name, obj)
 
     def _gate(self, name: str) -> float:
         """Refuse a dropped indexer; space requests to one indexer apart: the seconds the caller

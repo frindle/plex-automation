@@ -46,6 +46,7 @@ remote_path, sha256, restore_score, restore_note, last_check_ts and last_stat_ok
 """
 from __future__ import annotations
 
+import base64
 import hashlib
 from dataclasses import replace
 import io
@@ -69,7 +70,7 @@ from .newznab import (BadRelease, GrabBudgetSpent, IndexersUnavailable, ItemFail
                       read_archived, title_matches, edition_of, english_kept, language_tags)
 from .newznab import (_after_title, _clean as _nz_clean, _DATE, fold, base_title, episode_nzb, episode_span,
                       pack_matches)
-from .nntp_stat import SOFT as _SOFT, NntpUnavailable, ProviderCfg, iter_nzb_ids
+from .nntp_stat import SOFT as _SOFT, NntpUnavailable, ProviderCfg, iter_nzb_ids, sample_nzb_ids
 from .usenet_read import CannotTell, UsenetFile
 from . import par2 as par2_mod
 from . import probe as probe_mod
@@ -1522,7 +1523,63 @@ def _outage(why: str) -> bool:
     return "provider" in why and "not on any provider" not in why
 
 
-def par2_plan(usenet, lib_path: str, size: int):
+STAT_KEEP_S = 2 * 86400  # an NZB that had every article is only sampled for this long (== runner.AHEAD_TTL)
+
+
+def _plan_dump(plan: dict) -> dict:
+    b = lambda x: base64.b64encode(x).decode()  # noqa: E731
+    return {"kind": plan["kind"], "slice": plan["slice"],
+            "vols": [[s, n, b(h), b(t)] for s, n, h, t in plan["vols"]],
+            "descs": [{"md5": b(d.md5), "md16k": b(d.md16k), "length": d.length, "name": b(d.name),
+                       "slices": [b(x) for x in d.slices]} for d in plan["descs"]]}
+
+
+def _plan_load(j) -> dict | None:
+    """A kept plan back, or None for anything that is not one (the plan is then made as ever)."""
+    try:
+        u = base64.b64decode
+        return {"kind": j["kind"], "slice": j["slice"],
+                "vols": [(int(s), int(n), u(h), u(t)) for s, n, h, t in j["vols"]],
+                "descs": [par2_mod.FileDesc(u(d["md5"]), u(d["md16k"]), int(d["length"]), u(d["name"]),
+                                            [u(x) for x in d["slices"]]) for d in j["descs"]]}
+    except (TypeError, KeyError, ValueError, AttributeError):
+        return None
+
+
+def par2_plan(usenet, lib_path: str, size: int, store=None, key: str | None = None):
+    """``_par2_plan``, kept beside the NZB store under the upload's content ``key``, the size and the MD5 of
+    L's first 16 KiB (read every time: a changed L never gets an old plan). A plan that cannot be read back
+    is made again; a Par2Skip is never kept. A kept RAR plan still has each volume's start checked in L."""
+    get, put = getattr(store, "kept_json", None), getattr(store, "keep_json", None)
+    if not (key and get and put):
+        return _par2_plan(usenet, lib_path, size)
+    try:
+        with open(lib_path, "rb") as f:
+            md = hashlib.md5(f.read(16 << 10)).hexdigest()
+    except OSError:
+        return _par2_plan(usenet, lib_path, size)  # fails as ever
+    name = hashlib.sha256(f"par2|{key}|{size}|{md}".encode()).hexdigest()
+    plan = _plan_load(get(name))
+    if plan is not None:
+        if plan["kind"] == "par2-rar":
+            _check_volumes(plan["vols"], plan["descs"], lib_path)
+        return plan
+    plan = _par2_plan(usenet, lib_path, size)
+    put(name, _plan_dump(plan))
+    return plan
+
+
+def _check_volumes(vols, descs, lib_path: str) -> None:
+    known = {(d.length, d.md16k) for d in descs}
+    with open(lib_path, "rb") as f:  # each volume's length and start, before L is read whole
+        for start, ln, head, tail in vols:
+            f.seek(start)
+            top = (head + f.read(min(ln, 16 << 10)) + tail)[:16 << 10]
+            if (len(head) + ln + len(tail), hashlib.md5(top).digest()) not in known:
+                raise Par2Skip("no match: a rar volume is not described")
+
+
+def _par2_plan(usenet, lib_path: str, size: int):
     """Fetch the release's PAR2 index and choose what it says about L. Returns
     {"kind", "slice", "vols": [(start, length, head, tail)], "descs"} (a plain upload is one
     volume, the whole file), or raises Par2Skip. A plain upload: one description with L's length and first-16 KiB MD5.
@@ -1554,13 +1611,7 @@ def par2_plan(usenet, lib_path: str, size: int):
         vols = usenet.rar_volumes()
     except CannotTell as e:
         raise Par2Skip(f"no match, not a stored rar set: {e}"[:80]) from None
-    known = {(d.length, d.md16k) for d in descs}
-    with open(lib_path, "rb") as f:  # each volume's length and start, before L is read whole
-        for start, ln, head, tail in vols:
-            f.seek(start)
-            top = (head + f.read(min(ln, 16 << 10)) + tail)[:16 << 10]
-            if (len(head) + ln + len(tail), hashlib.md5(top).digest()) not in known:
-                raise Par2Skip("no match: a rar volume is not described")
+    _check_volumes(vols, descs, lib_path)
     return {"kind": "par2-rar", "slice": None, "vols": vols, "descs": descs}
 
 
@@ -1724,7 +1775,7 @@ def _log_timings(row, res, laps, subs=None) -> None:
         bad = next((k for k, v in res.steps.items() if isinstance(v, dict) and v.get("ok") is False), "?")
         parts.append(f"!{bad} {laps[-1][1] - laps[-2][1]:.0f}s")
     # where the nzb step's time went: indexer searches, NZB fetches, our own STATs
-    sub = ", ".join(f"{k} {n}x {t:.0f}s" for k in ("search", "fetch", "stat")
+    sub = ", ".join(f"{k} {n}x {t:.0f}s" for k in ("search", "fetch", "stat", "par2")
                     if (n := (subs or {}).get(k, (0, 0.0))[0]) and (t := subs[k][1]) is not None)
     if sub:
         i = next((j for j, x in enumerate(parts) if x.split()[0] in ("nzb", "!nzb")), None)
@@ -1892,6 +1943,25 @@ def _qualify(row: dict, noted: list, *, laps: list, reader, importer, indexers, 
         return True
 
     stat_ok: dict = {}  # content key -> the primary's answer for an NZB that had every article
+    kept_get, kept_put = getattr(indexers, "kept_json", None), getattr(indexers, "keep_json", None)
+
+    def stat_fast(label, fn, raw, path):
+        """``fn(path)``, but only a spread sample of the articles when this very NZB had every one on this
+        checker within STAT_KEEP_S (kept by an earlier full STAT, the look-ahead's too). A sample that
+        lacks any article is not an answer: the full STAT is, as ever."""
+        name = hashlib.sha256(f"stat|{label}|{content_key(raw)}".encode()).hexdigest() if raw and kept_get and kept_put else None
+        mark = name and kept_get(name)
+        if isinstance(mark, dict) and 0 <= clock() - float(mark.get("t") or 0) < STAT_KEEP_S and hasattr(fn, "check_ids"):
+            try:
+                res = fn.check_ids(sample_nzb_ids(path))
+                if res["total"] and not res["missing"]:
+                    return {"total": int(mark["total"]), "missing": 0, "sampled": res["total"]}
+            except (NntpUnavailable, ParseError, KeyError, TypeError, ValueError, OSError):
+                pass  # no answer from the sample: the full STAT decides
+        res = fn(path)
+        if name and res["total"] and not res["missing"]:
+            kept_put(name, {"t": clock(), "total": res["total"]})
+        return res
 
     def stat_once(raw):
         os.makedirs(archive_dir, exist_ok=True)
@@ -1899,7 +1969,7 @@ def _qualify(row: dict, noted: list, *, laps: list, reader, importer, indexers, 
         try:
             with os.fdopen(fd, "wb") as f:
                 f.write(raw)
-            return timed("stat", stat_primary, tmp)
+            return timed("stat", stat_fast, "primary", stat_primary, raw, tmp)
         finally:
             try:
                 os.unlink(tmp)
@@ -2060,10 +2130,11 @@ def _qualify(row: dict, noted: list, *, laps: list, reader, importer, indexers, 
                     if unusable_nzb(nzb_bytes, scoped(rel)):
                         nzb_bytes = None
                         continue
-                    if par2 and not full_read and cfgs and local_size is not None and not ahead:  # no proof, no import
+                    if par2 and not full_read and cfgs and local_size is not None:  # no proof, no import
                         usenet = UsenetFile(nzb_bytes, cfgs[0], local_size, alts=cfgs[1:])
                         try:
-                            plan = timed("par2", par2_plan, usenet, str(row["lib_path"]), local_size)
+                            plan = timed("par2", par2_plan, usenet, str(row["lib_path"]), local_size,
+                                         indexers, content_key(nzb_bytes))
                         except Par2Skip as e:
                             unproven.append(str(e))
                             nzb_bytes = None
@@ -2152,7 +2223,12 @@ def _qualify(row: dict, noted: list, *, laps: list, reader, importer, indexers, 
         return fail("nzb", "nzb_error", error=type(e).__name__)
     fields["nzb_path"] = nzb_path
     lap("nzb")
-    if ahead:  # the NZB is found, kept in the store and its articles are there; the proof comes at the offload
+    if ahead:  # the NZB is found, kept, its plan made and its articles there; the whole-file proof comes at the offload
+        for label, fn in present((("secondary", stat_secondary),)):
+            try:
+                timed("stat", stat_fast, label, fn, nzb_bytes, nzb_path)  # kept when complete; a miss is the offload's to find
+            except Exception:  # noqa: BLE001
+                pass
         return QualifyResult(True, [], fields, steps, 0)
 
     # 2. import: one NZB, one import. A failed import is not followed by another tonight.
@@ -2267,7 +2343,7 @@ def _qualify(row: dict, noted: list, *, laps: list, reader, importer, indexers, 
             why = "no nzb or provider"
         elif not plan:
             try:
-                plan = par2_plan(usenet, str(lib_path), local_size_of(lib_path))
+                plan = par2_plan(usenet, str(lib_path), local_size_of(lib_path), indexers, content_key(nzb_bytes))
             except Par2Skip as e:
                 why = str(e)
             except OSError as e:
@@ -2390,7 +2466,7 @@ def _qualify(row: dict, noted: list, *, laps: list, reader, importer, indexers, 
         try:
             # the primary already counted this very NZB before the import: not asked again
             res = (stat_ok.get(content_key(nzb_bytes)) if label == "primary" and nzb_bytes else None) \
-                or fn(nzb_path)
+                or stat_fast(label, fn, nzb_bytes, nzb_path)
         except NntpUnavailable as e:
             if e.kind == "busy":  # no link came free (the shared budget is full): not the provider's fault
                 return fail(f"stat_{label}", "stat_unsure", kind="busy")  # "_unsure": not tonight, nothing recorded

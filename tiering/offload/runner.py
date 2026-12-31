@@ -5631,7 +5631,7 @@ class Runner:
         # the same list when demotes may not run: the look-ahead works it (below); a refused file takes no slot
         todo = [r for r in dcands if r["id"] not in waiting and r["id"] not in self.req_active and (
             r["id"] not in tried or (r["state"] == "offloading" and r["id"] in self.resume_ok))
-            and not self._nzb_missed(r["id"], now)]
+            and not self._nzb_missed(r["id"], now) and not self._par2_missed(r, now)]
         rblock = self._demote_block(now, promotes_planned=planned, req=True) if self.req_active else ""
         if rblock != self.last_req_block:
             log.info("requested demotes skipped: %s", rblock) if rblock else log.info("requested demotes may run")
@@ -6108,6 +6108,39 @@ class Runner:
                     self.demote_cv.wait(1.0)
         return None
 
+    def _note_par2_miss(self, db, id, q, bad, now, size, mtime_ns) -> bool:
+        """Only an answer about the file and its NZB is remembered; a PAR2 not fetched or unreadable,
+        a post that cannot be placed and a check switched off are tonight's trouble."""
+        why = str((bad.get("hash") or {}).get("why") or "")
+        if list(q.reasons) == ["par2_unproven"] and "provider" not in why \
+                and not (bad.get("hash") or {}).get("partial") and why.startswith(
+                ("ambiguous", "no match:", "no match, not a stored", "par2 mismatch", "par2 not fetched: no par2")):
+            with self.mu:
+                self.par2_miss[str(id)] = [now, size, mtime_ns, PAR2_PROOF]
+            self._kv_set_copy(db, "par2_miss", self.par2_miss)
+            return True
+        return False
+
+    def _note_nzb_miss(self, db, id, row, q, bad, now) -> bool:
+        # every listing was read and struck (for a week too): asking again sooner spends searches on them
+        all_bad = list(q.reasons) == ["nzb_bad"] and (bad.get("nzb") or {}).get("partial") is False
+        if not (all_bad or list(q.reasons) == ["no_exact_nzb"]):
+            return False
+        with self.mu:
+            self.nzb_miss[str(id)] = now
+        self._kv_set_copy(db, "nzb_miss", self.nzb_miss)
+        if not all_bad and self._replace_on() and row.get("kind") != "movie":
+            # shortcut: whole movies wait (Penn 2026-12-28), until every format can be offloaded
+            # no exact NZB: a release of the same cut and quality may be had, and
+            # the local file stays in a hold until it is proven
+            self._spawn(lambda: self._replace_one(id, "no_exact_nzb"))
+        return True
+
+    def _par2_missed(self, row, now) -> bool:
+        miss = self.par2_miss.get(str(row["id"]))  # as _demote_inner asks, with the row's size and mtime
+        return miss is not None and not self.cfg.qualify_full_read and now < miss[0] + PAR2_MISS_DAYS * DAY \
+            and miss[1:] == [int(row.get("size") or 0), row.get("mtime_ns"), PAR2_PROOF]
+
     def _nzb_missed(self, id, now) -> bool:
         miss = self.nzb_miss.get(str(id))
         return miss is not None and now < miss + NZB_MISS_DAYS * DAY and str(id) not in torrent.OFFLOAD_IDS
@@ -6127,7 +6160,8 @@ class Runner:
         """A promote, restore, replacement or swap is on the search sites and NNTP: it goes first."""
         with self.mu:
             return bool(self.promote_todo or self.promote_running or self.restore_running or self.replacing
-                        or self.switching or self._lost_running or self.req_active)
+                        or self.switching or self._lost_running or self.req_active
+                        or any(self.clock() - t < WATCHED_TTL for t in self.watched.values()))  # a player waits on an offloaded file
 
     def _ahead_row(self, db, id, now):
         """The row when its nzb step is still to do ahead: no verdict yet for this size and mtime."""
@@ -6171,25 +6205,24 @@ class Runner:
                 log.info("look-ahead: %s", ", ".join(f"{k} {v}" for k, v in sorted(n.items())))
 
     def _ahead_one(self, db, id, row, now) -> str:
-        """ready, refused or unsure."""
+        """ready, refused or unsure. A refusal is recorded by the demote's own code (_note_par2_miss,
+        _note_nzb_miss: the replacement it starts for a no_exact_nzb episode starts here, once, instead)."""
         q = self.deps.qualify({**row, "lib_path": self.disk[id], "ahead": True})
-        reasons, nzb = list(q.reasons), (getattr(q, "steps", None) or {}).get("nzb") or {}
-        if q.ok or (reasons == ["no_exact_nzb"] and (  # the demote's own step decides these: torrent, replacement
-                (cfg := torrent.load_cfg()) and cfg.offload or id in torrent.OFFLOAD_IDS
-                or (self._replace_on() and row.get("kind") != "movie"))):
+        reasons = list(q.reasons)
+        bad = {k: v for k, v in (getattr(q, "steps", None) or {}).items() if isinstance(v, dict) and not v.get("ok", True)}
+        torrent_may = reasons == ["no_exact_nzb"] and ((cfg := torrent.load_cfg()) and cfg.offload or id in torrent.OFFLOAD_IDS)
+        if q.ok or torrent_may:  # a torrent copy is the demote's own step to find
             with self.mu:
                 self.nzb_ahead = {k: v for k, v in self.nzb_ahead.items() if now - v[2] < AHEAD_TTL}
                 self.nzb_ahead[str(id)] = [int(row.get("size") or 0), row.get("mtime_ns"), now]
             self._kv_set_copy(db, "nzb_ahead", self.nzb_ahead)
             return "ready" if q.ok else "unsure"
-        if reasons == ["no_exact_nzb"] or (reasons == ["nzb_bad"] and nzb.get("partial") is False):
-            with self.mu:  # as _demote_inner records it
-                self.nzb_miss[str(id)] = now
-            self._kv_set_copy(db, "nzb_miss", self.nzb_miss)
-            self.state.log_event(db, id, "qualify_failed", {"reasons": reasons, "steps": {"nzb": nzb}})
+        if self._note_par2_miss(db, id, q, bad, now, int(row.get("size") or 0), row.get("mtime_ns")) \
+                | self._note_nzb_miss(db, id, row, q, bad, now):
+            self.state.log_event(db, id, "qualify_failed", {"reasons": reasons, "steps": bad})
             return "refused"
         self.ahead_retry[id] = now + UNSURE_RETRY  # unsure or an error: nothing recorded
-        if reasons == ["nzb_unsure"] and nzb.get("why") not in ("grab_failed", "grab_cap"):  # the indexers', not the row's
+        if reasons == ["nzb_unsure"] and (bad.get("nzb") or {}).get("why") not in ("grab_failed", "grab_cap"):  # the indexers', not the row's
             self.ahead_hold = now + max(300.0, min(UNSURE_RETRY, getattr(q, "back_in", None) or UNSURE_RETRY))
         return "unsure"
 
@@ -6619,24 +6652,8 @@ class Runner:
                 # only an answer about the file and its NZB is remembered; a PAR2 not fetched or unreadable,
                 # a post that cannot be placed and a check switched off are tonight's trouble. So is a rar
                 # set no provider served: qualify words that "no match, not a stored rar set: provider ..."
-                why = str((bad.get("hash") or {}).get("why") or "")
-                if list(q.reasons) == ["par2_unproven"] and "provider" not in why \
-                        and not (bad.get("hash") or {}).get("partial") and why.startswith(
-                        ("ambiguous", "no match:", "no match, not a stored", "par2 mismatch", "par2 not fetched: no par2")):
-                    with self.mu:
-                        self.par2_miss[str(id)] = [now, ls.st_size, ls.st_mtime_ns, PAR2_PROOF]
-                    self._kv_set_copy(db, "par2_miss", self.par2_miss)
-                # every listing was read and struck (for a week too): asking again sooner spends searches on them
-                all_bad = list(q.reasons) == ["nzb_bad"] and (bad.get("nzb") or {}).get("partial") is False
-                if all_bad or list(q.reasons) == ["no_exact_nzb"]:
-                    with self.mu:
-                        self.nzb_miss[str(id)] = now
-                    self._kv_set_copy(db, "nzb_miss", self.nzb_miss)
-                    if not all_bad and self._replace_on() and row.get("kind") != "movie":
-                        # shortcut: whole movies wait (Penn 2026-12-28), until every format can be offloaded
-                        # no exact NZB: a release of the same cut and quality may be had, and
-                        # the local file stays in a hold until it is proven
-                        self._spawn(lambda: self._replace_one(id, "no_exact_nzb"))
+                self._note_par2_miss(db, id, q, bad, now, ls.st_size, ls.st_mtime_ns)
+                self._note_nzb_miss(db, id, row, q, bad, now)
                 if "local_damaged" in q.reasons:
                     # L itself has a zeroed hole the upload does not: the library copy plays
                     # wrong there. One alert; the row waits until L changes (a re-download).

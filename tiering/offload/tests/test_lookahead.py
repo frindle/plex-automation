@@ -25,14 +25,14 @@ from tiering.offload import runner  # noqa: E402
 
 # ---------------------------------------------------------------- qualify: step 1 only
 
-def _qualify(w, ix, **row):
+def _qualify(w, ix, kw=None, **row):
     reader = am.WebDavReader(w.dav.url, "u", "p")
     importer = am.ImportClient(w.am.url, APIKEY, reader=reader, mount_path="/mnt/am",
                                poll_interval=0, sleep=lambda s: None)
     p, s = ns.Checker(w.prim.cfg()), ns.Checker(w.sec.cfg())
     try:
         return q.qualify({**w.row, **row}, reader=reader, importer=importer, indexers=ix,
-                         stat_primary=p, stat_secondary=s, archive_dir=w.archive)
+                         stat_primary=p, stat_secondary=s, archive_dir=w.archive, **(kw or {}))
     finally:
         p.close()
         s.close()
@@ -59,13 +59,17 @@ def test_ahead_does_the_nzb_step_only_and_the_demote_then_searches_nothing(tmp_p
         w.close()
 
 
-def test_ahead_leaves_the_rest_of_the_budget_to_others(tmp_path):
+def test_budget_rule_leaves_15_percent(tmp_path):
     w = QWorld(tmp_path)
     try:
-        ix = _client(w, tmp_path, search_budget=2)
-        assert _qualify(w, ix, ahead=True).ok and not ix.has_room()  # one of two searches: half is used
-        r = _qualify(w, ix, ahead=True, release_name="Other.Movie.2020.1080p.BluRay.x264-GRP", title="Other")
-        assert r.reasons == ["nzb_unsure"] and r.steps["nzb"]["why"] == "reserve" and ix.searches == 1
+        ix = _client(w, tmp_path, search_budget=20)
+        for _ in range(16):
+            ix._take("search", "one", 20, nz.SearchBudgetSpent)
+        assert ix.has_room()  # 4 of 20 left
+        ix._take("search", "one", 20, nz.SearchBudgetSpent)
+        assert not ix.has_room()  # 3 of 20 is 15 %, not more
+        r = _qualify(w, ix, ahead=True)
+        assert r.reasons == ["nzb_unsure"] and r.steps["nzb"]["why"] == "reserve" and ix.searches == 0
     finally:
         w.close()
 
@@ -197,3 +201,178 @@ def test_an_error_in_the_look_ahead_leaves_the_demotes_running(tmp_path, monkeyp
     w.clock.t = NIGHT
     w.run()
     assert w.ops("demote") == ids
+
+
+# ---------------------------------------------------------------- the kept STAT and PAR2 plan
+
+import hashlib  # noqa: E402
+import json  # noqa: E402
+
+from test_qualify_par2 import SIZE, build_par2, make  # noqa: E402
+from tiering.offload import nntp_stat  # noqa: E402
+from tiering.offload import par2  # noqa: E402
+from tiering.offload import usenet_read as ur  # noqa: E402
+
+KW = {"full_read": False}  # the PAR2 vets the NZB, as the live setting does
+
+
+def _par2_world(tmp_path, monkeypatch, fetches):
+    monkeypatch.setattr(nntp_stat, "SAMPLE_SPREAD", 5)
+    real = ur.UsenetFile.par2_index
+
+    def counted(self, *a, **k):
+        fetches.append(1)
+        return real(self, *a, **k)
+    monkeypatch.setattr(ur.UsenetFile, "par2_index", counted)
+    return make(tmp_path, monkeypatch)
+
+
+def test_the_demote_after_a_look_ahead_makes_no_full_stat_and_no_par2_fetch(tmp_path, monkeypatch):
+    fetches = []
+    w = _par2_world(tmp_path, monkeypatch, fetches)
+    try:
+        assert _qualify(w, _client(w, tmp_path), KW, ahead=True).ok
+        base = (w.prim.stats, w.sec.stats, len(fetches))
+        assert base[2] >= 1 and base[0] >= 43 and base[1] >= 43, "the look-ahead did both, in full"
+        assert _qualify(w, _client(w, tmp_path), KW).ok
+        assert len(fetches) == base[2], "the plan came from the kept file"
+        assert w.prim.stats - base[0] <= 15 and w.sec.stats - base[1] <= 15, "a sample, not all 43 articles"
+    finally:
+        w.close()
+
+
+def test_a_missing_article_in_the_sample_leads_to_the_full_stat_and_the_same_refusal(tmp_path, monkeypatch):
+    fetches = []
+    w = _par2_world(tmp_path, monkeypatch, fetches)
+    try:
+        assert _qualify(w, _client(w, tmp_path), KW, ahead=True).ok
+        w.prim.ids.discard("s0@t")  # the first article of the media file: always in the sample
+        w.sec.ids.discard("s0@t")
+        before = w.prim.stats
+        r = _qualify(w, _client(w, tmp_path), KW)
+        assert w.prim.stats - before >= 43, "the sample found it, then the full STAT ran"
+    finally:
+        w.close()
+    (tmp_path / "c").mkdir()
+    w2 = _par2_world(tmp_path / "c", monkeypatch, [])  # the same, with nothing kept
+    try:
+        w2.prim.ids.discard("s0@t")
+        w2.sec.ids.discard("s0@t")
+        control = _qualify(w2, _client(w2, tmp_path / "c"), KW)
+    finally:
+        w2.close()
+    assert not r.ok and r.reasons == control.reasons
+
+
+def test_a_changed_head_or_size_ignores_the_kept_plan(tmp_path, monkeypatch):
+    fetches = []
+    w = _par2_world(tmp_path, monkeypatch, fetches)
+    try:
+        assert _qualify(w, _client(w, tmp_path), KW, ahead=True).ok
+        n = len(fetches)
+        assert _qualify(w, _client(w, tmp_path), KW).ok and len(fetches) == n
+        data = bytearray(w.content)
+        data[0] ^= 1  # the first 16 KiB differ
+        w.lib.write_bytes(bytes(data))
+        r = _qualify(w, _client(w, tmp_path), KW)
+        assert len(fetches) > n and r.reasons == ["par2_unproven"], r.reasons
+        n = len(fetches)
+        w.lib.write_bytes(w.content + b"x")  # another size
+        _qualify(w, _client(w, tmp_path), KW)
+        assert len(fetches) > n
+    finally:
+        w.close()
+
+
+def test_a_damaged_plan_file_is_made_again(tmp_path, monkeypatch):
+    fetches = []
+    w = _par2_world(tmp_path, monkeypatch, fetches)
+    try:
+        assert _qualify(w, _client(w, tmp_path), KW, ahead=True).ok
+        files = [f for f in (tmp_path / "nzb-cache").iterdir() if f.name.endswith(".json.gz")]
+        assert files
+        for i, f in enumerate(files):  # cut off, and a good gzip that is no plan
+            f.write_bytes(f.read_bytes()[:10] if i % 2 else __import__("gzip").compress(b'{"kind": 1}'))
+        n = len(fetches)
+        assert _qualify(w, _client(w, tmp_path), KW).ok and len(fetches) > n
+    finally:
+        w.close()
+
+
+def test_a_plan_read_back_gives_the_same_verdict(tmp_path):
+    data = os.urandom(SIZE)
+    ss, descs = par2.parse(build_par2([("x.mkv", data)]))
+    plain = {"kind": "par2", "slice": ss, "vols": [(0, SIZE, b"", b"")], "descs": descs}
+    a, b = data[:50_000], data[50_000:]
+    ds = [par2.FileDesc(hashlib.md5(h + x + t).digest(), hashlib.md5((h + x + t)[:16384]).digest(),
+                        len(h + x + t), b"v", []) for h, x, t in ((b"HD", a, b"TL"), (b"H2", b, b"T2"))]
+    rar = {"kind": "par2-rar", "slice": None, "vols": [(0, len(a), b"HD", b"TL"), (len(a), len(b), b"H2", b"T2")],
+           "descs": ds}
+    for plan in (plain, rar):
+        back = q._plan_load(json.loads(json.dumps(q._plan_dump(plan))))
+        assert back == plan
+        good = tmp_path / "good"
+        good.write_bytes(data)
+        bad = tmp_path / "bad"
+        bad.write_bytes(b"\1" + data[1:])
+        for path in (good, bad):
+            assert q.hash_local_par2(str(path), SIZE, back) == q.hash_local_par2(str(path), SIZE, plan)
+        assert q.hash_local_par2(str(good), SIZE, back)[1] == "ok"
+        assert q.hash_local_par2(str(bad), SIZE, back)[1] != "ok"
+    assert q._plan_load({"kind": "par2"}) is None and q._plan_load(None) is None
+
+
+def test_the_sample_has_both_ends_of_every_file_and_stays_small(tmp_path):
+    ids = [f"a{i}@t" for i in range(1000)]
+    p = tmp_path / "x.nzb"
+    segs = "".join(f"<segment bytes='1' number='{i}'>{m}</segment>" for i, m in enumerate(ids))
+    p.write_bytes((f"<nzb><file subject='a'><segments>{segs}</segments></file><file subject='b'><segments>"
+                   "<segment bytes='1' number='1'>b0@t</segment><segment bytes='1' number='2'>b1@t</segment>"
+                   "</segments></file></nzb>").encode())
+    s = nntp_stat.sample_nzb_ids(str(p), 100)
+    assert {"a0@t", "a999@t", "b0@t", "b1@t"} <= set(s) and len(s) <= 110 and len(s) == len(set(s))
+
+
+# ---------------------------------------------------------------- runner: par2 refusal, replacement, players
+
+def test_a_par2_refusal_found_ahead_is_recorded_as_the_demote_does(tmp_path, monkeypatch):
+    w, ids, calls, answer = _rig(tmp_path, monkeypatch)
+    res = Q(False, ["par2_unproven"])
+    res.steps = {"hash": {"ok": False, "why": "no match: first 16 KiB differ"}}
+    answer["m1"] = res
+    w.state.rows["m1"]["mtime_ns"] = 9
+    w.run()
+    w.runner._ahead_batch()
+    assert w.state.kv["par2_miss"]["m1"] == [NOON, 1000000000, 9, runner.PAR2_PROOF]
+    w.run()
+    assert "m1" not in w.runner.ahead_ids, "the plan leaves it out: no slot"
+
+
+def test_a_no_exact_nzb_episode_starts_its_replacement_once_here_and_not_in_the_demote(tmp_path, monkeypatch):
+    w, ids, calls, answer = _rig(tmp_path, monkeypatch)
+    answer["m1"] = Q(False, ["no_exact_nzb"])
+    started = []
+    monkeypatch.setattr(w.runner, "_replace_on", lambda: True)
+    monkeypatch.setattr(w.runner, "_replace_one", lambda id, why: started.append(id))
+    w.state.rows["m1"]["kind"] = "episode"
+    w.run()
+    w.runner._ahead_batch()
+    w.runner.join()
+    assert started == ["m1"]
+    w.clock.t = NIGHT
+    w.run()
+    w.runner.join()
+    assert started == ["m1"] and ("m1", False) not in calls
+
+
+def test_waits_while_a_player_is_on_an_offloaded_file(tmp_path, monkeypatch):
+    w, ids, calls, _ = _rig(tmp_path, monkeypatch)
+    w.run()
+    w.runner.watched["x"] = w.clock()
+    t = threading.Thread(target=w.runner._ahead_batch)
+    t.start()
+    time.sleep(0.3)
+    assert calls == []
+    w.runner.stop.set()
+    t.join(3)
+    assert not t.is_alive()

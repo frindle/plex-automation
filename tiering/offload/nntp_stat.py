@@ -454,6 +454,34 @@ def iter_nzb_ids(path: str):
                 el.clear()
 
 
+SAMPLE_SPREAD = 200
+
+
+def sample_nzb_ids(path: str, spread: int | None = None) -> list:
+    """A spread of the NZB's message-ids for a quick look at an NZB that had every article not long ago: the
+    first and last of every file and about ``spread`` evenly between. A takedown removes whole posts, so it
+    shows here; one lost article in the middle may not (the full STAT stays the answer for anything missing)."""
+    files: list = []
+    opener = gzip.open if str(path).endswith(".gz") else open
+    with opener(path, "rb") as f:
+        for ev, el in ET.iterparse(f, events=("start", "end")):
+            tag = el.tag.rsplit("}", 1)[-1]
+            if ev == "start":
+                if tag == "file":
+                    files.append([] if not side_file(el.get("subject")) else None)
+            elif tag == "segment":
+                t = (el.text or "").strip()
+                if t and files and files[-1] is not None:
+                    files[-1].append(t)
+                el.clear()
+    step = max(1, sum(len(x) for x in files if x) // max(1, spread or SAMPLE_SPREAD))
+    out: dict = {}
+    for ids in files:
+        for i in ([0, len(ids) - 1] if ids else []) + list(range(0, len(ids) if ids else 0, step)):
+            out[ids[i]] = None
+    return list(out)
+
+
 def check_ids(ids, pool: NntpPool, keep: int | None = 100) -> dict:
     """STAT every id. Returns {total, missing, missing_ids[:keep]}."""
     cfg = pool.cfg
