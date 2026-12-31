@@ -10,7 +10,7 @@ DV = re.compile(r"(?i)(?<![a-z0-9])(?:dv|dovi|dolby[ .-]?vision)(?![a-z0-9])")
 HDR10P = re.compile(r"(?i)(?<![a-z0-9])(?:hdr10\+|hdr10plus|hdr10p)(?![a-z0-9])")
 HDR = re.compile(r"(?i)(?<![a-z0-9])(?:hdr10\+?|hdr|hdr10plus|hdr10p)(?![a-z0-9])")
 HLG = re.compile(r"(?i)(?<![a-z0-9])hlg(?![a-z0-9])")
-ATMOS = re.compile(r"(?i)atmos|ddpa(?![a-z])")
+ATMOS = re.compile(r"(?i)atmos")
 REMUX = re.compile(r"(?i)(?<![a-z0-9])remux(?![a-z0-9])")
 UPSCALE = re.compile(r"(?i)upscal|(?<![a-z0-9])ai(?![a-z0-9])")
 HEVC = re.compile(r"(?i)x265|h[ .]?265|hevc|av1")
@@ -117,14 +117,15 @@ def uhd_says(t):
     base = "HDR10+" if "hdr10+" in layers else "HDR10" if "hdr" in layers else "HLG" if "hlg" in layers else None
     hdr = ("DV + HDR10" if base and base != "HLG" else "DV without HDR10") if "dv" in layers else base or ("SDR 10 bit" if TEN.search(t) else "no HDR named")
     name, gate = next(((n, g) for rx, n, g in SOUNDS if rx.search(t)), (None, None))
+    atmos = s["atmos"] or bool(re.search(r"(?i)ddpa(?![a-z])", t))  # here only: the movies' rules do not know the word
     if name == "TrueHD" and s["ch"]: gate = ("truehd", f"{int(s['ch']) + 1}ch")
-    if name == "DD+" and s["atmos"]: gate = ("eac3", "Dolby Digital Plus + Dolby Atmos")
-    return hdr, name, gate, s["ch"], s["atmos"]
+    if name == "DD+" and atmos: gate = ("eac3", "Dolby Digital Plus + Dolby Atmos")
+    return hdr, name, gate, s["ch"], atmos
 
 def uhd_unfit(t, size, hours, rec, gate):
     """Why this listing may not take the place of our episode `rec`, None when it may. gate(format, sound): why that is not proven."""
     from . import newznab as N
-    hdr, sound, word, ch, _ = uhd_says(t)
+    hdr, sound, word, ch, atmos = uhd_says(t)
     if FULL.search(t): return "a whole disc or MP4"
     if not X265.search(t): return "HEVC not named"
     if hdr not in UHD_HDR: return hdr
@@ -135,6 +136,7 @@ def uhd_unfit(t, size, hours, rec, gate):
     why = gate(f"mkv-hevc-10b-{UHD_HDR[hdr]}-prog-nocc-v1-uhd", word)
     if why: return why
     lost, unk, _ = judge(rec, [t, 2160, size], N.edition_of, N.language_tags)
+    lost = [x for x in lost if not (atmos and x == "no Atmos")]
     return "worse than ours: " + ", ".join(lost + unk) if lost or unk else None
 
 def uhd_picks(eps, title, gate, group=None):

@@ -22,7 +22,7 @@ class Sonarr:
     """Show 3 with episodes `eps`: {id: {n, width, minutes, file}}."""
 
     def __init__(self, eps):
-        self.eps, self.tags, self.busy, self.shows = eps, [5], [], None
+        self.eps, self.tags, self.busy, self.shows, self.answers = eps, [5], [], None, {}
 
     def file(self, k):
         e = self.eps[k]
@@ -39,6 +39,7 @@ class Sonarr:
         got = {"/api/v3/tag": [{"id": 5, "label": "2160P"}], "/api/v3/series": self.shows or [show], "/api/v3/series/3": show,
                "/api/v3/episode": [self.ep(k) for k in self.eps], "/api/v3/queue/details": [{"episodeId": k} for k in self.busy],
                "/api/v3/parse": {"parsedEpisodeInfo": {"quality": {"quality": {"name": "WEBDL-2160p"}}, "releaseGroup": "A"}}}
+        got.update(self.answers)
         return got[path] if path in got else self.ep(int(path.rsplit("/", 1)[1]))
 
 
@@ -68,11 +69,11 @@ class T:
         self.sq, self.st, self.tmp, self.t, self.alerts, self.stop = sq, st, str(tmp), [1_000_000.0], [], TQ.Stop()
         self.db, self.sonarr = st.open_db(str(tmp / "t.db")), Sonarr(eps)
         L = self.live = TQ.Live()
-        L.radarrs, L.ix, L.found, L.old, L.undone = [self.sonarr], Sites(names), {}, [], set()
+        L.radarrs, L.ix, L.found, L.old, L.rel = [self.sonarr], Sites(names), {}, [], "Show.2160p"
         for n in ("movie", "listed", "fetch"):  # the real ones, on the fakes above
             setattr(L, n, getattr(sq.TvLive, n).__get__(L))
         row_of = L.row_of
-        L.row_of = lambda f: {**row_of(f), "release_name": "Show.2160p" if int(f["path"][3:]) in L.swapped else "Show.1080p", "play_ms": None}
+        L.row_of = lambda f: {**row_of(f), "release_name": L.rel if int(f["path"][3:]) in L.swapped else "Show.1080p", "play_ms": None}
         L.old_quality = lambda *a: L.old.append(a)
         self.q = self.queue()
 
@@ -158,7 +159,7 @@ def test_a_release_the_file_check_refuses_is_struck_and_no_failed_try(tmp_path, 
     w = T(tmp_path, monkeypatch, {1: {}}, [(GOOD.format(n=1, g=g), 11) for g in groups])
     w.live.run_rcs, w.live.refused_now = [1], True
     got = w.rounds(70)  # with two of them the last one has nothing to go back to: the episode stays
-    assert len(w.live.runs) == runs and w.q.halt["streak"] == [] and w.q.recs["0-1"]["tries"] == 0
+    assert len(w.live.runs) == runs and w.q.halt["streak"] == [] and w.q.recs["0-1"]["tries"] == runs - 1
     assert got["E01"][0] == ("done" if runs == 2 else "no") and (runs == 2 or "one suitable" in got["E01"][1])
 
 
@@ -172,6 +173,60 @@ def test_an_undone_episode_gets_its_old_quality_back_and_never_that_release(tmp_
     assert (i, eid, series, old["quality"]["quality"]["name"], old["releaseGroup"]) == (0, 1, 3, "WEBDL-1080p", "OLD")
     w.rounds(30, dt=3600)
     assert [r[2] == first for r in w.live.runs] == [True, False] and len(w.live.old) == 1
+
+
+def test_a_good_swap_is_done_when_its_name_says_4k_and_sonarr_has_no_width_yet(tmp_path, monkeypatch):
+    w = T(tmp_path, monkeypatch, {1: {}}, [(GOOD.format(n=1, g=g).replace("2160p", "4K"), 11) for g in "ABC"])
+    w.live.rel = GOOD.format(n=1, g="A").replace("2160p", "4K")
+    assert w.rounds(30, dt=3600)["E01"] == ("done", "2160p") and len(w.live.runs) == 1 and w.live.old == []
+
+
+def test_an_episode_is_undone_only_when_the_old_row_is_back(tmp_path, monkeypatch):
+    w = T(tmp_path, monkeypatch, {1: {}}, both(1))
+    w.live.rel = "Show.S01E01"  # neither the name nor Sonarr says 2160p
+    w.rounds(6, dt=3600)
+    assert w.live.runs and w.live.old == [] and not w.q.recs["0-1"].get("refused")
+
+
+def test_one_undone_episode_a_look(tmp_path, monkeypatch):
+    w = T(tmp_path, monkeypatch, {1: {}, 2: {}}, both(1, 2))
+    w.rounds(6)
+    assert w.live.swapped == {1, 2}
+    w.live.swapped.clear()
+    w.sonarr.eps.update({1: {"w": 3840}, 2: {"w": 3840}})  # Sonarr still has the undone file's width
+    w.t[0] += 3600
+    w.rounds(2)
+    assert [x[1] for x in w.live.old] == [1] and w.q.recs["0-2"]["before"] and len(w.live.runs) == 2
+    w.t[0] += 3600
+    w.rounds(1)
+    assert [x[1] for x in w.live.old] == [1, 2]
+
+
+def test_failed_tries_count_on_when_only_the_listings_change(tmp_path, monkeypatch):
+    w = T(tmp_path, monkeypatch, {1: {}}, both(1))
+    w.live.run_rcs = [1]
+    w.rounds(3)
+    w.live.ix.names = [*both(1), (GOOD.format(n=1, g="C"), 12)]
+    w.rounds(3, dt=3600)
+    assert len(w.q.recs["0-1"]["said"]) == 7 and w.q.recs["0-1"]["tries"] == 1
+    row_of = w.live.row_of
+    w.live.row_of = lambda f: {**row_of(f), "id": "other"}  # Sonarr brought another file
+    w.rounds(1, dt=3600)
+    assert w.q.recs["0-1"]["tries"] == 0
+
+
+@pytest.mark.parametrize("answer", [{"/api/v3/tag": None}, {"/api/v3/series": []}, {"/api/v3/series": None}])
+def test_an_empty_answer_changes_nothing(tmp_path, monkeypatch, answer):
+    w = T(tmp_path, monkeypatch, {1: {}, 2: {}}, both(1, 2))
+    w.rounds(2, movies_ready=True)
+    w.q.put("0-1", refused=["x"])
+    was = json.dumps(w.q.recs), w.q.shows, w.q.eps
+    w.sonarr.answers = answer
+    w.q.look()
+    assert (json.dumps(w.q.recs), w.q.shows, w.q.eps) == was
+    w.sonarr.answers, w.sonarr.tags = {}, []  # the tag is taken off: what is known of a bad release stays
+    w.q.look()
+    assert set(w.q.recs) == {"0-1"} and not w.q.eps and w.q.shows == []
 
 
 def test_a_failed_proof_stops_both_queues_until_the_tagged_shows_change(tmp_path, monkeypatch):

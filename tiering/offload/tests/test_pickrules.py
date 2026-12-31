@@ -117,6 +117,12 @@ def test_which_2160p_release_suits_an_episode(rest, gb, why):
     assert P.uhd_unfit(t, gb * 1e9, 50 / 60, EP, gate) == why
 
 
+def test_ddpa_says_atmos_for_the_shows_only():
+    from offload import pickrules as P
+    ours = {**REC, "ours": {**REC["ours"], "audioCodec": "EAC3 Atmos"}}
+    assert "no Atmos" in P.judge(ours, ["AVP.2004.2160p.WEB-DL.DDPA5.1.HDR.H.265-GRP", 2160, 20e9], ed, lg)[0]
+
+
 def season(lines, n=4, **kw):
     """lines: {what follows the episode number: (its episodes, GB)} -> {episode: the names' groups, best first}"""
     from offload import pickrules as P

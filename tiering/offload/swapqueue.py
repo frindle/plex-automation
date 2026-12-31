@@ -673,8 +673,9 @@ class Queue:
 
 def uhd(f, row) -> bool:
     """The episode's file is 2160p already. Not by the quality Sonarr has on record: an undo leaves that one behind."""
+    from .newznab import parse_resolution  # as `listings` reads a name: 4K and UHD count
     width = str((f.get("mediaInfo") or {}).get("resolution") or "").split("x")[0]
-    return "2160" in (row["release_name"] or "") or width.isdigit() and int(width) > 2600
+    return parse_resolution(row["release_name"] or "") == 2160 or width.isdigit() and int(width) > 2600
 
 
 class TvQueue(Queue):
@@ -705,7 +706,7 @@ class TvQueue(Queue):
         f = pick[3]["movieFile"]
         ok = super().import_(key, e, cap, pick, mt)
         if ok:
-            self.put(key, before={k: f.get(k) for k in ("quality", "releaseGroup", "sceneName")})
+            self.put(key, was=e["row"], before={k: f.get(k) for k in ("quality", "releaseGroup", "sceneName")})
         return ok
 
     def round(self, movies_ready=False) -> bool:
@@ -721,9 +722,11 @@ class TvQueue(Queue):
         return self.work(self.eps, 0 if movies_ready else self.cap, self.shows)
 
     def want(self, key, name, state, why, *said):
-        """The planner's word on an episode; its record is touched only when that changed."""
-        if (self.recs.get(key) or {}).get("said") != [state, why, *said]:
-            self.put(key, name=name, state=state, why=why, said=[state, why, *said], next=0, tries=0)
+        """The planner's word on an episode; its record is touched only when that changed. said[0] = our file's row: a new file, new tries."""
+        r = self.recs.get(key) or {}
+        if r.get("said") != [state, why, *said]:
+            new = {"row": said[0], "tries": 0} if said and said[0] != r.get("row") else {}
+            self.put(key, name=name, state=state, why=why, said=[state, why, *said], next=0, **new)
 
     def listings(self, s, season, eps):
         """The season's 2160p listings of every search site: asked for when an episode is new (once a day at most) or the saved answers get old."""
@@ -749,9 +752,14 @@ class TvQueue(Queue):
         from . import born_batch, classgate, newznab, pickrules, qualify, register
         L, eps, found, seen, shows = self.live, {}, {}, set(), []
         gate = functools.lru_cache(None)(lambda cls, sound: classgate.not_proven(cls, [list(sound)]))
+        undone = False
         for i, c in enumerate(L.radarrs):
-            tag = {t["id"] for t in c.get("/api/v3/tag") or [] if (t.get("label") or "").lower() == self.TAG}
-            shows += [(i, c, s) for s in (tag and c.get("/api/v3/series")) or [] if tag & set(s.get("tags") or [])]
+            tags = c.get("/api/v3/tag")
+            tag = {t["id"] for t in tags or [] if (t.get("label") or "").lower() == self.TAG}
+            series = tag and c.get("/api/v3/series")
+            if tags is None or tag and not series:
+                return  # no answer: the plan, the records and a halt stay as they are
+            shows += [(i, c, s) for s in series or [] if tag & set(s.get("tags") or [])]
         for i, c, s in shows:
             all_ = [e for e in c.get("/api/v3/episode", seriesId=s["id"], includeEpisodeFile="true") or [] if (e.get("episodeFile") or {}).get("path")]
             shared = collections.Counter(e["episodeFile"]["id"] for e in all_)
@@ -762,12 +770,14 @@ class TvQueue(Queue):
                 seen.add(key)
                 row, rec = L.row_of(f), self.recs.get(key) or {}
                 ms = row and row["play_ms"] or register.play_ms(f) or 0
-                if row and uhd(f, row):
+                if row and rec.get("before") and row["id"] == rec.get("was"):  # swapped and undone: our old row is back
+                    # Sonarr gets the old quality back, and that release is never taken again. One a look: it can wait 10 minutes for Sonarr
+                    if not undone and not L.old_quality(i, e["id"], s["id"], rec["before"]):
+                        self.put(key, state="waits", before=None, refused=[*rec.get("refused", []), norm(rec["release"])])
+                    undone = True
+                elif row and uhd(f, row):
                     groups[e["seasonNumber"]][qualify._group(row["release_name"] or "")] += 1
                     self.want(key, name, "done", "2160p")
-                elif rec.get("before"):  # it was swapped and undone: Sonarr gets the old quality back, and that release is never taken again
-                    if not L.old_quality(i, e["id"], s["id"], rec["before"]):
-                        self.put(key, state="waits", before=None, refused=[*rec.get("refused", []), norm(rec["release"])])
                 elif shared[f["id"]] > 1:
                     self.want(key, name, "no", "its file holds several episodes")
                 elif not row:
@@ -801,7 +811,8 @@ class TvQueue(Queue):
                         eps[key] = {"radarr": i, "movie": eid, "row": row["id"], "size": f["size"], "kept": int(rel[0][1] * 0.2) + (32 << 20),
                                     "tag": self.TAG, "releases": [list(x) for x in rel]}
                         found[i, eid] = [{"title": r.title, "size": r.size, "downloadUrl": r.link, "guid": r.guid, "rel": r, "sonarr": i} for r in hits[n]]
-        gone = [k for k, r in self.recs.items() if k not in seen and r["state"] != "done" and not r.get("q")]  # the tag, or the file
+        gone = [k for k, r in self.recs.items() if k not in seen and r["state"] != "done"  # the tag, or the file
+                and not (r.get("q") or r.get("before") or r.get("refused"))]
         if gone:
             self.recs = {k: r for k, r in self.recs.items() if k not in gone}
             self.save()
