@@ -1871,7 +1871,7 @@ class Rescue:
         and asks again with growing pauses (_pause, _machine). The pieces already written stay. Only after
         GIVE_UP_S of that, or a refusal the original itself causes (sx.OrigRefuse: no release changes
         it), does e stand."""
-        why = f"{type(e).__name__}: {_why(e, 200)}"
+        why = f"{type(e).__name__}: {_why_ends(e)}"
         self._fail(why)
         blame = _blame(e) or ("donor" if self._holed() else "")
         if job["state"] == "applied" or blame == "orig":
@@ -1946,7 +1946,7 @@ class Rescue:
         """The host, not the files, cannot encode now (no GPU encoder opens, or its device failed).
         Another GPU encoder of the same family takes the file if none of it is built yet (one file
         keeps one encoder); else the stretch holds and looks again (_pause). Never the CPU here."""
-        why = f"{type(e).__name__}: {_why(e, 200)}"
+        why = f"{type(e).__name__}: {_why_ends(e)}"
         self._fail(why)
         self._again_state(job)
         if isinstance(e, _GpuGaveUp):

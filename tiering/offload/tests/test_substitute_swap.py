@@ -215,6 +215,10 @@ def test_the_language_somebody_is_listening_to_is_never_the_dub_that_may_go(tmp_
         assert "no sound track in fra" in w.sub.same_cut(ours, eng, w.deps, donor=donor, keep={"fra"})
         assert w.sub.same_cut(ours, facts(audio=["eng", "fra"]), w.deps, donor=donor, keep={"fra"}) is None
     assert "subtitle" in w.sub.same_cut(facts(subs=["eng", "fra"]), eng, w.deps, donor=True)  # those are always held to
+    # ours has the dub first: an English-first release with that dub is taken, one without it is not
+    dub = facts(audio=["fra", "eng"])
+    assert w.sub.same_cut(dub, facts(audio=["eng", "fra"]), w.deps, donor=True, keep={"fra"}) is None
+    assert "no sound track in fra" in w.sub.same_cut(dub, eng, w.deps, donor=True, keep={"fra"})
 
 
 def test_choose_asks_for_the_language_being_listened_to_first_and_takes_english_when_there_is_none(monkeypatch):
@@ -236,6 +240,18 @@ def test_choose_asks_for_the_language_being_listened_to_first_and_takes_english_
     assert pick({"eng"}, [False]) == (True, [set()])
     assert pick(lambda: 1 / 0, [False]) == (True, [set()])  # Plex does not answer
     assert pick({"fra"}, [False], only="/a.nzb") == (True, [set()])
+
+
+def test_the_search_for_the_heard_language_does_not_block_the_one_for_english(tmp_path, monkeypatch):
+    w = TS.world(tmp_path, monkeypatch, planned=None)
+    w.deps.heard = lambda p: {"fra"}
+    score, asked = w.deps.score, []
+
+    def only_the_second_finds(*a, **kw):
+        asked.append(1)
+        return {"candidate": None, "note": "none", "unsure": False} if len(asked) == 1 else score(*a, **kw)
+    w.deps.score = only_the_second_finds
+    assert w.sub.choose(w.db, w.row, w.deps)["ok"] and len(asked) == 2
 
 
 def test_a_pick_with_fewer_subtitles_is_dropped_before_any_change(tmp_path, monkeypatch):

@@ -419,8 +419,10 @@ def same_cut(own: dict, new: dict, d: Deps, donor: bool = False, subs_kept: bool
         return "no sound track was found in it"
     own, new = assume_lang(own, new)  # one side unlabelled: the other's one language
     if _first(new.get("audio")) == ENG:  # a donor too: a track of ours it lacks gets its best other sound in the rebuilt stretch
-        own = english_bar(own, keep)
-    if _first(own.get("audio")) != _first(new.get("audio")):
+        first, own = english_bar(own), english_bar(own, keep)
+    else:
+        first = own
+    if _first(first.get("audio")) != _first(new.get("audio")):
         return "its first sound track is in another language, or one of the two is not labelled"
     bad = audio_covered(_tracks(own), _tracks(new))  # every language and commentary of ours
     if bad:
@@ -603,7 +605,7 @@ def choose(db, row, d: Deps, apply=True, avoid=frozenset(), only=None) -> dict:
     so nothing over the limit is ever taken for it (`accept` in `_choose`).
     A release with the language somebody is listening to comes first; without one, English goes on rather than nothing."""
     keep = frozenset() if only or d.heard is None or not row.get("lib_path") else _heard(row, d)
-    if keep:  # shortcut: asked once per pick, so a language changed after it gets English in this stretch
+    if keep:  # shortcut: asked once per pick, so a language changed after it, or a second viewer's, gets the best other sound
         res = _choose(db, row, d, apply, avoid, keep=keep)
         if res["ok"]:
             return res
@@ -769,7 +771,8 @@ def _choose(db, row, d: Deps, apply=True, avoid=frozenset(), only=None, late=Non
     # a search that skips releases a live rebuild gave up on has its own cooldown: its miss says
     # nothing of those releases, which a whole-file swap may still take (12-13 LT2: both refused
     # by the rebuild, then the background replace was told "found nothing recently")
-    key = f"substitute_search:{id}" + (":avoid" if avoid else "")
+    # the same for a search that also wants the language somebody listens to: English is asked for right after it
+    key = f"substitute_search:{id}" + (":avoid" if avoid else "") + (":heard" if keep else "")
     last = st.kv_get(db, key)
     if last and d.clock() - float(last) < d.cooldown_s:
         return _fail("a live search for this row found nothing recently; not asking again yet",
