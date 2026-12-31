@@ -193,7 +193,7 @@ def inspect(row, *, manifest_dir, tierfs_mount, stub_roots, path_map) -> dict:
         return out
     ext = os.path.splitext(share)[1]
     stub_root = os.path.dirname(stub)
-    roots = [os.path.normpath(r) for r in stub_roots]
+    roots = [os.path.normpath(r) for r in paths.stub_roots(",".join(stub_roots))]  # a caller may pass the raw setting
     if man["stub_path"] != stub or os.path.basename(stub) != f"{id}{ext}":
         out["reason"] = "manifest stub_path differs from the row"
         return out

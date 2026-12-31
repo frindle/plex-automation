@@ -42,9 +42,10 @@ def offloaded(env):  # noqa: F811
 def run(env, reader=None, **kw):  # noqa: F811
     kw.setdefault("apply", True)
     kw.setdefault("alerts", str(env.root / "alerts.jsonl"))
+    kw.setdefault("stub_roots", [str(env.root / "stubs")])
     return restub.restub(
         env.db, reader or FakeReader(env.data), manifest_dir=str(env.root / "manifests"),
-        tierfs_mount=str(env.root / "mount"), stub_roots=[str(env.root / "stubs")],
+        tierfs_mount=str(env.root / "mount"),
         path_map="", **kw)
 
 
@@ -171,6 +172,13 @@ def test_healthy_is_noop_and_idempotent(env):  # noqa: F811
     run(env)
     s = run(env, rd)  # second run after a repair does nothing
     assert s["ok"] == [ID] and not s["rebuilt"]
+
+
+def test_the_raw_disk_rule_of_a_caller_is_expanded(env, monkeypatch):  # noqa: F811
+    offloaded(env)
+    monkeypatch.setattr(restub.paths, "expand_disks", lambda rule, need_tail=True: [str(env.root / "stubs")])
+    s = run(env, stub_roots=["/mnt/disk*/.stubs"])
+    assert len(s["ok"]) == 1 and not s["refused"]
 
 
 def test_missing_manifest_reported_not_rebuilt(env):  # noqa: F811
