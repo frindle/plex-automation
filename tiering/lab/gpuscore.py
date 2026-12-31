@@ -144,7 +144,8 @@ def score(a, b, ss, t, ss_b=None, geo=None, mode="map", pool=True, rebase=False,
     """score file a against file b over [ss, ss+t) (b starts at ss_b, default ss). Returns (frames, cpu_s, rc, err_tail, info)
     where frames is [(pts, ssim, mse)] with pts the output time of the pair (= side a's frame time) and info holds the
     frame times each side delivered and how many times ffmpeg rebuilt its filter graph. mode "map" maps VA-API frames to OpenCL on the GPU (zero copy), "copy"
-    moves them through RAM (slow on the CPU, only for comparison). Both sides pass scale_vaapi, which gives the kernel
+    moves them through RAM (slow on the CPU, only for comparison), "ram" has the decoder deliver them in RAM: without a frame
+    pool that changes with the parameter sets ffmpeg does not rebuild the graph. Both sides pass scale_vaapi, which gives the kernel
     frames from one fixed surface pool even when the stream's parameter sets change (pool=False drops it). derive=False maps to the filter device instead of deriving one. rebase=True
     restarts each side's pts at 0 (setpts=PTS-STARTPTS, what lab 2727 did); the default keeps container times."""
     ss_b = ss if ss_b is None else ss_b
@@ -152,11 +153,14 @@ def score(a, b, ss, t, ss_b=None, geo=None, mode="map", pool=True, rebase=False,
     pix = "p010" if "10" in probe(a)[3] else "nv12"
     mp = ("hwmap=derive_device=opencl:mode=read" if derive else "hwmap=mode=read") if mode == "map" else "hwdownload,format=%s,hwupload" % ("p010le" if pix == "p010" else pix)
     mp = ("scale_vaapi=format=%s," % pix if pool else "") + mp
+    hw = HW
+    if mode == "ram":
+        hw, mp = HW[:4], "format=%s,hwupload" % ("p010le" if pix == "p010" else pix)
     rb = "setpts=PTS-STARTPTS," if rebase else ""
     graph = ("[0:v:0]showinfo@a,%s%s[a];[1:v:0]showinfo@b,%s%s[b];[a][b]program_opencl=source=/tmp/m.cl:kernel=m:inputs=2:size=%dx%d:shortest=1,hwdownload,format=p010le,showinfo@o[o]" % (rb, mp, rb, mp, g.fw, g.fh))
     open("/tmp/m.cl", "w").write(KERNEL)
     cmd = ["ffmpeg", "-nostdin", "-nostats", "-v", "info", "-init_hw_device", "vaapi=va:" + render_node(), "-init_hw_device", "opencl=ocl@va", "-filter_hw_device", "ocl",
-           *HW, "-reinit_filter", "0", *extra, "-ss", str(ss), "-i", a, *HW, "-reinit_filter", "0", *extra, "-ss", str(ss_b), "-i", b,
+           *hw, "-reinit_filter", "0", *extra, "-ss", str(ss), "-i", a, *hw, "-reinit_filter", "0", *extra, "-ss", str(ss_b), "-i", b,
            "-filter_complex", graph, "-map", "[o]", "-t", str(t), "-fps_mode", "passthrough", "-f", "rawvideo", "-pix_fmt", "p010le", "pipe:1"]
     c0 = cpu()
     err = open(tmp, "w+")
@@ -194,7 +198,7 @@ def sps_changes(f, ss, t):
             tb = float(n) / float(d)
         elif ln[:1].isdigit():
             times.append(round(int(ln.split(",")[2]) * tb, 3))
-    sps, cur = [], None
+    sps, cur, last = [], None, None
     for ln in r.stderr.splitlines():
         if "trace_headers" not in ln:
             continue
@@ -202,16 +206,19 @@ def sps_changes(f, ss, t):
         if body.startswith("Packet:"):
             sps.append(None)
             cur = None
-        elif body == "Sequence Parameter Set" and sps:
+        elif body == "Sequence Parameter Set":
             cur = []
-            sps[-1] = cur
+            if sps:
+                sps[-1] = cur
+            else:
+                last = cur  # the file header's: a stretch may be the first with sets of its own
         elif cur is not None and re.match(r"\d+\s", body):
             cur.append(re.sub(r"^\d+\s+", "", body))
         else:
             cur = None
     if len(sps) != len(times):
         raise RuntimeError("trace packets %d != framecrc packets %d" % (len(sps), len(times)))
-    out, last = [], None
+    out = []
     for i, (tm, x) in enumerate(zip(times, sps)):
         if x is not None:
             c = tm
@@ -256,13 +263,13 @@ def score_split(a, b, ss, t, ss_b=None, geo=None, **kw):
             if f[0] in seen and seen[f[0]] != f:
                 conf += 1
             seen.setdefault(f[0], f)
-    # rescue: a frame the segment runs did not deliver (the one held when ffmpeg rebuilt the graph) is scored alone: a short
-    # run that seeks to its own GOP and stops just after it, so no parameter-set change is read after it
+    # rescue: a frame the segment runs did not deliver (the one held when ffmpeg rebuilt the graph) is scored alone, through
+    # RAM: a seek can land before the parameter-set change, and a graph rebuilt there loses the same frame again (lab 4896)
     if ss_b in (None, ss):
         info["rescued"] = []
         for x in [x for x in packet_times(a, ss, t) if x not in seen]:
             for _ in range(2):
-                fr, c, r, e, i = score(a, b, round(x - 0.001, 3), 0.045, geo=geo, **{k: v for k, v in kw.items() if k != "extra"})
+                fr, c, r, e, i = score(a, b, round(x - 0.001, 3), 0.045, geo=geo, **{**{k: v for k, v in kw.items() if k != "extra"}, "mode": "ram"})
                 cpu_s += c
                 got = [f for f in fr if abs(f[0] - x) < 1e-6]
                 if got:
