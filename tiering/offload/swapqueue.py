@@ -225,9 +225,9 @@ class Live:
             json.dump(q["json"], f)
         return ["--nzb", new_row["nzb_path"], self.ARGS[0], str(mid), self.ARGS[1], str(i), "--release-json", side, "--quality-only"]
 
-    def refused(self, rid, since):  # the import said no to this very release: it can never be rebuilt, or is no 2160p copy for the episode
-        from .substitute import UNFIT
-        return any("cannot be rebuilt" in e[0] or "not .mkv" in e[0] or UNFIT in e[0] for e in self.db.execute(
+    def refused(self, rid, since):  # the import said no to this very release: it can never be rebuilt, is no 2160p copy for the episode, or not our film
+        from .substitute import OTHER_FILM, UNFIT
+        return any("cannot be rebuilt" in e[0] or "not .mkv" in e[0] or UNFIT in e[0] or OTHER_FILM in e[0] for e in self.db.execute(
             "select detail from events where id=? and kind='substitute_failed' and ts>=?", (rid, since - 1)))
 
 

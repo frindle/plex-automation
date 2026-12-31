@@ -36,6 +36,7 @@ KEEP_STATE_DAYS = 4
 ERROR_KINDS = frozenset({
     'seeded_out_stopped',
     'swap_proof_failed', 'swap_proof_missing', 'swap_proof_no_undo', 'swap_proof_undo_refused', 'swap_unproven',
+    'swap_proof_original',
     'swap_queue_halt', 'swap_queue_plan', 'swap_queue_quality', 'swap_upload_lost',
     'altmount_suspect', 'altmount_unreachable',
     'arr_detach_unrecorded', 'arr_detached_stuck', 'arr_guard_unmatched', 'arr_import_stuck',
@@ -71,6 +72,7 @@ PHRASES = {
     'swap_proof_failed': "a replaced file failed its check and the original was put back",
     'swap_proof_missing': "a replaced file has pieces no Usenet provider holds (the original stays)",
     'swap_proof_no_undo': "a replaced file failed its check and the original could not be put back by itself",
+    'swap_proof_original': "a replaced file cannot be checked against its original, whose start cannot be read (the original stays)",
     'swap_proof_undo_refused': "a replaced file failed its check and putting the original back was refused",
     'swap_unproven': "a replaced file is still unproven 10 days after the swap (the original stays)",
     'swap_queue_halt': "the replacement queue stopped itself",

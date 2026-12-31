@@ -381,7 +381,7 @@ def test_an_upgrade_is_not_refused_by_the_written_head_check(tmp_path, monkeypat
     else:
         monkeypatch.delenv("TIERING_BORN_HASH", raising=False)
     w = upgraded(tmp_path, monkeypatch)
-    w.deps.probe = lambda head: {"duration_s": 7200.0, "height": 2160}
+    w.deps.probe = lambda head: {"duration_s": 7200.0, "height": 2160, "audio_tracks": [{"lang": "eng", "channels": 6}]}
     monkeypatch.setattr(w.sub, "same_cut", lambda *a, **k: "another cut: test")
     r = run(w)
     assert r.ok and r.reason == f"upgraded {OLD}", r.reason
@@ -639,6 +639,35 @@ def test_an_episode_release_that_is_not_better_is_refused_on_its_first_bytes(tmp
     said = [e["detail"]["reason"] for e in w.st.events(w.db, OLD) if e["kind"] == "substitute_failed"]
     assert rc == 1 and len(said) == 1 and said[0].startswith(w.sub.UNFIT) and why in said[0]
     assert sum(n for _, _, n in w.reader.reads) <= w.deps.probe_len
+
+
+def film(tmp_path, monkeypatch, new, ours=lambda: OURS, play_ms=3000000):
+    """An upgrade of a film row (local file): `new` is what the release's first bytes give."""
+    w = upgraded(tmp_path, monkeypatch, base=R2.local_world)
+    with w.db:
+        w.db.execute("UPDATE files SET kind='movie', play_ms=?", (play_ms,))
+    w.deps.probe = lambda b: {**OURS, **new} if b and TS.DATA.startswith(b[:9]) else ours()
+    return w
+
+
+@pytest.mark.parametrize("new,why", [
+    ({"duration_s": 2900.0}, "another cut"),
+    ({"audio_tracks": [{"lang": "eng", "channels": 2}]}, "fewer channels"),
+    ({"hdr": []}, "lacks the HDR10"),
+])
+def test_a_film_upgrade_that_proof_a_would_undo_is_refused_on_its_first_bytes(tmp_path, monkeypatch, new, why):
+    w = film(tmp_path, monkeypatch, new)
+    r = run(w)
+    ours_untouched(w)
+    said = [e["detail"]["reason"] for e in w.st.events(w.db, OLD) if e["kind"] == "substitute_failed"]
+    assert not r.ok and said == [r.reason] and r.reason.startswith(w.sub.OTHER_FILM) and why in r.reason
+    assert sum(n for _, _, n in w.reader.reads) <= w.deps.probe_len and not w.st.kv_get(w.db, "swap_bytes")
+
+
+def test_a_film_upgrade_is_not_refused_because_our_own_file_cannot_be_probed(tmp_path, monkeypatch):
+    w = film(tmp_path, monkeypatch, {"duration_s": 2900.0}, ours=lambda: {}["no probe result"], play_ms=None)
+    r = run(w)
+    assert r.ok and r.reason == f"upgraded {OLD}", r.reason
 
 
 @pytest.mark.parametrize("kw,why", [
