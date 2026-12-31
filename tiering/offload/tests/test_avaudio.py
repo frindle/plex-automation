@@ -175,7 +175,7 @@ def test_keep_then_donor_copy_is_byte_identical(tmp_path, monkeypatch, split):
     donor = {u[3]: b"" for u in aa.split("mp3", b"".join(fr))[1]}
     raw = b"".join(fr)
     donor = {u[3]: raw[u[0]:u[0] + u[1]] for u in aa.split("mp3", raw)[1]}
-    monkeypatch.setattr(aa, "_donor_streams", lambda r: [(0, "mp3", 2, "eng")])
+    monkeypatch.setattr(aa, "_donor_streams", lambda r: [(0, "mp3", 2, "eng", False)])
     monkeypatch.setattr(aa, "_copy_units", lambda *a: donor)
     rep = {}
     pcs = aa.rebuild(lay, kept, at, to, "donor", 0.0, 0.0, rep)
@@ -192,7 +192,7 @@ def test_mp3_with_every_frame_reading_back_keeps_only_the_bytes_the_next_frames_
     assert holes and os.path.getsize(tmp_path / "k") < 0.25 * len(data)
     raw = b"".join(fr)
     donor = {u[3]: raw[u[0]:u[0] + u[1]] for u in aa.split("mp3", raw)[1]}
-    monkeypatch.setattr(aa, "_donor_streams", lambda r: [(0, "mp3", 2, "eng")])
+    monkeypatch.setattr(aa, "_donor_streams", lambda r: [(0, "mp3", 2, "eng", False)])
     monkeypatch.setattr(aa, "_copy_units", lambda *a: donor)
     pcs = aa.rebuild(lay, kept, at, to, "donor", 0.0, 0.0, {})
     assert assemble(data, kept, vsp, at, to, pcs) == data[at:to]
@@ -233,7 +233,7 @@ def test_mp3_encode_refits_into_the_originals_frames(tmp_path, monkeypatch, spli
     fr = mp3_stream(200)
     data = make_av(tmp_path / "a.avi", vch, keys, [(wfx_mp3(), 0, 1152, 44100, fr)], split)
     lay, kept, vsp, at, to, _h, _t = run_keep(tmp_path, data, {"mp3"})
-    monkeypatch.setattr(aa, "_donor_streams", lambda r: [(0, "mp3", 2, "eng")])
+    monkeypatch.setattr(aa, "_donor_streams", lambda r: [(0, "mp3", 2, "eng", False)])
     monkeypatch.setattr(aa, "_copy_units", lambda *a: {})
     log = []
     fake_mp3_encoder(monkeypatch, log)
@@ -288,7 +288,7 @@ def test_pcm_is_rebuilt_to_the_byte(tmp_path, monkeypatch):
     lay, kept, vsp, at, to, holes, _t = run_keep(tmp_path, data, {"pcm_s16"})
     assert holes and kept.aud[1][:4] == b"AUD1"
     mid = []
-    monkeypatch.setattr(aa, "_donor_streams", lambda r: [(0, "pcm_s16le", 2, "")])
+    monkeypatch.setattr(aa, "_donor_streams", lambda r: [(0, "pcm_s16le", 2, "", False)])
     orig = data
 
     def ff(args, secs=300):
@@ -626,7 +626,7 @@ def test_mp3_that_ends_inside_the_stretch_is_made_as_far_as_it_goes_and_raises_n
     assert holes and lay.ach[1][0][-1] < to
     raw = b"".join(fr)
     donor = {u[3]: raw[u[0]:u[0] + u[1]] for u in aa.split("mp3", raw)[1]}
-    monkeypatch.setattr(aa, "_donor_streams", lambda r: [(0, "mp3", 2, "eng")])
+    monkeypatch.setattr(aa, "_donor_streams", lambda r: [(0, "mp3", 2, "eng", False)])
     monkeypatch.setattr(aa, "_copy_units", lambda *a: donor)
     pcs = aa.rebuild(lay, kept, at, to, "donor", 0.0, 0.0, {})
     assert pcs and assemble(data, kept, vsp, at, to, pcs) == data[at:to]
@@ -635,7 +635,7 @@ def test_mp3_that_ends_inside_the_stretch_is_made_as_far_as_it_goes_and_raises_n
 def test_pcm_whose_sound_ends_before_the_stretch_or_never_reaches_it_raises_nothing(tmp_path, monkeypatch):
     vch, keys = video()
     pl = [bytes((i * 3 + j) & 0xFF for j in range(800)) for i in range(120)]
-    monkeypatch.setattr(aa, "_donor_streams", lambda r: [(0, "pcm_s16le", 2, "")])
+    monkeypatch.setattr(aa, "_donor_streams", lambda r: [(0, "pcm_s16le", 2, "", False)])
     monkeypatch.setattr(aa, "_ff", lambda args, secs=300: b"RIFF\xff\xff\xff\xffWAVEfmt " + struct.pack("<IHHIIHH", 16, 1, 2, 8000, 32000, 4, 16)
                         + b"data\xff\xff\xff\xff" + bytes(96000))
     for until in (20, 5):  # inside the stretch, and before it
@@ -645,3 +645,12 @@ def test_pcm_whose_sound_ends_before_the_stretch_or_never_reaches_it_raises_noth
         lay, kept, vsp, at, to, holes, _t = run_keep(p, data, {"pcm_s16"})
         pcs = aa.rebuild(lay, kept, at, to, "donor", 0.0, 0.0, {})
         assert all(at <= o < to for o, _d in pcs) and bool(pcs) == (until == 20)
+
+
+def test_the_film_sound_beats_a_commentary_with_our_channel_count(monkeypatch):
+    snd = lambda ch, title: {"codec_type": "audio", "codec_name": "ac3", "channels": ch, "tags": {"language": "eng", "title": title}}  # noqa: E731
+    donor = [snd(6, "Surround"), snd(2, "Commentary")]
+    monkeypatch.setattr(sx, "ffprobe_json", lambda *a: {"streams": donor})
+    assert aa._pick(aa._donor_streams("donor"), 2) == 0
+    del donor[0]
+    assert aa._pick(aa._donor_streams("donor"), 2) == 0  # the only one there: sound beats silence

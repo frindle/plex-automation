@@ -260,6 +260,26 @@ def test_our_english_track_never_gets_another_language_while_the_donor_has_engli
     assert ma.donor_streams(ours("eng", "eng"), snd("eng", "eng")) == {0: (0, "ac3"), 1: (1, "ac3")}
 
 
+def test_a_donor_commentary_stands_in_only_for_a_commentary_of_ours():
+    snd = lambda lang, title="": {"codec_type": "audio", "codec_name": "ac3", "tags": {"language": lang, "title": title}}  # noqa: E731
+    ours = lambda *langs: {k: {"ordinal": k, "lang": x} for k, x in enumerate(langs)}  # noqa: E731
+    donor = [{"codec_type": "video"}, snd("eng"), snd("eng", "Commentary")]
+    main, comment = (0, "ac3"), (1, "ac3")
+    assert ma.donor_streams(ours("eng", "eng"), donor) == {0: main, 1: main}
+    assert ma.donor_streams(ours("und", "und"), donor) == {0: main, 1: main}  # nor by its place
+    named = [{"codec_type": "video"}, snd("eng"), snd("eng", "Director's commentary")]
+    assert ma.donor_streams(ours("eng", "eng"), donor, named) == {0: main, 1: comment}
+    assert ma.donor_streams(ours("eng"), donor[2:]) == {0: main}  # nothing else there: sound beats silence
+
+
+def test_a_language_with_two_codes_is_found_in_the_donor_and_und_matches_nothing():
+    snd = lambda *langs: [{"codec_type": "audio", "codec_name": "ac3", "tags": {"language": x}} for x in langs]  # noqa: E731
+    ours = lambda *langs: {k: {"ordinal": k, "lang": x} for k, x in enumerate(langs)}  # noqa: E731
+    assert ma.donor_streams(ours("eng", "fra"), snd("eng", "spa", "fre")) == {0: (0, "ac3"), 1: (2, "ac3")}
+    assert ma.donor_streams(ours("ger", "eng"), snd("eng", "deu")) == {0: (1, "ac3"), 1: (0, "ac3")}
+    assert ma.donor_streams(ours("und"), snd("eng", "und")) == {0: (0, "ac3")}
+
+
 # ---------------------------------------------------------------- E-AC-3 (audio only: no video is encoded here)
 
 def _ffm(*a):

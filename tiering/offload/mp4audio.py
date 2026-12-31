@@ -33,6 +33,7 @@ import blake3
 
 from . import audunits
 from . import avaudio as av
+from . import probe as probe_mod
 from . import stitch as sx
 
 # codecs whose rebuild the lab has proven end to end (runner job 2801; E-AC-3 2927: another donor 18.5 dB, identical donor and
@@ -77,18 +78,24 @@ def audio_clock(path, t, i):
     raise sx.Refuse("ffprobe names no sound sample near the stretch")
 
 
-def donor_streams(orig_tracks, rstreams):
+def donor_streams(orig_tracks, rstreams, ostreams=()):
     """{track id: (a:j index in the donor, its codec name)}: the donor's sound track of the same language (one
-    may serve two of ours), else the one at the same place, else its first unused one, else its first (like stitch.pick_stream: sound beats silence)"""
-    ds = [x for x in rstreams if x.get("codec_type") == "audio"]
+    may serve two of ours), else the one at the same place, else its first unused one, else its first (like stitch.pick_stream: sound beats silence).
+    In each step a main track for a main track and a commentary for a commentary of ours (as `ostreams`, our file's ffprobe streams, name it)"""
+    ds, ours = ([x for x in ss if x.get("codec_type") == "audio"] for ss in (rstreams, ostreams))
     used, out = set(), {}
     for tid, t in sorted(orig_tracks.items(), key=lambda kv: kv[1]["ordinal"]):
-        same = [j for j, x in enumerate(ds) if (x.get("tags") or {}).get("language") == t["lang"] != "und"]
+        comment = any(sx._is_comment(x) for x in ours[t["ordinal"]:t["ordinal"] + 1])
+        fits = [j for j, x in enumerate(ds) if sx._is_comment(x) == comment]
+        want = probe_mod.language(t["lang"])
+        same = [j for j, x in enumerate(ds) if want and probe_mod.language((x.get("tags") or {}).get("language")) == want]
+        same = [j for j in same if j in fits] or same
         j = next((j for j in same if j not in used), same[0] if same else None)  # its own language twice rather than another one
-        if j is None and t["ordinal"] < len(ds) and t["ordinal"] not in used:
+        fits = fits or range(len(ds))
+        if j is None and t["ordinal"] in fits and t["ordinal"] not in used:
             j = t["ordinal"]
         if j is None and ds:
-            j = next((k for k in range(len(ds)) if k not in used), 0)
+            j = next((k for k in fits if k not in used), fits[0])
         if j is not None:
             used.add(j)
             out[tid] = (j, ds[j].get("codec_name"))
