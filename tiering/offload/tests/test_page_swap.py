@@ -1,6 +1,7 @@
 """A play-screen open swaps a damaged file before play (runner._night_swaps with page=True)."""
 import os
 import sys
+import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -438,3 +439,60 @@ def test_a_lost_row_carries_the_pieces_and_the_time_of_the_decision(tmp_path):
         assert [(x["id"], x["ids"], x["ts"]) for x in hooked] == [(f"{1:016x}", [mid], 1234.0)]
     finally:
         e.close()
+
+
+def _known(tmp_path, monkeypatch, backup=False):
+    """A film a check found lost earlier and has not looked at for long, and what a page open then starts."""
+    w, h, _lost = _page(tmp_path, monkeypatch)
+    if not backup:
+        monkeypatch.setattr("offload.runner.backups.load", lambda *a: [])
+    w.t[0] = 5000.0  # a row never checked counts as checked long ago
+    h.run.state.upsert(w.db, {"id": OLD, "rating_key": "100"})
+    h.run.state.log_event(w.db, OLD, "articles_gone", {"articles": 3})
+    h.wants, h.stats = [], []
+
+    def _want(ev):
+        h.wants.append((ev["id"], ev.get("page")))
+        h.run.promote_running.add(ev["id"])
+    monkeypatch.setattr(h.run, "_want", _want)
+    h.deps.weekly = lambda db, **kw: h.stats.append(kw["only"])
+    return w, h
+
+
+@pytest.mark.parametrize("state", ["offloaded", "promoting"])
+def test_a_page_open_on_a_known_loss_prepares_the_rebuild_at_once_with_no_new_check(tmp_path, monkeypatch, state):
+    w, h = _known(tmp_path, monkeypatch)
+    if state == "promoting":  # a head start a restart cut off
+        h.run.state.set_state(w.db, OLD, "promoting")
+    assert h.run._page_check(w.db, "100") is False  # no STAT, and nothing handed on again
+    assert h.wants == [(OLD, True)] and h.stats == [] and h.rd == [] and h.run.page_fix == {OLD}
+
+
+@pytest.mark.parametrize("what", ["healthy", "back", "recovered", "backup", "swap"])
+def test_a_page_open_only_checks_a_file_with_no_known_loss_or_one_a_swap_has(tmp_path, monkeypatch, what):
+    w, h = _known(tmp_path, monkeypatch, backup=what == "backup")
+    if what == "healthy":  # a complete STAT since
+        h.run.state.update_if(w.db, OLD, "offloaded", last_stat_ok_ts=time.time() + 1)
+    if what in ("back", "recovered"):
+        h.run.state.log_event(w.db, OLD, "articles_back" if what == "back" else "lost_recovered", {})
+    if what == "swap":
+        h.run.night_swaps.add(OLD)
+    assert h.run._page_check(w.db, "100") is True  # the STAT, as before
+    assert h.wants == [] and h.stats == [{OLD}] and h.run.page_fix == set()
+
+
+@pytest.mark.parametrize("what", ["session", "fetch", "test row"])
+def test_no_head_start_while_anybody_plays_anything_and_none_for_a_row_a_test_owns(tmp_path, monkeypatch, what):
+    w, h = _known(tmp_path, monkeypatch)
+    if what == "session":  # a Plex session on any title, a format test's play too
+        h.run.live_rks = {"7"}
+    if what == "fetch":  # somebody watches a file that is being fetched
+        h.run.promote_running.add("other")
+        h.run.watched["other"] = h.run.clock()
+    if what == "test row":
+        monkeypatch.setattr(h.runner, "_test_row", lambda id: True)
+    h.run._on_lost(w.db, [{"id": OLD, "title": "Movie", "articles": 3}], {}, page=True)  # a check's new verdict
+    h.run.join()
+    assert h.run._page_check(w.db, "100") is True  # and the known one: only the STAT, as before
+    assert h.wants == [] and h.run.page_fix == set() and h.stats == [{OLD}]
+    assert [x for x in h.rd if x]  # the re-download flow has the row, as before
