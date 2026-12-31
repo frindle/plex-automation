@@ -197,12 +197,13 @@ def test_same_cut_demands_resolution_audio_and_subtitles_at_least_as_good(
     assert (got is None) if why is None else (why in got)
 
 
-def test_same_cut_demands_every_audio_language_we_have(tmp_path, monkeypatch):
-    # a donor fills our own tracks, so it needs each language; a replacement needs only English (round2)
+def test_same_cut_demands_our_english_sound_and_of_a_film_without_it_every_language(tmp_path, monkeypatch):
+    # only English matters (the owner, 12-19), for a donor too: a track of ours it lacks stays out of the rebuilt stretch
     w = TS.world(tmp_path, monkeypatch)
-    own = facts(audio=["eng", "fra"])
-    assert "sound" in w.sub.same_cut(own, facts(audio=["eng"]), w.deps, donor=True)
-    assert w.sub.same_cut(own, facts(audio=["eng"]), w.deps) is None
+    for donor in (True, False):
+        assert w.sub.same_cut(facts(audio=["eng", "fra"]), facts(audio=["eng"]), w.deps, donor=donor) is None
+        assert "sound" in w.sub.same_cut(facts(audio=["eng", "fra"]), facts(audio=["fra"]), w.deps, donor=donor)
+        assert "sound" in w.sub.same_cut(facts(audio=["fra", "ita"]), facts(audio=["fra"]), w.deps, donor=donor)
 
 
 def test_a_pick_with_fewer_subtitles_is_dropped_before_any_change(tmp_path, monkeypatch):

@@ -459,7 +459,7 @@ def test_a_quiet_interval_does_not_send_the_truehd_blocks_back_to_the_whole_enco
 
 
 
-def test_an_end_that_cannot_be_joined_is_refused_before_any_sound_is_made(tmp_path, monkeypatch, av1_ffmpeg):
+def test_an_end_that_cannot_be_joined_is_refused_before_any_sound_is_made(tmp_path, monkeypatch, av1_ffmpeg):  # noqa: F811
     """each refused end is another try one cue on: with the sound encoded first a viewer waited 197 s for 15 of them (Turbo)"""
     orig, donor = files(tmp_path, monkeypatch, FIVE_ONE % 0.3)
     real = st.junction_at_b
