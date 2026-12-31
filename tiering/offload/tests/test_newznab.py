@@ -925,3 +925,54 @@ def test_an_answer_read_with_fewer_pages_is_asked_again_once_for_a_season_questi
         assert len(s.queries) == 8  # asked again, to its 5 pages
         c.search(title="Show", tvdb_id=5, season=1, episode=8, by_season=5, limit=2)
         assert len(s.queries) == 8
+
+
+def _seasonq(s):
+    return [q for q in s.queries if "tvdbid" in q and "ep" not in q]
+
+
+def test_a_site_that_caps_its_pages_below_the_limit_is_not_complete(tmp_path):
+    with contextlib.closing(_season_site([f"Show.S01E{n:02d}.1080p-A" for n in range(1, 10)])) as s:
+        s.send_total, s.page_cap = True, 2
+        s.match = lambda q: "ep" not in q or q["ep"] == "9"
+        c = _kept(tmp_path, s)
+        assert c.search(title="Show", tvdb_id=5, season=1, episode=9, by_season=6, limit=5)
+        assert [q.get("ep") for q in s.queries] == [None, "9"]  # the short page did not end the season
+
+
+def test_the_total_ends_the_read_without_one_more_page(tmp_path):
+    with contextlib.closing(_season_site([f"Show.S01E{n:02d}.1080p-A" for n in range(1, 5)])) as s:
+        s.send_total = True
+        c = _kept(tmp_path, s)
+        assert [r.title for r in c.search(title="Show", tvdb_id=5, season=1, episode=4, by_season=6, limit=2)] \
+            == ["Show.S01E04.1080p-A"]
+        assert len(s.queries) == 2  # 4 listings, 2 pages: no empty third
+
+
+def test_a_season_too_big_for_its_waiting_episodes_is_read_once_and_remembered(tmp_path):
+    with contextlib.closing(_season_site([f"Show.S01E{n:02d}.1080p-A" for n in range(1, 10)])) as s:
+        s.send_total = True  # 9 listings, 5 pages of 2, but 4 episodes wait
+        s.match = lambda q: "ep" not in q or q["ep"] in ("1", "2")
+        c = _kept(tmp_path, s)
+        for n in (1, 2):
+            c.search(title="Show", tvdb_id=5, season=1, episode=n, by_season=4, limit=2)
+        assert len(_seasonq(s)) == 1 and s.queries[0].get("offset") is None  # page 1 of 5, never more
+
+
+def test_a_complete_empty_season_answer_is_remembered(tmp_path):
+    with contextlib.closing(_season_site([])) as s:
+        s.send_total = True
+        c = _kept(tmp_path, s)
+        for n in (1, 2):
+            assert not c.search(title="Show", tvdb_id=5, season=1, episode=n, by_season=3)
+        assert len(_seasonq(s)) == 1 and sum("q" in q for q in s.queries) == 2
+
+
+def test_two_threads_asking_one_season_wait_for_one_answer(tmp_path):
+    with contextlib.closing(_season_site(["Show.S01E01.1080p-A", "Show.S01E02.1080p-A"])) as s:
+        s.match = lambda q: (time.sleep(0.3), True)[1]
+        c = _kept(tmp_path, s)
+        ts = [threading.Thread(target=_ep, args=(c, n)) for n in (1, 2)]
+        [t.start() for t in ts]
+        [t.join() for t in ts]
+        assert len(s.queries) == 1

@@ -557,3 +557,20 @@ def test_the_look_ahead_hands_on_how_many_episodes_of_the_season_wait(tmp_path, 
     w.run()
     w.runner._ahead_batch()
     assert got == {"e0": 3, "e1": 3, "e2": 3, "e3": 1}
+
+
+def test_three_episodes_of_a_season_cost_one_season_question_through_qualify(tmp_path):
+    w = QWorld(tmp_path)
+    try:
+        names = [f"Show.S01E0{n}.1080p.WEB-GRP" for n in (1, 2, 3)]
+        w.nz.releases = {f"g{n}": {"title": t, "nzb": w.nzb} for n, t in enumerate(names)}
+        w.nz.send_total = True
+        ix = _client(w, tmp_path)
+        for n, t in enumerate(names, 1):
+            r = _qualify(w, ix, ahead=True, kind="episode", title="Show", year=None, tvdb_id=5, season=1,
+                         episode=n, release_name=t, season_wait=3)
+            assert r.ok and set(r.steps) == {"nzb"}
+        assert len(w.nz.queries) == 1 and "ep" not in w.nz.queries[0] and w.nz.queries[0]["season"] == "1"
+        assert ix.searches == 1  # without the wait one search per episode
+    finally:
+        w.close()
