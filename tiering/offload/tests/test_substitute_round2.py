@@ -67,8 +67,8 @@ def test_each_language_needs_its_own_track(tmp_path, monkeypatch):
     own = facts(audio=["eng", "fra"], audio_tracks=tracks(
         ("eng", "ac3", 6, False), ("fra", "ac3", 6, False)))
     one = facts(audio=["eng"], audio_tracks=tracks(("eng", "ac3", 6, False)))
-    assert "no sound track in fra" in w.sub.same_cut(own, one, w.deps, donor=True)
-    # a replacement keeps only English (Penn 12-19): the French dub may go, our English may not get worse
+    # a replacement or a donor keeps only English (Penn 12-19): the French dub may go, our English may not get worse
+    assert w.sub.same_cut(own, one, w.deps, donor=True) is None
     assert w.sub.same_cut(own, one, w.deps) is None
     assert "worse than ours" in w.sub.same_cut(own, facts(audio=["eng"], audio_tracks=tracks(
         ("eng", "aac", 2, False))), w.deps)

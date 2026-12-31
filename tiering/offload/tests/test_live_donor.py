@@ -553,3 +553,14 @@ def test_a_sampled_4k_pass_that_stays_barred_while_the_areas_disagree_reads_ever
     rep = {}
     st.donor_fit("o", "r", 600.0, 1.5, (3840, 2160), ovs, {"width": 1920, "height": 1080}, rep)
     assert ("o", False, 1) in steps and rep["donor"]["area"][1] == [3840, 2160, 0, 0]
+
+
+def test_a_donor_needs_only_our_english_sound(tmp_path, monkeypatch):
+    # Dr. No: the only donor had no Portuguese track of ours and was refused; only English matters
+    w = TS.world(tmp_path, monkeypatch)
+    tr = lambda lang: {"lang": lang, "codec": "dts", "channels": 6, "lossless": True}  # noqa: E731
+    own = facts(audio=["eng", "por"], audio_tracks=[tr("eng"), tr("por")])
+    eng = facts(audio=["eng"], audio_tracks=[tr("eng")])
+    assert w.sub.same_cut(own, eng, w.deps, donor=True) is None
+    pt = facts(audio=["por"], audio_tracks=[tr("por")])
+    assert "another language" in w.sub.same_cut(own, pt, w.deps, donor=True)
