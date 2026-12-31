@@ -48,7 +48,6 @@ class Fake:
 def env(tmp_path, monkeypatch):
     monkeypatch.setattr(so, "BIG", 10)
     monkeypatch.setattr(so, "MIN_LISTED", 1)
-    monkeypatch.setattr(so, "KEEP_TOP", 0)
     monkeypatch.setattr(so, "DL_ROOT", re.compile(re.escape(str(tmp_path.resolve())) + r"/disk\d+/data/Downloads/"))
     tmp_path = tmp_path.resolve()
     cfg = SimpleNamespace(path_map=[("/data/Media", str(tmp_path / f"disk{n}/data/Media")) for n in (1, 2)],
@@ -154,11 +153,10 @@ def test_at_most_ten_a_pass(env):
     assert env.run() == 10
 
 
-def test_the_top_uploaders_stay(env, monkeypatch):
-    monkeypatch.setattr(so, "KEEP_TOP", 1)
+def test_a_top_uploader_goes_too_once_its_file_is_wanted(env):  # Penn 12-30: no exception for the best uploaders
     env.movie("k.mkv", total_uploaded=900)
     env.movie("l.mkv", total_uploaded=5)
-    assert env.run() == 1 and env.d.removed == ["h-l.mkv"]
+    assert env.run() == 2
 
 
 def test_the_rows_and_library_files_are_read_again_right_before_a_removal(env):

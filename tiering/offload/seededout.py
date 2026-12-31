@@ -17,13 +17,12 @@ BIG = 5 * 10**7  # a video of this size or more must be a library file; smaller 
 MAX_PER_PASS = 10
 INTERVAL_S = 3600
 FIRST_S = 600
-KEEP_TOP = 30  # Penn 11-21: the 30 labelled torrents with the most upload keep seeding; one constant, it may go
 MIN_LISTED = 300  # a Deluge that lists fewer is odd: nothing happens
 GONE_WAIT_S = 60
 VIDEO = (".mkv", ".mp4", ".m4v", ".avi", ".mov", ".ts", ".m2ts", ".wmv", ".mpg", ".mpeg", ".webm")
 DL_ROOT = re.compile(r"/mnt/disk\d+/data/Downloads/")
 FLAG = "seeded_out_stopped"
-KEYS = ["name", "label", "save_path", "progress", "is_finished", "seeding_time", "files", "total_uploaded"]
+KEYS = ["name", "label", "save_path", "progress", "is_finished", "seeding_time", "files"]
 
 
 def _lib(cfg, db, may, only=None):
@@ -114,12 +113,10 @@ def run_once(cfg, db, may, deluge, alert, stop, sleep=time.sleep, two=None):
     if not isinstance(listed, dict) or len(listed) < MIN_LISTED:
         return 0
     owners = _owners(cfg, listed)
-    top = {h for _, h in sorted(((-(t.get("total_uploaded") or 0), h) for h, t in listed.items()
-                                 if (t.get("label") or "") and (t.get("total_uploaded") or 0) > 0))[:KEEP_TOP]}
     todo = []
     for h, t in listed.items():
         x = fits(cfg, t, lib, owners, h)
-        if not isinstance(x, str) and h not in top and (two is None or any(m[1] in two for m in x)):
+        if not isinstance(x, str) and (two is None or any(m[1] in two for m in x)):
             todo.append((sum(m[3].st_size for m in x), h, x))
     todo.sort(key=lambda a: -a[0])
     done = files = freed = 0
