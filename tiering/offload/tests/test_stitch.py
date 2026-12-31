@@ -4790,7 +4790,7 @@ def test_a_block_whose_sound_fails_is_the_donors_fault_not_the_gpus(tmp_path, mo
 
 
 def test_an_open_gop_end_that_cannot_be_joined_is_known_without_an_encode():
-    # Turbo: each refused cue cost a whole plan (the sound encoded first); the check needs only the SPS and the I
+    # each refused cue cost a whole plan (the sound encoded first); the check needs only the SPS and the I
     o = {"fn_bits": 4, "poc_type": 0, "poc_bits": 6}
     assert st.og_open_why(o, {"frame_num": 5, "poc_lsb": 20}, 100, 10)[2] is None
     assert "frame_num 5" in st.og_open_why(o, {"frame_num": 5, "poc_lsb": 20}, 12, 10)[2]
