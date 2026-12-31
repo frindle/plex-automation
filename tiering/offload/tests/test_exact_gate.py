@@ -295,6 +295,8 @@ def _bound(tmp_path, monkeypatch, source):
         monkeypatch.setattr(mod, "TWIN_TORRENTS", str(d / "none"))
         if source == "torrent":
             _torrent(d, off, row["size"])
+        (d / "sizes.json").write_text(json.dumps({"x": {"size": row["size"], "names": [off] if source == "size" else []}, "y": {"size": 1, "names": ["No.2018.1080p.WEB.x264-NO"]}}))
+        monkeypatch.setattr(mod, "SIZE_NAMES", str(d / "sizes.json"))
         c = Radarr(row["lib_path"], [_event("downloadFolderImported", off, file_id=55)] if source == "import" else [],
                    **({"originalFilePath": f"{off}/x.mkv"} if source == "record" else {}))
         _arrs(w, c)
@@ -312,6 +314,10 @@ def test_the_import_event_of_the_files_own_id_names_it_whatever_the_title_and_ye
 
 def test_a_kept_torrent_of_exactly_the_size_names_it_whatever_the_title_and_year(tmp_path, monkeypatch):
     _bound(tmp_path, monkeypatch, "torrent")
+
+
+def test_a_release_databases_name_for_exactly_this_size_names_it(tmp_path, monkeypatch):
+    _bound(tmp_path, monkeypatch, "size")
 
 
 def test_only_an_admitted_movie_without_a_group_is_looked_up(tmp_path, monkeypatch):

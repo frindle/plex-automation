@@ -89,6 +89,7 @@ BREAK_WATCH_TTL = 60.0  # the answer of Plex about sessions is kept this long (t
 BREAK_WATCH_WAIT = 5.0  # and waited for this long: no answer counts as somebody watching
 EXACT_NAME_TTL = 3600.0  # a looked-up release name, the arr's movie list and the kept torrents' names are read again after this
 TWIN_TORRENTS = "/state/reach-scan/twin-torrents"  # the reach scan's kept .torrent files (names read only)
+SIZE_NAMES = "/state/reach-scan/srrdb-names.json"  # {row: {"size", "names"}}: what a release database calls a file of exactly this size, only names that fit the title (written by a job)
 NAMES_FROM = datetime(2027, 1, 1, 1, tzinfo=timezone.utc).timestamp()  # misses from before the fixed search (version 100) count for nothing (_load_persisted)
 EXACT_NAMES = 3  # names tried for one movie in a night (_qualify_named)
 EXACT_NIGHTLY = 400  # whole movies the report does not call as-is that a night's gate admits to the live check, largest first (Runner._exact_admit)
@@ -6376,6 +6377,14 @@ class Runner:
                 for d in (cfg.torrent_dir, TWIN_TORRENTS):  # the kept twins, and the reach scan's copies
                     for size, names in torrent.kept_names(d).items():
                         idx.setdefault(size, []).extend(n for n in names if n not in idx.get(size, ()))
+                try:
+                    with open(SIZE_NAMES) as f:
+                        for v in json.load(f).values():
+                            idx.setdefault(v["size"], []).extend(n for n in v["names"] if n not in idx.get(v["size"], ()))
+                except FileNotFoundError:
+                    pass
+                except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:
+                    log.info("release names by size not read: %s", type(e).__name__)
                 self.tor_index = (self.clock(), idx)
             return list(self.tor_index[1].get(int(row.get("size") or 0), ()))
 
