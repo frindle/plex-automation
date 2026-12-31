@@ -6970,6 +6970,21 @@ def share_ids(of, nf, refs, codec, nals, pid, lat=None):
     return ids, w
 
 
+def og_open_why(o, ifr, N, k_last):
+    """(n, plan, why): what og_setup needs of the original's SPS `o` and its non-IDR I `ifr` alone (no encode), and why a
+    stretch of N pictures with k_last in front of the last cue cannot end at that I; known before the sound is encoded"""
+    n = h264_open_n(ifr, o["fn_bits"], 1)
+    last = N - k_last
+    if n > last:
+        return n, None, ("the I at the end of the gap has frame_num %d: our last IDR must lie %d pictures before it, the last cue "
+                         "interval holds %d (a gap with no frame_num break needs a longer last interval)" % (ifr["frame_num"], n, last))
+    plan = h264_open_plan(n, o["fn_bits"], o["poc_type"], o.get("poc_bits", 0), ifr)
+    if plan is None:
+        return n, None, ("the I at the end of the gap (frame_num %d, POC lsb %s) cannot follow %d of our pictures in picture order count" % (
+            ifr["frame_num"], ifr.get("poc_lsb"), n))
+    return n, plan, None
+
+
 def og_setup(v, pv, h264c, ifr, repl, r_start, tmp, N, k_last, notes, run=None):
     """(ids, og dict, xkey) of an H.264 stretch that ends at a non-IDR I picture (h264c: h264_ctx of it, ifr: h264_open_i):
     our frame pictures run under the original's SPS (our SPS is dropped, our PPS points at it: see og_au), every one a
@@ -6996,15 +7011,9 @@ def og_setup(v, pv, h264c, ifr, repl, r_start, tmp, N, k_last, notes, run=None):
     why = og_share_why(o, our_sp, our_pp, h264_pps_info(pp).get("t8x8", 0))
     if why:
         raise JoinRefuse("the picture at the end of the gap is not an IDR and our stretch cannot run under the original's SPS: " + why)
-    n = h264_open_n(ifr, o["fn_bits"], 1)
-    last = N - k_last
-    if n > last:
-        raise JoinRefuse("the I at the end of the gap has frame_num %d: our last IDR must lie %d pictures before it, the last cue "
-                         "interval holds %d (a gap with no frame_num break needs a longer last interval)" % (ifr["frame_num"], n, last))
-    plan_ok = h264_open_plan(n, o["fn_bits"], o["poc_type"], o.get("poc_bits", 0), ifr)
-    if plan_ok is None:
-        raise JoinRefuse("the I at the end of the gap (frame_num %d, POC lsb %s) cannot follow %d of our pictures in picture order count" % (
-            ifr["frame_num"], ifr.get("poc_lsb"), n))
+    n, plan_ok, why = og_open_why(o, ifr, N, k_last)
+    if why:
+        raise JoinRefuse(why)
     sps_id = h264_sps_info(h264c["sps_nal"]).get("sps_id")
     pps_ids = ps_ids("V_MPEG4/ISO/AVC", pv["nals"])[2]
     ids = {"sps": sps_id, "pps": free_id(pps_ids, PPS_REWRITE_IDS), "share": True}
@@ -7467,6 +7476,11 @@ def _plan(a, rep, work, beside, due):
     if kept_lead and not why_b and min(kept_lead) < target[-1]:
         why_b = "leading pictures after the gap display between rebuilt ones"
     N = len(target)
+    if long_gap or getattr(a, "video_copy", True) is False:  # the video is encoded for certain: a refusal that needs no encode comes now, not after the sound's
+        if why_b:
+            raise JoinRefuse(why_b)
+        if og_i and (why_og := og_open_why(h264c["sps"], og_i, N, kidx[-1])[2]):
+            raise JoinRefuse(why_og)
     rep["video_target"] = {"frames": N, "lead_at_A": sum(1 for t in ovid if t < ivt[0]), "rasl_dropped_at_B": len(dropped),
                            "radl_kept_at_B": len(kept_lead)}
     enc, av1, mp2, vp9 = a.video_encoder, vt["codec"] == "V_AV1", vt["codec"] == "V_MPEG2", vt["codec"] == "V_VP9"

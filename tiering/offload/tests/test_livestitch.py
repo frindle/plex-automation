@@ -4395,3 +4395,10 @@ def test_a_slow_piece_names_its_longest_steps_wherever_they_are(caplog):
     with caplog.at_level("INFO"):
         ls.Rescue._slow_piece(me, SimpleNamespace(steps=steps), 2, 40.0, [3.0], None)
     assert "longest: 18.0 s encode (+10.0), 10.0 s before the first step (+-10.0), 9.2 s quick" in caplog.text
+
+
+def test_a_long_tool_error_is_logged_at_both_ends():
+    # Dr. No: the log kept only ffmpeg's first (harmless) warning and never the line that said why
+    t = ls._why_ends(Exception("[matroska] Could not find codec parameters " + "x" * 900 + " the real cause: bad"))
+    assert t.startswith("[matroska] Could not find") and t.endswith("the real cause: bad") and " ... " in t
+    assert ls._why_ends(Exception("short")) == "short"

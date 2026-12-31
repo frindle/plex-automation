@@ -628,6 +628,12 @@ def _why(e, n=400, tail=False) -> str:
     return t[-n:] if tail else t[:n]  # a tool's last words say why: tail
 
 
+def _why_ends(e, n=200) -> str:
+    """_why with a long text kept at both ends: a tool's first words are often a harmless warning, its last say why"""
+    t = _why(e, 1 << 30)
+    return t if len(t) <= 2 * n + 5 else t[:n] + " ... " + t[-n:]
+
+
 class Rescue:
     """See the module text. `pick()` -> (reader, remote path) of the release to rebuild from
     (it runs in the rescue's thread and may take minutes: search, import, probe). `want()` is the
@@ -1233,7 +1239,7 @@ class Rescue:
                     if res and isinstance(res[1], sx.Refuse) and (self._cut_since(t0) or self._cut_since(t0, "holed")):
                         res = None  # refused over a cut read: the plan fits afresh
             except Exception as e:  # noqa: BLE001  # the plan then fits it itself
-                log.info("early donor fit of %s not made: %s", self.id[:8], _why(e, 120))
+                log.info("early donor fit of %s not made: %s", self.id[:8], _why_ends(e, 150))
             finally:
                 fut.aligned.set()  # also with none: find_offset then reads its own
                 fut.keyed.set()  # also with no key: the plan then fits at once
@@ -1847,7 +1853,7 @@ class Rescue:
                 if self._stop.is_set():
                     raise _Stopped() from None
                 n += 1
-                why = f"{type(e).__name__}: {_why(e, 200)}"
+                why = f"{type(e).__name__}: {_why_ends(e)}"
                 self.failures.append(why)
                 if n >= PICK_TRIES * per:
                     raise
