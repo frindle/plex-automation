@@ -149,6 +149,14 @@ def test_a_mount_that_does_not_answer_is_later_not_undone(w):
     assert len(w.decoded) > n and w.sp.get(w.db, "new1").get("a")
 
 
+def test_a_file_that_can_never_be_read_is_not_later_for_ever_its_articles_are_asked(w):
+    w.spots = lambda path, t: "later"  # dead articles read as an input/output error too
+    w.sweep()
+    w.stats[0] = "gone"
+    assert w.sweep(3601) == "done" and not w.undone and w.alerts == ["swap_proof_missing"]
+    assert w.sweep(6 * 3600 + 1) == "failed" and w.undone == ["new1"]
+
+
 def test_no_room_in_the_ledger_reads_nothing(w):
     w.room = False
     w.sweep()

@@ -416,7 +416,7 @@ def same_cut(own: dict, new: dict, d: Deps, donor: bool = False, subs_kept: bool
     if not new.get("audio"):
         return "no sound track was found in it"
     own, new = assume_lang(own, new)  # one side unlabelled: the other's one language
-    if _first(new.get("audio")) == ENG:  # a donor too: a track of ours it lacks stays out of the rebuilt stretch (stitch: strategy none)
+    if _first(new.get("audio")) == ENG:  # a donor too: a track of ours it lacks gets its best other sound in the rebuilt stretch
         own = english_bar(own)
     if _first(own.get("audio")) != _first(new.get("audio")):
         return "its first sound track is in another language, or one of the two is not labelled"

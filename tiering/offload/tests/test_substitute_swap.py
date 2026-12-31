@@ -198,7 +198,7 @@ def test_same_cut_demands_resolution_audio_and_subtitles_at_least_as_good(
 
 
 def test_same_cut_demands_our_english_sound_and_of_a_film_without_it_every_language(tmp_path, monkeypatch):
-    # only English matters (the owner, 12-19), for a donor too: a track of ours it lacks stays out of the rebuilt stretch
+    # only English matters (the owner, 12-19), for a donor too: a track of ours it lacks gets its best other sound in the rebuilt stretch
     w = TS.world(tmp_path, monkeypatch)
     for donor in (True, False):
         assert w.sub.same_cut(facts(audio=["eng", "fra"]), facts(audio=["eng"]), w.deps, donor=donor) is None

@@ -252,6 +252,14 @@ def test_a_track_the_donor_lacks_takes_its_first_sound_track_not_silence():
     assert ma.donor_streams(orig, [{"codec_type": "video"}]) == {}
 
 
+def test_our_english_track_never_gets_another_language_while_the_donor_has_english():
+    snd = lambda *langs: [{"codec_type": "audio", "codec_name": "ac3", "tags": {"language": x}} for x in langs]  # noqa: E731
+    ours = lambda *langs: {k: {"ordinal": k, "lang": x} for k, x in enumerate(langs)}  # noqa: E731
+    assert ma.donor_streams(ours("por", "eng"), snd("eng", "fra")) == {0: (0, "ac3"), 1: (0, "ac3")}
+    assert ma.donor_streams(ours("eng", "eng"), snd("eng", "spa")) == {0: (0, "ac3"), 1: (0, "ac3")}
+    assert ma.donor_streams(ours("eng", "eng"), snd("eng", "eng")) == {0: (0, "ac3"), 1: (1, "ac3")}
+
+
 # ---------------------------------------------------------------- E-AC-3 (audio only: no video is encoded here)
 
 def _ffm(*a):

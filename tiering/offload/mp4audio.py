@@ -78,12 +78,13 @@ def audio_clock(path, t, i):
 
 
 def donor_streams(orig_tracks, rstreams):
-    """{track id: (a:j index in the donor, its codec name)}: the donor's sound track of the same language, else
-    the one at the same place, else its first unused one, else its first (like stitch.pick_stream: sound beats silence)"""
+    """{track id: (a:j index in the donor, its codec name)}: the donor's sound track of the same language (one
+    may serve two of ours), else the one at the same place, else its first unused one, else its first (like stitch.pick_stream: sound beats silence)"""
     ds = [x for x in rstreams if x.get("codec_type") == "audio"]
     used, out = set(), {}
     for tid, t in sorted(orig_tracks.items(), key=lambda kv: kv[1]["ordinal"]):
-        j = next((j for j, x in enumerate(ds) if j not in used and (x.get("tags") or {}).get("language") == t["lang"] != "und"), None)
+        same = [j for j, x in enumerate(ds) if (x.get("tags") or {}).get("language") == t["lang"] != "und"]
+        j = next((j for j in same if j not in used), same[0] if same else None)  # its own language twice rather than another one
         if j is None and t["ordinal"] < len(ds) and t["ordinal"] not in used:
             j = t["ordinal"]
         if j is None and ds:

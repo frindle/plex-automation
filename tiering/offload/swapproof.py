@@ -91,6 +91,9 @@ def spot_frames(out: bytes) -> int:
     return n[-1] if n else 0
 
 
+NO_ANSWER = "the mount did not answer"
+
+
 def spot_verdict(rc, out: bytes, err: bytes, path) -> str:
     """"ok" (exit code 0 and MIN_FRAMES pictures decoded) / "bad" / "later" (the mount did not answer). stderr is
     not the verdict while the pictures are there: healthy files print lines at exit 0. A refused read (the mount's daily
@@ -146,7 +149,7 @@ def prove_a(db, nid, u, new, d, book, decode):
     for k in range(SPOTS):
         r = decode(path, dur * (lo + (hi - lo) * (k + 0.5) / SPOTS))
         if r != "ok":
-            return ("bad_spot", f"place {k + 1} of {SPOTS} did not decode") if r == "bad" else ("later", "the mount did not answer")
+            return ("bad_spot", f"place {k + 1} of {SPOTS} did not decode") if r == "bad" else ("later", NO_ANSWER)
     return "ok", ""
 
 
@@ -305,7 +308,7 @@ def _heavy(db, d, book, alert, now, decode, stop):
     if r.get("failed"):
         return undo(r["failed"])
     if not r.get("a"):
-        if r.get("bad_n"):  # a spot did not decode before: the articles are asked about first
+        if r.get("bad_n") or r.get("why") == NO_ANSWER:  # a spot was not read or not decoded before: the articles are asked about first
             v = _stat(d, new)
             if v == "gone":  # twice, 6 h apart, as in (b)
                 if r.get("missing"):

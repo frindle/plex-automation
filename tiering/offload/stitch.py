@@ -7375,7 +7375,8 @@ def _plan(a, rep, work, beside, due):
                                   och=int(op.get("channels") or 0) or None,
                                   ocomment=_is_comment(op), olossless=_is_lossless(op))
             rsel[t["number"]] = (i, note)
-            used[2].add(i)
+            if not note:  # a stand-in for a language the donor lacks does not take that track from ours of its language
+                used[2].add(i)
         elif ty == 17:
             i, note = pick_stream(rstreams, "subtitle", t["lang"], used[17], text_only=t["codec"] in TEXT_SUBS)
             rsel[t["number"]] = (i, note)

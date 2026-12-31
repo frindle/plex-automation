@@ -466,3 +466,15 @@ def test_an_end_that_cannot_be_joined_is_refused_before_any_sound_is_made(tmp_pa
     monkeypatch.setattr(st, "junction_at_b", lambda *a, **k: (*real(*a, **k)[:3], "the end cannot be joined"))
     S, log, rep = plan(tmp_path, monkeypatch, orig, donor)
     assert S is None and "the end cannot be joined" in json.dumps(rep) and log == []
+
+
+def test_a_stand_in_for_a_language_the_donor_lacks_leaves_that_track_to_ours_of_its_language(monkeypatch):
+    """the choice as plan() makes it: por gets the donor's English for want of its own, and our English still gets the main track, not the commentary"""
+    snd = lambda lang, title="": {"codec_type": "audio", "codec_name": "ac3", "channels": 6, "tags": {"language": lang, "title": title}}  # noqa: E731
+    streams, used, got = [snd("eng"), snd("eng", "Track 2")], set(), []
+    for lang in ("por", "eng"):
+        i, note = st.pick_stream(streams, "audio", lang, used, "ac3", och=6)
+        if not note:
+            used.add(i)
+        got.append(i)
+    assert got == [0, 0]
