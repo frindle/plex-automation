@@ -153,3 +153,23 @@ def test_a_new_night_starts_the_count_again(tmp_path, monkeypatch):
         assert id not in n["tried"]
     finally:
         rig.close()
+
+
+def _budget_unsure(only=True):
+    res = _unsure("partial search")
+    res.budget_only = only
+    return res
+
+
+def test_an_unsure_by_budget_only_holds_nobody_while_a_site_has_room(tmp_path, monkeypatch):
+    for only, room, held in ((True, True, False), (False, True, True), (True, False, True)):
+        rig, id, _ = _rig(tmp_path / f"{only}{room}", monkeypatch, _budget_unsure(only))
+        try:
+            rig.deps.room = lambda room=room: room
+            now = rig.clock()
+            rig.runner._demote_one(rig.db, id, now)
+            n = rig.runner._tonight(now)
+            assert ("indexers_hold" in n and n["indexers_hold"] > now) is held, (only, room)
+            assert rig.runner.unsure_retry[id][2] == now + runner.UNSURE_RETRY  # the row itself waits as before
+        finally:
+            rig.close()

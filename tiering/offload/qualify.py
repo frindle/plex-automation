@@ -140,6 +140,7 @@ class QualifyResult:
     steps: dict = field(default_factory=dict)   # per-step detail, for logs
     read_bytes: int = 0  # whole-file remote read this qualify started (the file's size), whatever the verdict
     back_in: float | None = None  # seconds until every dropped indexer answers again; None: none is dropped
+    budget_only: bool = False  # background work whose only trouble was a spent search or grab budget
 
 
 def resolution_floor(src_res: int) -> int:
@@ -1722,8 +1723,10 @@ def qualify(row: dict, **kw) -> QualifyResult:
     they leave the last 15 % of each site's budget to restores and swaps."""
     bg = getattr(kw.get("indexers"), "background", None)
     if bg is not None and (row.get("ahead") or "season_wait" in row):
-        with bg():
-            return _qualify_row(row, **kw)
+        with bg() as seen:
+            res = _qualify_row(row, **kw)
+        res.budget_only = seen == {"budget"}
+        return res
     return _qualify_row(row, **kw)
 
 

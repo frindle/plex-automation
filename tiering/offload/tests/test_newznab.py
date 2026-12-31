@@ -1057,3 +1057,17 @@ def test_background_work_never_takes_page_one_for_the_whole_answer(tmp_path):
             with pytest.raises(nz.IndexersUnavailable):
                 c.search(title="Show", tvdb_id=5, season=1, episode=1, limit=2)
         assert not c._answers and not _saved_files(tmp_path)  # page 1 was not kept as an answer
+
+
+def test_background_tells_a_spent_budget_from_other_trouble(tmp_path):
+    with contextlib.closing(_season_site(["Show.S01E01.1080p-A"])) as a, contextlib.closing(_season_site([])) as b:
+        c = _two_sites(tmp_path, a, b, 1)
+        with c.background() as seen:
+            c.search(title="Show", tvdb_id=5, season=1, episode=1, enough=lambda r: False)
+        assert seen == {"budget"}
+        b.fail, b.fail_code = True, 500
+        c2 = _two_sites(tmp_path / "y", a, b, 5) if (tmp_path / "y").mkdir() is None else None
+        with c2.background() as seen:
+            c2.search(title="Show", tvdb_id=5, season=1, episode=2, enough=lambda r: False)
+        assert seen == {"other"}
+        assert not getattr(c._bg, "on", False)

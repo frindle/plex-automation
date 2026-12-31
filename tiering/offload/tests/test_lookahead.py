@@ -594,7 +594,23 @@ def test_a_site_at_its_reserve_makes_the_look_ahead_unsure_never_no_exact_nzb(tm
             other, ix = _reserve_client(w, tmp_path)
             r = _qualify(w, ix, ahead=True, **extra)
             assert not r.ok and "no_exact_nzb" not in r.reasons and r.reasons == ["nzb_unsure"], r.reasons
+            assert r.budget_only
             assert not other.queries, "the reserve was not touched"
         finally:
             other.close()
             w.close()
+
+
+def test_a_look_ahead_unsure_by_budget_only_holds_nothing_else(tmp_path, monkeypatch):
+    for only, room, held in ((True, True, False), (False, True, True), (True, False, True)):
+        (tmp_path / f"{only}{room}").mkdir()
+        w, ids, calls, answer = _rig(tmp_path / f"{only}{room}", monkeypatch)
+        answer["default"] = Q(False, ["nzb_unsure"])
+        answer["default"].steps = {"nzb": {"ok": False, "why": "partial search"}}
+        answer["default"].budget_only = only
+        w.runner.deps.room = lambda room=room: room
+        w.run()
+        w.runner._ahead_batch()
+        assert (w.runner.ahead_hold > w.clock()) is held, (only, room)
+        assert len(calls) == (1 if held else 2), "without a hold the next file is looked up in the same batch"
+        assert set(w.runner.ahead_retry) == set(ids[:len(calls)])

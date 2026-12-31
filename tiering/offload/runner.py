@@ -6508,7 +6508,7 @@ class Runner:
         if self._ahead_record(db, id, row, q, bad, now, sig):
             return "refused"
         self.ahead_retry[id] = now + UNSURE_RETRY  # unsure or an error: nothing recorded
-        if any(str(r).endswith("_unsure") for r in reasons):
+        if any(str(r).endswith("_unsure") for r in reasons) and not self._budget_only(q):
             self.ahead_hold = now + max(300.0, min(UNSURE_RETRY, getattr(q, "back_in", None) or UNSURE_RETRY))
         return "unsure"
 
@@ -6657,6 +6657,11 @@ class Runner:
             if read:
                 self._rebase_atime(db, id)  # qualify read the whole file itself
 
+    def _budget_only(self, q) -> bool:
+        """Unsure only because of spent budgets (a reserve included) while some site has room: that row
+        waits, the other rows meet the site that has room."""
+        return bool(getattr(q, "budget_only", False)) and (self.deps.room is None or bool(self.deps.room()))
+
     def _retry_unsure(self, n, id, q, now):
         """The indexers could not answer for the row's NZB (an error, a 429, a spent budget),
         or AltMount did not answer the import (import_unsure): not the row's trouble, so it
@@ -6695,7 +6700,7 @@ class Runner:
             start, tries, _ = self.unsure_retry.get(id, (n["start"], 0, 0.0))
             tries = (tries if start == n["start"] else 0) + 1
             last = tries >= UNSURE_TRIES
-            if who == "indexers":  # the other candidates would meet the same indexers: wait out the retry delay
+            if who == "indexers" and not self._budget_only(q):  # the other candidates would meet the same indexers: wait out the retry delay
                 n["indexers_hold"] = now + wait
                 self._save_night()
             if last:

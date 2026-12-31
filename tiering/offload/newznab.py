@@ -1203,19 +1203,27 @@ class NewznabClient:
             while q and now - q[0] >= WINDOW_S:
                 q.popleft()
             if len(q) >= budget:
+                self._saw("budget")
                 raise exc(f"{kind} budget spent")
             q.append(now)
             self._save_state()
 
     @contextlib.contextmanager
     def background(self):
-        """Searches and grabs made by this thread inside use 85 % of each site's budget."""
-        before = getattr(self._bg, "on", False)
+        """Searches and grabs made by this thread inside use 85 % of each site's budget. Yields the set
+        of what went wrong inside: "budget" (a spent search or grab budget, the reserve included) and
+        "other" (a 429, a dropped site, an error)."""
+        before, seen = getattr(self._bg, "on", False), getattr(self._bg, "seen", None)
         self._bg.on = True
+        self._bg.seen = seen if before and seen is not None else set()
         try:
-            yield
+            yield self._bg.seen
         finally:
-            self._bg.on = before
+            self._bg.on, self._bg.seen = before, seen
+
+    def _saw(self, kind: str) -> None:
+        if getattr(self._bg, "on", False):
+            self._bg.seen.add(kind)
 
     def has_room(self) -> bool:
         """False once every indexer has 15 % or less of its search or grab budget left in the window: the
@@ -1243,6 +1251,7 @@ class NewznabClient:
             until = self._dropped_until.get(name)
             if until is not None:
                 if now < until:
+                    self._saw("other")
                     raise IndexerDropped("indexer dropped for the window")
                 del self._dropped_until[name]
                 self._errors[name] = 0
@@ -1266,6 +1275,8 @@ class NewznabClient:
 
         A failure of one item (a release whose NZB is gone, a page that is no NZB) is not
         the indexer's: it counts for nothing."""
+        if err is not None:
+            self._saw("other")
         with self._sync():
             if err is None:
                 if self._errors.get(name):
