@@ -3,6 +3,7 @@ until the new file is proven, verification of the pick, Plex watch state, and th
 that is asked again after it gave up (U6). Real files, fakes for the network."""
 import os
 import sys
+from types import SimpleNamespace
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -204,6 +205,37 @@ def test_same_cut_demands_our_english_sound_and_of_a_film_without_it_every_langu
         assert w.sub.same_cut(facts(audio=["eng", "fra"]), facts(audio=["eng"]), w.deps, donor=donor) is None
         assert "sound" in w.sub.same_cut(facts(audio=["eng", "fra"]), facts(audio=["fra"]), w.deps, donor=donor)
         assert "sound" in w.sub.same_cut(facts(audio=["fra", "ita"]), facts(audio=["fra"]), w.deps, donor=donor)
+
+
+def test_the_language_somebody_is_listening_to_is_never_the_dub_that_may_go(tmp_path, monkeypatch):
+    # Penn 12-31: "we need it to keep whatever language someone is watching, same for subs"
+    w = TS.world(tmp_path, monkeypatch)
+    ours, eng = facts(audio=["eng", "fra", "ita"]), facts(audio=["eng"])
+    for donor in (True, False):
+        assert "no sound track in fra" in w.sub.same_cut(ours, eng, w.deps, donor=donor, keep={"fra"})
+        assert w.sub.same_cut(ours, facts(audio=["eng", "fra"]), w.deps, donor=donor, keep={"fra"}) is None
+    assert "subtitle" in w.sub.same_cut(facts(subs=["eng", "fra"]), eng, w.deps, donor=True)  # those are always held to
+
+
+def test_choose_asks_for_the_language_being_listened_to_first_and_takes_english_when_there_is_none(monkeypatch):
+    from tiering.offload import substitute as sub
+    asked, found = [], []
+
+    def _choose(db, row, d, apply, avoid=frozenset(), only=None, late=None, keep=()):
+        asked.append(set(keep))
+        return {"ok": bool(keep) in found, "reason": "none"}
+    monkeypatch.setattr(sub, "_choose", _choose)
+
+    def pick(langs, ok, only=None):
+        asked.clear()
+        found[:] = ok
+        d = SimpleNamespace(heard=lambda p: langs() if callable(langs) else langs, plex_idle=None, page_open=False)
+        return sub.choose(None, {"id": "x" * 9, "lib_path": "/l", "state": "offloaded"}, d, only=only)["ok"], list(asked)
+    assert pick({"fra", "eng"}, [True]) == (True, [{"fra"}])
+    assert pick({"fra"}, [False]) == (True, [{"fra"}, set()])
+    assert pick({"eng"}, [False]) == (True, [set()])
+    assert pick(lambda: 1 / 0, [False]) == (True, [set()])  # Plex does not answer
+    assert pick({"fra"}, [False], only="/a.nzb") == (True, [set()])
 
 
 def test_a_pick_with_fewer_subtitles_is_dropped_before_any_change(tmp_path, monkeypatch):

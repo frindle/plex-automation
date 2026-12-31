@@ -36,6 +36,7 @@ class FakePlex:
         self.meta_polls = 0
         self.session = True
         self.on_new = False  # the session reports the new part after playMedia
+        self.old_streams = self.new_streams = self.track_list = ()  # what the viewer has on before and after; the new file's tracks
         self.plex = switch_live.Plex("http://plex.invalid:32400", TOKEN, http=self.http)
 
     def sent(self, path):
@@ -49,7 +50,8 @@ class FakePlex:
             size = NEW_SIZE if self.on_new else OLD_SIZE
             md = {"ratingKey": "42", "type": "movie", "viewOffset": self.offset, "duration": 7_200_000,
                   "Player": {"machineIdentifier": PLAYER, "state": self.state, "product": "App"},
-                  "Media": [{"Part": [{"file": LIB, "size": size, "duration": 7_200_000}]}]}
+                  "Media": [{"Part": [{"file": LIB, "size": size, "duration": 7_200_000,
+                                       "Stream": list(self.new_streams if self.on_new else self.old_streams)}]}]}
             other = {"ratingKey": "9", "Player": {"machineIdentifier": "x"},
                      "Media": [{"Part": [{"file": "/lib/Other/Other.mkv", "size": 1}]}]}
             return 200, json.dumps({"MediaContainer": {"Metadata": [other, md]}}).encode()
@@ -63,7 +65,7 @@ class FakePlex:
             self.meta_polls += 1
             shown = self.scan_after is not None and self.meta_polls > self.scan_after
             parts = [{"size": OLD_SIZE, "duration": 7_200_000}] + (
-                [{"size": NEW_SIZE, "duration": 7_260_000}] if shown else [])
+                [{"size": NEW_SIZE, "duration": 7_260_000, "Stream": list(self.track_list)}] if shown else [])
             return 200, json.dumps({"MediaContainer": {"Metadata": [
                 {"ratingKey": "42", "Media": [{"Part": parts}]}]}}).encode()
         if path == "/":
@@ -77,6 +79,8 @@ class FakePlex:
             if self.play_status == 200:
                 self.on_new = True
             return self.play_status, b""
+        if path == "/player/playback/setStreams":
+            return 200, b""
         return 404, b""
 
 
@@ -335,3 +339,37 @@ def test_mark_failed_leaves_rows_in_other_states(tmp_path):
         if state == "failed":  # undo only reverses a hand mark, never a real failure
             assert runner.main(["--mark-failed", "abc", "--undo"], env=e, deps=deps) == 1
         assert (st.get(db, "abc")["state"], st.get(db, "abc")["restore_note"]) == (state, note)
+
+
+def _t(kind, code, n=0, on=False, **kw):
+    return {"id": n, "streamType": kind, "languageCode": code, **({"selected": True} if on else {}), **kw}
+
+
+def test_the_viewer_keeps_their_sound_and_subtitle_language_on_the_new_file(env):
+    fp = FakePlex()
+    fp.old_streams = [_t(2, "eng"), _t(2, "fre", on=True), _t(3, "ger", on=True)]
+    fp.new_streams = [_t(2, "eng", 11, on=True), _t(3, "eng", 21, on=True)]  # what the player opens the new file with
+    fp.track_list = [_t(2, "eng", 11), _t(2, "fra", 12, title="Commentary"), _t(2, "fra", 13), _t(3, "eng", 21), _t(3, "deu", 22, forced=True), _t(3, "deu", 23)]
+    assert env.run(fp)["switched"] == [PLAYER]
+    (_, _, params, headers), = fp.sent("/player/playback/setStreams")
+    assert (params["audioStreamID"], params["subtitleStreamID"]) == (13, 23)
+    assert headers["X-Plex-Target-Client-Identifier"] == PLAYER
+
+
+def test_subtitles_that_were_off_stay_off_and_what_is_right_is_not_touched(env):
+    fp = FakePlex()
+    fp.old_streams, fp.new_streams = [_t(2, "eng", on=True)], [_t(2, "eng", 11, on=True), _t(3, "eng", 21, on=True)]
+    env.run(fp)
+    (_, _, params, _), = fp.sent("/player/playback/setStreams")
+    assert params["subtitleStreamID"] == 0 and "audioStreamID" not in params
+    fp = FakePlex()
+    fp.old_streams = fp.new_streams = [_t(2, "eng", on=True)]
+    env.run(fp)
+    assert not fp.sent("/player/playback/setStreams")
+
+
+def test_heard_names_only_the_sound_that_is_on():
+    fp = FakePlex()
+    assert switch_live.heard(fp.plex, LIB) == set()
+    fp.old_streams = [_t(2, "eng"), _t(2, "fre", on=True), _t(3, "ger", on=True)]
+    assert switch_live.heard(fp.plex, LIB) == {"fra"}

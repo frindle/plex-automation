@@ -40,7 +40,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-from . import ops
+from . import ops, probe
 from . import state as st
 
 log = logging.getLogger(__name__)
@@ -113,6 +113,42 @@ def _int(v, default=0):
         return default
 
 
+def _picked(streams, kind):
+    """The sound (2) or subtitle (3) stream the viewer has on, None when none is or Plex marks none."""
+    return next((s for s in streams or [] if _int(s.get("streamType")) == kind and s.get("selected") in (True, 1, "1")), None)
+
+
+def _lang(stream):
+    return probe.language((stream or {}).get("languageCode"))
+
+
+def heard(plex, lib_path) -> set:
+    """The languages of the sound tracks the file's viewers are listening to."""
+    return {_lang(_picked(s["streams"], 2)) for s in find_sessions(plex, lib_path)} - {None}
+
+
+def keep_streams(plex, machine, was, now, part):
+    """After a switch: the player goes back to the sound and subtitle language its viewer had. `was`, `now`: the
+    session's streams before and after; `part`: the new file in the item's metadata, whose track ids are sent."""
+    params = {}
+    for kind, name in ((2, "audioStreamID"), (3, "subtitleStreamID")):
+        old, new = _picked(was, kind), _picked(now, kind)
+        if (old is None) == (new is None) and _lang(old) == _lang(new) or old is None and kind == 2:
+            continue
+        same = [s for s in part.get("Stream") or [] if _int(s.get("streamType")) == kind and _lang(s) == _lang(old)]
+        same.sort(key=lambda s: (bool(s.get("forced")) != bool((old or {}).get("forced")), "comment" in str(s.get("title") or "").lower()))
+        if old is None:
+            params[name] = 0
+        elif same:
+            params[name] = same[0]["id"]
+        else:
+            log.warning("switch: the new file has no %s track in %s", "sound" if kind == 2 else "subtitle", _lang(old))
+    if params:
+        status, _ = plex.call("GET", "/player/playback/setStreams",
+                              {**params, "type": "video", "commandID": plex.next_command_id()}, target=machine)
+        log.log(logging.INFO if status == 200 else logging.WARNING, "switch: the viewer's own tracks asked for (HTTP %s)", status)
+
+
 def find_sessions(plex, lib_path):
     """The live sessions whose part file is `lib_path` (as Plex reports it)."""
     want = _norm(lib_path)
@@ -135,6 +171,7 @@ def find_sessions(plex, lib_path):
             "dur_ms": _int(part.get("duration") or media.get("duration") or m.get("duration")),
             "part_size": _int(part.get("size")),
             "type": m.get("type") or "movie",
+            "streams": part.get("Stream") or [],
         })
     return out
 
@@ -147,7 +184,8 @@ def session_of(plex, machine, rating_key):
             parts = [p for md in (m.get("Media") or []) for p in (md.get("Part") or [])]
             return {"state": (m.get("Player") or {}).get("state") or "",
                     "view_offset_ms": _int(m.get("viewOffset")),
-                    "part_sizes": [_int(p.get("size")) for p in parts]}
+                    "part_sizes": [_int(p.get("size")) for p in parts],
+                    "streams": [s for p in parts for s in p.get("Stream") or []]}
     return None
 
 
@@ -410,6 +448,10 @@ def switch_live(db, row, plex, *, apply, restore, path_map=None, tierfs_mount=No
                 res["switched"].append(m)
                 res["took_s"] = round(clock() - t0, 1)
                 res["confirmed"] = res.get("confirmed", 0) + 1
+                try:
+                    keep_streams(plex, m, fresh["streams"], now["streams"], hit[0])
+                except PlexRCError as e:
+                    log.warning("switch %s: the viewer's own tracks could not be asked for (%s)", id, e)
                 break
             sleep(2.0)
         else:

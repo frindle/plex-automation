@@ -131,6 +131,7 @@ class Deps:
     open_holders: Callable | None = None  # open_holders(path) -> pids with the file open; a local original is swapped out only while none does
     peek: Callable | None = None  # peek(raw) -> "encrypted"|"clear"|"unknown" (rar_peek): born refuses an encrypted RAR set; None = unknown
     page_open: bool = False  # the swap is for a page that was opened: a viewer waits for it
+    heard: Callable | None = None  # heard(lib_path) -> the languages its viewers are listening to now
     donor: bool = False  # a live rebuild's source, scaled into our picture: any resolution class (same_cut donor)
 
 
@@ -361,21 +362,22 @@ def assume_lang(own: dict, new: dict) -> tuple:
 ENG = "eng"
 
 
-def english_bar(own: dict) -> dict:
+def english_bar(own: dict, keep=()) -> dict:
     """`own` as a replacement whose first sound is English must cover it: only English matters
     (Penn 12-19, "we should just care that there is english audio"), so when ours has English main
     sound only its English and unlabelled tracks need a match and a German or Nordic dub of ours may
-    go. A file with no English main sound is returned as it is: every language of it is kept."""
+    go, but none in `keep` (what somebody is listening to right now; Penn 12-31).
+    A file with no English main sound is returned as it is: every language of it is kept."""
     if not any(t.get("lang") == ENG and not t.get("commentary") for t in _tracks(own)):
         return own
     out = dict(own)
     if own.get("audio_tracks") is not None:
-        out["audio_tracks"] = [t for t in own["audio_tracks"] if t.get("lang") in (ENG, None)]
-    out["audio"] = [x for x in (own.get("audio") or []) if x in (ENG, None)]
+        out["audio_tracks"] = [t for t in own["audio_tracks"] if t.get("lang") in (ENG, None, *keep)]
+    out["audio"] = [x for x in (own.get("audio") or []) if x in (ENG, None, *keep)]
     return out
 
 
-def same_cut(own: dict, new: dict, d: Deps, donor: bool = False, subs_kept: bool = False) -> str | None:
+def same_cut(own: dict, new: dict, d: Deps, donor: bool = False, subs_kept: bool = False, keep=()) -> str | None:
     """None when `new` is the same cut at the same resolution with sound and subtitles at least
     as good as `own`, else why not. A fact that cannot be read counts as a difference: nothing
     is taken on a guess. The resolution is the class of its width and height together (a
@@ -417,7 +419,7 @@ def same_cut(own: dict, new: dict, d: Deps, donor: bool = False, subs_kept: bool
         return "no sound track was found in it"
     own, new = assume_lang(own, new)  # one side unlabelled: the other's one language
     if _first(new.get("audio")) == ENG:  # a donor too: a track of ours it lacks gets its best other sound in the rebuilt stretch
-        own = english_bar(own)
+        own = english_bar(own, keep)
     if _first(own.get("audio")) != _first(new.get("audio")):
         return "its first sound track is in another language, or one of the two is not labelled"
     bad = audio_covered(_tracks(own), _tracks(new))  # every language and commentary of ours
@@ -586,11 +588,26 @@ def _nzb_name(raw) -> str | None:
 OVER_LIMIT = "over the size limit, and our file still plays"
 
 
+def _heard(row, d: Deps) -> frozenset:
+    try:
+        return frozenset(d.heard(row["lib_path"])) - {ENG}
+    except Exception as e:  # noqa: BLE001  # Plex does not answer: the pick goes on as for an English viewer
+        log.warning("substitute %s: what is listened to cannot be read (%s)", row["id"][:8], type(e).__name__)
+        return frozenset()
+
+
 def choose(db, row, d: Deps, apply=True, avoid=frozenset(), only=None) -> dict:
     """`_choose`, except that a background replace nobody waits for (it sets `plex_idle` and is no page open;
     a live rebuild and a swap for a viewer keep the backup order and speed) tries a stored backup over
     the size limit only after the live search found nothing, the smallest first. A file that is whole plays,
-    so nothing over the limit is ever taken for it (`accept` in `_choose`)."""
+    so nothing over the limit is ever taken for it (`accept` in `_choose`).
+    A release with the language somebody is listening to comes first; without one, English goes on rather than nothing."""
+    keep = frozenset() if only or d.heard is None or not row.get("lib_path") else _heard(row, d)
+    if keep:  # shortcut: asked once per pick, so a language changed after it gets English in this stretch
+        res = _choose(db, row, d, apply, avoid, keep=keep)
+        if res["ok"]:
+            return res
+        log.info("substitute %s: no release has the sound being listened to (%s); English is enough now", row["id"][:8], ", ".join(sorted(keep)))
     late = [] if d.plex_idle is not None and not d.page_open and not only and qualify.size_limit(row) else None
     res = _choose(db, row, d, apply, avoid, only, late)
     for _, p in sorted(late or ()) if row.get("state") != "whole" else ():
@@ -604,7 +621,7 @@ def choose(db, row, d: Deps, apply=True, avoid=frozenset(), only=None) -> dict:
     return res
 
 
-def _choose(db, row, d: Deps, apply=True, avoid=frozenset(), only=None, late=None) -> dict:
+def _choose(db, row, d: Deps, apply=True, avoid=frozenset(), only=None, late=None, keep=()) -> dict:
     """The release to switch to. {"ok": True, "source": "planned"|"unplanned", "nzb", "title",
     "path" (planned only), "dead_planned": bool, "remote" (when it was imported for the probe),
     "facts": what the pick was measured as, "why", "rejected"} or {"ok": False, "reason": str,
@@ -664,7 +681,7 @@ def _choose(db, row, d: Deps, apply=True, avoid=frozenset(), only=None, late=Non
                 return f"{UNPROBEABLE} ({e})"
             return f"it cannot be imported or read ({type(e).__name__}" + \
                 (f": {e.reason})" if isinstance(e, qualify.ImportFailed) else ")")
-        no = same_cut(mine, new, d, donor=d.donor, subs_kept=subs_kept)
+        no = same_cut(mine, new, d, donor=d.donor, subs_kept=subs_kept, keep=keep)
         if no is None and not d.donor:
             own_path = row.get("lib_path") or row.get("stub_path") or row.get("remote_path")
             no = class_kept(mine, new, os.path.splitext(own_path or "")[1], os.path.splitext(remote)[1])

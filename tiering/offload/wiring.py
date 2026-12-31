@@ -241,6 +241,8 @@ def substitute_deps(cfg, env=None, short_lived=False, live=False):
         head_min_s=max(0.0, float(e.get("TIERING_HEAD_MIN_S") or 1200.0)),
         open_holders=lambda path: _mod("ops").scan_open_holders(path, ignore_comm=()),
         plex=_mod("plex_watch").WatchState() if e.get("PLEX_URL") and e.get("PLEX_TOKEN") else None,
+        heard=(lambda p: _mod("switch_live").heard(_mod("switch_live").Plex(e["PLEX_URL"], e["PLEX_TOKEN"]), p))
+        if e.get("PLEX_URL") and e.get("PLEX_TOKEN") else None,
         runtime_tol_s=float(e.get("SUBSTITUTE_RUNTIME_TOL_S") or sub.RUNTIME_TOL_S),
         runtime_tol_frac=float(e.get("SUBSTITUTE_RUNTIME_TOL_FRAC") or sub.RUNTIME_TOL_FRAC))
 
