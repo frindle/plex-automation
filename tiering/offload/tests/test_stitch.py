@@ -4784,3 +4784,22 @@ def test_an_open_gop_end_that_cannot_be_joined_is_known_without_an_encode():
     assert st.og_open_why(o, {"frame_num": 5, "poc_lsb": 20}, 100, 10)[2] is None
     assert "frame_num 5" in st.og_open_why(o, {"frame_num": 5, "poc_lsb": 20}, 12, 10)[2]
     assert "picture order count" in st.og_open_why(o, {"frame_num": 1, "poc_lsb": 40}, 100, 10)[2]
+
+
+def test_a_stretch_that_ends_at_a_non_idr_i_gets_the_original_s_sps_and_its_forced_idr(tmp_path, monkeypatch):
+    # og_setup up to its answer: nothing else in the suite ran its last lines (12-31: they named a variable that was gone)
+    sps = bytes([0x67, 66, 0, 30]) + _bw([st._ue(0), st._ue(0), st._ue(0), st._ue(2), st._ue(1), (0, 1), st._ue(79), st._ue(44), (1, 1), (0, 1), (0, 1), (0, 1)])
+    pps = bytes([0x68]) + _bw([st._ue(0), st._ue(0), (0, 1), (0, 1), st._ue(0), st._ue(0), st._ue(0), (0, 1), (0, 2), st._ue(0), st._ue(0), st._ue(0), (0, 1), (0, 1), (0, 1)])
+    monkeypatch.setattr(st, "video_cmd", lambda *a, **k: [])
+    monkeypatch.setattr(st, "MkvLayout", lambda p: SimpleNamespace(tracks={1: {"private": b""}}))
+    monkeypatch.setattr(st, "parse_cp", lambda codec, private: {"nals": [sps, pps]})
+    h264c, ifr = {"sps": st.h264_sps_info(sps), "sps_nal": sps}, {"frame_num": 5, "poc_lsb": 20}
+    n = st.h264_open_n(ifr, h264c["sps"]["fn_bits"], 1)
+
+    def ask(N, k_last):
+        return st.og_setup({}, {"nals": [sps, pps]}, h264c, ifr, "r", 0.0, lambda x: str(tmp_path / x), N, k_last, [], run=lambda cmd: None)
+    ids, og, xkey = ask(100, 80)
+    assert ids["share"] and og["n"] == n and xkey == 100 - n
+    assert ask(100, 100 - n)[2] is None  # the last cue's own IDR is the one
+    with pytest.raises(st.JoinRefuse, match="frame_num 5"):
+        ask(100, 101 - n)

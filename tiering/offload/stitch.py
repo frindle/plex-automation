@@ -7019,7 +7019,7 @@ def og_setup(v, pv, h264c, ifr, repl, r_start, tmp, N, k_last, notes, run=None):
     ids = {"sps": sps_id, "pps": free_id(pps_ids, PPS_REWRITE_IDS), "share": True}
     notes.append("the original's SPS (non-IDR I at the end, frame_num %d: IDR %d pictures before it)" % (ifr["frame_num"], n))
     og = {"o": o, "ours": our_sp, "pps": our_pp, "n": n, "i": ifr}
-    return ids, og, (N - n if n < last else None)
+    return ids, og, (N - n if n < N - k_last else None)
 
 
 def og_au(S, data: bytes, fn: int, lsb):
