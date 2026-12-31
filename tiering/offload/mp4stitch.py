@@ -1879,7 +1879,8 @@ def _plan(orig, a, rep, work):
         voff = off
     if cA + off < 0:
         raise sx.Refuse("replacement starts after the gap start")
-    ovs = next((x for x in sx.ffprobe_json(src, "-show_streams").get("streams", []) if x.get("codec_type") == "video"), {})
+    ostreams = sx.ffprobe_json(src, "-show_streams").get("streams", [])
+    ovs = next((x for x in ostreams if x.get("codec_type") == "video"), {})
     rv = next((x for x in rstreams if x.get("codec_type") == "video"), {})
     pf = ovs.get("pix_fmt", "yuv420p")
     if pf not in ("yuv420p", "yuv420p10le"):
@@ -1951,7 +1952,7 @@ def _plan(orig, a, rep, work):
         if not nal:
             rep["extbrc_why"] = "spool: " + why
     try:  # a refusal from here on must not leave the replacement's file open (release only closes what reached S)
-        daud = mp4audio.donor_streams(orig.atracks, rstreams) if kept.hashes else {}
+        daud = mp4audio.donor_streams(orig.atracks, rstreams, ostreams) if kept.hashes else {}
         for t in orig.atracks.values():  # sound of codecs mp4audio makes was punched with a hash each
             i0, i1 = bisect.bisect_left(t["offs"], a.at), bisect.bisect_left(t["offs"], a.to)
             i = next((i for i in range(i0, i1) if t["offs"][i] in kept.hashes), None)  # HE-AAC leaves samples under fdkaac's floor local

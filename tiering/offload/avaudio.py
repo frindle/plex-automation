@@ -375,10 +375,10 @@ def _ff(args, secs=300, inp=None):
 
 
 def _donor_streams(repl):
-    """[(audio index, codec, channels, language)] of the donor's audio streams"""
+    """[(audio index, codec, channels, language, commentary)] of the donor's audio streams"""
     out = []
     for k, s in enumerate(x for x in sx.ffprobe_json(repl, "-show_streams").get("streams", []) if x.get("codec_type") == "audio"):
-        out.append((k, s.get("codec_name"), int(s.get("channels") or 0), (s.get("tags") or {}).get("language", "")))
+        out.append((k, s.get("codec_name"), int(s.get("channels") or 0), (s.get("tags") or {}).get("language", ""), sx._is_comment(s)))
     return out
 
 
@@ -757,7 +757,9 @@ class Orig:
 
 
 def _pick(streams, ch):
-    """the donor audio stream a rebuild encodes from: English if it has one, else the same channel count, else the first"""
+    """the donor audio stream a rebuild encodes from: English if it has one, else the same channel count, else the first;
+    a commentary only when it has nothing else"""
+    streams = [s for s in streams if not s[4]] or streams
     for want in (lambda s: s[3] == "eng" and s[2] == ch, lambda s: s[3] == "eng", lambda s: s[2] == ch, lambda s: True):
         for s in streams:
             if want(s):
@@ -863,7 +865,7 @@ def rebuild(lay, kept, at, to, repl, off, base, rep, src=None, win=None):
         t0 = (n0 + u0) * spf / sr_f + base + off  # a unit's content is where the stream's units before it put it
         t1 = (n0 + g - 1) * spf / sr_f + base + off + 2 * spf / sr_f
         got = None
-        for di, codec, _c, _l in streams:
+        for di, codec, *_ in streams:
             if codec != _CODEC.get(kind):
                 continue
             have = _copy_units(kind, repl, di, t0 - 2.0, t1 + 2.0)
