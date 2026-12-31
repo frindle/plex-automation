@@ -355,8 +355,13 @@ def _enough_for(row: dict, ident: dict):
     return enough
 
 
-def _search(indexers, ident: dict, enough=None, fresh: bool = False):
+SEASON_WAITING = 3  # waiting episodes of one season from which one season search serves them all
+
+
+def _search(indexers, ident: dict, enough=None, fresh: bool = False, season_wait: int = 0):
     kw = {"fresh": True} if fresh else {}
+    if season_wait >= SEASON_WAITING and not fresh:
+        kw["by_season"] = True
     daily = ident.get("series_type") == "daily" or (
         ident.get("air_date") and ident["season"] is None and ident["episode"] is None)
     if daily and ident.get("air_date"):
@@ -668,7 +673,7 @@ def score_restore(row: dict, indexers, own_ids: frozenset | None,
     if fit and fit.donor:
         floor = min(floor, 720)  # the lower classes come last (_nearest_first); below 720p is an SD upscale
     if found is None:
-        found = _search(indexers, ident, _enough_for(row, ident))
+        found = _search(indexers, ident, _enough_for(row, ident), season_wait=int(row.get("season_wait") or 0))
     partial = bool(getattr(found, "partial", False))
     unsure = partial or own_ids is None
     own_name = _clean(release_name_of(row))

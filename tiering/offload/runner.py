@@ -1458,6 +1458,7 @@ class Runner:
         self._watch_cache: tuple = (None, "")
         self._watch_said = None
         self.kv_mu = threading.Lock()  # _kv_set_copy: snapshot and write in order
+        self.season_waiting: collections.Counter = collections.Counter()
         self.ahead_ids: list = []  # the next files in line (plan order), for the look-ahead
         self.ahead_hold = 0.0  # the look-ahead asks no indexer before this
         self.ahead_retry: dict = {}  # id -> not before: a file the look-ahead could not settle
@@ -5731,6 +5732,10 @@ class Runner:
                                  -big[os.path.dirname(r["lib_path"])], os.path.dirname(r["lib_path"])))
         with self.mu:
             self.ahead_ids = [r["id"] for r in todo if r["state"] == "whole"][:AHEAD_FILES]
+            # waiting episodes per show and season: from 3 on one season search answers them all
+            self.season_waiting = collections.Counter(
+                (str(r["tvdb_id"]), r["season"]) for r in todo
+                if r["state"] == "whole" and r.get("kind") == "episode" and r.get("tvdb_id") and r.get("season") is not None)
         if block:
             todo = []
         todo = rtodo + todo
@@ -6281,7 +6286,8 @@ class Runner:
         """ready, refused, unsure or taken. A refusal is recorded by the demote's own code (_note_par2_miss,
         _note_nzb_miss); a no_exact_nzb that would start a replacement is only kept (see _demote_inner)."""
         try:
-            q = self.deps.qualify({**row, "lib_path": self.disk[id], "ahead": True})
+            q = self.deps.qualify({**row, "lib_path": self.disk[id], "ahead": True,
+                                   "season_wait": self.season_waiting[(str(row.get("tvdb_id")), row.get("season"))]})
         except Exception as e:  # noqa: BLE001  # a site or provider in trouble: not asked again at once
             log.warning("look-ahead: qualify failed: %s", type(e).__name__)
             self.ahead_hold = now + 300.0
@@ -6675,6 +6681,7 @@ class Runner:
             from . import substitute as sub
             # qualify's read of the file also makes the offload's scan, when nothing about the file or its plan changes
             q = self.deps.qualify({**row, "lib_path": disk, "bad_sources": st.kv_get(db, f"{sub.BAD_KEY}:{id}"),
+                                   "season_wait": self.season_waiting[(str(row.get("tvdb_id")), row.get("season"))],
                                    "prescan": lambda: ops.prescan_open(id, disk, ls.st_size, head_frac)})
             read = int(getattr(q, "read_bytes", 0) or 0)
             if read:  # a whole-upload read (a download) counts against the night's cap, whatever the verdict

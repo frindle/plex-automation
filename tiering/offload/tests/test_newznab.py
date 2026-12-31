@@ -802,3 +802,94 @@ def test_a_saved_answer_goes_after_days_an_nzb_stays(tmp_path):
             os.utime(f, (old, old))
         c._store._trim()
         assert [f for f in files if f.exists()] == [f for f in files if not f.name.endswith(nz._SEARCH_END)]
+
+
+# ---- one season search for the waiting episodes of a season
+
+def _season_site(titles, attrs=None):
+    return FakeNewznab({f"g{i}": {"title": t, "nzb": make_nzb([f"{i}@x"]),
+                                  **({"attrs": attrs[i]} if attrs and attrs.get(i) else {})}
+                        for i, t in enumerate(titles)})
+
+
+def _ep(c, n, **kw):
+    return c.search(title="Show", tvdb_id=5, season=1, episode=n, by_season=True, **kw)
+
+
+def test_one_season_search_answers_every_episode_by_attributes_and_by_name(tmp_path):
+    with contextlib.closing(_season_site(
+            ["Show.S01E01.1080p-A", "Show.S01E01.720p-B", "Show.S01E02.1080p-A", "odd name"],
+            attrs={3: {"season": "1", "episode": "3"}})) as s:
+        c = _kept(tmp_path, s)
+        got = {n: [r.title for r in _ep(c, n)] for n in (1, 2, 3)}
+        assert got == {1: ["Show.S01E01.1080p-A", "Show.S01E01.720p-B"], 2: ["Show.S01E02.1080p-A"],
+                       3: ["odd name"]}
+        assert len(s.queries) == 1 and "ep" not in s.queries[0] and s.queries[0]["season"] == "1"
+        assert c.searches == 1
+
+
+def test_a_double_episode_listing_answers_both_its_episodes(tmp_path):
+    with contextlib.closing(_season_site(["Show.S01E01E02.1080p-A", "Show.S01E03.1080p-A"])) as s:
+        c = _kept(tmp_path, s)
+        assert [[r.title for r in _ep(c, n)] for n in (1, 2, 3)] == [
+            ["Show.S01E01E02.1080p-A"], ["Show.S01E01E02.1080p-A"], ["Show.S01E03.1080p-A"]]
+        assert len(s.queries) == 1
+
+
+def test_a_complete_season_answer_without_the_episode_goes_to_the_title_search(tmp_path):
+    with contextlib.closing(_season_site(["Show.S01E01.1080p-A"])) as s:
+        s.match = lambda q: "q" not in q  # the title search finds nothing either
+        c = _kept(tmp_path, s)
+        assert [r.title for r in _ep(c, 4)] == []
+        assert len(s.queries) == 2 and "ep" not in s.queries[0]  # not the tvdb episode search
+        assert s.queries[1]["q"] == "Show" and "tvdbid" not in s.queries[1]
+
+
+def test_an_incomplete_season_answer_never_decides_for_an_episode(tmp_path):
+    with contextlib.closing(_season_site([f"Show.S01E0{n}.1080p-A" for n in range(1, 8)])) as s:
+        s.match = lambda q: "ep" not in q or q["ep"] == "7"
+        c = _kept(tmp_path, s)
+        assert c.search(title="Show", tvdb_id=5, season=1, episode=7, by_season=True, limit=2)
+        assert [q.get("ep") for q in s.queries] == [None, None, None, "7", "7", "7"]  # three season pages, then the episode's own
+
+
+def test_a_season_answer_is_kept_across_a_restart(tmp_path):
+    with contextlib.closing(_season_site(["Show.S01E01.1080p-A", "Show.S01E02.1080p-A"])) as s:
+        _ep(_kept(tmp_path, s), 1)
+        later = _kept(tmp_path, s)
+        assert [r.title for r in _ep(later, 2)] == ["Show.S01E02.1080p-A"]
+        assert len(s.queries) == 1 and later.searches == 0
+        # the saved answer is read as complete: an episode it lacks goes to the title search
+        _ep(later, 9)
+        assert [("tvdbid" in q, "q" in q) for q in s.queries] == [(True, False), (False, True)]
+
+
+def test_a_second_site_that_is_down_is_a_failure_not_a_missing_episode(tmp_path):
+    with contextlib.closing(_season_site(["Show.S01E01.1080p-A"])) as a, contextlib.closing(_season_site([])) as b:
+        b.fail = True
+        c = nz.NewznabClient([nz.Indexer("one", a.url, "nzkey"), nz.Indexer("two", b.url, "nzkey")],
+                             grab_interval=0, min_interval=0, state_path=str(tmp_path / "st.json"))
+        got = c.search(title="Show", tvdb_id=5, season=1, episode=1, by_season=True, enough=lambda r: False)
+        assert [r.title for r in got] == ["Show.S01E01.1080p-A"] and got.failed == 1 and got.partial
+
+
+def test_without_the_hint_or_with_fresh_the_episode_is_asked_on_its_own(tmp_path):
+    with contextlib.closing(_season_site(["Show.S01E01.1080p-A"])) as s:
+        c = _kept(tmp_path, s)
+        c.search(title="Show", tvdb_id=5, season=1, episode=1)
+        c = _kept(tmp_path / "other", s)
+        c.search(title="Show", tvdb_id=5, season=1, episode=1, fresh=True)
+        assert [q.get("ep") for q in s.queries] == ["1", "1"]
+
+
+def test_qualify_asks_by_season_only_from_three_waiting_not_fresh():
+    from tiering.offload import qualify as ql
+
+    class Ix:
+        def search(self, **kw):
+            self.kw = kw
+    ident = {"title": "Show", "imdb_id": None, "tvdb_id": 5, "season": 1, "episode": 1}
+    for wait, fresh, want in ((3, False, True), (2, False, False), (9, True, False)):
+        ix = Ix()
+        ql._search(ix, ident, fresh=fresh, season_wait=wait)
+        assert ("by_season" in ix.kw) is want

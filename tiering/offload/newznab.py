@@ -460,6 +460,18 @@ def _holds(prefix: str, raw: str, ep: int, span: int = 0) -> bool:
     return max(_span_ends(prefix, raw, ep), default=ep) == ep + span
 
 
+def _in_episode(r, season: int, episode: int) -> bool:
+    """Is a listing of the season one of episode ``episode``: by its own season and episode
+    attributes, else by its name, which also holds a double episode ("S01E01E02", "1x01-02")."""
+    if (r.season, r.episode) == (season, episode):
+        return True
+    for m in re.finditer(rf"(?<![0-9a-z])(?:s0*{int(season)}[ ._]?e|{int(season)}x)0*([0-9]+)", r.title or "", re.I):
+        first = int(m.group(1))
+        if first == episode or first < episode <= max(_span_ends(_ep_prefix(season, first), r.title, first)):
+            return True
+    return False
+
+
 def _ep_prefix(sn: int, ep: int) -> str:
     return rf"(?:s0*{int(sn)}[ ._]?e0*{int(ep)}|(?<![0-9]){int(sn)}x0*{int(ep)})(?![0-9])"
 
@@ -850,7 +862,7 @@ class NewznabClient:
         self._dropped_until: dict[str, float] = {}
         self._cache: collections.OrderedDict = collections.OrderedDict()  # link -> (ids, raw)
         self._cache_bytes = 0
-        self._answers: collections.OrderedDict = collections.OrderedDict()  # query -> (time, releases)
+        self._answers: collections.OrderedDict = collections.OrderedDict()  # query -> (time, releases, complete)
         self._last_grab: float | None = None
         self._lock = threading.RLock()
         self._wall = wall  # the clock that survives a restart (state_path only)
@@ -1273,8 +1285,11 @@ class NewznabClient:
                        imdb_id: str | None = None, tvdb_id: str | int | None = None,
                        season: int | None = None, episode: int | None = None,
                        air_date: str | None = None, absolute: int | None = None,
-                       limit: int = 100, query: str | None = None, ages: list | None = None) -> list[Release]:
-        """With ``ages`` only the kept answers are read (their ages go in there), the indexer is not asked."""
+                       limit: int = 100, query: str | None = None, ages: list | None = None,
+                       by_season: bool = False) -> list[Release]:
+        """With ``ages`` only the kept answers are read (their ages go in there), the indexer is not asked.
+        ``by_season``: the caller has more waiting episodes of this season, so an episode is read from
+        the season's answer (one query for all of them) while that answer is complete."""
         if query:  # a free-text search, no ids: what is filed under the name
             return self._read_pages(ix, {"t": "search", "limit": limit, "extended": 1, "q": query}, limit, ages)
         tv = season is not None or tvdb_id is not None or bool(air_date)
@@ -1301,7 +1316,15 @@ class NewznabClient:
             p["season"] = season
         if episode is not None:
             p["ep"] = episode
-        out = self._read_pages(ix, p, limit, ages)
+        out = None
+        if by_season and tvdb_id and season is not None and episode is not None and not dm and absolute is None:
+            done: list = []
+            whole = self._read_pages(ix, {k: p[k] for k in ("t", "limit", "extended", "tvdbid", "season")},
+                                     limit, ages, done)
+            if done and done[-1]:  # an incomplete answer may lack the episode: asked on its own
+                out = [r for r in whole if _in_episode(r, int(season), int(episode))]
+        if out is None:
+            out = self._read_pages(ix, p, limit, ages)
         if not out and imdb_id and not tv and title:
             # imdbid alone found nothing (an indexer that does not know the id): ask by
             # title once, as the search did before 0442
@@ -1329,8 +1352,8 @@ class NewznabClient:
             out = [replace(r, no_id=True) for r in self._read_pages(ix, p, limit, ages)]
         return out
 
-    def _saved(self, ix: Indexer, path: str) -> tuple[float, list[Release]] | None:
-        """(age, releases) of the answer kept at ``path``, None when there is none to use."""
+    def _saved(self, ix: Indexer, path: str, limit: int) -> tuple[float, list[Release], bool] | None:
+        """(age, releases, complete) of the answer kept at ``path``, None when there is none to use."""
         raw = self._store._read(path)
         if raw is None:
             return None
@@ -1338,14 +1361,18 @@ class NewznabClient:
             then, *pages = json.loads(raw.replace(_KEY_MARK, ix.apikey.encode()))
             age = self._wall() - then
             if 0 <= age < SEARCH_SAVED_S:
-                return age, [r for page in pages for r in self._parse(ix, page.encode())]
+                got = [self._parse_page(ix, page.encode()) for page in pages]
+                return (age, [r for g, _ in got for r in g],
+                        bool(got) and (len(got) < SEARCH_PAGES or got[-1][1] < limit))
         except (ValueError, TypeError, NewznabError):
             pass  # not readable: ask the indexer
         return None
 
-    def _read_pages(self, ix: Indexer, p: dict, limit: int, ages: list | None = None) -> list[Release]:
+    def _read_pages(self, ix: Indexer, p: dict, limit: int, ages: list | None = None,
+                    done: list | None = None) -> list[Release]:
         """Read up to SEARCH_PAGES pages of one query; each page spends one search. A query
-        answered in full within SEARCH_KEEP_S is not asked again. ``ages``: see ``search_indexer``."""
+        answered in full within SEARCH_KEEP_S is not asked again. ``ages``: see ``search_indexer``.
+        ``done`` gets True when the answer is complete (its last page was short), else False."""
         out: list[Release] = []
         pages: list[bytes] = []
         key = (ix, *sorted((k, str(v)) for k, v in p.items() if k != "offset"))
@@ -1355,18 +1382,23 @@ class NewznabClient:
                 self._answers.move_to_end(key)
                 if ages is not None:
                     ages.append(self._clock() - kept[0])
+                if done is not None:
+                    done.append(kept[2])
                 return list(kept[1])
         path = None
         if self._store.dir:
             q = urllib.parse.urlencode(key[1:])
             path = os.path.join(self._store.dir, hashlib.sha256(f"search|{ix.url}|{q}".encode()).hexdigest() + _SEARCH_END)
-            saved = self._saved(ix, path)
+            saved = self._saved(ix, path, limit)
             if saved and (ages is not None or saved[0] < SEARCH_KEEP_S):
                 if ages is not None:
                     ages.append(saved[0])
+                if done is not None:
+                    done.append(saved[2])
                 return saved[1]
         if ages is not None:
             return out
+        complete = False
         for page in range(SEARCH_PAGES):
             if page:
                 p["offset"] = page * limit
@@ -1395,14 +1427,17 @@ class NewznabClient:
             out.extend(got)
             pages.append(raw)
             if sent < limit:  # a short page is the last one; an item that cannot be used still fills it
+                complete = True
                 break
         if not out:  # nothing found may be the site's hiccup: a repair minutes later asks again
             return out
         with self._lock:
             self._answers.pop(key, None)
-            self._answers[key] = (self._clock(), tuple(out))
+            self._answers[key] = (self._clock(), tuple(out), complete)
             while len(self._answers) > _SEARCHES_KEPT:
                 self._answers.popitem(last=False)
+        if done is not None:
+            done.append(complete)
         # a link that does not hold our key as it is holds another secret, or ours escaped: not saved
         if path and ix.apikey.isalnum() and all(ix.apikey in r.link for r in out):
             with contextlib.suppress(OSError, UnicodeDecodeError):
