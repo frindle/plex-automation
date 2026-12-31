@@ -107,6 +107,8 @@ services:
       # Our own opens of library folders, one line each, for the glacier mover to ignore (its wake log
       # cannot tell them from plays). Same folder as the mover's mover-windows.tsv; set empty = off.
       TIERING_OFFLOAD_WINDOWS: "${TIERING_OFFLOAD_WINDOWS-/mnt/cache/appdata/glacier-wake/data/offload-windows.tsv}"
+      # shows whose 2160p copy may lose HDR10+ (Dolby Vision and HDR10 stay); titles split by "|"
+      TIERING_HDR10P_MAY_GO: "${TIERING_HDR10P_MAY_GO:-}"
       TIERING_PATH_MAP: "${TIERING_PATH_MAP:?set TIERING_PATH_MAP in .env}"
       TIERING_ARR_PATH_MAP: "${TIERING_ARR_PATH_MAP:-}"
       TIERING_GATE_PATH_MAP: "${TIERING_GATE_PATH_MAP:?set TIERING_GATE_PATH_MAP in .env}"

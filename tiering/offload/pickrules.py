@@ -3,6 +3,7 @@
 audio matters; an AI upscale counts as a loss."""
 # ruff: noqa: E701
 import collections
+import os
 import re
 LOSSLESS = re.compile(r"(?i)truehd|dts[ .:-]?hd[ .-]?ma|dts[ .:-]?x(?![a-z0-9])|flac|(?<![a-z])l?pcm(?![a-z])|remux")
 CH = re.compile(r"(?<![0-9])([1-9])[ .]([01])(?![0-9])")
@@ -109,7 +110,7 @@ SOUNDS = [(re.compile("(?i)" + rx), name, gate) for rx, name, gate in (  # gate:
     (r"truehd", "TrueHD", None), (r"dts[ .:-]?x(?![a-z0-9])", "DTS:X", ("dts", "DTS-HD MA + DTS:X")), (r"dts[ .:-]?hd", "DTS-HD", ("dts", "DTS-HD MA")),
     (r"ddp|dd\+|e[ .-]?ac-?3", "DD+", ("eac3", None)), (r"(?<![a-z0-9])aac", "AAC", ("aac", "LC")), (r"flac", "FLAC", ("flac", None)),
     (r"opus", "Opus", ("opus", None)), (r"(?<![a-z0-9])dts", "DTS", ("dts", "DTS")), (r"(?<![a-z0-9])(?:dd|ac-?3)(?![a-z+])", "DD", ("ac3", None)))]
-HDR10P_MAY_GO = {"silo"}  # the owner, 12-31: here HDR10+ may go when Dolby Vision and HDR10 stay
+HDR10P_MAY_GO = {t.strip().lower() for t in os.environ.get("TIERING_HDR10P_MAY_GO", "").split("|") if t.strip()}  # titles where the owner lets HDR10+ go when Dolby Vision and HDR10 stay
 UHD_HDR = {"DV + HDR10": "hdr10-dv8", "HDR10+": "hdr10-none", "HDR10": "hdr10-none", "SDR 10 bit": "sdr-none"}  # best first: the format it promises
 
 def uhd_says(t):
