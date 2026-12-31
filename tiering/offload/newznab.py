@@ -734,6 +734,23 @@ def _retry_after(headers, now=time.time) -> float | None:
 
 
 # newznab error codes that mean "over a limit" (API or grab limit reached, account trouble)
+_LIMIT_WORDS = re.compile(r"(?i)\b(?:\d{1,6}|api|calls?|hits?|requests?|grabs?|downloads?|limit\w*|quota|too|many|exceeded|reached|"
+                          r"per|daily|hourly|day|hours?|minutes?|seconds?|wait|again|reset|ip|account|user|bann?ed|blocked)\b")
+
+# styles, tags (an <error description="..."> stays), links and addresses
+_NOT_SAID = re.compile(r"(?is)<(style|script)\b.*?</\1>|<(?!error)[^>]*>|https?://\S+|\d+(?:\.\d+){3}|[0-9a-f]*:[0-9a-f:]*:[0-9a-f]*")
+
+
+def _limit_words(e) -> str:
+    """What a 429 says about the limit: numbers and these words only, as its page may name the site or the key."""
+    try:
+        body = e.read(4096).decode("utf-8", "replace")
+        said = " ".join(_LIMIT_WORDS.findall(_NOT_SAID.sub(" ", body)))
+    except (OSError, ValueError, http.client.HTTPException):
+        return ""
+    return f": {said[:120]}" if said else ""
+
+
 _LIMIT_CODES = frozenset({"429", "500", "501"})
 
 
@@ -1314,7 +1331,7 @@ class NewznabClient:
                     raise http.client.IncompleteRead(data, int(want) - len(data))
         except urllib.error.HTTPError as e:
             if e.code == 429:
-                err = RateLimited("indexer status 429", _retry_after(e.headers))
+                err = RateLimited(f"indexer status 429{_limit_words(e)}", _retry_after(e.headers))
             elif item and e.code in (404, 410):
                 err = ItemFailed(f"no such item (status {e.code})")
             else:

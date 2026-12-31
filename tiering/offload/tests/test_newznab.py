@@ -1,6 +1,7 @@
 import contextlib
 import gzip
 import hashlib
+import io
 import os
 import threading
 import time
@@ -1079,3 +1080,12 @@ def test_background_tells_a_spent_budget_from_other_trouble(tmp_path):
             c2.search(title="Show", tvdb_id=5, season=1, episode=2, enough=lambda r: False)
         assert seen == {"other"}
         assert not getattr(c._bg, "on", False)
+
+
+def test_a_429_keeps_what_the_site_says_about_its_limit_and_nothing_else():
+    def said(body):
+        return nz._limit_words(io.BytesIO(body))
+    assert said(b'<?xml version="1.0"?><error code="429" description="Request limit reached (100 per hour) key=abc123def456 at https://site.example/api?apikey=S3 from 10.1.2.3 or 2001:db8::7"/>') == \
+        ": 429 Request limit reached 100 per hour"
+    assert said(b"<html><style>a{width:100px}</style><h1>Too many requests</h1> site.example") == ": Too many requests"
+    assert said(b"") == ""
