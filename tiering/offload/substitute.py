@@ -179,6 +179,8 @@ def name_change(row, remote, d: Deps) -> str | None:
     lib, why = ops._resolve_lib(row["lib_path"], d.path_map)
     if why:
         return None  # build says why
+    if os.path.splitext(lib)[1].lower() == ".mp4" and os.path.splitext(str(remote))[1].lower() == ".mkv":
+        return None  # the stem stays (_restore_name); settle_plex reads back whether Plex kept the item
     if ops._restore_name(remote, lib, True) != os.path.basename(lib):
         return ("its file name would differ from the library's (another extension): Plex would "
                 "make a new item and the other users' watch state would be lost")

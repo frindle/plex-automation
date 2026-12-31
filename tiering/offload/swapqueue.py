@@ -77,7 +77,7 @@ class Live:
     def test_row(self, row):
         from . import runner
         # the test's own mark only: a test's kept copy stays on record for weeks after it
-        return runner._test_hold(row["id"]) or not row["lib_path"].lower().endswith(".mkv")
+        return runner._test_hold(row["id"]) or not row["lib_path"].lower().endswith((".mkv", ".mp4"))
 
     def shared(self, row) -> str:
         from . import ops, paths
@@ -411,7 +411,7 @@ class Queue:
             if row["id"] != e["row"]:
                 return "no", "another row", None, GOOD_S
             if L.test_row(row):
-                return "no", "test row or no .mkv", None, GOOD_S
+                return "no", "test row or not .mkv/.mp4", None, GOOD_S
             why = L.multi(row)
             if why:
                 return "no", why, None, GOOD_S  # in status.json
