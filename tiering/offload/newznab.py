@@ -1465,8 +1465,8 @@ class NewznabClient:
                     self._take("search", ix.name, self._budget("search", ix.name), SearchBudgetSpent)
                     self.searches += 1
             except (SearchBudgetSpent, IndexerDropped, RateLimited):
-                if page:  # a later page refused keeps the releases already read
-                    return out
+                if page and not getattr(self._bg, "on", False):  # a later page refused keeps the releases
+                    return out  # already read; background work raises instead (the site counts as failed, unsure)
                 raise
             if wait:
                 self._sleep(wait)

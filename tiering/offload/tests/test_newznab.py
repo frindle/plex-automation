@@ -1033,3 +1033,27 @@ def test_has_room_while_one_site_has_more_than_15_percent(tmp_path):
         for _ in range(c._budget("search", "one") - 1):
             c._take("search", "one", 10**9, nz.SearchBudgetSpent)
         assert not c.has_room()
+
+
+def _two_pages(tmp_path):
+    s = _season_site([f"Show.S01E{n:02d}.1080p-A" for n in range(1, 4)])
+    c = nz.NewznabClient([nz.Indexer("one", s.url, "nzkey", search_budget=2)], grab_interval=0, min_interval=0,
+                         state_path=str(tmp_path / "st.json"))
+    return s, c
+
+
+def test_a_restore_still_gets_page_one_when_the_next_page_is_refused(tmp_path):
+    s, c = _two_pages(tmp_path)
+    with contextlib.closing(s):
+        c._take("search", "one", 2, nz.SearchBudgetSpent)  # one search left of two
+        got = c.search(title="Show", tvdb_id=5, season=1, episode=1, limit=2)  # 3 listings: page 2 is refused
+        assert len(got) == 2 and not got.partial
+
+
+def test_background_work_never_takes_page_one_for_the_whole_answer(tmp_path):
+    s, c = _two_pages(tmp_path)
+    with contextlib.closing(s):
+        with c.background():  # int(0.85 * 2) = 1 search: page 1 is read, page 2 refused
+            with pytest.raises(nz.IndexersUnavailable):
+                c.search(title="Show", tvdb_id=5, season=1, episode=1, limit=2)
+        assert not c._answers and not _saved_files(tmp_path)  # page 1 was not kept as an answer

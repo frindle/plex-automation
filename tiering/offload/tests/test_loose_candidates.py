@@ -538,15 +538,15 @@ def test_restore_drops_fallback_and_other_show_listings():
     assert sc["why"]["another show by its year or the indexer's attributes"] == 1
 
 
-# attack: a spent grab budget on a loose-only row is a plain miss, never indexer trouble
+# attack: a spent grab budget on a loose-only row is unsure (a guess not grabbed proves nothing), never a miss
 
-def test_spent_grab_budget_on_a_loose_only_row_is_a_plain_miss(tmp_path):
+def test_spent_grab_budget_on_a_loose_only_row_is_unsure_not_a_seven_day_miss(tmp_path):
     w = World(tmp_path)
     try:
         loose_only(w)
         r = run_keeping_strikes(w, tmp_path, grab_budget=0)
-        assert r.reasons == ["no_exact_nzb"], (r.reasons, r.steps.get("nzb"))
-        assert r.steps["nzb"]["why"] == "loose candidates not grabbed"
+        assert r.reasons == ["nzb_unsure"], (r.reasons, r.steps.get("nzb"))
+        assert r.steps["nzb"]["why"] == "grab_budget"
         assert w.nz.gets == []
     finally:
         w.close()

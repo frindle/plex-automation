@@ -66,7 +66,7 @@ import xml.etree.ElementTree as ET
 from xml.etree.ElementTree import ParseError
 
 from .altmount import AltMountAuthError, AltMountError, ImportFailed, ImportTimeout
-from .newznab import (BadRelease, GrabBudgetSpent, IndexersUnavailable, ItemFailed, NewznabError, NotNzb, Release, SearchResult, archive_nzb, nzb_segment_ids, parse_resolution,
+from .newznab import (BadRelease, GrabBudgetSpent, IndexerDropped, IndexersUnavailable, RateLimited, ItemFailed, NewznabError, NotNzb, Release, SearchResult, archive_nzb, nzb_segment_ids, parse_resolution,
                       read_archived, title_matches, edition_of, english_kept, language_tags)
 from .newznab import (_after_title, _clean as _nz_clean, _DATE, fold, base_title, episode_nzb, episode_span,
                       pack_matches)
@@ -2104,6 +2104,7 @@ def _qualify(row: dict, noted: list, *, laps: list, reader, importer, indexers, 
                 return fail("nzb", "nzb_unsure", why="indexers failed")
             unsure = bool(getattr(found, "partial", False))  # an indexer was not asked
             others = unsure  # trouble that is not the row's
+            grab_out = False  # a grab was refused (budget, rate limit, dropped site): a guess may be there
             only_fallback = bool(found) and all(getattr(r, "fallback", False) for r in found)
             # with only the episode search's title fallback found, none of it may be a restore
             # path (Release.fallback), so step 5 cannot pass on it: not worth a grab, an import
@@ -2201,7 +2202,7 @@ def _qualify(row: dict, noted: list, *, laps: list, reader, importer, indexers, 
                     grabbed = rel
                     break
                 except GrabBudgetSpent:
-                    unsure = others = True
+                    unsure = others = grab_out = True
                     continue
                 except BadRelease:
                     unsure = True  # known to have no NZB: no grab was spent, so no failed try
@@ -2225,8 +2226,9 @@ def _qualify(row: dict, noted: list, *, laps: list, reader, importer, indexers, 
                     fails += 1
                     if fails >= MAX_FAILED_GRABS:
                         break
-                except NewznabError:
+                except NewznabError as e:
                     unsure = others = True
+                    grab_out = grab_out or isinstance(e, (RateLimited, IndexerDropped))
                     fails += 1
                     if fails >= MAX_FAILED_GRABS:
                         break
@@ -2246,6 +2248,11 @@ def _qualify(row: dict, noted: list, *, laps: list, reader, importer, indexers, 
                     note_attempt("reset")
                     # a listing whose NZB did not come (fails) was not read either
                     return fail("nzb", "nzb_bad", why=bad, partial=others or fails > 0, **pw_info)
+                if grab_out and via in ("loose", "pack"):
+                    # a guess that could not be grabbed (the background's reserve is spent every day) is no
+                    # proof that nothing exact exists: not the 7-day miss
+                    note_attempt("keep")
+                    return fail("nzb", "nzb_unsure", why="grab_budget", **pw_info)
                 if via in ("loose", "pack") and not getattr(found, "partial", False) \
                         and not (via == "pack" and pack_partial):
                     # a complete search and no listing named like the release: without loose
