@@ -381,7 +381,7 @@ def same_cut(own: dict, new: dict, d: Deps, donor: bool = False, subs_kept: bool
     is taken on a guess. The resolution is the class of its width and height together (a
     cropped scope picture is of the class of its width), and an unknown one on either side is
     refused. HDR: every HDR layer we have (`hdr_kept`). Sound: every language and commentary we have, with at least as many
-    channels and a lossless codec where ours is (`audio_covered`); a replacement (not a `donor`) whose first sound is
+    channels and a lossless codec where ours is (`audio_covered`); a release (swap or `donor`) whose first sound is
     English needs only our English and unlabelled tracks (`english_bar`). Subtitles are held to the same bar only when ours has any, and a forced
     subtitle track of ours (it translates the foreign-language parts) needs a forced track in the
     same language in `new`; if its subtitle streams cannot be read, that is refused too. A file
@@ -416,7 +416,7 @@ def same_cut(own: dict, new: dict, d: Deps, donor: bool = False, subs_kept: bool
     if not new.get("audio"):
         return "no sound track was found in it"
     own, new = assume_lang(own, new)  # one side unlabelled: the other's one language
-    if not donor and _first(new.get("audio")) == ENG:
+    if _first(new.get("audio")) == ENG:  # a donor too: a track of ours it lacks stays out of the rebuilt stretch (stitch: strategy none)
         own = english_bar(own)
     if _first(own.get("audio")) != _first(new.get("audio")):
         return "its first sound track is in another language, or one of the two is not labelled"
