@@ -3350,6 +3350,26 @@ def test_a_stretch_whose_end_picture_cannot_be_joined_ends_at_the_next_cue(stub)
     assert open(stub.path, "rb").read()[5 * KIB:9 * KIB] == b"\xaa" * (4 * KIB)
 
 
+def test_ends_whose_picture_is_local_and_cannot_be_joined_are_passed_without_a_plan_each(stub, monkeypatch):
+    """each refused end was a whole plan while a viewer waited (12-31: 15 of them, 197 s)"""
+    layout, read, planned = sx.open_layout(stub.path), [], []
+    monkeypatch.setattr(sx, "open_layout", lambda path: SimpleNamespace(
+        vcues=layout.vcues, scale=layout.scale, f=SimpleNamespace(close=lambda: None)))
+    monkeypatch.setattr(sx, "join_why", lambda m, B, og=False: read.append(B // KIB) or ("not an IDR" if B < 11 * KIB else None))
+    r = _rescue(stub, [])
+    refuse = _open_gop_plan({7 * KIB, 9 * KIB})
+    r._plan = lambda a, rep, work: planned.append(a.to // KIB) or refuse(a, rep, work)
+    try:
+        assert r.take(4)  # [5, 7) x 4 KiB; the ends after it are at 9, 11 and 13
+        r.seen(set(range(9)) - {4})
+        assert r._next_end(r._jobs[0])[0] == 9 * KIB and read == []  # its bytes are not here: not judged by them
+        r.seen(set(range(14)) - {4})
+        _wait(r)
+    finally:
+        r.close()
+    assert planned == [7, 11] and read == [9, 11]
+
+
 def test_a_widened_stretch_takes_in_the_waiting_one_it_now_touches(stub):
     r = _rescue(stub, [])
     r._plan = _open_gop_plan({7 * KIB})

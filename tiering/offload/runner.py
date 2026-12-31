@@ -872,7 +872,13 @@ class _ZeroRanges:
         self.inner, self.spans = inner, spans
 
     def read_range(self, remote, off, n):
-        return self._zero(self.inner.read_range(remote, off, n), off)
+        try:
+            b = self.inner.read_range(remote, off, n)
+        except Exception:  # noqa: BLE001  # nothing answers: a range marked gone needs no real bytes, every other one does
+            if not any(lo <= off and off + n <= hi for lo, hi in self.spans):
+                raise
+            b = bytes(n)
+        return self._zero(b, off)
 
     def read_articles(self, remote, off, n):  # the articles of a test-dead stretch are gone too
         b = self.inner.read_articles(remote, off, n)

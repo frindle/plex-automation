@@ -1577,14 +1577,17 @@ def og_share_why(o: dict, ours: dict, our_pps: dict, our_t8x8: int):
 JOIN_CAP_S = 30.0  # a stretch's end moves on to a cue whose picture can be joined at most this far
 
 
-def join_why(m, B):
+def join_why(m, B, og=False):
     """why the original's first video picture at the cue cluster at B cannot be joined (junction_at_b), or None; a
-    further video track must be joined too, with no leading pictures (extra_video encodes it as is)"""
+    further video track must be joined too, with no leading pictures (extra_video encodes it as is). og: an H.264
+    non-IDR I counts as well where a plan may end at it (shortcut: og_open_why is left to the plan)"""
     nxt = next(m.clusters(B, m.end, strict=False), None)
     for k, n in enumerate(sorted(t["number"] for t in m.tracks.values() if t["type"] == 1)):
         vt = m.tracks[n]
         after = [(t, d) for tr, t, _k, d, _du in nxt[3] if tr == n] if nxt else []
-        dropped, lead, _p, why = junction_at_b(vt["codec"], parse_cp(vt["codec"], vt["private"])["nal_len"], after)
+        cp = parse_cp(vt["codec"], vt["private"])
+        h264 = h264_ctx(cp["nals"], after[0][1], cp["nal_len"]) if og and after and vt["codec"] == "V_MPEG4/ISO/AVC" else None
+        dropped, lead, _p, why = junction_at_b(vt["codec"], cp["nal_len"], after, h264)
         if why or (k and (dropped or lead)):
             return ("video track %d: " % n if k else "") + (why or "leading pictures at the end of the gap")
     return None
