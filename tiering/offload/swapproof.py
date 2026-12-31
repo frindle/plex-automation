@@ -76,24 +76,35 @@ def compare(mine: dict, new: dict, d) -> str | None:
     return sub.hdr_kept(mine.get("hdr"), new.get("hdr"))
 
 
-def decode_spot(path, t, timeout=180) -> str:
-    """"ok" (exit code 0 and at least one picture decoded) / "bad" / "later" (the mount did not answer). A couple
-    of seconds of picture at second `t`, hardware decoding where the machine has it. stderr is not the verdict:
-    healthy files print lines at exit 0."""
+def spot_cmd(path, t) -> list:
     from . import stitch
-    cmd = ["ffmpeg", "-nostdin", "-v", "error", "-nostats", "-progress", "pipe:1", *stitch.hw_dec(), "-ss", f"{t:.1f}", "-i", path,
-           "-t", str(SPOT_S), "-map", "0:v:0", "-an", "-f", "null", "-"]
-    try:
-        p = subprocess.run(cmd, capture_output=True, timeout=timeout)
-    except (OSError, subprocess.TimeoutExpired):
-        return "later"
-    if p.returncode == 0:
-        frames = [int(x[6:]) for x in p.stdout.decode("utf-8", "replace").split() if x.startswith("frame=") and x[6:].isdigit()]
-        return "ok" if frames and frames[-1] > 0 else "bad"
-    err = p.stderr.decode("utf-8", "replace").lower()
+    return ["ffmpeg", "-nostdin", "-v", "error", "-nostats", "-progress", "pipe:1", *stitch.hw_dec(), "-ss", f"{t:.1f}", "-i", path,
+            "-t", str(SPOT_S), "-map", "0:v:0", "-an", "-f", "null", "-"]
+
+
+def spot_frames(out: bytes) -> int:
+    n = [int(x[6:]) for x in out.decode("utf-8", "replace").split() if x.startswith("frame=") and x[6:].isdigit()]
+    return n[-1] if n else 0
+
+
+def spot_verdict(rc, out: bytes, err: bytes, path) -> str:
+    """"ok" (exit code 0 and at least one picture decoded) / "bad" / "later" (the mount did not answer). stderr is
+    not the verdict: healthy files print lines at exit 0."""
+    if rc == 0:
+        return "ok" if spot_frames(out) > 0 else "bad"
+    err = err.decode("utf-8", "replace").lower()
     if not os.access(path, os.R_OK) or any(w in err for w in ("input/output", "transport endpoint", "timed out", "no such file")):
         return "later"
     return "bad"
+
+
+def decode_spot(path, t, timeout=180) -> str:
+    """A couple of seconds of picture at second `t`, hardware decoding where the machine has it."""
+    try:
+        p = subprocess.run(spot_cmd(path, t), capture_output=True, timeout=timeout)
+    except (OSError, subprocess.TimeoutExpired):
+        return "later"
+    return spot_verdict(p.returncode, p.stdout, p.stderr, path)
 
 
 def original_head(db, u, d) -> bytes:
