@@ -114,6 +114,8 @@ HDR10P_MAY_GO = {t.strip().lower() for t in os.environ.get("TIERING_HDR10P_MAY_G
 UHD_HDR = {"DV + HDR10": "hdr10-dv8", "HDR10+": "hdr10-none", "HDR10": "hdr10-none", "SDR 10 bit": "sdr-none"}  # best first: the format it promises
 
 AVC = re.compile(r"(?i)[xh][ .]?264|(?<![a-z0-9])avc(?![a-z0-9])")
+AVI_KEEPS = 0.8  # what stays on disk of a release that replaces an .avi is at most this share of the .avi
+AVI_BIG = "it would keep more on disk than 80 % of our file"
 INTERLACED = re.compile(r"(?i)(?:1080|576|480)i(?![a-z0-9])")
 
 def uhd_says(t):
@@ -173,6 +175,10 @@ def uhd_picks(eps, title, gate, group=None):
         for k, v in x.items(): out[k] += sorted(v, key=lambda r: (not FIXED.search(r[0]), -r[1]))
     return {k: two_or_none(v, no[k], "2160p release") for k, v in out.items()}
 
+def kept(size):
+    """Bytes of a release that stay on disk, at most: the head (20 %) and the tail (ops.plan_layout)."""
+    return int(size * 0.2) + (32 << 20)
+
 def two_or_none(ok, no, what):
     if len(ok) > 1: return ok, ""
     if ok: return [], f"one suitable {what} only, nothing to go back to: {ok[0][0]}"
@@ -192,19 +198,23 @@ def avi_unfit(t, size, rec, gate):
     if why: return why
     lost, unk, _ = judge(rec, [t, res, size], N.edition_of, N.language_tags)
     if (own_sound(rec["ours"], "")["ch"] or 0) <= 2: unk = [x for x in unk if x != "ch?"]  # any sound covers stereo; the import looks
-    return "worse than ours: " + ", ".join(lost + unk) if lost or unk else None
+    if lost or unk: return "worse than ours: " + ", ".join(lost + unk)
+    return AVI_BIG if kept(size) > AVI_KEEPS * rec["size"] else None  # last: everything else about it suits
 
-def avi_picks(eps, gate):
-    """For .avi files of ours; `eps` and the answer as `uhd_picks`. 1080p, else 720p, else SD; of one resolution the largest whose
-    part kept on disk (20 %) is no more than our whole file, else the smallest."""
+def avi_picks(eps, gate, group=None):
+    """For .avi files of ours; `eps`, `group` and the answer as `uhd_picks`. Only releases that free disk space: 1080p, else 720p, else SD;
+    of one resolution the season's `group` first (none yet: the one with the most episodes), then the better picture by its size."""
     from . import newznab as N
-    out = {}
+    from .qualify import _group
+    fit, no, res, lines = {}, {}, lambda t: N.parse_resolution(t) or 480, collections.defaultdict(dict)
     for k, (rec, _, names) in eps.items():
-        rec, ok, no = {**rec, "res": rec["res"] or 480}, [], collections.Counter()
+        rec, fit[k], no[k] = {**rec, "res": rec["res"] or 480}, [], collections.Counter()
         for t, size in names:
             why = avi_unfit(t, size, rec, gate)
-            if why: no[why] += 1
-            else: ok.append((t, size))
-        ok.sort(key=lambda r: (-(N.parse_resolution(r[0]) or 480), r[1] * 0.2 > rec["size"], -r[1] if r[1] * 0.2 <= rec["size"] else r[1]))
-        out[k] = two_or_none(ok, no, "release")
-    return out
+            if why: no[k][why] += 1
+            else: fit[k].append((t, size))
+        for t, size in fit[k]:
+            if res(t) == max(res(x) for x, _ in fit[k]) and _group(t): lines[_group(t)][k] = h264_size(size, t)
+    group = group or max(lines, key=lambda g: (len(lines[g]), sum(lines[g].values())), default=None)
+    for v in fit.values(): v.sort(key=lambda r: (-res(r[0]), _group(r[0]) != group, -h264_size(r[1], r[0])))
+    return {k: two_or_none(v, no[k], "release") for k, v in fit.items()}

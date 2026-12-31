@@ -29,10 +29,25 @@ def pick(*names, size=0.4 * GB, gate=lambda cls, sound: None, **ours):
     return [(t, z / GB) for t, z in got], why
 
 
-def test_1080p_then_720p_then_sd_and_the_kept_part_no_larger_than_ours():
-    other = E + "1080p.WEB-DL.DD5.1.H.264-D"
-    got, why = pick((SD, 0.5), (P720, 1.2), (P1080, 4.5), (other, 3), (E + "1080p.WEB.x265-E", 1.8), (E + "1080p.WEB.x265-F", 1.1))
-    assert [z for _, z in got] == [1.8, 1.1, 3, 4.5, 1.2, 0.5] and why == ""
+def test_1080p_then_720p_then_sd_and_only_what_frees_space():
+    got, why = pick((SD, 0.5), (P720, 1.2), (P1080, 4), (E + "1080p.WEB.x265-E", 0.7), (E + "1080p.WEB.H.264-F", 1.3), (E + "1080p.WEB.H.264-G", 1.1))
+    assert [z for _, z in got] == [0.7, 1.3, 1.1, 1.2, 0.5] and why == ""  # 0.7 GB of HEVC is the better picture; 0.32 GB may stay on disk
+    got, why = pick((P1080, 4), (P720, 1.6), (P720, 1.5))
+    assert got == [] and "it would keep more on disk than 80 % of our file (3)" in why
+
+
+def test_a_season_stays_with_one_group_where_the_resolution_is_the_same():
+    from offload import pickrules
+    rec = {"title": "Show", "name": "Show.HDTV.XviD-OLD", "size": 0.4 * GB, "res": 480, "cut": [], "lang": [], "ours": {"audioChannels": 2}}
+    name = "Show.S01E{}.{}p.WEB.H.264-{}".format
+    eps = {1: [("A", 1080, 1.2), ("B", 1080, 1)], 2: [("C", 1080, 1.2), ("B", 1080, 1)], 3: [("B", 720, 1), ("A", 1080, 1.1), ("C", 1080, 1)]}
+
+    def first(group=None):
+        got = pickrules.avi_picks({k: (rec, 0.75, [(name(f"0{k}", r, g), int(z * GB)) for g, r, z in v]) for k, v in eps.items()}, lambda c, s: None, group)
+        return [got[k][0][0][0][-1].upper() for k in eps]
+    assert first() == ["A", "C", "A"]
+    assert first("b") == ["B", "B", "A"]  # never a lower resolution for the group's sake
+    assert first("c") == ["A", "C", "C"]
 
 
 @pytest.mark.parametrize("name,size,why", [
@@ -45,7 +60,7 @@ def test_what_is_not_picked(name, size, why):
 
 
 def test_our_channels_and_a_closed_format():
-    two = (P1080, 2), (E + "1080p.WEB-DL.DD5.1.H.264-D", 2)
+    two = (P1080, 1.2), (E + "1080p.WEB-DL.DD5.1.H.264-D", 1.2)
     assert len(pick(*two, (P720, 1), audioChannels=5.1)[0]) == 2  # the third names no sound
     assert len(pick(*two, (P720, 1))[0]) == 3
     asked = []
@@ -55,9 +70,9 @@ def test_our_channels_and_a_closed_format():
 
 # ---- the queue
 
-def shows(tmp_path, monkeypatch, named, tags=()):
+def shows(tmp_path, monkeypatch, named, tags=(), rels=((P1080, 1.2), (P720, 1))):
     """Show 3, not tagged: episodes 1 and 2 are .avi files, 3 is not."""
-    names = [(t.format(n=n), z) for n in (1, 2, 3) for t, z in ((P1080, 2), (P720, 1))]
+    names = [(t.format(n=n), z) for n in (1, 2, 3) for t, z in rels]
     w = TV.T(tmp_path, monkeypatch, {1: {}, 2: {}, 3: {}}, names)
     w.sonarr.tags = list(tags)
     file, row_of, asked = w.sonarr.file, w.live.row_of, []
@@ -80,9 +95,22 @@ def test_only_the_avi_episodes_of_a_named_show_are_swapped(tmp_path, monkeypatch
     assert [r[-1] for r in w.live.runs] == [P1080.format(n=1), P1080.format(n=2)] and set(got) == {"E01", "E02"}
     assert {s for s, _ in got.values()} == {"done"}
     assert asked == [{"tvdb_id": 9, "season": 1, "cat": "5010,5030,5040"}] * 2  # once a search site
-    assert [x[1] for x in w.st.kv_get(w.db, "swap_bytes", [])] == [int(2 * GB * 0.2) + (32 << 20)] * 2
+    assert [x[1] for x in w.st.kv_get(w.db, "swap_bytes", [])] == [int(1.2 * GB * 0.2) + (32 << 20)] * 2
     w.t[0] += 3600
     assert w.rounds(1) == got  # an hour later they are .mkv files: still on record
+
+
+def test_an_episode_with_only_bigger_releases_waits_and_says_so(tmp_path, monkeypatch):
+    w, _ = shows(tmp_path, monkeypatch, {"avi_shows": ["0-3"]}, rels=((P1080, 4), (P720, 1.6)))
+    got = w.rounds()
+    assert not w.live.runs and not w.q.eps and got["E01"][0] == "waits" and "it would keep more on disk" in got["E01"][1]
+
+
+def test_the_group_of_the_seasons_swapped_episodes_goes_first(tmp_path, monkeypatch):
+    w, _ = shows(tmp_path, monkeypatch, {"avi_shows": ["0-3"]}, rels=((P1080, 1.2), (E + "1080p.WEB.H.264-B", 1)))
+    w.q.put("0-3", state="done", release="Show.S01E03.720p.WEB.H.264-B")
+    w.q.round(movies_ready=True)
+    assert [e["releases"][0][0][-1] for e in w.q.eps.values()] == ["B", "B"]
 
 
 @pytest.mark.parametrize("named", [{}, {"avi_shows": []}, {"avi_shows": ["1-3", "0-33"]}])
