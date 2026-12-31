@@ -179,6 +179,21 @@ class Live:
         words = (sub.LOCAL_OPEN, sub.READS_SPENT, sub.STOPPED, *sub.UNREAD, ops._BUSY)
         return "later" if rc == 1 and any(w in x for x in seen for w in words) else rc
 
+    def torrents(self):
+        """Deluge's status of every torrent, asked by the service itself."""
+        from . import torrent
+        return torrent.Deluge(torrent.load_cfg())._call("core.get_torrents_status", {}, ["label", "save_path", "seeding_time", "files"])
+
+    def relabel(self, h) -> bool:
+        import urllib.parse
+        import urllib.request
+        api = os.environ.get("TIERING_API", "").rstrip("/")
+        if not api:
+            return False
+        q = urllib.parse.urlencode({"hash": h, "label": "superseded"})
+        with urllib.request.urlopen(urllib.request.Request(f"{api}/torrent-relabel?{q}", data=b"", method="POST"), timeout=30) as r:
+            return r.status == 200
+
     def proof_deps(self):
         from . import wiring
         return wiring.substitute_deps(self.cfg)
@@ -487,6 +502,17 @@ class Queue:
         self.put(key, state="done" if good else "check", why="" if good else "imported, but the result is not as expected")
         return good
 
+    def proof_status(self, movies):
+        """Where a swap's torrent stands, in status.json beside the movie."""
+        from . import substitute as sub, swapproof
+        for key, e in movies.items():
+            for nid, u in sub.undo_all(self.db).items():
+                if u.get("old") == e["row"]:
+                    r = swapproof.get(self.db, nid)
+                    t = "relabelled" if r.get("torrent") else r.get("torrent_why")
+                    if t != self.recs.get(key, {}).get("torrent"):
+                        self.put(key, torrent=t)
+
     def quality_step(self):
         """An import that is done but whose quality Radarr does not have (rc 3, or a restart inside the step):
         again every hour, an alert after QUALITY_TRIES. True when it ran one."""
@@ -530,7 +556,9 @@ class Queue:
         self.sync_halt(mt)
         from . import swapproof
         proof = swapproof.sweep(self.db, self.live.proof_deps(), lambda n: self.book(n, cap), self.alert, self.clock(),
-                                stop=self.stop)
+                                stop=self.stop, torrents=self.live.torrents, relabel=self.live.relabel,
+                                pairs=getattr(self.cfg, "gate_path_map", ()))
+        self.proof_status(movies)
         if proof == "failed":  # the new file did not play: undone, and nothing more is swapped
             self.stop_swaps("a swap failed its proof and was undone, swapping is stopped")
         if proof or self.quality_step():

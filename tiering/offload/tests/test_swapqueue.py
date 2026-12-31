@@ -52,6 +52,12 @@ class Live:
     def proof_deps(self):
         return object()
 
+    def torrents(self):
+        return {}
+
+    def relabel(self, h):
+        return True
+
     def quality_args(self, i, mid, new_row, q):
         return ["--movie-id", str(mid), "--quality-only"]
 
@@ -665,7 +671,7 @@ def test_a_restart_inside_the_quality_step_is_found_again(tmp_path, monkeypatch)
 def test_a_failed_proof_halts_the_queue_once(w, monkeypatch):
     from offload import swapproof
     calls = []
-    monkeypatch.setattr(swapproof, "sweep", lambda db, d, book, alert, now, stop=None: calls.append(book(7)) or "failed")
+    monkeypatch.setattr(swapproof, "sweep", lambda db, d, book, alert, now, **kw: calls.append(book(7)) or "failed")
     q = w.queue()
     assert q.round() is False
     assert q.halt["halted"] and w.alerts == ["swap_queue_halt"] and calls == [True]

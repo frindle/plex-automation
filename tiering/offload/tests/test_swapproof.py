@@ -21,6 +21,7 @@ class W:
     def __init__(self, tmp, monkeypatch):
         from offload import state as st, substitute as sub, swapproof as sp
         self.st, self.sub, self.sp, self.t = st, sub, sp, time.time()
+        self.tmp, self.tors, self.labelled, self.pairs = tmp, {}, [], [(str(tmp), "/dl")]
         self.db = st.open_db(str(tmp / "t.db"))
         self.held, self.stub = tmp / "x.held", tmp / "new.stub"
         self.held.write_bytes(b"HELD")
@@ -50,7 +51,19 @@ class W:
 
     def sweep(self, dt=0):
         self.t += dt
-        return self.sp.sweep(self.db, self.d, self.book, lambda kind, id, **kw: self.alerts.append(kind), self.t, decode=self.decode)
+        return self.sp.sweep(self.db, self.d, self.book, lambda kind, id, **kw: self.alerts.append(kind), self.t, decode=self.decode,
+                             torrents=self.deluge, relabel=lambda h: self.labelled.append(h) or True, pairs=self.pairs)
+
+    def deluge(self):
+        if isinstance(self.tors, Exception):
+            raise self.tors
+        return self.tors
+
+    def torrent(self, name, link=True, save="/dl", files=None, **kw):
+        """A torrent with a file `name` that is the held original's inode (link) or only a copy of it"""
+        p = self.tmp / name
+        os.link(self.held, p) if link else p.write_bytes(b"HELD")
+        self.tors = {"h1": {"save_path": save, "label": "radarr", "seeding_time": 5, "files": files or [{"path": name, "size": 4}], **kw}}
 
     def age(self, days):  # the swap was this long ago
         u = self.sub._one(self.db, self.sub.UNDO_KEY, "new1")
@@ -206,3 +219,59 @@ def test_decode_spot_answers(monkeypatch, tmp_path):
     run.err = b"Input/output error"
     assert sp.decode_spot(str(f), 12.0) == "later"
     assert sp.decode_spot(str(tmp_path / "gone.mkv"), 1.0) == "later"
+
+
+def test_the_torrent_of_the_original_is_labelled_once_after_proof_a(w):
+    w.torrent("dl.mkv")
+    w.spots = lambda path, t: "later"
+    w.sweep()
+    assert w.labelled == []  # (a) is not in yet
+    w.spots = lambda path, t: "ok"
+    w.sweep(7200)
+    assert w.labelled == ["h1"] and w.sp.get(w.db, "new1")["torrent"]["hash"] == "h1"
+    w.sweep(7200)
+    assert w.labelled == ["h1"]
+
+
+def test_same_size_but_another_inode_is_untouched(w):
+    w.torrent("dl.mkv", link=False)
+    w.sweep()
+    w.sweep(3601)
+    assert w.labelled == [] and "no torrent" in w.sp.get(w.db, "new1")["torrent_why"]
+
+
+def test_a_torrent_saved_in_the_library_is_untouched(w):
+    w.torrent("dl.mkv", save="/data/Media")
+    w.pairs = [(str(w.tmp), "/data/Media")]
+    w.sweep()
+    w.sweep(3601)
+    assert w.labelled == []
+
+
+def test_a_pack_with_a_file_not_swapped_is_untouched(w):
+    other = w.tmp / "other.mkv"
+    other.write_bytes(b"zz")
+    os.link(other, w.tmp / "other.lib")  # another movie's library name
+    w.torrent("dl.mkv", files=[{"path": "dl.mkv", "size": 4}, {"path": "other.mkv", "size": 2}])
+    w.sweep()
+    w.sweep(3601)
+    assert w.labelled == [] and "pack" in w.sp.get(w.db, "new1")["torrent_why"]
+    os.unlink(w.tmp / "other.lib")  # no other name: only the swapped movie's file is shared
+    w.sweep(3601)
+    assert w.labelled == ["h1"]
+
+
+def test_deluge_silent_is_later(w):
+    w.tors = OSError("no answer")
+    w.sweep()
+    assert w.labelled == [] and "no answer" in w.sp.get(w.db, "new1")["torrent_why"]
+    w.torrent("dl.mkv")
+    w.sweep(3601)
+    assert w.labelled == ["h1"]
+
+
+def test_torrent_of_file_is_one_small_function(w):
+    from offload import torrent
+    w.torrent("dl.mkv")
+    assert torrent.torrent_of_file(str(w.held), w.tors, w.pairs) == ("h1", 5, "radarr")
+    assert torrent.torrent_of_file(str(w.tmp / "nothere"), w.tors, w.pairs) is None

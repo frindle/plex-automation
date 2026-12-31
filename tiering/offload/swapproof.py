@@ -111,9 +111,62 @@ def prove_a(db, nid, u, new, d, book, decode):
     return "ok", ""
 
 
-def sweep(db, d, book, alert, now, decode=decode_spot, stop=None) -> str | None:
+def sweep(db, d, book, alert, now, decode=decode_spot, stop=None, torrents=None, relabel=None, pairs=()) -> str | None:
     """One heavy step for the oldest swap that needs one (and every cheap alert). "failed" when a proof
-    failed (the swap is undone): the queue halts. "done" after a heavy step, else None."""
+    failed (the swap is undone): the queue halts. "done" after a heavy step, else None. With `torrents` (Deluge's
+    status of every torrent) and `relabel(hash)`: the torrent that had a proven swap's original is labelled."""
+    res = _heavy(db, d, book, alert, now, decode, stop)
+    if torrents and relabel and res != "failed":
+        _relabels(db, now, torrents, relabel, pairs)
+    return res
+
+
+def _relabels(db, now, torrents, relabel, pairs):
+    """After (a), once per swap: the torrent that has the held original's inode is labelled `superseded` (its own
+    clean-up keeps its 21 days of seeding). A pack only when every file of it that has another name is the held
+    original of a swap that passed (a). No match, no answer, a pack not yet through: asked again in an hour."""
+    from . import substitute as sub, torrent
+    held = {}
+    for nid, u in sub.undo_all(db).items():
+        try:
+            s = os.stat(u.get("held") or "")
+        except OSError:
+            continue
+        if get(db, nid).get("a"):
+            held[(s.st_dev, s.st_ino)] = nid
+    got = None
+    for (dev, ino), nid in held.items():
+        r = get(db, nid)
+        if r.get("torrent") or r.get("torrent_next", 0) > now:
+            continue
+        r["torrent_next"] = now + LATER_S
+        try:
+            got = got if got is not None else torrents()
+            hit = torrent.torrent_of_file(sub.undo_all(db)[nid]["held"], got, pairs)
+            if hit is None:
+                r["torrent_why"] = "no torrent has this file (same size and inode)"
+            elif any(not _in(held, torrent.disk_of(os.path.join(str(got[hit[0]].get("save_path") or ""), str(f.get("path") or "")), pairs))
+                     for f in got[hit[0]].get("files") or []):
+                r["torrent_why"] = "a pack: a file with another name is not a swapped and proven movie yet"
+            elif hit[2] == "superseded" or relabel(hit[0]):
+                r.update(torrent={"hash": hit[0], "at": now}, torrent_why=None)
+            else:
+                r["torrent_why"] = "the torrent was not relabelled"
+        except Exception as e:  # noqa: BLE001  # Deluge or the route did not answer
+            r["torrent_why"] = f"no answer ({type(e).__name__})"
+        put(db, nid, r)
+
+
+def _in(held, disk) -> bool:
+    """The file has no other name, or it is the held original of a swap that passed (a)."""
+    try:
+        s = os.stat(disk)
+    except (OSError, TypeError):
+        return True  # not on a disk here: not a file of the library
+    return s.st_nlink == 1 or (s.st_dev, s.st_ino) in held
+
+
+def _heavy(db, d, book, alert, now, decode, stop):
     from . import ops, substitute as sub
     todo = []
     for nid, u in sub.undo_all(db).items():
