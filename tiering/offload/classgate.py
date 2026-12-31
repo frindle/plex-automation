@@ -102,6 +102,7 @@ class ClassGate:
         self.allowed_file, self.cache_file, self.report_file = allowed_file, cache_file, report_file
         self.gate = gate_tag()
         self.allowed, self.cache, self.movies = None, {}, None
+        self.extra = set()  # whole movies the report does not call as-is that the runner admits tonight (Runner._exact_admit)
         self._cache_stamp = None
         self._bg = None
         self.disk = {}  # library path -> disk path, filled by fill(): ok() runs for every row on every pass
@@ -138,7 +139,7 @@ class ClassGate:
         lp = row.get("lib_path")
         if row.get("state") != "whole" or not lp or "/adult" in lp.lower():
             return None
-        if row.get("kind") == "movie" and row["id"] not in (self.movies or ()):
+        if row.get("kind") == "movie" and row["id"] not in (self.movies or ()) and row["id"] not in self.extra:
             return None
         if row.get("kind") not in ("movie", "episode"):
             return None
@@ -181,6 +182,14 @@ class ClassGate:
             self.disk.pop(lp, None)
             return False
         return e[0] == st.st_size and e[1] == st.st_mtime_ns and not self.is_test(row["id"])
+
+    def closed(self, row):
+        """True when this file's class was worked out and is not offloadable now (format or sound off, a rebuild refusal)."""
+        e = self.cache.get(self.disk.get(row.get("lib_path")))
+        if not e or len(e) < 7 or not self.allowed or not self.allowed["classes"] or e[4] != self.gate:
+            return False
+        return bool(e[5] or e[2] not in self.allowed["classes"]
+                    or formats.audio_why(e[3], formats.PROVEN.get(e[2], []) + self.allowed["audio_class"].get(e[2], [])))
 
     def fill(self, rows, limit=2):
         """Work out the class (and the rebuild gate for an allowed class) of up to `limit` files."""

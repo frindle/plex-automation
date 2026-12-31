@@ -319,6 +319,33 @@ def _candidates(cfg, row, search_fn):
     return sorted(exact, key=lambda r: (_norm(r.title) != _norm(name), -(r.seeders or 0)))
 
 
+_VIDEO = re.compile(r"\.(?:mkv|mp4|avi|m4v|ts|m2ts)$", re.I)
+
+
+def kept_names(directory) -> dict:
+    """{size of a video file: release names of the kept .torrent files that hold one that long}. Only the name and the
+    file lengths of each are read: no tracker, link or data is looked at, kept or logged."""
+    out: dict = {}
+    try:
+        files = sorted(f for f in os.listdir(directory) if f.endswith(".torrent"))
+    except OSError:
+        return out
+    for fn in files:
+        try:
+            with open(os.path.join(directory, fn), "rb") as f:
+                raw = f.read(MAX_FETCH + 1)
+            meta = parse_torrent(raw) if len(raw) <= MAX_FETCH else None
+        except Exception:  # noqa: BLE001  # one unreadable file: the others still give names
+            continue
+        if meta is None or meta.v2:
+            continue
+        name = _VIDEO.sub("", meta.name)
+        for t in meta.files:
+            if _VIDEO.search(t.path[-1]) and name not in out.setdefault(t.length, []):
+                out[t.length].append(name)
+    return out
+
+
 def find_twin(cfg, row, read_local, have, *, search=None, fetch=None):
     """The row's verified twin, or None when the search shows none. A search that could not be
     asked raises OSError: that is not "there is none"."""

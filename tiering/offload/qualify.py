@@ -121,6 +121,8 @@ PACK_GRABS = 2  # season pack NZBs one qualify may grab looking for the row's ep
 LOOSE_REFUTED_TTL_S = 30 * 86400.0  # its NZB does not change: it would fail the same way
 LOOSE_RATIO_MIN = 0.99
 LOOSE_RATIO_MAX = 1.15
+LOOSE_NAMELESS_MAX = 1.12  # a listing for a movie whose name has no release group (_find_loose, last tier): 1.00 to this times ours
+LOOSE_NAMELESS_POOL = 2  # ...and only the best two are ever tried per row: a refuted one is struck for LOOSE_REFUTED_TTL_S, so 2 NZBs in 30 days
 LOOSE_RATIO_TYPICAL = 1.03  # yEnc plus a little par2: listings nearest this rank first
 HOLE_MIN = 4096  # zeroed bytes in L, where the upload holds data, that make L the damaged side
 _ZEROS = b"\0" * (64 << 10)  # a run this long in the remote chunk, not in L: zero-filled
@@ -1127,6 +1129,12 @@ def _group(name: str) -> str | None:
     return next((w for w in _dash_words(name) if w not in _NOT_GROUP), None)
 
 
+def _has_group(name: str) -> bool:
+    """A real release group: not none, not a resolution ("Bluray-2160p"), not an arr's own file name ("Title (2020) WEBDL-1080p")."""
+    g = _group(name)
+    return bool(g) and not re.fullmatch(r"\d{3,4}[pi]", g) and not re.search(r"\(\d{4}\)\s+\S+-\d{3,4}p", name)
+
+
 def _num(v) -> int | None:
     if v is None or isinstance(v, bool):
         return None
@@ -1173,6 +1181,16 @@ def _looks_obfuscated(title: str) -> bool:
     return len(parts) == 1 and len(parts[0]) >= 16 and any(c.isdigit() for c in parts[0])
 
 
+# the kind of source a release name says, first match wins: a WEB-DL, a WEBRip, a disc encode and a remux are other files
+_SOURCE_KINDS = tuple((k, re.compile(r"(?i)(?<![a-z0-9])(?:" + p + r")(?![a-z0-9])")) for k, p in (
+    ("remux", r"remux"), ("webrip", r"web[ ._-]?rip"), ("webdl", r"web[ ._-]?dl|web"),
+    ("bluray", r"blu[ ._-]?ray|bd[ ._-]?rip|br[ ._-]?rip|bd(?:25|50|66|100)?"), ("hdtv", r"hdtv"), ("dvd", r"dvd(?:rip)?")))
+
+
+def source_kind(name: str) -> str | None:
+    return next((k for k, rx in _SOURCE_KINDS if rx.search(name)), None)
+
+
 def _find_loose(found, name: str, ident: dict, local_size: int | None, limit: int = LOOSE_GRABS,
                 *, is_bad=None, pool: int = LOOSE_POOL):
     """Up to ``limit`` listings that are not named like the local release but could be it,
@@ -1191,6 +1209,10 @@ def _find_loose(found, name: str, ident: dict, local_size: int | None, limit: in
     own_lang = language_tags(name, title)
     own_group = _group(name)
     ranked = []
+    # a movie with no release group in its name: a listing of the same title and year, resolution and source kind (a WEB-DL
+    # is not a disc encode), edition and language, at 1.00 to 1.12 times our size, may be the same upload under another name
+    unnamed = not _has_group(name) and ident.get("season") is None and ident.get("episode") is None and bool(title)
+    want_res, want_kind = source_resolution({"release_name": name}), source_kind(name)
     for rel in found:
         if getattr(rel, "fallback", False):
             continue
@@ -1208,10 +1230,17 @@ def _find_loose(found, name: str, ident: dict, local_size: int | None, limit: in
             tier = 0
         elif _looks_obfuscated(rel.title):
             tier = 1
+        elif (unnamed and want_res and want_kind and rel.resolution == want_res and source_kind(rel.title) == want_kind
+              and local_size <= size <= local_size * LOOSE_NAMELESS_MAX
+              and _matches(rel.title, ident, getattr(rel, "no_id", False), getattr(rel, "imdb", None))
+              and edition_of(rel.title, title) == own_ed and language_tags(rel.title, title) == own_lang):
+            tier = 2
         else:
             continue
         ranked.append((tier, abs(size / local_size - LOOSE_RATIO_TYPICAL), rel))
     ranked.sort(key=lambda t: (t[0], t[1]))
+    last = [t for t in ranked if t[0] == 2][LOOSE_NAMELESS_POOL:]  # beyond the best two: never tried
+    ranked = [t for t in ranked if not any(t is x for x in last)]
     picked = [r for _, _, r in ranked[:pool]]
     if is_bad is not None:
         picked = [r for r in picked if not is_bad(r)]
