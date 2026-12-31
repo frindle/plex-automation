@@ -828,6 +828,14 @@ def test_one_season_search_answers_every_episode_by_attributes_and_by_name(tmp_p
         assert c.searches == 1
 
 
+def test_a_season_of_one_category_is_read_to_its_end_and_later_from_the_saved_answer(tmp_path):
+    with contextlib.closing(_season_site([f"Show.S01E01.2160p-G{n}" for n in range(9)])) as s:
+        ask = lambda c, **kw: c.search_indexer(c.indexers[0], tvdb_id=5, season=1, cat=5045, limit=2, **kw)  # noqa: E731
+        assert len(ask(_kept(tmp_path, s))) == 9 and len(s.queries) == 5
+        assert s.queries[0]["cat"] == "5045" and s.queries[0]["season"] == "1" and "ep" not in s.queries[0]
+        assert len(ask(_kept(tmp_path, s), ages=[])) == 9 and len(s.queries) == 5
+
+
 def test_a_double_episode_listing_answers_both_its_episodes(tmp_path):
     with contextlib.closing(_season_site(["Show.S01E01E02.1080p-A", "Show.S01E03.1080p-A"])) as s:
         c = _kept(tmp_path, s)

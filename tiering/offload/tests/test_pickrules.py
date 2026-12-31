@@ -2,6 +2,8 @@
 import os
 import sys
 
+import pytest
+
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".."))
 
 from offload.pickrules import judge, name_english, name_sound  # noqa: E402
@@ -82,3 +84,71 @@ def test_web_dl_is_not_dual_language():
 
 def test_our_unknown_resolution_is_never_taken_as_settled():
     assert "res?" in judge(dict(REC, res=0), UP, ed, lg)[1]
+
+
+# ---- the 2160p releases of a season (uhd_picks)
+EP = {"title": "Show", "cut": [], "lang": [], "res": 1080, "size": 1.5e9, "name": "Show.S01E01.1080p.WEB-DL.DDP5.1.Atmos.H.265-OLD",
+      "ours": {"audioCodec": "EAC3 Atmos", "audioChannels": 5.1, "audioLanguages": "english", "videoDynamicRangeType": "HDR10"}}
+
+
+@pytest.mark.parametrize("rest,gb,why", [
+    ("WEB-DL.DDP5.1.Atmos.DV.HDR.H.265-A", 11, None),
+    ("WEB-DL.DDPA5.1.HDR10+.H265-A", 11, None),
+    ("UHD.BluRay.TrueHD.7.1.Atmos.HDR10.x265-A", 11, None),
+    ("WEB-DL.DDP5.1.Atmos.DV.HDR.H.264-A", 11, "HEVC not named"),
+    ("WEB-DL.DDP5.1.Atmos.DV.HDR.AV1-A", 11, "HEVC not named"),
+    ("WEB-DL.DDP5.1.Atmos.DV.H.265-A", 11, "DV without HDR10"),
+    ("WEB-DL.DDP5.1.Atmos.DV.HLG.H.265-A", 11, "DV without HDR10"),
+    ("WEB-DL.DDP5.1.Atmos.H.265-A", 11, "no HDR named"),
+    ("WEB-DL.DDP5.1.Atmos.10bit.H.265-A", 11, "worse than ours: no HDR"),
+    ("WEB-DL.DDP5.1.HDR.H.265-A", 11, "worse than ours: no Atmos"),
+    ("WEB-DL.DDP2.0.Atmos.HDR.H.265-A", 11, "no surround sound"),
+    ("WEB-DL.HDR.H.265-A", 11, "sound not named"),
+    ("GERMAN.WEB-DL.DDP5.1.Atmos.HDR.H.265-A", 11, "a dub alone or burned-in subtitles"),
+    ("WEB-DL.DDP5.1.Atmos.DV.HDR.H.265.MP4-A", 11, "a whole disc or MP4"),
+    ("WEB-DL.DDP5.1.Atmos.DV.HDR.H.265-A", 13, "over 15 GB per hour"),
+    ("WEB-DL.DDP5.1.Atmos.HDR.H.265-NO", 11, "not proven"),
+])
+def test_which_2160p_release_suits_an_episode(rest, gb, why):
+    from offload import pickrules as P
+    t = f"Show.S01E01.2160p.{rest}"
+    gate = lambda cls, sound: "not proven" if t.endswith("-NO") and (cls, sound) == (  # noqa: E731
+        "mkv-hevc-10b-hdr10-none-prog-nocc-v1-uhd", ("eac3", "Dolby Digital Plus + Dolby Atmos")) else None
+    assert P.uhd_unfit(t, gb * 1e9, 50 / 60, EP, gate) == why
+
+
+def season(lines, n=4, **kw):
+    """lines: {what follows the episode number: (its episodes, GB)} -> {episode: the names' groups, best first}"""
+    from offload import pickrules as P
+    eps = {k: (EP, 1.0, [(f"Show.S01E{k:02}.{t}", gb * 1e9) for t, (ks, gb) in lines.items() if k in ks]) for k in range(1, n + 1)}
+    return {k: "".join(t.rsplit("-", 1)[1] for t, _ in rel) or why for k, (rel, why) in P.uhd_picks(eps, "Show", lambda *a: None, **kw).items()}
+
+
+W = "2160p.WEB-DL.DDP5.1.Atmos.{}.H.265-{}"
+
+
+def test_a_season_stays_with_one_release_line_and_gaps_are_filled():
+    got = season({W.format("DV.HDR", "A"): ((1, 2, 3), 10), W.format("HDR", "B"): ((1, 2, 3, 4), 12), W.format("DV.HDR", "C"): ((4,), 14)})
+    assert got == {1: "AB", 2: "AB", 3: "AB", 4: "BC"}  # C has one episode of four: behind B
+
+
+def test_a_group_the_season_has_already_comes_first():
+    lines = {W.format("DV.HDR", "A"): ((1, 2), 10), W.format("HDR", "B"): ((1, 2), 8)}
+    assert season(lines, 2) == {1: "AB", 2: "AB"} and season(lines, 2, group="b") == {1: "BA", 2: "BA"}
+
+
+def test_small_encodes_after_the_streams_and_remuxes_last():
+    got = season({"2160p.UHD.BluRay.REMUX.TrueHD.7.1.Atmos.DV.HDR.HEVC-R": ((1, 2), 14), W.format("DV.HDR", "S"): ((1, 2), 2),
+                  W.format("HDR", "B"): ((1, 2), 7)}, 2)
+    assert got == {1: "BSR", 2: "BSR"}
+
+
+def test_a_repack_goes_before_the_first_try():
+    from offload import pickrules as P
+    names = [("Show.S01E01." + W.format("HDR", "A"), 9e9), ("Show.S01E01.REPACK." + W.format("HDR", "A"), 8.9e9)]
+    assert P.uhd_picks({1: (EP, 1.0, names)}, "Show", lambda *a: None)[1] == (names[::-1], "")
+
+
+def test_one_release_is_not_enough_and_the_reasons_are_said():
+    got = season({W.format("DV.HDR", "A"): ((1,), 10), W.format("DV", "B"): ((2,), 10), W.format("DV.HDR", "C"): ((2,), 20)}, 3)
+    assert "one suitable 2160p release only" in got[1] and "among 2: DV without HDR10 (1), over 15 GB per hour (1)" in got[2] and "is listed" in got[3]

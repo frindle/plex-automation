@@ -4,14 +4,17 @@
 "size" (ours), "kept" (bytes kept after the swap), "tag": "remux" or null, "releases": [[name, bytes], ...]}]}.
 Only a listed movie is touched. Each movie gets a record in kv (`swap_queue`, also in status.json): `ready`,
 `waits` (asked again soon, no try), `no`, `done`, `check` (imported, not as expected).
+`TvQueue` does the same for the episodes of the shows with the tag `2160p` in Sonarr (tv-status.json): it makes its own plan.
 A CHECK reads no movie data (the guards of the one-shot jobs this replaces, up to `born.main --dry-run`); a
 SWAP is the same check again, then the booking of the day's bytes (`swap_bytes`) and the import.
 """
 from __future__ import annotations
 
+import functools
 import json
 import logging
 import os
+import re
 import tempfile
 import time
 
@@ -38,6 +41,9 @@ LISTINGS = 3
 DISK1 = "/mnt/disk1/"
 LATER_S = 3600  # a swap that was deferred, a quality that was not set
 QUALITY_TRIES = 3
+SEASONS = "swap_queue_tv_seasons"  # {"tvdb-season": [when its listings were asked for, the episodes that waited then]}
+LOOK_S = 3600  # how often Sonarr is asked for the tagged shows and their episodes
+SEASON_S = 5 * 86400  # a season's listings are asked for again: a saved answer is readable for 6 days
 
 
 def norm(s) -> str:
@@ -46,6 +52,7 @@ def norm(s) -> str:
 
 class Live:
     """The service's real questions; built when a plan first has movies. Tests put a fake in its place."""
+    ARGS = ("--movie-id", "--radarr")
 
     def __init__(self, cfg, db):
         from . import notify, paths, register, runner
@@ -124,7 +131,7 @@ class Live:
             f.write(raw)
         with open(side, "w") as f:
             json.dump({"quality": r["quality"], "releaseGroup": r.get("releaseGroup"), "sceneName": r["title"]}, f)
-        args = ["--nzb", nzb, "--movie-id", str(m["id"]), "--radarr", str(i), "--release-json", side]
+        args = ["--nzb", nzb, self.ARGS[0], str(m["id"]), self.ARGS[1], str(i), "--release-json", side]
         seen = []
 
         class H(logging.Handler):
@@ -215,10 +222,11 @@ class Live:
         side = os.path.join(self.tmp, f"{mid}-quality.json")
         with open(side, "w") as f:
             json.dump(q["json"], f)
-        return ["--nzb", new_row["nzb_path"], "--movie-id", str(mid), "--radarr", str(i), "--release-json", side, "--quality-only"]
+        return ["--nzb", new_row["nzb_path"], self.ARGS[0], str(mid), self.ARGS[1], str(i), "--release-json", side, "--quality-only"]
 
-    def refused(self, rid, since):  # the import said this release can never be rebuilt
-        return any("cannot be rebuilt" in e[0] or "not .mkv" in e[0] for e in self.db.execute(
+    def refused(self, rid, since):  # the import said no to this very release: it can never be rebuilt, or is no 2160p copy for the episode
+        from .substitute import UNFIT
+        return any("cannot be rebuilt" in e[0] or "not .mkv" in e[0] or UNFIT in e[0] for e in self.db.execute(
             "select detail from events where id=? and kind='substitute_failed' and ts>=?", (rid, since - 1)))
 
 
@@ -243,14 +251,59 @@ def gate_ok() -> bool:
         return False
 
 
+class TvLive(Live):
+    """The same questions about an episode, asked of Sonarr. The listings are the ones `TvQueue.look` found."""
+    ARGS = ("--episode-id", "--sonarr")
+
+    def __init__(self, cfg, db):
+        from . import notify, register
+        super().__init__(cfg, db)
+        self.radarrs = register.clients_from_env(os.environ, timeout=300)[1]
+        self._notify = lambda i: notify.notify_from_env(env=os.environ, radarrs=[], sonarrs=[self.radarrs[i]])
+        self.found = {}
+
+    @functools.cached_property
+    def ix(self):  # the search sites: built when a tagged show first needs a listing
+        from . import wiring
+        return wiring.clients(dict(os.environ)).indexers
+
+    def movie(self, i, eid):
+        from . import born
+        m, _ = born.episode(self.radarrs[i], eid)
+        return m, {born.TAG} if m["tagged"] else set()
+
+    def listed(self, i, m):
+        return self.found.get((i, m["id"])) or []
+
+    def fetch(self, r):  # by the service's own client, with its limits; Sonarr reads the quality off the name
+        with self.ix.background():
+            raw = self.ix.fetch_nzb(r["rel"])
+        said = (self.radarrs[r["sonarr"]].get("/api/v3/parse", title=r["title"]) or {}).get("parsedEpisodeInfo") or {}
+        r.update(quality=said.get("quality"), releaseGroup=said.get("releaseGroup"))
+        return raw
+
+    def dry(self, i, m, r, raw):
+        from . import born
+        if not any(".par2" in n.lower() for n in born._names(raw)):
+            return None, 1  # nothing to repair it with
+        return super().dry(i, m, r, raw)
+
+    def old_quality(self, i, eid, series, old):
+        from . import born
+        return born._set_quality(self.radarrs[i], eid, old, time.sleep, time.monotonic, series=series)
+
+
 class Queue:
+    KEY, HALT, SEARCHED, STATUS, TAG, NAME, ARR = KEY, HALT, SEARCHED, "status.json", "remux", "queue", "Radarr"
+
     def __init__(self, cfg, db, stop, alert, base=BASE, live=None, clock=time.time):
         self.cfg, self.db, self.stop, self.alert, self.base, self.live, self.clock = cfg, db, stop, alert, base, live, clock
-        self.recs = st.kv_get(db, KEY, None) or {}
-        self.halt = st.kv_get(db, HALT, None) or {}  # {"mt": plan mtime, "streak": [keys], "halted": bool}
+        self.recs = st.kv_get(db, self.KEY, None) or {}
+        self.halt = st.kv_get(db, self.HALT, None) or {}  # {"mt": plan mtime, "streak": [keys], "halted": bool}
         self.outage: list = []
         self.outage_until = 0.0
         self.bad_plan = None  # the mtime of a plan already alerted about
+        self.others = []  # queues that stop with this one when a proof fails
 
     # -- plan and records
     def plan(self):
@@ -277,12 +330,16 @@ class Queue:
     def put(self, key, **kw):
         r = self.recs.setdefault(key, {"state": "waits", "why": "", "release": None, "gb": 0, "checked": 0, "tries": 0, "next": 0})
         r.update(kw)
-        st.kv_set(self.db, KEY, self.recs)
+        self.save()
+
+    def save(self):
+        st.kv_set(self.db, self.KEY, self.recs)
         try:
-            tmp = os.path.join(self.base, "status.json.tmp")
+            os.makedirs(self.base, exist_ok=True)
+            tmp = os.path.join(self.base, self.STATUS + ".tmp")
             with open(tmp, "w") as f:
                 json.dump(self.recs, f)
-            os.replace(tmp, os.path.join(self.base, "status.json"))
+            os.replace(tmp, os.path.join(self.base, self.STATUS))
         except OSError as e:
             log.warning("swapqueue: status not written (%s)", type(e).__name__)
 
@@ -322,7 +379,7 @@ class Queue:
                 fits.append(1)
                 rows.append(self.clock())
             return rows
-        st.kv_update(self.db, SEARCHED, add)
+        st.kv_update(self.db, self.SEARCHED, add)
         return bool(fits)
 
     # -- the check
@@ -336,7 +393,7 @@ class Queue:
                 return "waits", "a search site is on its limit pause", None, WAITS_S
             m, tags = L.movie(i, e["movie"])
             if not m:
-                return "outage", "Radarr gave an empty answer", None, WAITS_S
+                return "outage", f"{self.ARR} gave an empty answer", None, WAITS_S
             rec = self.recs.get(key) or {}
             if rec.get("tried") and (m.get("movieFile")):  # a swap that was started: did it finish unrecorded?
                 n = L.row_of(m["movieFile"])
@@ -344,7 +401,7 @@ class Queue:
                     return "check", "swapped, but the result was not recorded", None, GOOD_S
             if rec.get("tries", 0) >= TRIES:
                 return "check", f"{TRIES} tries failed", None, GOOD_S
-            if (e["tag"] == "remux") != ("remux" in tags):  # asked again: changing the tag stops the swap
+            if (e["tag"] == self.TAG) != (self.TAG in tags):  # asked again: changing the tag stops the swap
                 return "no", "the tag is not as planned", None, GOOD_S
             if not m.get("hasFile") or (m.get("movieFile") or {}).get("size") != e["size"]:
                 return "no", "not the file on the plan any more", None, GOOD_S
@@ -429,7 +486,7 @@ class Queue:
         return r.get("state") == "ready" and r.get("tries", 0) < TRIES and self.clock() - r.get("tried", 0) >= TRY_GAP_S
 
     def save_halt(self):
-        st.kv_set(self.db, HALT, self.halt)
+        st.kv_set(self.db, self.HALT, self.halt)
 
     def sync_halt(self, mt):
         if self.halt.get("mt") != mt:  # a changed plan starts again, and the streak with it
@@ -439,7 +496,7 @@ class Queue:
     def stop_swaps(self, why):
         self.halt["halted"] = True
         self.save_halt()
-        self.alert("swap_queue_halt", "queue", why=why)
+        self.alert("swap_queue_halt", self.NAME, why=why)
 
     def swap(self, movies, cap, mt):
         """Swap the next ready movie if its bytes fit. "swapped" (an import went through), "checked" (the thread
@@ -453,7 +510,7 @@ class Queue:
         e = movies[key]
         if self.spent() + int(self.recs[key]["gb"] * GB + 0.5) > cap:
             return None  # not a smaller one out of order
-        if sum(t > self.clock() - 86400 for t in st.kv_get(self.db, SEARCHED, []) or []) >= 2 * SEARCHES:
+        if sum(t > self.clock() - 86400 for t in st.kv_get(self.db, self.SEARCHED, []) or []) >= 2 * SEARCHES:
             return None  # the ready ones stay ready
         state, pick = self.record_check(key, e, force=True)  # right before the swap
         if state != "ready" or self.stop.is_set():
@@ -488,7 +545,7 @@ class Queue:
             tries = self.recs[key].get("tries", 0) + 1
             q = {"json": {"quality": r["quality"], "releaseGroup": r.get("releaseGroup"), "sceneName": r["title"]},
                  "old": row["id"], "n": 0, "next": 0}
-            self.put(key, tries=tries, tried=t0, q=q)  # noted first: a kill counts as a try, and the quality is still to set
+            self.put(key, tries=tries, tried=t0, q=q, release=r["title"])  # noted first: a kill counts as a try, and the quality is still to set
             try:
                 rc = L.run(i, args, row)
             except Exception as x:  # noqa: BLE001  # the type only
@@ -526,7 +583,7 @@ class Queue:
         try:
             n = L.row_of(L.movie(i, e["movie"])[0].get("movieFile") or m["movieFile"])
         except Exception as x:  # noqa: BLE001
-            self.put(key, state="check", why=f"imported, but Radarr gave no answer ({type(x).__name__})")
+            self.put(key, state="check", why=f"imported, but {self.ARR} gave no answer ({type(x).__name__})")
             return True
         good = bool(n) and n["state"] == "offloaded" and n["id"] != row["id"]
         self.put(key, state="done" if good else "check", why="" if good else "imported, but the result is not as expected")
@@ -567,7 +624,7 @@ class Queue:
             q = {**q, "n": q["n"] + 1, "next": self.clock() + LATER_S}
             if q["n"] >= QUALITY_TRIES and not q.get("alerted"):
                 q["alerted"] = True
-                self.alert("swap_queue_quality", key, why="Radarr's quality is still not set after three tries")
+                self.alert("swap_queue_quality", key, why=f"{self.ARR}'s quality is still not set after three tries")
             self.put(key, q=q)
             return True
         return False
@@ -590,9 +647,16 @@ class Queue:
             stop=self.stop, torrents=self.live.torrents, relabel=self.live.relabel, pairs=getattr(self.cfg, "gate_path_map", ()))
         if movies:
             self.proof_status(movies)
-        if proof == "failed" and movies:  # the new file did not play: undone, and nothing more is swapped
-            self.stop_swaps("a swap failed its proof and was undone, swapping is stopped")
-        if proof or not movies or self.quality_step():
+        if proof == "failed":  # the new file did not play: undone, and nothing more is swapped
+            for x in [self] * bool(movies) + self.others:
+                x.stop_swaps("a swap failed its proof and was undone, swapping is stopped")
+        if proof or not movies:
+            return False
+        return self.work(movies, cap, mt)
+
+    def work(self, movies, cap, mt) -> bool:
+        """One step: a quality still to set, else the next swap, else the next check. As `round`."""
+        if self.quality_step():
             return False
         if self.clock() < self.outage_until:
             return False  # no swap either: its re-check would turn a ready one into a waiting one
@@ -607,15 +671,157 @@ class Queue:
         return False
 
 
+def uhd(f, row) -> bool:
+    """The episode's file is 2160p already. Not by the quality Sonarr has on record: an undo leaves that one behind."""
+    width = str((f.get("mediaInfo") or {}).get("resolution") or "").split("x")[0]
+    return "2160" in (row["release_name"] or "") or width.isdigit() and int(width) > 2600
+
+
+class TvQueue(Queue):
+    """The episodes of the shows with the tag `2160p` in Sonarr (setting it is the owner's OK for the download, taking it off stops further
+    swaps). `look` makes the plan; check, booking, tries and halt are the movies'. A halt ends when the set of tagged shows changes."""
+    KEY, HALT, SEARCHED, STATUS = "swap_queue_tv", "swap_queue_tv_halt", "swap_queue_tv_searches", "tv-status.json"
+    TAG, NAME, ARR = "2160p", "tv", "Sonarr"
+
+    def __init__(self, *a, **kw):
+        super().__init__(*a, **kw)
+        self.halt = {"mt": None, "streak": [], "halted": False, **self.halt}
+        self.eps, self.shows, self.next_look = {}, self.halt["mt"], 0.0
+        self.cap = float(os.environ.get("TIERING_SWAP_GB_PER_DAY") or 100) * GB  # the service's own limit, as in wiring
+
+    def plan(self):
+        return self.eps, self.cap, self.shows
+
+    def search(self, force) -> bool:
+        return True  # `look` asked already, a season at a time
+
+    def check(self, key, e, force=False):
+        dead = (self.recs.get(key) or {}).get("refused") or []
+        if sum(norm(t) not in dead for t, _ in e["releases"]) < 2:
+            return "no", "one suitable 2160p release left only, nothing to go back to", None, GOOD_S
+        return super().check(key, e, force)
+
+    def import_(self, key, e, cap, pick, mt):
+        f = pick[3]["movieFile"]
+        ok = super().import_(key, e, cap, pick, mt)
+        if ok:
+            self.put(key, before={k: f.get(k) for k in ("quality", "releaseGroup", "sceneName")})
+        return ok
+
+    def round(self, movies_ready=False) -> bool:
+        """After the movies' own round, which looks after the proofs. While a movie is ready, episodes are only checked."""
+        from . import ops
+        if self.stop.is_set() or ops.mover_running():
+            return False
+        if self.live is None:
+            self.live = TvLive(self.cfg, self.db)
+        if self.clock() >= self.next_look and gate_ok() and not self.live.paused():
+            self.next_look = self.clock() + LOOK_S
+            self.look()
+        return self.work(self.eps, 0 if movies_ready else self.cap, self.shows)
+
+    def want(self, key, name, state, why, *said):
+        """The planner's word on an episode; its record is touched only when that changed."""
+        if (self.recs.get(key) or {}).get("said") != [state, why, *said]:
+            self.put(key, name=name, state=state, why=why, said=[state, why, *said], next=0, tries=0)
+
+    def listings(self, s, season, eps):
+        """The season's 2160p listings of every search site: asked for when an episode is new (once a day at most) or the saved answers get old."""
+        from . import newznab
+        L, k, asked = self.live, f"{s['tvdbId']}-{season}", st.kv_get(self.db, SEASONS, None) or {}
+        at, had = asked.get(k) or (0, [])
+        ask = self.clock() - at > (SEASON_S if set(eps) <= set(had) else 86400)
+        out, all_said = [], True
+        for site in L.ix.indexers:
+            try:
+                with L.ix.background():
+                    out += L.ix.search_indexer(site, tvdb_id=s["tvdbId"], season=season, cat=5045, ages=None if ask else [])
+            except newznab.NewznabError as x:
+                all_said = False
+                log.info("swapqueue: season search failed (%s)", type(x).__name__)
+        if ask and all_said:
+            st.kv_set(self.db, SEASONS, {**asked, k: [self.clock(), sorted(eps)]})
+        return [r for r in out if r.resolution == 2160 and r.tvdbid in (None, s["tvdbId"]) and not r.passworded]
+
+    def look(self):
+        """Once an hour: which episodes of the tagged shows still need their 2160p release, and which listings would do for each."""
+        import collections
+        from . import born_batch, classgate, newznab, pickrules, qualify, register
+        L, eps, found, seen, shows = self.live, {}, {}, set(), []
+        gate = functools.lru_cache(None)(lambda cls, sound: classgate.not_proven(cls, [list(sound)]))
+        for i, c in enumerate(L.radarrs):
+            tag = {t["id"] for t in c.get("/api/v3/tag") or [] if (t.get("label") or "").lower() == self.TAG}
+            shows += [(i, c, s) for s in (tag and c.get("/api/v3/series")) or [] if tag & set(s.get("tags") or [])]
+        for i, c, s in shows:
+            all_ = [e for e in c.get("/api/v3/episode", seriesId=s["id"], includeEpisodeFile="true") or [] if (e.get("episodeFile") or {}).get("path")]
+            shared = collections.Counter(e["episodeFile"]["id"] for e in all_)
+            busy = {q.get("episodeId") for q in c.get("/api/v3/queue/details", seriesId=s["id"]) or []}
+            need, groups = collections.defaultdict(dict), collections.defaultdict(collections.Counter)
+            for e in sorted(all_, key=lambda e: (e["seasonNumber"], e["episodeNumber"])):
+                key, name, f = f"{i}-{e['id']}", f"{s['title']} S{e['seasonNumber']:02}E{e['episodeNumber']:02}", e["episodeFile"]
+                seen.add(key)
+                row, rec = L.row_of(f), self.recs.get(key) or {}
+                ms = row and row["play_ms"] or register.play_ms(f) or 0
+                if row and uhd(f, row):
+                    groups[e["seasonNumber"]][qualify._group(row["release_name"] or "")] += 1
+                    self.want(key, name, "done", "2160p")
+                elif rec.get("before"):  # it was swapped and undone: Sonarr gets the old quality back, and that release is never taken again
+                    if not L.old_quality(i, e["id"], s["id"], rec["before"]):
+                        self.put(key, state="waits", before=None, refused=[*rec.get("refused", []), norm(rec["release"])])
+                elif shared[f["id"]] > 1:
+                    self.want(key, name, "no", "its file holds several episodes")
+                elif not row:
+                    self.want(key, name, "waits", "the service does not know the file yet")
+                elif ms < self.cfg.min_play_s * 1000:
+                    self.want(key, name, "no", f"under {self.cfg.min_play_s / 60:.0f} minutes of play: such a file stays whole")
+                elif e["id"] in busy:
+                    self.want(key, name, "waits", "Sonarr is downloading it")
+                else:
+                    need[e["seasonNumber"]][e["episodeNumber"]] = key, name, e["id"], f, row, ms / 3.6e6
+            alts = [a["title"] for a in s.get("alternateTitles") or [] if a.get("title")]
+            for season, todo in need.items():
+                hits = collections.defaultdict(list)
+                for r in self.listings(s, season, todo):
+                    ep = re.search(r"(?i)(?<![a-z0-9])s\d+[ ._-]?e(\d+)", r.title)  # a listing without it is a pack
+                    ep = ep and int(ep[1])
+                    if ep in todo and newznab.title_matches(r.title, s["title"], s.get("year"), season, ep, alt_titles=alts) and \
+                            norm(r.title) not in ((self.recs.get(todo[ep][0]) or {}).get("refused") or []):
+                        hits[ep].append(r)
+                ask = {}
+                for n, (_, _, _, f, _, hours) in todo.items():
+                    rec = born_batch._own_rec(s, f)
+                    rec["ours"]["audioLanguages"] = "english"  # English sound is asked for, whatever ours has
+                    ask[n] = rec, hours, list({norm(r.title): (r.title, r.size or 0) for r in hits[n]}.values())
+                best = next(iter(groups[season].most_common(1)), (None,))[0]
+                for n, (rel, why) in pickrules.uhd_picks(ask, s["title"], gate, best).items():
+                    key, name, eid, f, row, _ = todo[n]
+                    rel = rel[:4]
+                    self.want(key, name, "waits" if rel else "no", why, row["id"], f["size"], *(t for t, _ in rel))
+                    if rel:
+                        eps[key] = {"radarr": i, "movie": eid, "row": row["id"], "size": f["size"], "kept": int(rel[0][1] * 0.2) + (32 << 20),
+                                    "tag": self.TAG, "releases": [list(x) for x in rel]}
+                        found[i, eid] = [{"title": r.title, "size": r.size, "downloadUrl": r.link, "guid": r.guid, "rel": r, "sonarr": i} for r in hits[n]]
+        gone = [k for k, r in self.recs.items() if k not in seen and r["state"] != "done" and not r.get("q")]  # the tag, or the file
+        if gone:
+            self.recs = {k: r for k, r in self.recs.items() if k not in gone}
+            self.save()
+        self.shows = sorted(f"{i}-{s['id']}" for i, _, s in shows)
+        if self.halt["mt"] is None:
+            self.halt["mt"] = self.shows  # stopped before the first look: that stands
+        self.eps, L.found = eps, found
+
+
 def forever(cfg, stop) -> None:
-    """The service thread (`Runner.run_forever`): no plan, no work, no clients."""
+    """The service thread (`Runner.run_forever`): no plan and no tagged show, no work."""
     from . import runner
-    q = None
+    q = tv = None
     while not stop.is_set():
         try:
             if q is None:
-                q = Queue(cfg, st.open_db(cfg.db), stop, lambda kind, id, **kw: runner.raise_alert(cfg, time.time(), kind, id, **kw))
-            if q.round():
+                args = cfg, st.open_db(cfg.db), stop, lambda kind, id, **kw: runner.raise_alert(cfg, time.time(), kind, id, **kw)
+                q, tv = Queue(*args), TvQueue(*args)
+                q.others = [tv]
+            if q.round() or tv.round(movies_ready=not q.halt.get("halted") and any(q.tryable(k) for k in q.plan()[0])):
                 continue
         except Exception as e:  # noqa: BLE001  # the thread comes back; the type only, a message can hold a URL
             log.error("swapqueue: round failed: %s", type(e).__name__)

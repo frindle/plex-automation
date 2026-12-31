@@ -137,14 +137,15 @@ def episode(c, eid: int) -> tuple[dict, str | None]:
     ep = c.get(f"/api/v3/episode/{eid}", includeEpisodeFile="true")
     show, f = c.get(f"/api/v3/series/{ep['seriesId']}"), ep.get("episodeFile") or {}
     tag = {t["id"] for t in c.get("/api/v3/tag") or [] if (t.get("label") or "").lower() == TAG}
-    if not tag & set(show.get("tags") or []):
+    tagged = bool(tag & set(show.get("tags") or []))
+    if not tagged:
         why = f"its show does not have the tag {TAG}"
     elif not f.get("path"):
         why = "it has no file"
     else:
         same = c.get("/api/v3/episode", seriesId=show["id"], seasonNumber=ep["seasonNumber"]) or []
         why = "its file holds several episodes" if sum(e.get("episodeFileId") == f["id"] for e in same) != 1 else None
-    return {"id": eid, "series": show["id"], "path": show.get("path"), "hasFile": bool(f.get("path")), "movieFile": f}, why
+    return {"id": eid, "series": show["id"], "tagged": tagged, "path": show.get("path"), "hasFile": bool(f.get("path")), "movieFile": f}, why
 
 
 _DONE = ("completed", "failed", "aborted")

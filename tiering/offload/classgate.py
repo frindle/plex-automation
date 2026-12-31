@@ -97,9 +97,12 @@ def rebuild_why(path, cls):
 
 def file_why(path):
     """Why this file's format or one of its sounds is not proven on the running code, None when all are."""
+    return not_proven(*(facts(path) or ("no picture", [])))
+
+
+def not_proven(cls, audio):
     g = ClassGate({})
     g.refresh()
-    cls, audio = facts(path) or ("no picture", [])
     if cls not in g.allowed["classes"]:
         return f"format not proven: {cls}"
     return formats.audio_why(audio, formats.PROVEN.get(cls, []) + g.allowed["audio_class"].get(cls, []))

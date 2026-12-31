@@ -7081,7 +7081,7 @@ class Runner:
         if self.cfg.apply:  # idles without /state/slow-swap/plan.json
             from . import slowpull
             threading.Thread(target=slowpull.forever, args=(self.cfg, self.stop), daemon=True).start()
-            from . import swapqueue  # idles without /state/swap-queue/plan.json
+            from . import swapqueue  # idles without /state/swap-queue/plan.json and without a show tagged 2160p
             threading.Thread(target=swapqueue.forever, args=(self.cfg, self.stop), daemon=True).start()
             from . import seededout  # torrents that seeded out and hold a library file's second name
             threading.Thread(target=seededout.forever, args=(self,), daemon=True).start()

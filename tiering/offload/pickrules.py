@@ -2,6 +2,7 @@
 (resolution, channels, lossless, Atmos, HDR/DV/HDR10+, cut, no hardsub, not smaller); only English
 audio matters; an AI upscale counts as a loss."""
 # ruff: noqa: E701
+import collections
 import re
 LOSSLESS = re.compile(r"(?i)truehd|dts[ .:-]?hd[ .-]?ma|dts[ .:-]?x(?![a-z0-9])|flac|(?<![a-z])l?pcm(?![a-z])|remux")
 CH = re.compile(r"(?<![0-9])([1-9])[ .]([01])(?![0-9])")
@@ -9,7 +10,7 @@ DV = re.compile(r"(?i)(?<![a-z0-9])(?:dv|dovi|dolby[ .-]?vision)(?![a-z0-9])")
 HDR10P = re.compile(r"(?i)(?<![a-z0-9])(?:hdr10\+|hdr10plus|hdr10p)(?![a-z0-9])")
 HDR = re.compile(r"(?i)(?<![a-z0-9])(?:hdr10\+?|hdr|hdr10plus|hdr10p)(?![a-z0-9])")
 HLG = re.compile(r"(?i)(?<![a-z0-9])hlg(?![a-z0-9])")
-ATMOS = re.compile(r"(?i)atmos")
+ATMOS = re.compile(r"(?i)atmos|ddpa(?![a-z])")
 REMUX = re.compile(r"(?i)(?<![a-z0-9])remux(?![a-z0-9])")
 UPSCALE = re.compile(r"(?i)upscal|(?<![a-z0-9])ai(?![a-z0-9])")
 HEVC = re.compile(r"(?i)x265|h[ .]?265|hevc|av1")
@@ -94,3 +95,75 @@ def judge(rec, rel, edition_of, language_tags, frac=0.8):
     if size and ours and (size < frac * ours if up else h264_size(size, t, res, nl) < frac * h264_size(ours, rec.get("name") or "", src, ol)): lost.append("smaller")
     return lost, unk, gain
 
+
+# ---- a season's 2160p releases for the Sonarr tag 2160p (Penn 12-30), by name and listed size alone: what is really in the file is
+# looked at when it is imported (substitute.uhd_why, classgate.file_why)
+UHD_RATE = 15e9  # bytes per hour of play, at most
+UHD_SMALL = 4e9  # below it is a small re-encode, not the service's own stream: only where nothing larger suits
+X265 = re.compile(r"(?i)[xh][ .]?265|hevc")  # HEVC above lets AV1 through
+WEB = re.compile(r"(?i)(?<![a-z0-9])web(?:[ .-]?(?:dl|rip))?(?![a-z0-9])")
+TEN = re.compile(r"(?i)10[ .-]?bit")
+FULL = re.compile(r"(?i)complete[ .]+(?:uhd|blu|bd)|bdmv|(?<![a-z0-9])(?:iso|mp4)(?![a-z0-9])")
+FIXED = re.compile(r"(?i)repack|proper")
+SOUNDS = [(re.compile("(?i)" + rx), name, gate) for rx, name, gate in (  # gate: (codec, profile) as classgate has it
+    (r"truehd", "TrueHD", None), (r"dts[ .:-]?x(?![a-z0-9])", "DTS:X", ("dts", "DTS-HD MA + DTS:X")), (r"dts[ .:-]?hd", "DTS-HD", ("dts", "DTS-HD MA")),
+    (r"ddp|dd\+|e[ .-]?ac-?3", "DD+", ("eac3", None)), (r"(?<![a-z0-9])aac", "AAC", ("aac", "LC")), (r"flac", "FLAC", ("flac", None)),
+    (r"opus", "Opus", ("opus", None)), (r"(?<![a-z0-9])dts", "DTS", ("dts", "DTS")), (r"(?<![a-z0-9])(?:dd|ac-?3)(?![a-z+])", "DD", ("ac3", None)))]
+UHD_HDR = {"DV + HDR10": "hdr10-dv8", "HDR10+": "hdr10-none", "HDR10": "hdr10-none", "SDR 10 bit": "sdr-none"}  # best first: the format it promises
+
+def uhd_says(t):
+    """(HDR kind, sound, its gate word, channels, Atmos) by the name."""
+    layers, s = name_layers(t), name_sound(t)
+    base = "HDR10+" if "hdr10+" in layers else "HDR10" if "hdr" in layers else "HLG" if "hlg" in layers else None
+    hdr = ("DV + HDR10" if base and base != "HLG" else "DV without HDR10") if "dv" in layers else base or ("SDR 10 bit" if TEN.search(t) else "no HDR named")
+    name, gate = next(((n, g) for rx, n, g in SOUNDS if rx.search(t)), (None, None))
+    if name == "TrueHD" and s["ch"]: gate = ("truehd", f"{int(s['ch']) + 1}ch")
+    if name == "DD+" and s["atmos"]: gate = ("eac3", "Dolby Digital Plus + Dolby Atmos")
+    return hdr, name, gate, s["ch"], s["atmos"]
+
+def uhd_unfit(t, size, hours, rec, gate):
+    """Why this listing may not take the place of our episode `rec`, None when it may. gate(format, sound): why that is not proven."""
+    from . import newznab as N
+    hdr, sound, word, ch, _ = uhd_says(t)
+    if FULL.search(t): return "a whole disc or MP4"
+    if not X265.search(t): return "HEVC not named"
+    if hdr not in UHD_HDR: return hdr
+    if not N.english_kept(t, rec["title"], frozenset(rec["lang"])): return "a dub alone or burned-in subtitles"
+    if not sound or not ch: return "sound not named"
+    if ch < 5.1: return "no surround sound"
+    if size > UHD_RATE * hours: return "over 15 GB per hour"
+    why = gate(f"mkv-hevc-10b-{UHD_HDR[hdr]}-prog-nocc-v1-uhd", word)
+    if why: return why
+    lost, unk, _ = judge(rec, [t, 2160, size], N.edition_of, N.language_tags)
+    return "worse than ours: " + ", ".join(lost + unk) if lost or unk else None
+
+def uhd_picks(eps, title, gate, group=None):
+    """One season, eps: {episode: (our record, hours of play, [(name, size), ...])} -> {episode: ([(name, size), ...] best first, "" or why it
+    stays 1080p)}. A release line (group, source, HDR, sound, languages) stays together where it can: first the `group` the season has
+    already, then the lines with half the season or more, then Atmos, the better HDR, plain English, more episodes, more channels, the
+    larger files. Small re-encodes come after those, remuxes last. With one suitable release only there is no way back when that upload
+    is lost: nothing is picked."""
+    from . import newznab as N
+    from .qualify import _group
+    lines, out, no = collections.defaultdict(dict), {}, {}
+    for k, (rec, hours, names) in eps.items():
+        out[k], no[k] = [], collections.Counter()
+        for t, size in names:
+            why = uhd_unfit(t, size, hours, rec, gate)
+            if why:
+                no[k][why] += 1
+                continue
+            hdr, sound, _, ch, atmos = uhd_says(t)
+            src = "remux" if REMUX.search(t) else "web" if WEB.search(t) else "encode"
+            lines[src, _group(t), hdr, sound, ch, atmos, "+".join(sorted(N.language_tags(t, title)))].setdefault(k, []).append((t, size))
+    def rank(line):
+        (src, g, hdr, _, ch, atmos, lang), x = line
+        size, hours = sum(max(z for _, z in v) for v in x.values()), sum(eps[k][1] for k in x)
+        return (src == "remux", size < UHD_SMALL * hours, bool(group) and g != group, 2 * len(x) < len(eps), not atmos, list(UHD_HDR).index(hdr),
+                bool(lang), -len(x), -ch, -size)
+    for _, x in sorted(lines.items(), key=rank):
+        for k, v in x.items(): out[k] += sorted(v, key=lambda r: (not FIXED.search(r[0]), -r[1]))
+    def why(k):
+        if out[k]: return f"one suitable 2160p release only, nothing to go back to: {out[k][0][0]}"
+        return "no suitable 2160p release " + (f"among {sum(no[k].values())}: " + ", ".join(f"{w} ({n})" for w, n in no[k].most_common(3)) if no[k] else "is listed")
+    return {k: (v, "") if len(v) > 1 else ([], why(k)) for k, v in out.items()}

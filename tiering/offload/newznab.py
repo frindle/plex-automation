@@ -1335,11 +1335,11 @@ class NewznabClient:
                        season: int | None = None, episode: int | None = None,
                        air_date: str | None = None, absolute: int | None = None,
                        limit: int = 100, query: str | None = None, ages: list | None = None,
-                       by_season: int = 0) -> list[Release]:
+                       by_season: int = 0, cat: int | None = None) -> list[Release]:
         """With ``ages`` only the kept answers are read (their ages go in there), the indexer is not asked.
         ``by_season``: how many episodes of this season wait (6 or more): an episode is read from the
         season's answer (one query for all of them, up to that many pages, at most SEASON_PAGES)
-        while that answer is complete."""
+        while that answer is complete. ``cat``: a whole season's listings of that category (5045: 2160p)."""
         if query:  # a free-text search, no ids: what is filed under the name
             return self._read_pages(ix, {"t": "search", "limit": limit, "extended": 1, "q": query}, limit, ages)
         tv = season is not None or tvdb_id is not None or bool(air_date)
@@ -1366,6 +1366,8 @@ class NewznabClient:
             p["season"] = season
         if episode is not None:
             p["ep"] = episode
+        if cat:
+            return self._read_pages(ix, {**p, "cat": cat}, limit, ages, [], SEASON_PAGES)
         out = None
         if by_season and tvdb_id and season is not None and episode is not None and not dm and absolute is None:
             done: list = []
