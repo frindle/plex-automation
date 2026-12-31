@@ -85,6 +85,8 @@ STOPPED = "the runner is stopping; deferred"  # == substitute.STOPPED
 RESTORE_MISS_DAYS = 7.0  # a row qualify refused with no_restore_path (no second upload, no pack) is qualified again after this long: each try costs minutes of searches
 PAR2_MISS_DAYS = 7.0  # a row qualify refused with par2_unproven is qualified again after this long or when its file changed: the same PAR2 says the same of the same file every night
 PAR2_PROOF = 2  # raised when the proof learns to read more posts: rows an older one refused are asked again at once
+BREAK_WATCH_TTL = 60.0  # the answer of Plex about sessions is kept this long (the daily break only)
+BREAK_WATCH_WAIT = 5.0  # and waited for this long: no answer counts as somebody watching
 AHEAD_FILES = 450  # files in line the look-ahead works on: a night's tries (about a minute each, the cap and the pace allow ~8 h of them)
 AHEAD_TTL = 2 * DAY  # a verdict ahead is worked again after this (the search answers are kept 6 days, the NZBs 30)
 NZB_MISS_DAYS = 7.0  # a row the indexers have no exact NZB for (qualify: no_exact_nzb) is searched again after this long, not every night
@@ -215,6 +217,17 @@ def night_start(now: float, window: tuple[int, int]) -> float | None:
     if mins < e:
         return (day - timedelta(days=1) + timedelta(minutes=s)).timestamp()
     return None
+
+
+def night_of(now: float, window: tuple[int, int]) -> float:
+    """The night `now` counts for: the one it is in, in the daily break the one that began at the last window start
+    (what is offloaded in the break belongs to it: nothing resets at the break's start, the next start rolls it)."""
+    cur = night_start(now, window)
+    if cur is not None:
+        return cur
+    day = datetime.fromtimestamp(now).replace(hour=0, minute=0, second=0, microsecond=0)
+    t = (day + timedelta(minutes=window[0])).timestamp()
+    return t if t <= now else (day - timedelta(days=1) + timedelta(minutes=window[0])).timestamp()
 
 
 def next_night_start(now: float, window: tuple[int, int]) -> float:
@@ -1440,6 +1453,9 @@ class Runner:
         self._repair_mu = threading.Lock()  # exact repairs run one at a time: each reads and writes a whole file
         self.nzb_miss: dict = {}  # id -> when qualify found no exact NZB for it (kept in kv)
         self.nzb_ahead: dict = {}  # id -> [size, mtime_ns, when] of a file whose nzb step was done ahead (kept in kv)
+        self._watch_mu = threading.Lock()  # one question to Plex at a time (not self.mu)
+        self._watch_cache: tuple = (None, "")
+        self._watch_said = None
         self.kv_mu = threading.Lock()  # _kv_set_copy: snapshot and write in order
         self.ahead_ids: list = []  # the next files in line (plan order), for the look-ahead
         self.ahead_hold = 0.0  # the look-ahead asks no indexer before this
@@ -1688,14 +1704,37 @@ class Runner:
             json.dump(self.night, fh)
         os.replace(tmp, self._night_file())
 
+    def _break_watched(self) -> str:
+        """Why no demote may start in the daily break, "" when nobody is watching: any session of any user (paused
+        too), or no answer from Plex, counts as watching. Asked at most every BREAK_WATCH_TTL s, never under self.mu;
+        said once when the answer changes."""
+        with self._watch_mu:
+            t, why = self._watch_cache
+            if t is not None and 0 <= self.clock() - t < BREAK_WATCH_TTL:
+                return why
+            out: dict = {}
+
+            def ask():
+                try:
+                    out["n"] = len(plex_watch.sessions())
+                except Exception as e:  # noqa: BLE001
+                    out["err"] = type(e).__name__
+            th = threading.Thread(target=ask, daemon=True)
+            th.start()
+            th.join(BREAK_WATCH_WAIT)  # a short wait: a Plex that is slow is a Plex somebody may be using
+            why = "plex did not answer" if "n" not in out else "somebody is watching" if out["n"] else ""
+            if why != self._watch_said:
+                log.info("demotes in the break: %s", "nobody is watching" if not why else f"stopped: {why}")
+                self._watch_said = why
+            self._watch_cache = (self.clock(), why)
+            return why
+
     def _tonight(self, now, id=None):
         """The night record for now (reset when a new night begins), or None. A requested row's
         is the requests' own, whatever the time."""
         if id is not None and id in self.req_active:
             return self.req_night
-        start = night_start(now, self.cfg.window)
-        if start is None:
-            return None
+        start = night_of(now, self.cfg.window)
         old = None
         with self.mu:
             if self.night["start"] != start:
@@ -1826,8 +1865,8 @@ class Runner:
         reservation is not counted against itself. others False: no reservation is counted
         (a row past its qualify was counted at admission). req: for a requested row: the requests' own
         night, at any hour, with no weekly check and no register of the night."""
-        if not req and night_start(now, self.cfg.window) is None:
-            return "outside the demote window"
+        if not req and night_start(now, self.cfg.window) is None and self._break_watched():
+            return "outside the demote window"  # in the break only while nobody watches Plex
         if not self.complete:
             return "a Plex read failed this pass"
         n = self.req_night if req else self._tonight(now)
@@ -1852,7 +1891,7 @@ class Runner:
             if self.weekly_trouble:
                 return f"the running check found trouble ({self.weekly_trouble})"
         if self.deps.register is not None and \
-                not (self.register_state["start"] == night_start(now, self.cfg.window)
+                not (self.register_state["start"] == night_of(now, self.cfg.window)
                      and self.register_state["ok"]):
             return "tonight's register did not succeed"
         return ""
@@ -6129,6 +6168,8 @@ class Runner:
         all_bad = list(q.reasons) == ["nzb_bad"] and (bad.get("nzb") or {}).get("partial") is False
         if not (all_bad or list(q.reasons) == ["no_exact_nzb"]):
             return False
+        if not all_bad and self._replace_on() and row.get("kind") != "movie" and night_start(now, self.cfg.window) is None:
+            return False  # a replacement keeps its hours: nothing recorded, the window's turn finds it again
         with self.mu:
             self.nzb_miss[str(id)] = at or now  # the 7 days count from the last real search
         self._kv_set_copy(db, "nzb_miss", self.nzb_miss)

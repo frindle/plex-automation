@@ -118,7 +118,9 @@ class FakeState:
 
 
 class World:
-    def __init__(self, tmp_path, monkeypatch, clock_t=NIGHT, **cfgkw):
+    def __init__(self, tmp_path, monkeypatch, clock_t=NIGHT, break_open=False, **cfgkw):
+        if not break_open:  # the daily break: Plex counts as watched (test_break_demotes has the other case)
+            monkeypatch.setattr(Runner, "_break_watched", lambda s: "somebody is watching")
         self.tmp = tmp_path
         self.clock = Clock(clock_t)
         self.state = FakeState(self.clock)
