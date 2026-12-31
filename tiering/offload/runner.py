@@ -6508,7 +6508,7 @@ class Runner:
         if self._ahead_record(db, id, row, q, bad, now, sig):
             return "refused"
         self.ahead_retry[id] = now + UNSURE_RETRY  # unsure or an error: nothing recorded
-        if any(str(r).endswith("_unsure") for r in reasons) and not self._budget_only(q):
+        if any(str(r).endswith("_unsure") for r in reasons) and not (reasons == ["nzb_unsure"] and self._budget_only(q)):
             self.ahead_hold = now + max(300.0, min(UNSURE_RETRY, getattr(q, "back_in", None) or UNSURE_RETRY))
         return "unsure"
 

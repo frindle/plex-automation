@@ -48,6 +48,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+from contextlib import nullcontext
 from dataclasses import replace
 import io
 import json
@@ -1718,11 +1719,16 @@ def hash_local_par2(path: str, size: int, plan: dict, stop=None, sink=None):
     return sha.hexdigest(), "ok"
 
 
+def _background(row: dict, indexers):
+    """``indexers.background`` for the look-ahead's and the demotes' own look-ups, else None."""
+    return getattr(indexers, "background", None) if row.get("ahead") or "season_wait" in row else None
+
+
 def qualify(row: dict, **kw) -> QualifyResult:
     """``_qualify_row``, the look-ahead's and the demotes' own look-ups inside ``indexers.background()``:
     they leave the last 15 % of each site's budget to restores and swaps."""
-    bg = getattr(kw.get("indexers"), "background", None)
-    if bg is not None and (row.get("ahead") or "season_wait" in row):
+    bg = _background(row, kw.get("indexers"))
+    if bg is not None:
         with bg() as seen:
             res = _qualify_row(row, **kw)
         res.budget_only = seen == {"budget"}
@@ -2436,9 +2442,10 @@ def _qualify(row: dict, noted: list, *, laps: list, reader, importer, indexers, 
             def early_run():
                 t0 = time.monotonic()
                 try:
-                    early.append(score_with_packs(row, indexers, nzb_segment_ids(nzb_bytes), stop_at=1,
-                                                  found=searched(), verify=early_verify,
-                                                  pack_search=pack_searched))
+                    with (_background(row, indexers) or nullcontext)():  # the flag is this thread's own
+                        early.append(score_with_packs(row, indexers, nzb_segment_ids(nzb_bytes), stop_at=1,
+                                                      found=searched(), verify=early_verify,
+                                                      pack_search=pack_searched))
                 except Exception as e:  # noqa: BLE001  # step 5 asks again, and its answer counts
                     logging.getLogger(__name__).info("restore search beside the read failed: %s", type(e).__name__)
                 subs["restore_bg"] = (1, time.monotonic() - t0)

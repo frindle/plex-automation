@@ -554,6 +554,22 @@ def test_restore_search_starts_before_the_own_read_ends(world, monkeypatch):
     assert r.ok and seen["early"] and r.fields["nzb_path2"] and r.steps["restore"]["count"] == 1
 
 
+@pytest.mark.parametrize("extra,want", [({"season_wait": 1}, True), ({}, False)])
+def test_a_demotes_early_restore_search_leaves_the_reserve_too(world, monkeypatch, extra, want):
+    """The search beside the read runs in its own thread: a demote's carries the background flag there, a restore's never does."""
+    import threading
+    on, real = [], nz.NewznabClient.fetch_nzb_ids
+
+    def spy(self, rel):
+        if threading.current_thread().name == "restore-early":
+            on.append(bool(getattr(self._bg, "on", False)))
+        return real(self, rel)
+    monkeypatch.setattr(nz.NewznabClient, "fetch_nzb_ids", spy)
+    _beside_read(world, monkeypatch)
+    assert world.run(row={**world.row, **extra}).ok
+    assert on and set(on) == {want}
+
+
 def test_hash_mismatch_with_an_early_search_leaves_no_restore_fields(world, monkeypatch):
     seen = _beside_read(world, monkeypatch, read=lambda stop: ("0" * 64, "mismatch"))
     r = world.run(full_read=False)

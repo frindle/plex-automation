@@ -602,15 +602,16 @@ def test_a_site_at_its_reserve_makes_the_look_ahead_unsure_never_no_exact_nzb(tm
 
 
 def test_a_look_ahead_unsure_by_budget_only_holds_nothing_else(tmp_path, monkeypatch):
-    for only, room, held in ((True, True, False), (False, True, True), (True, False, True)):
-        (tmp_path / f"{only}{room}").mkdir()
-        w, ids, calls, answer = _rig(tmp_path / f"{only}{room}", monkeypatch)
-        answer["default"] = Q(False, ["nzb_unsure"])
+    for only, room, held, why in ((True, True, False, "nzb_unsure"), (False, True, True, "nzb_unsure"),
+                                  (True, False, True, "nzb_unsure"), (True, True, True, "stat_unsure")):
+        (tmp_path / f"{only}{room}{why}").mkdir()
+        w, ids, calls, answer = _rig(tmp_path / f"{only}{room}{why}", monkeypatch)
+        answer["default"] = Q(False, [why])
         answer["default"].steps = {"nzb": {"ok": False, "why": "partial search"}}
         answer["default"].budget_only = only
         w.runner.deps.room = lambda room=room: room
         w.run()
         w.runner._ahead_batch()
-        assert (w.runner.ahead_hold > w.clock()) is held, (only, room)
+        assert (w.runner.ahead_hold > w.clock()) is held, (only, room, why)
         assert len(calls) == (1 if held else 2), "without a hold the next file is looked up in the same batch"
         assert set(w.runner.ahead_retry) == set(ids[:len(calls)])
