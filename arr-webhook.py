@@ -4837,6 +4837,32 @@ def _manual_import_flags(candidate, base_url, api_key, download_id, flag_map):
         log.info(f'indexerFlags lookup failed for {download_id}: {e}')
         return 0
 
+def _tagged_remux_files(candidates, movie_id):
+    """The files of a remux the user asked for: the movie carries the tag `remux`, its library file is no remux of that
+    resolution yet, and Radarr refuses the new one only as "not an upgrade" (its profile does not list Remux). Else []."""
+    def quality(x):
+        return ((x or {}).get('quality') or {}).get('quality') or {}
+
+    def ask(path):
+        r = requests.get(f'{RADARR_URL}/api/v3/{path}', headers={'X-Api-Key': RADARR_API_KEY}, timeout=20)
+        r.raise_for_status()
+        return r.json()
+    files = [c for c in candidates if (c.get('movie') or {}).get('id') == movie_id
+             and quality(c).get('modifier') == 'remux'
+             and _rejection_texts(c) and all(_NOT_NEEDED_RE.search(t) for t in _rejection_texts(c))]
+    if len(files) != 1:
+        return []
+    try:
+        movie = ask(f'movie/{movie_id}')
+        tagged = {t['id'] for t in ask('tag') if t.get('label') == 'remux'} & set(movie.get('tags') or [])
+    except Exception as e:  # noqa: BLE001
+        log.warning(f'[importBlocked] Radarr: tag lookup failed ({type(e).__name__})')
+        return []
+    have = quality(movie.get('movieFile'))
+    better = have.get('modifier') != 'remux' or (have.get('resolution') or 0) < (quality(files[0]).get('resolution') or 0)
+    return files if tagged and better and (quality(files[0]).get('resolution') or 0) >= (have.get('resolution') or 0) else []
+
+
 def _try_radarr_manual_import(record):
     download_id = record.get('downloadId') or ''
     movie_id = record.get('movieId')
@@ -4851,6 +4877,7 @@ def _try_radarr_manual_import(record):
         if not movie_id:
             return False, f'no movieId ({how})'
     good = [c for c in candidates if (c.get('movie') or {}).get('id') == movie_id and c.get('rejections') in (None, [])]
+    good = good or _tagged_remux_files(candidates, movie_id)
     if not good:
         return False, (_not_needed_detail(candidates, 'movie', movie_id)
                        or f'no clean candidate ({len(candidates)} total, none matched movieId {movie_id})')
