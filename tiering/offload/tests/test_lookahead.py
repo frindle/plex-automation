@@ -568,9 +568,33 @@ def test_three_episodes_of_a_season_cost_one_season_question_through_qualify(tmp
         ix = _client(w, tmp_path)
         for n, t in enumerate(names, 1):
             r = _qualify(w, ix, ahead=True, kind="episode", title="Show", year=None, tvdb_id=5, season=1,
-                         episode=n, release_name=t, season_wait=3)
+                         episode=n, release_name=t, season_wait=6)
             assert r.ok and set(r.steps) == {"nzb"}
         assert len(w.nz.queries) == 1 and "ep" not in w.nz.queries[0] and w.nz.queries[0]["season"] == "1"
         assert ix.searches == 1  # without the wait one search per episode
     finally:
         w.close()
+
+
+def _reserve_client(w, tmp_path):
+    """Site one knows nothing of the file; site two (which may hold the exact copy) is at its reserve."""
+    from fakes_intake import FakeNewznab
+    other = FakeNewznab({"x": {"title": "Unrelated.2001.1080p-X", "nzb": make_nzb(["z@x"])}})
+    w.nz.releases = {}
+    return other, nz.NewznabClient([nz.Indexer("one", w.nz.url, "nzkey"), nz.Indexer("two", other.url, "nzkey", search_budget=1)],
+                                   state_path=str(tmp_path / "nz.json"), min_interval=0, grab_interval=0)
+
+
+def test_a_site_at_its_reserve_makes_the_look_ahead_unsure_never_no_exact_nzb(tmp_path):
+    for extra in ({"kind": "episode", "title": "Show", "year": None, "tvdb_id": 5, "season": 1, "episode": 1,
+                   "release_name": "Show.S01E01.1080p.WEB-GRP", "season_wait": 6},
+                  {"alt_titles": ["Other Name", "Third Name"]}):
+        w = QWorld(tmp_path)
+        try:
+            other, ix = _reserve_client(w, tmp_path)
+            r = _qualify(w, ix, ahead=True, **extra)
+            assert not r.ok and "no_exact_nzb" not in r.reasons and r.reasons == ["nzb_unsure"], r.reasons
+            assert not other.queries, "the reserve was not touched"
+        finally:
+            other.close()
+            w.close()

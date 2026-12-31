@@ -882,14 +882,14 @@ def test_without_the_hint_or_with_fresh_the_episode_is_asked_on_its_own(tmp_path
         assert [q.get("ep") for q in s.queries] == ["1", "1"]
 
 
-def test_qualify_asks_by_season_only_from_three_waiting_not_fresh():
+def test_qualify_asks_by_season_only_from_six_waiting_not_fresh():
     from tiering.offload import qualify as ql
 
     class Ix:
         def search(self, **kw):
             self.kw = kw
     ident = {"title": "Show", "imdb_id": None, "tvdb_id": 5, "season": 1, "episode": 1}
-    for wait, fresh, want in ((3, False, True), (2, False, False), (9, True, False)):
+    for wait, fresh, want in ((6, False, True), (5, False, False), (9, True, False)):
         ix = Ix()
         ql._search(ix, ident, fresh=fresh, season_wait=wait)
         assert ("by_season" in ix.kw) is want
@@ -976,3 +976,60 @@ def test_two_threads_asking_one_season_wait_for_one_answer(tmp_path):
         [t.start() for t in ts]
         [t.join() for t in ts]
         assert len(s.queries) == 1
+
+
+def test_a_total_equal_to_one_full_page_may_be_the_page_size(tmp_path):
+    with contextlib.closing(_season_site([f"Show.S01E{n:02d}.1080p-A" for n in range(1, 4)])) as s:
+        s.send_total = True
+        c = _kept(tmp_path, s)
+        c.search(title="Show", tvdb_id=5, season=1, episode=3, by_season=6, limit=3)
+        assert len(_seasonq(s)) == 2  # page 2 asked; it was empty, which completes the answer
+        c.search(title="Show", tvdb_id=5, season=1, episode=1, by_season=6, limit=3)
+        assert len(_seasonq(s)) == 2
+
+
+def test_an_empty_season_answer_without_a_total_is_not_remembered(tmp_path):
+    with contextlib.closing(_season_site([])) as s:
+        c = _kept(tmp_path, s)
+        for n in (1, 2):
+            c.search(title="Show", tvdb_id=5, season=1, episode=n, by_season=6)
+        assert len(_seasonq(s)) == 2
+
+
+def _two_sites(tmp_path, a, b, budget_b):
+    return nz.NewznabClient([nz.Indexer("one", a.url, "nzkey"), nz.Indexer("two", b.url, "nzkey", search_budget=budget_b)],
+                            grab_interval=0, min_interval=0, state_path=str(tmp_path / "st.json"))
+
+
+def test_background_work_leaves_the_last_15_percent_and_a_restore_may_use_it(tmp_path):
+    with contextlib.closing(_season_site(["Show.S01E01.1080p-A"])) as a, contextlib.closing(_season_site(["Show.S01E01.720p-B"])) as b:
+        c = _two_sites(tmp_path, a, b, 1)  # background: int(0.85 * 1) = 0 searches on site two
+        with c.background():
+            got = c.search(title="Show", tvdb_id=5, season=1, episode=1, enough=lambda r: False)
+        assert got.partial and got.failed == 1 and not b.queries and len(got) == 1
+        got = c.search(title="Show", tvdb_id=5, season=1, episode=1, enough=lambda r: False, fresh=True)
+        assert not got.partial and len(b.queries) >= 1  # no flag: the whole budget
+
+
+def test_the_background_flag_stays_on_its_thread_and_ends_with_an_exception(tmp_path):
+    c = nz.NewznabClient([nz.Indexer("one", "http://x.invalid", "k")], state_path=str(tmp_path / "st.json"))
+    seen = []
+    with c.background():
+        t = threading.Thread(target=lambda: seen.append(getattr(c._bg, "on", False)))
+        t.start()
+        t.join()
+        assert getattr(c._bg, "on", False) and seen == [False]
+    with pytest.raises(ValueError), c.background():
+        raise ValueError
+    assert not getattr(c._bg, "on", False)
+
+
+def test_has_room_while_one_site_has_more_than_15_percent(tmp_path):
+    with contextlib.closing(_season_site([])) as a, contextlib.closing(_season_site([])) as b:
+        c = _two_sites(tmp_path, a, b, 10)
+        for _ in range(9):
+            c._take("search", "two", 10, nz.SearchBudgetSpent)
+        assert c.has_room()  # site two has 10 %, site one all of its budget
+        for _ in range(c._budget("search", "one") - 1):
+            c._take("search", "one", 10**9, nz.SearchBudgetSpent)
+        assert not c.has_room()

@@ -248,8 +248,10 @@ def _total(raw: bytes) -> int | None:
     return int(m.group(1)) if m else None
 
 
-def _is_complete(total: int | None, read: int, last_sent: int, limit: int) -> bool:
-    return read >= total if total is not None else last_sent < limit
+def _is_complete(total: int | None, read: int, last_sent: int, limit: int, pages: int = 2) -> bool:
+    if total is not None:  # a total equal to one full page may be the page size, not the count
+        return read >= total and not (pages == 1 and total == limit == read)
+    return last_sent < limit
 
 
 def _too_big(total: int | None, limit: int, maxp: int, waiting: int) -> bool:
@@ -886,6 +888,7 @@ class NewznabClient:
         self._answers: collections.OrderedDict = collections.OrderedDict()  # query -> (time, releases, complete, pages read, total)
         self._last_grab: float | None = None
         self._lock = threading.RLock()
+        self._bg = threading.local()
         self._season_locks: dict = {}  # query -> lock: one thread reads a season, the others take its answer
         self._wall = wall  # the clock that survives a restart (state_path only)
         self._state_path = state_path
@@ -1192,6 +1195,8 @@ class NewznabClient:
 
     def _take(self, kind: str, name: str, budget: int, exc: type[NewznabError]) -> None:
         """Count one request against the rolling window, or raise ``exc``."""
+        if getattr(self._bg, "on", False):
+            budget = int(budget * 0.85)  # background work leaves the last 15 % to plays, repairs, restores, swaps
         with self._sync():
             now = self._clock()
             q = self._spent.setdefault((kind, name), collections.deque())
@@ -1202,15 +1207,26 @@ class NewznabClient:
             q.append(now)
             self._save_state()
 
+    @contextlib.contextmanager
+    def background(self):
+        """Searches and grabs made by this thread inside use 85 % of each site's budget."""
+        before = getattr(self._bg, "on", False)
+        self._bg.on = True
+        try:
+            yield
+        finally:
+            self._bg.on = before
+
     def has_room(self) -> bool:
-        """False once less than 15 % of any indexer's search or grab budget is left in the window: the runner's
-        look-ahead does the demotes' own searches only earlier, so it stops there and leaves that rest
-        to restores and swaps."""
+        """False once every indexer has 15 % or less of its search or grab budget left in the window: the
+        runner's look-ahead stops there. One site with room keeps it going; ``background`` keeps the
+        others' last 15 % for restores and swaps."""
         with self._sync():
             now = self._clock()
-            return all((b := self._budget(k, ix.name)) - sum(1 for t in self._spent.get((k, ix.name), ())
-                                                              if now - t < WINDOW_S) > 0.15 * b
-                       for ix in self.indexers for k in ("search", "grab"))
+            return not self.indexers or any(
+                all((b := self._budget(k, ix.name)) - sum(1 for t in self._spent.get((k, ix.name), ())
+                                                           if now - t < WINDOW_S) > 0.15 * b
+                    for k in ("search", "grab")) for ix in self.indexers)
 
     def kept_json(self, name: str):
         return self._store.kept_json(name)
@@ -1310,7 +1326,7 @@ class NewznabClient:
                        limit: int = 100, query: str | None = None, ages: list | None = None,
                        by_season: int = 0) -> list[Release]:
         """With ``ages`` only the kept answers are read (their ages go in there), the indexer is not asked.
-        ``by_season``: how many episodes of this season wait (3 or more): an episode is read from the
+        ``by_season``: how many episodes of this season wait (6 or more): an episode is read from the
         season's answer (one query for all of them, up to that many pages, at most SEASON_PAGES)
         while that answer is complete."""
         if query:  # a free-text search, no ids: what is filed under the name
@@ -1387,7 +1403,7 @@ class NewznabClient:
                 got = [self._parse_page(ix, page.encode()) for page in pages]
                 total = _total(pages[0].encode()) if got else None
                 return (age, [r for g, _ in got for r in g],
-                        bool(got) and _is_complete(total, sum(n for _, n in got), got[-1][1], limit), len(got), total)
+                        bool(got) and _is_complete(total, sum(n for _, n in got), got[-1][1], limit, len(got)), len(got), total)
         except (ValueError, TypeError, NewznabError):
             pass  # not readable: ask the indexer
         return None
@@ -1468,7 +1484,7 @@ class NewznabClient:
             read += sent
             if not page:
                 total = _total(raw)
-            if total is not None and read >= total:
+            if total is not None and read >= total and not (page == 0 and total == limit == sent):
                 complete = True
                 break
             if sent < limit:  # a short page is the last one; an item that cannot be used still fills it
@@ -1476,7 +1492,7 @@ class NewznabClient:
                 break
             if not page and waiting and _too_big(total, limit, maxp, waiting):
                 break
-        if not out and not (complete and done is not None):  # nothing found may be the site's hiccup: a repair minutes later asks again
+        if not out and not (complete and done is not None and total == 0):  # nothing found may be the site's hiccup: a repair minutes later asks again
             return out
         with self._lock:
             self._answers.pop(key, None)

@@ -358,7 +358,7 @@ def _enough_for(row: dict, ident: dict):
     return enough
 
 
-SEASON_WAITING = 3  # waiting episodes of one season from which one season search serves them all
+SEASON_WAITING = 6  # waiting episodes of one season from which one season search serves them all
 
 
 def _search(indexers, ident: dict, enough=None, fresh: bool = False, season_wait: int = 0):
@@ -1717,7 +1717,17 @@ def hash_local_par2(path: str, size: int, plan: dict, stop=None, sink=None):
     return sha.hexdigest(), "ok"
 
 
-def qualify(row: dict, *, reader, importer, indexers, stat_primary, stat_secondary,
+def qualify(row: dict, **kw) -> QualifyResult:
+    """``_qualify_row``, the look-ahead's and the demotes' own look-ups inside ``indexers.background()``:
+    they leave the last 15 % of each site's budget to restores and swaps."""
+    bg = getattr(kw.get("indexers"), "background", None)
+    if bg is not None and (row.get("ahead") or "season_wait" in row):
+        with bg():
+            return _qualify_row(row, **kw)
+    return _qualify_row(row, **kw)
+
+
+def _qualify_row(row: dict, *, reader, importer, indexers, stat_primary, stat_secondary,
             archive_dir: str, clock=time.time, reads=None, uses_path=None,
             par2: bool = True, full_read: bool = True, stop=None) -> QualifyResult:
     """Run the five steps. Every call records an attempt for the row (so ``oldest_first``

@@ -5772,7 +5772,7 @@ class Runner:
                                  -big[os.path.dirname(r["lib_path"])], os.path.dirname(r["lib_path"])))
         with self.mu:
             self.ahead_ids = [r["id"] for r in todo if r["state"] == "whole"][:AHEAD_FILES]
-            # waiting episodes per show and season: from 3 on one season search answers them all
+            # waiting episodes per show and season: from 6 on one season search answers them all
             self.season_waiting = collections.Counter(
                 (str(r["tvdb_id"]), r["season"]) for r in todo
                 if r["state"] == "whole" and r.get("kind") == "episode" and r.get("tvdb_id") and r.get("season") is not None)
