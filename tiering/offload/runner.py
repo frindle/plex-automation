@@ -87,6 +87,9 @@ PAR2_MISS_DAYS = 7.0  # a row qualify refused with par2_unproven is qualified ag
 PAR2_PROOF = 2  # raised when the proof learns to read more posts: rows an older one refused are asked again at once
 BREAK_WATCH_TTL = 60.0  # the answer of Plex about sessions is kept this long (the daily break only)
 BREAK_WATCH_WAIT = 5.0  # and waited for this long: no answer counts as somebody watching
+EXACT_NAME_TTL = 3600.0  # a looked-up release name, the arr's movie list and the kept torrents' names are read again after this
+EXACT_NIGHTLY = 120  # whole movies the report does not call as-is that a night's gate admits to the live check, largest first (Runner._exact_admit)
+AHEAD_BRAKE = 6  # refusals in a row for missing articles only: the provider is in trouble, not the files
 AHEAD_FILES = 450  # files in line the look-ahead works on: a night's tries (about a minute each, the cap and the pace allow ~8 h of them)
 AHEAD_TTL = 2 * DAY  # a verdict ahead is worked again after this (the search answers are kept 6 days, the NZBs 30)
 NZB_MISS_DAYS = 7.0  # a row the indexers have no exact NZB for (qualify: no_exact_nzb) is searched again after this long, not every night
@@ -538,6 +541,8 @@ class Deps:
     # a night that was not an AltMount incident (qualify.doubt_uploads; a second night's mark
     # strikes the upload). None: AltMount failures never strike anything.
     doubt: Callable | None = None
+    # room() -> bool: every search site has more than 15 % of its search and grab budget left (NewznabClient.has_room)
+    room: Callable | None = None
     # strike(keys) -> int: strike each upload content key at once (qualify.strike_uploads): an upload
     # whose lost articles were rebuilt from its PAR2 is damaged and must not be offloaded again.
     strike: Callable | None = None
@@ -1147,12 +1152,13 @@ def load_deps(cfg: Config, short_lived: bool = False) -> Deps:
         f"{__package__}.wiring:qualify_from_env"
     mod, _, fn = factory.partition(":")
     qualify = getattr(importlib.import_module(mod), fn)()
-    weekly = doubt = strike = None
+    weekly = doubt = strike = room = None
     if not os.environ.get("TIERING_QUALIFY_FACTORY"):  # a custom factory has its own clients
         wiring = importlib.import_module(f"{__package__}.wiring")
         weekly = wiring.weekly_from_env()
         doubt = wiring.doubt_from_env()
         strike = wiring.strike_from_env()
+        room = wiring.room_from_env()
         if cfg.apply:
             # The clients are built on first use, so a dry run starts without Usenet set up.
             # APPLY builds them now: a missing setting stops the start, not the first demote.
@@ -1325,7 +1331,7 @@ def load_deps(cfg: Config, short_lived: bool = False) -> Deps:
                 relink=relink, restore=restore, recheck=recheck, substitute=substitute,
                 prove_backup=prove_backup, hash_resume=hash_resume, swap_recover=swap_recover, settle_plex=settle_plex,
                 settle_arr=settle_arr, original_held=original_held, swap_original=swap_original, fill_marker=fill_marker, grab=grab,
-                id_lock=id_lock, confirm_exact=confirm_exact, doubt=doubt, strike=strike,
+                id_lock=id_lock, confirm_exact=confirm_exact, doubt=doubt, strike=strike, room=room,
                 stat_ids=stat_ids if confirm_exact is not None else None,
                 page_opens=plex_watch.page_opens if weekly is not None else None,
                 rebuild_blockers=stitch.rebuild_blockers if cfg.rebuild_gate else None,
@@ -1458,6 +1464,10 @@ class Runner:
         self._watch_cache: tuple = (None, "")
         self._watch_said = None
         self.kv_mu = threading.Lock()  # _kv_set_copy: snapshot and write in order
+        self.exact_names: dict = {}  # id -> (when, release name or None) of an admitted movie (_exact_row)
+        self.exact_mu = threading.Lock()
+        self.arr_index: tuple = (-1e18, {})  # (when, {share path: (radarr, movie id)})
+        self.tor_index: tuple = (-1e18, {})  # (when, {size: names}) of the kept .torrent files
         self.ahead_ids: list = []  # the next files in line (plan order), for the look-ahead
         self.ahead_hold = 0.0  # the look-ahead asks no indexer before this
         self.ahead_retry: dict = {}  # id -> not before: a file the look-ahead could not settle
@@ -1691,6 +1701,8 @@ class Runner:
                 night["worn"] = [str(x) for x in d["worn"]]
             if isinstance(d.get("prelink"), dict):
                 night["prelink"] = {str(k): str(v) for k, v in d["prelink"].items()}
+            if isinstance(d.get("exact"), list):
+                night["exact"] = [str(x) for x in d["exact"]]
             if isinstance(d.get("indexers_hold"), (int, float)):
                 night["indexers_hold"] = float(d["indexers_hold"])
             return night
@@ -5646,6 +5658,10 @@ class Runner:
         dcands = reqs + [r for r in dcands if r["id"] not in self.req_active]
         if self.classgate and cfg.only_paths and not self.only_blocked:
             self.classgate.refresh()
+            try:
+                self._exact_admit(dcands, now)
+            except Exception as e:  # noqa: BLE001  # the movies the report calls as-is go on
+                log.warning("exact-copy admission failed: %s", type(e).__name__)
         if cfg.only_paths or cfg.only_spec or self.only_blocked:  # before disk, qualify or anything remote: others never offload
             kept = [r for r in dcands if self._may_demote(r)]
             if self.classgate and cfg.only_paths and not self.only_blocked and self._demote_block(now) == "":
@@ -5688,7 +5704,7 @@ class Runner:
         # the same list when demotes may not run: the look-ahead works it (below); a refused file takes no slot
         todo = [r for r in dcands if r["id"] not in waiting and r["id"] not in self.req_active and (
             r["id"] not in tried or (r["state"] == "offloading" and r["id"] in self.resume_ok))
-            and not self._nzb_missed(r["id"], now)]
+            and (r["state"] == "offloading" or not self._nzb_missed(r["id"], now))]  # a resume is not a new search
         rblock = self._demote_block(now, promotes_planned=planned, req=True) if self.req_active else ""
         if rblock != self.last_req_block:
             log.info("requested demotes skipped: %s", rblock) if rblock else log.info("requested demotes may run")
@@ -6196,6 +6212,84 @@ class Runner:
             self._spawn(lambda: self._replace_one(id, "no_exact_nzb"))
         return True
 
+    def _exact_admit(self, dcands, now):
+        """The class gate also lets whole movies the report does not call as-is reach the live check (judged by the
+        same search, NZB and proof as any file): EXACT_NIGHTLY a night, largest first, kept with the night. One that
+        was judged and refused waits out its 7 days (_nzb_missed); one whose class is closed is passed over. None
+        while a search site is at 15 % of its budget or less."""
+        cg = self.classgate
+        n = self._tonight(now)
+        try:
+            room = self.deps.room is None or bool(self.deps.room())
+        except Exception:  # noqa: BLE001  # budget unknown: none admitted
+            room = False
+        ids = n.setdefault("exact", []) if n is not None else []
+        if room and len(ids) < EXACT_NIGHTLY:
+            have = set(ids)
+            new = sorted((r for r in dcands if r.get("kind") == "movie" and r["state"] == "whole" and r["id"] not in have
+                          and r["id"] not in (cg.movies or ()) and r["id"] not in self.req_active and not cg.is_test(r["id"])
+                          and not self._nzb_missed(r["id"], now) and not cg.closed(r)), key=lambda r: -int(r.get("size") or 0))
+            ids.extend(r["id"] for r in new[:EXACT_NIGHTLY - len(ids)])
+            if new:
+                with self.mu:
+                    self._save_night()
+        cg.extra = set(ids) if room else set()
+
+    def _exact_row(self, row):
+        """The row to qualify. An admitted movie (_exact_admit) whose name has no release group gets the name it came
+        under, from Radarr's import history or a kept .torrent of exactly its size (title and year must fit): the
+        exact listing is then found by name. Computed on demand and kept in memory; nothing is written to the row."""
+        from . import qualify as Q
+        if not self.classgate or row.get("kind") != "movie" or row["id"] not in self.classgate.extra \
+                or Q._has_group(Q.release_name_of(row)):
+            return row
+        hit = self.exact_names.get(row["id"])
+        if hit is None or self.clock() - hit[0] > EXACT_NAME_TTL:
+            ident, name, done = Q.identity(row), None, True
+            for look in (self._history_names, self._torrent_names):
+                try:
+                    name = next((c for c in look(row) if Q._has_group(c) and Q._matches(c, ident, strict=True)), None)
+                except Exception as e:  # noqa: BLE001  # an arr or a file in trouble: asked again soon, the row goes on unnamed
+                    log.info("release name lookup failed: %s", type(e).__name__)
+                    done = False
+                if name:
+                    break
+            hit = (self.clock(), name)
+            if done:
+                self.exact_names[row["id"]] = hit
+        return {**row, "release_name": hit[1]} if hit[1] else row
+
+    def _history_names(self, row):
+        """Release names under which Radarr imported this very file (the import event's source title)."""
+        from .register import clean_path
+        arrs = self.deps.arrs() if self.deps.arrs else None
+        if arrs is None or not arrs.radarrs:
+            return []
+        with self.exact_mu:
+            if self.clock() - self.arr_index[0] > EXACT_NAME_TTL:
+                idx = {}
+                for i, c in enumerate(arrs.radarrs):
+                    for m in c.get("/api/v3/movie") or []:
+                        f = m.get("movieFile") if isinstance(m, dict) else None
+                        if f and f.get("path"):
+                            idx[arrs._local(f["path"])] = (i, m["id"])
+                self.arr_index = (self.clock(), idx)
+            hit = self.arr_index[1].get(clean_path(str(row["lib_path"])))
+        if hit is None:
+            return []
+        base = os.path.basename(str(row["lib_path"]))
+        ev = arrs.radarrs[hit[0]].get("/api/v3/history/movie", movieId=hit[1])
+        return [str(e.get("sourceTitle")) for e in ev or [] if isinstance(e, dict) and e.get("sourceTitle")
+                and str(e.get("eventType") or "").lower() in ("downloadfolderimported", "moviefolderimported")
+                and os.path.basename(str((e.get("data") or {}).get("importedPath") or "")) == base]
+
+    def _torrent_names(self, row):
+        with self.exact_mu:
+            if self.clock() - self.tor_index[0] > EXACT_NAME_TTL:
+                cfg = torrent.load_cfg() or torrent.Cfg()
+                self.tor_index = (self.clock(), torrent.kept_names(cfg.torrent_dir))
+            return list(self.tor_index[1].get(int(row.get("size") or 0), ()))
+
     def _par2_missed(self, id, sig, now) -> bool:
         miss = self.par2_miss.get(str(id))  # as _demote_inner asks, with the file's own size and mtime
         return miss is not None and not self.cfg.qualify_full_read and now < miss[0] + PAR2_MISS_DAYS * DAY \
@@ -6254,6 +6348,7 @@ class Runner:
         demote records it, so it is not searched twice; a good or unsure answer only warms the saved
         search answers and the NZB store the demote's own step then finds. Ends on a hold or a stop."""
         db, n, seen, last = self._open(), collections.Counter(), set(), self.clock()
+        pending, streak = [], 0  # refusals for missing articles are recorded only once something else follows them
         try:
             while not self.stop.is_set():
                 now = self.clock()
@@ -6268,20 +6363,39 @@ class Runner:
                 if pick is None:
                     break
                 seen.add(pick[0])
-                n[self._ahead_one(db, *pick, now)] += 1
+                label = self._ahead_one(db, *pick, now, pending)
+                if label == "missing":
+                    streak += 1
+                    if streak >= AHEAD_BRAKE:
+                        log.warning("look-ahead: %d refusals in a row for missing articles: held for an hour, none recorded", streak)
+                        pending.clear()
+                        self.ahead_hold = now + 3600.0
+                        break
+                    continue
+                streak = 0
+                if k := self._ahead_flush(db, pending):
+                    n["refused"] += k
+                n[label] += 1
                 if self.clock() - last >= 3600:
                     log.info("look-ahead: %s", ", ".join(f"{k} {v}" for k, v in sorted(n.items())))
                     n.clear()
                     last = self.clock()
         finally:
-            if n:
+            if k := self._ahead_flush(db, pending):
+                n["refused"] += k
+            if +n:
                 log.info("look-ahead: %s", ", ".join(f"{k} {v}" for k, v in sorted(n.items())))
 
-    def _ahead_one(self, db, id, row, sig, now) -> str:
+    def _ahead_flush(self, db, pending) -> int:
+        done = [self._ahead_record(db, *p) for p in pending]
+        pending.clear()
+        return sum(1 for d in done if d)
+
+    def _ahead_one(self, db, id, row, sig, now, pending=None) -> str:
         """ready, refused, unsure or taken. A refusal is recorded by the demote's own code (_note_par2_miss,
         _note_nzb_miss); a no_exact_nzb that would start a replacement is only kept (see _demote_inner)."""
         try:
-            q = self.deps.qualify({**row, "lib_path": self.disk[id], "ahead": True})
+            q = self.deps.qualify({**self._exact_row(row), "lib_path": self.disk[id], "ahead": True})
         except Exception as e:  # noqa: BLE001  # a site or provider in trouble: not asked again at once
             log.warning("look-ahead: qualify failed: %s", type(e).__name__)
             self.ahead_hold = now + 300.0
@@ -6301,13 +6415,22 @@ class Runner:
                 self.nzb_ahead[str(id)] = [*sig, now] + (["refused"] if held else [])
             self._kv_set_copy(db, "nzb_ahead", self.nzb_ahead)
             return "ready" if q.ok else "unsure"
-        if self._note_par2_miss(db, id, q, bad, now, *sig) | self._note_nzb_miss(db, id, row, q, bad, now):
-            self.state.log_event(db, id, "qualify_failed", {"reasons": reasons, "steps": bad})
+        if pending is not None and reasons in (["nzb_bad"], ["no_exact_nzb"]) \
+                and "missing_segments_primary" in ((bad.get("nzb") or {}).get("struck_why") or ()):
+            pending.append((id, row, q, bad, now, sig))  # recorded when something else follows (see _ahead_batch)
+            return "missing"
+        if self._ahead_record(db, id, row, q, bad, now, sig):
             return "refused"
         self.ahead_retry[id] = now + UNSURE_RETRY  # unsure or an error: nothing recorded
         if any(str(r).endswith("_unsure") for r in reasons):
             self.ahead_hold = now + max(300.0, min(UNSURE_RETRY, getattr(q, "back_in", None) or UNSURE_RETRY))
         return "unsure"
+
+    def _ahead_record(self, db, id, row, q, bad, now, sig) -> bool:
+        if self._note_par2_miss(db, id, q, bad, now, *sig) | self._note_nzb_miss(db, id, row, q, bad, now):
+            self.state.log_event(db, id, "qualify_failed", {"reasons": list(q.reasons), "steps": bad})
+            return True
+        return False
 
     def _over_cap(self, db, id, now, size) -> str:
         """With several workers: "skip" when the row does not fit under the night's cap even alone
@@ -6674,7 +6797,7 @@ class Runner:
                 self.own_read.add(id)
             from . import substitute as sub
             # qualify's read of the file also makes the offload's scan, when nothing about the file or its plan changes
-            q = self.deps.qualify({**row, "lib_path": disk, "bad_sources": st.kv_get(db, f"{sub.BAD_KEY}:{id}"),
+            q = self.deps.qualify({**self._exact_row(row), "lib_path": disk, "bad_sources": st.kv_get(db, f"{sub.BAD_KEY}:{id}"),
                                    "prescan": lambda: ops.prescan_open(id, disk, ls.st_size, head_frac)})
             read = int(getattr(q, "read_bytes", 0) or 0)
             if read:  # a whole-upload read (a download) counts against the night's cap, whatever the verdict

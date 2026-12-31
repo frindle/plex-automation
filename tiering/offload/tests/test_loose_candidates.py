@@ -293,9 +293,10 @@ def test_same_title_guess_needs_the_same_release_group():
     found = rels(("Movie.2020.1080p.WEB-DL-AAA", 1_030_000), ("Movie.2020.1080p.BluRay-BBB", 1_031_000),
                  (OBF, 1_045_000), ("Movie.2020.1080p.BluRay.x264-GRP", 1_100_000))
     assert [r.guid for r in q._find_loose(found, REL, IDENT, LOCAL, limit=10)] == ["g3", "g2"]
-    # a name without a group has no same-title guesses, only obfuscated ones
+    # a name without a group takes the obfuscated ones, then (last tier) a listing of the same kind of source
+    # (the WEB-DL, not the BluRay ones) at 1.00 to 1.12 times its size
     assert [r.guid for r in q._find_loose(found, "Movie.2020.1080p.WEB-DL", IDENT, LOCAL,
-                                          limit=10)] == ["g2"]
+                                          limit=10)] == ["g2", "g0"]
 
 
 def test_true_upload_is_not_shadowed_by_other_encodes(tmp_path):

@@ -166,6 +166,15 @@ def doubt_from_env(env=None):
     return run
 
 
+def room_from_env(env=None):
+    """``room() -> bool``: no search site is at 15 % or less of its search or grab budget (``NewznabClient.has_room``)."""
+    e = dict(os.environ if env is None else env)
+
+    def run():
+        return getattr(clients(e).indexers, "has_room", lambda: True)()
+    return run
+
+
 def strike_from_env(env=None):
     """``strike(keys) -> int``: ``qualify.strike_uploads`` on the shared indexer client, for uploads
     that had to be repaired from their PAR2. Nothing is built until the first call."""

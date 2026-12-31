@@ -1551,12 +1551,16 @@ class _Gate:
     """classgate.ClassGate as the pass uses it: admits `yes`, notes what it is given to work out."""
     def __init__(self, *yes):
         self.yes, self.asked = yes, []
+        self.movies, self.extra, self.is_test = set(), set(), lambda id: False
 
     def refresh(self):
         pass
 
     def ok(self, row):
         return row["id"] in self.yes
+
+    def closed(self, row):
+        return False
 
     def fill_bg(self, rows):
         self.asked.append([r["id"] for r in rows])
