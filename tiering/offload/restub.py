@@ -31,7 +31,7 @@ import time
 
 import blake3
 
-from . import livestitch, ops, paths, usenet_read
+from . import livestitch, ops, paths, usenet_read, windows
 from . import state as st
 
 log = logging.getLogger("tiering.restub")
@@ -519,6 +519,7 @@ def _report(s) -> None:
 
 
 def main(argv=None, env=None, reader=None) -> int:
+    windows.install(env)  # it does not read the runner's settings
     argv = list(sys.argv[1:] if argv is None else argv)
     if argv and argv[0] == "restub":
         argv = argv[1:]

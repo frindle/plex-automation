@@ -39,7 +39,7 @@ from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Callable
 
-from . import alerting, backups, bgreads, classgate, escalate, fmtwatch, hotset, needs, ops, paths, plex_watch, plexdone, stitch, subkeep, torrent
+from . import alerting, backups, bgreads, classgate, escalate, fmtwatch, hotset, needs, ops, paths, plex_watch, plexdone, stitch, subkeep, torrent, windows
 
 log = logging.getLogger("tiering.runner")
 
@@ -334,6 +334,7 @@ class Config:
     @classmethod
     def from_env(cls, env=None) -> "Config":
         e = os.environ if env is None else env
+        windows.install(e)  # here, so that jobs beside the runner are covered too; empty setting: off
         db = e.get("TIERING_DB", "")
         if not db:
             raise ValueError("TIERING_DB must be set")

@@ -104,6 +104,9 @@ services:
       TIERING_AUTO_RESTORE: "${TIERING_AUTO_RESTORE:-0}"
       # Every name must be visible from the container or nothing is demoted.
       TIERING_PROC_CANARY: "${TIERING_PROC_CANARY:-Plex Media Serv,shfs}"
+      # Our own opens of library folders, one line each, for the glacier mover to ignore (its wake log
+      # cannot tell them from plays). Same folder as the mover's mover-windows.tsv; set empty = off.
+      TIERING_OFFLOAD_WINDOWS: "${TIERING_OFFLOAD_WINDOWS-/mnt/cache/appdata/glacier-wake/data/offload-windows.tsv}"
       TIERING_PATH_MAP: "${TIERING_PATH_MAP:?set TIERING_PATH_MAP in .env}"
       TIERING_ARR_PATH_MAP: "${TIERING_ARR_PATH_MAP:-}"
       TIERING_GATE_PATH_MAP: "${TIERING_GATE_PATH_MAP:?set TIERING_GATE_PATH_MAP in .env}"
