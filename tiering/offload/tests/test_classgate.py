@@ -117,6 +117,33 @@ def test_fill_counts_failures_and_caches_them(tmp_path, monkeypatch):
     assert len(calls) == 3  # the two failed ones are not probed again
 
 
+def _unclassed(tmp_path, name):
+    g = tmp_path / name
+    g.write_bytes(b"y" * 10)
+    return {"id": 2, "kind": "episode", "state": "whole", "lib_path": str(g)}
+
+
+def test_a_file_with_no_entry_is_classed_before_others_are_gated_again(tmp_path, monkeypatch):
+    cg, row, f = make(tmp_path, entry=lambda e: [*e[:4], "another deploy", None, 0.0], kind="episode")
+    new, calls = _unclassed(tmp_path, "b.mkv"), []
+    monkeypatch.setattr(classgate, "facts", lambda p: calls.append(p) or (CLS, []))
+    monkeypatch.setattr(classgate, "rebuild_why", lambda p, c: None)
+    assert cg.fill([row, new], limit=1) == 1 and calls == [new["lib_path"]]
+    # movies stay first: a movie is gated again before an episode gets its class
+    assert cg.fill([_unclassed(tmp_path, "c.mkv"), {**row, "kind": "movie"}], limit=1) == 1
+    assert len(calls) == 1 and cg.cache[str(f)][4] == cg.gate
+
+
+def test_a_closed_gate_still_classes_a_file_and_leaves_the_rebuild_gate_for_later(tmp_path, monkeypatch):
+    cg, _, _ = make(tmp_path, allowed={"classes": [CLS], "gate": "another deploy"})
+    new, gated = _unclassed(tmp_path, "b.mkv"), []
+    monkeypatch.setattr(classgate, "facts", lambda p: (CLS, []))
+    monkeypatch.setattr(classgate, "rebuild_why", lambda p, c: gated.append(p))
+    assert cg.fill([new]) == 1 and cg.cache[new["lib_path"]][2:6] == [CLS, [], None, None] and not gated
+    cg.refresh()
+    assert not cg.ok(new)
+
+
 def test_new_entry_waits_one_settle_window(tmp_path):
     now = [1000.0]
     cg, row, _ = make(tmp_path, entry=lambda e: [*e[:6], 1000.0])
