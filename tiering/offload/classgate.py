@@ -205,11 +205,12 @@ class ClassGate:
                     or formats.audio_why(e[3], formats.PROVEN.get(e[2], []) + self.allowed["audio_class"].get(e[2], [])))
 
     def fill(self, rows, limit=2):
-        """Work out the class (and the rebuild gate for an allowed class) of up to `limit` files."""
-        if not self.allowed or not self.allowed["classes"]:
-            return 0
+        """Work out the class (and the rebuild gate for an allowed class) of up to `limit` files. A file with no
+        entry goes before the ones a deploy only has to gate again, and gets its class while the gate is closed too."""
+        ok = self.allowed["classes"] if self.allowed else set()
         done = 0
-        rows = [(r, p) for r in sorted(rows, key=lambda r: r.get("kind") != "movie") if (p := self._path(r))]
+        rows = [(r, p) for r in rows if (p := self._path(r))]
+        rows.sort(key=lambda x: (x[0].get("kind") != "movie", x[1] in self.cache))
         for row, path in rows:
             if self.clock() < self.retry.get(path, 0):
                 continue
@@ -222,7 +223,7 @@ class ClassGate:
             # a TrueHD entry without its channel count or a DTS one without its profile (an older one, or a job's) is worked out again
             fresh = (e and e[0] == st.st_size and e[1] == st.st_mtime_ns
                      and ["truehd", None] not in e[3] and ["dts", None] not in e[3])
-            if fresh and (e[2] not in self.allowed["classes"] or (e[4] == self.gate and len(e) > 6)):
+            if fresh and (e[2] not in ok or (e[4] == self.gate and len(e) > 6)):
                 continue
             if self.is_test(row["id"]):
                 continue
@@ -232,7 +233,7 @@ class ClassGate:
                     r = facts(path)
                     e = self.cache[path] = ([st.st_size, st.st_mtime_ns, r[0], r[1], None, None, self.clock()] if r else
                                             [st.st_size, st.st_mtime_ns, "none", [], None, "no class", self.clock()])
-                if e[2] in self.allowed["classes"]:
+                if e[2] in ok:
                     why = rebuild_why(path, e[2])
                     if why and why.startswith(BUSY):
                         raise OSError(why)
