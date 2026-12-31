@@ -14,7 +14,7 @@ sys.path.insert(0, os.path.join(HERE, "..", ".."))
 from test_classgate import make  # noqa: E402
 from test_loose_candidates import setup_loose  # noqa: E402
 from test_qualify import World as QWorld  # noqa: E402
-from test_runner import GB, NIGHT, World  # noqa: E402
+from test_runner import GB, NIGHT, Q, World  # noqa: E402
 
 from tiering.offload import newznab as nz  # noqa: E402
 from tiering.offload import qualify as q  # noqa: E402
@@ -78,14 +78,14 @@ def _w(tmp_path, monkeypatch, gate=None, **kw):
     return w
 
 
-def test_a_night_admits_the_120_largest_and_no_more(tmp_path, monkeypatch):
+def test_a_night_admits_the_largest_EXACT_NIGHTLY_and_no_more(tmp_path, monkeypatch):
     w = _w(tmp_path, monkeypatch)
-    rows = [movie(i) for i in range(1, 131)]
+    rows = [movie(i) for i in range(1, runner.EXACT_NIGHTLY + 11)]
     w.runner._exact_admit(rows, NIGHT)
     assert w.runner.classgate.extra == {r["id"] for r in rows[10:]}
     w.runner._exact_admit(rows + [movie(500)], NIGHT + 60)  # a bigger one arrives: tonight's number is spent
     assert len(w.runner.classgate.extra) == runner.EXACT_NIGHTLY and "m500" not in w.runner.classgate.extra
-    assert w.runner._load_night()["exact"] == [r["id"] for r in sorted(rows, key=lambda r: -r["size"])[:120]]
+    assert w.runner._load_night()["exact"] == [r["id"] for r in sorted(rows, key=lambda r: -r["size"])[:runner.EXACT_NIGHTLY]]
     w.runner._exact_admit(rows, NIGHT + DAY)  # the next night
     assert len(w.runner.classgate.extra) == runner.EXACT_NIGHTLY
 
@@ -385,3 +385,53 @@ def test_qualify_takes_the_same_upload_under_another_readable_name_and_the_hash_
         assert r.ok and r.steps["nzb"]["via"] == "loose", r.reasons
     finally:
         w.close()
+
+
+# ---------------------------------------------------------------- more names, tried in turn
+
+def _ev(kind, source=None, **data):
+    return {"eventType": kind, "sourceTitle": source, "data": data}
+
+
+def _many(w):
+    row = _named(w)
+    base = "/x/" + os.path.basename(row["lib_path"])
+    size = row["size"]
+    c = Radarr(row["lib_path"], [
+        _ev("grabbed", "Movie.2020.1080p.WEB-DL.x264-FAR", size=int(size * 1.14)),
+        _ev("grabbed", "Movie.2020.1080p.WEB-DL.x264-NEAR", size=int(size * 1.01)),
+        _ev("grabbed", "Movie.2020.1080p.WEB-DL.x264-TOOBIG", size=int(size * 1.5)),
+        _ev("movieFileRenamed", fileId=55, sourceRelativePath="Movie.2020.1080p.BluRay.x264-RENAMED/Movie.2020.1080p.BluRay.x264-RENAMED.mkv"),
+        _ev("movieFileRenamed", fileId=99, sourceRelativePath="Movie.2020.1080p.BluRay.x264-OTHERFILE.mkv"),
+        _ev("downloadFolderImported", "Movie.2020.1080p.BluRay.x264-BYID", importedPath=base, fileId=55)])
+    _arrs(w, c)
+    return row
+
+
+def test_the_names_come_in_order_import_rename_grab_nearest_size_first_at_most_three(tmp_path, monkeypatch):
+    w = _w(tmp_path, monkeypatch)
+    row = _many(w)
+    assert w.runner._exact_names(row) == ["Movie.2020.1080p.BluRay.x264-BYID", "Movie.2020.1080p.BluRay.x264-RENAMED",
+                                          "Movie.2020.1080p.WEB-DL.x264-NEAR"]
+    monkeypatch.setattr(sys.modules[type(w.runner).__module__], "EXACT_NAMES", 5)
+    w.runner.exact_names.clear()
+    assert w.runner._exact_names(row)[3:] == ["Movie.2020.1080p.WEB-DL.x264-FAR"], "too big a grab and another file's rename are left out"
+
+
+def test_the_next_name_gets_its_turn_the_same_night_and_the_first_exact_copy_ends_it(tmp_path, monkeypatch):
+    w = _w(tmp_path, monkeypatch)
+    row = _many(w)
+    asked = []
+
+    def qual(r):
+        asked.append(r["release_name"])
+        return Q(r["release_name"].endswith("RENAMED"), [] if r["release_name"].endswith("RENAMED") else ["no_exact_nzb"])
+    w.runner.deps.qualify = qual
+    assert w.runner._qualify_named(row, {"ahead": True}).ok
+    assert [a.split("-")[-1] for a in asked] == ["BYID", "RENAMED"]
+    asked.clear()
+    w.runner.deps.qualify = lambda r: (asked.append(1), Q(False, ["nzb_unsure"]))[1]  # not a miss: no other name
+    assert w.runner._qualify_named(row, {}).reasons == ["nzb_unsure"] and len(asked) == 1
+    asked.clear()
+    w.runner.deps.qualify = lambda r: (asked.append(1), Q(False, ["no_exact_nzb"]))[1]
+    assert w.runner._qualify_named(row, {}).reasons == ["no_exact_nzb"] and len(asked) == 3

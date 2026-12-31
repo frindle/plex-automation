@@ -241,5 +241,5 @@ class ClassGate:
     def fill_bg(self, rows):
         """fill() off the pass thread, one at a time: ffprobe and the rebuild gate read files for a while."""
         if not (self._bg and self._bg.is_alive()):
-            self._bg = threading.Thread(target=self.fill, args=(list(rows),), daemon=True)
+            self._bg = threading.Thread(target=self.fill, args=(list(rows), 20), daemon=True)
             self._bg.start()
