@@ -3133,6 +3133,17 @@ def test_gpu_open_test_uploads_the_format_for_qsv(monkeypatch):
     assert "format=p010le,hwupload,hwmap=derive_device=qsv,format=qsv" in cmds[0] and "-pix_fmt" not in cmds[0]
 
 
+def test_join_why_takes_a_non_idr_i_only_where_a_plan_may_end_at_one(monkeypatch):
+    i = st.length_prefixed([RECOVERY_SEI, _i_slice(5, 20)], 4)
+    m = SimpleNamespace(end=9, tracks={1: {"number": 1, "type": 1, "codec": AVC, "private": b""}},
+                        clusters=lambda lo, hi, strict: iter([(lo, hi, 0, [(1, 0, True, i, 0)])]))
+    monkeypatch.setattr(st, "parse_cp", lambda codec, private: {"nal_len": 4, "nals": []})
+    monkeypatch.setattr(st, "h264_ctx", lambda nals, d0, nal_len: {"sps": H264_SPS, "pps": H264_PPS})
+    assert "not an IDR" in st.join_why(m, 0) and st.join_why(m, 0, og=True) is None
+    i = st.length_prefixed([_i_slice(5, 20)], 4)  # no recovery point: no plan can end here
+    assert "recovery point" in st.join_why(m, 0, og=True)
+
+
 @pytest.mark.parametrize("nal_type,joinable", [(5, True), (1, False)])
 def test_join_why_reads_the_first_picture_of_the_cue_cluster(tmp_path, nal_type, joinable):
     p = str(tmp_path / "j.mkv")

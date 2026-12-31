@@ -1117,18 +1117,36 @@ class Rescue:
                     dead.add(k)
         return dead
 
+    def _next_end(self, job):
+        """(byte, time) of the video cue a stretch that cannot end at B ends at next, or None: the first within WIDEN_S
+        whose picture is not local yet or can be joined. A refused end costs a plan, and a viewer waits (12-31: 15 of
+        them, 197 s). None can be joined, or they cannot be read: the next cue, as the plan has the last word."""
+        cues = sorted((p, t) for t, p in self._cues if p > job["B"])
+        tb0 = job.get("tb0", job["t"][1])  # WIDEN_S counts from the first end, not from the last widening
+        near = [c for c in cues if c[1] * self._scale / 1e9 - tb0 <= WIDEN_S]
+        try:
+            m = sx.open_layout(self.stub)
+            try:
+                for c, after in zip(near, [*cues[1:], (self.size, 0)]):
+                    if not self._middle_chunks(c[0], after[0]) <= self._local or not sx.join_why(m, c[0], og=True):
+                        return c
+            finally:
+                m.f.close()
+        except Exception as e:  # noqa: BLE001  # only a short cut: the plan refuses what it cannot join
+            log.info("live stitch of %s: the ends after %d are tried one by one (%s)", self.id[:8], job["B"], type(e).__name__)
+        return near[0] if near else None
+
     def _widen(self, job) -> bool:
-        """The picture at the end of the stretch cannot be joined: B moves to the next video cue, at
+        """The picture at the end of the stretch cannot be joined: B moves to a later video cue (_next_end), at
         most WIDEN_S on (its extra frames are rebuilt too), the stretch waits for the chunks around it
         again, and a stretch it now touches joins it. False: none is left, the refusal stands."""
+        nxt = self._next_end(job)
         with self._cv:
             if job["state"] != "planning" or job.get("built") or self._stop.is_set():
                 return False
-            nxt = min(((p, t) for t, p in self._cues if p > job["B"]), default=None)
-            tb0 = job.get("tb0", job["t"][1])  # WIDEN_S counts from the first end, not from the last widening
             # B may move into the local tail: its bytes are on disk, and the patch at B already lands there
             # when B is the tail seam (a whole-loss stretch of an open-GOP file ends at a non-IDR there)
-            if nxt is None or nxt[1] * self._scale / 1e9 - tb0 > WIDEN_S:
+            if nxt is None:
                 return False
             A, B, dead, group = job["A"], nxt[0], set(job["dead"]), []
             while True:
@@ -1142,7 +1160,7 @@ class Rescue:
                 A, B = min([A] + [j["A"] for j in more]), max([B] + [j["B"] for j in more])
                 for j in more:
                     dead |= j["dead"]
-            new["dead"], new["tb0"] = dead, tb0
+            new["dead"], new["tb0"] = dead, job.get("tb0", job["t"][1])
             _carry_fit(new, [job])
             self._jobs = [j for j in self._jobs if j is not job and not _among(j, group)] + [new]
             log.info("live stitch of %s: the picture at %d cannot be joined; the stretch ends at %d", self.id[:8],
