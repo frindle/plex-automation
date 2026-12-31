@@ -259,8 +259,10 @@ def test_pick_stub_root_expands_each_call_and_refuses_bad_rule(mnt, monkeypatch)
     assert got == "" and "bad TIERFS_STUB_ROOTS" in why
 
 
-def test_runner_config_expands_once_makes_stubs_only_on_library_disks_and_fails_on_nothing(mnt, tmp_path):
+def test_runner_config_expands_once_makes_stubs_only_on_library_disks_and_fails_on_nothing(mnt, tmp_path, caplog):
     from tiering.offload import runner
+    caplog.set_level("INFO")
+    open(f"{mnt}/disk1/.stubs", "w").close()  # stands for a disk that refuses the folder: the others go on
     os.rmdir(f"{mnt}/disk10/data/Media")
     ev = tmp_path / "ev"
     ev.mkdir()
@@ -271,7 +273,10 @@ def test_runner_config_expands_once_makes_stubs_only_on_library_disks_and_fails_
     cfg = runner.Config.from_env(env)
     assert [d for _s, d in cfg.path_map] == [f"{mnt}/disk1/data/Media", f"{mnt}/disk2/data/Media"]
     assert cfg.stub_roots == ",".join(f"{mnt}/disk{n}/.stubs" for n in (1, 2, 10))
-    assert os.path.isdir(f"{mnt}/disk1/.stubs") and os.path.isdir(f"{mnt}/disk2/.stubs")
+    assert os.path.isdir(f"{mnt}/disk2/.stubs")
+    said = [r.getMessage() for r in caplog.records if r.getMessage().startswith("config:")]
+    assert said == [f"config: no stub folder {mnt}/disk1/.stubs (FileExistsError)",
+                    f"config: the disk rule found the library on {mnt}/disk1/data/Media, {mnt}/disk2/data/Media"]
     assert not os.path.exists(f"{mnt}/disk10/.stubs")  # no library there: nothing is written to it
     with pytest.raises(ValueError):
         runner.Config.from_env({**env, "TIERING_PATH_MAP": f"/data={mnt}/disk*/nowhere"})

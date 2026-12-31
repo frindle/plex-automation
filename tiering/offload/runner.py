@@ -364,9 +364,8 @@ class Config:
             raise ValueError(
                 "TIERING_APPLY=1 needs TIERING_GATE_PATH_MAP (runner paths to the torrent "
                 "client's /data paths). Without it the glacier gate reads every file as free")
-        # a /disk* rule expands once here (an array disk is added with the array stopped, so the
-        # container restarts); the same list is what tierfs expands, and a stub folder is made on
-        # each expanded disk that carries the library
+        # shortcut: a /disk* rule expands once here; a disk that gets the library folder later is seen after
+        # the next restart. A stub folder is made on each expanded disk that carries the library
         stub_roots = ",".join(paths.stub_roots(e.get("TIERFS_STUB_ROOTS", "")))
         if apply and not stub_roots:
             raise ValueError(
@@ -376,7 +375,11 @@ class Config:
         if apply and "*" in e.get("TIERFS_STUB_ROOTS", ""):
             for r in stub_roots.split(","):  # 0755, the runner's own user (root in the container)
                 if any(paths._under(disk, os.path.dirname(r)) for _s, disk in path_map):
-                    os.makedirs(r, mode=0o755, exist_ok=True)
+                    try:
+                        os.makedirs(r, mode=0o755, exist_ok=True)
+                    except OSError as x:  # full or read-only: `_pick_stub_root` refuses its files, the other disks go on
+                        log.warning("config: no stub folder %s (%s)", r, type(x).__name__)
+            log.info("config: the disk rule found the library on %s", ", ".join(d for _s, d in path_map))
         if apply:
             for var in ("TIERFS_EVENTS", "TIERFS_MOUNT", "TIERFS_MANIFESTS"):
                 if not e.get(var):
