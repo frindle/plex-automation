@@ -35,7 +35,7 @@ import traceback
 from collections import deque
 import dataclasses
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Callable
 
@@ -89,6 +89,7 @@ BREAK_WATCH_TTL = 60.0  # the answer of Plex about sessions is kept this long (t
 BREAK_WATCH_WAIT = 5.0  # and waited for this long: no answer counts as somebody watching
 EXACT_NAME_TTL = 3600.0  # a looked-up release name, the arr's movie list and the kept torrents' names are read again after this
 TWIN_TORRENTS = "/state/reach-scan/twin-torrents"  # the reach scan's kept .torrent files (names read only)
+NAMES_FROM = datetime(2026, 12, 31, 5, tzinfo=timezone.utc).timestamp()  # when the release names went live (_load_persisted)
 EXACT_NAMES = 3  # names tried for one movie in a night (_qualify_named)
 EXACT_NIGHTLY = 400  # whole movies the report does not call as-is that a night's gate admits to the live check, largest first (Runner._exact_admit)
 AHEAD_BRAKE = 6  # refusals in a row for missing articles only: the provider is in trouble, not the files
@@ -1877,6 +1878,16 @@ class Runner:
         self.damaged = {str(k): list(v) for k, v in (self._kv_get(db, "local_damaged", {}) or {}).items()}
         self.nzb_miss = {str(k): float(v) for k, v in (self._kv_get(db, "nzb_miss", {}) or {}).items()}
         self.nzb_ahead = {str(k): list(v) for k, v in (self._kv_get(db, "nzb_ahead", {}) or {}).items()}
+        # A movie's miss from before the release names existed (NAMES_FROM) was recorded without one: it does not count
+        # once (its kept "refused" verdict neither). Written back, so a restart finds nothing to drop. shortcut: delete
+        # this block and NAMES_FROM a week after the deploy, when every such miss has run out anyway.
+        old = [k for k, t in self.nzb_miss.items() if t < NAMES_FROM and (r := self.state.get(db, k)) and r.get("kind") == "movie"]
+        if old:
+            for k in old:
+                self.nzb_miss.pop(k)
+                self.nzb_ahead.pop(k, None)
+            self._kv_set_copy(db, "nzb_miss", self.nzb_miss)
+            self._kv_set_copy(db, "nzb_ahead", self.nzb_ahead)
 
     def _demote_block(self, now, promotes_planned: bool = False, own=None, others: bool = True, req: bool = False) -> str:
         """Why demotes may not run right now, or "" when they may. promotes_planned:
