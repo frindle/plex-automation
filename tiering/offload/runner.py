@@ -89,7 +89,8 @@ BREAK_WATCH_TTL = 60.0  # the answer of Plex about sessions is kept this long (t
 BREAK_WATCH_WAIT = 5.0  # and waited for this long: no answer counts as somebody watching
 EXACT_NAME_TTL = 3600.0  # a looked-up release name, the arr's movie list and the kept torrents' names are read again after this
 TWIN_TORRENTS = "/state/reach-scan/twin-torrents"  # the reach scan's kept .torrent files (names read only)
-EXACT_NIGHTLY = 120  # whole movies the report does not call as-is that a night's gate admits to the live check, largest first (Runner._exact_admit)
+EXACT_NAMES = 3  # names tried for one movie in a night (_qualify_named)
+EXACT_NIGHTLY = 400  # whole movies the report does not call as-is that a night's gate admits to the live check, largest first (Runner._exact_admit)
 AHEAD_BRAKE = 6  # refusals in a row for missing articles only: the provider is in trouble, not the files
 AHEAD_FILES = 450  # files in line the look-ahead works on: a night's tries (about a minute each, the cap and the pace allow ~8 h of them)
 AHEAD_TTL = 2 * DAY  # a verdict ahead is worked again after this (the search answers are kept 6 days, the NZBs 30)
@@ -6236,36 +6237,58 @@ class Runner:
                     self._save_night()
         cg.extra = set(ids) if room else set()
 
-    def _exact_row(self, row):
-        """The row to qualify. An admitted movie (_exact_admit) whose name has no release group gets the name it came
-        under, from Radarr's import history or a kept .torrent of exactly its size (title and year must fit): the
-        exact listing is then found by name. Computed on demand and kept in memory; nothing is written to the row."""
+    def _exact_names(self, row) -> list:
+        """The names an admitted movie whose own has no release group may have been released under (at most
+        EXACT_NAMES, each with a group and fitting title and year), best first: the movie file's own record, Radarr's
+        import event of this file, a kept .torrent of exactly its size, the name before a rename, a grab of about its
+        size. Computed on demand and kept in memory; nothing is written to the row."""
         from . import qualify as Q
         if not self.classgate or row.get("kind") != "movie" or row["id"] not in self.classgate.extra \
                 or Q._has_group(Q.release_name_of(row)):
-            return row
+            return []
         hit = self.exact_names.get(row["id"])
         if hit is None or self.clock() - hit[0] > EXACT_NAME_TTL:
-            ident, name, done = Q.identity(row), None, True
-            for look in (self._history_names, self._torrent_names):
-                try:
-                    name = next((c for c in look(row) if Q._has_group(c) and Q._matches(c, ident, strict=True)), None)
-                except Exception as e:  # noqa: BLE001  # an arr or a file in trouble: asked again soon, the row goes on unnamed
-                    log.info("release name lookup failed: %s", type(e).__name__)
-                    done = False
-                if name:
-                    break
-            hit = (self.clock(), name)
+            ident, names, done = Q.identity(row), [], True
+            try:
+                first, later = self._history_names(row)
+            except Exception as e:  # noqa: BLE001  # an arr in trouble: asked again soon, the row goes on unnamed
+                log.info("release name lookup failed: %s", type(e).__name__)
+                first, later, done = [], [], False
+            try:
+                mid = self._torrent_names(row)
+            except Exception as e:  # noqa: BLE001
+                log.info("release name lookup failed: %s", type(e).__name__)
+                mid, done = [], False
+            for c in (*first, *mid, *later):
+                if c not in names and Q._has_group(c) and Q._matches(c, ident, strict=True):
+                    names.append(c)
+            hit = (self.clock(), names[:EXACT_NAMES])
             if done:
                 self.exact_names[row["id"]] = hit
-        return {**row, "release_name": hit[1]} if hit[1] else row
+        return hit[1]
+
+    def _exact_row(self, row):
+        names = self._exact_names(row)
+        return {**row, "release_name": names[0]} if names else row
+
+    def _qualify_named(self, row, extra):
+        """qualify(row + extra), under each name of an admitted movie in turn while it finds no exact copy
+        (no_exact_nzb only): the next name gets its turn the same night instead of a 7-day miss."""
+        names = self._exact_names(row) or [None]
+        for name in names:
+            q = self.deps.qualify({**row, **({"release_name": name} if name else {}), **extra})
+            if q.ok or list(q.reasons) != ["no_exact_nzb"] or self.stop.is_set():
+                break
+        return q
 
     def _history_names(self, row):
-        """Release names under which Radarr imported this very file (the import event's source title)."""
+        """(names before the torrents', names after them) from the arr: the file record's own sceneName and
+        originalFilePath, and from one history call the import event of this very file (by file id where the event
+        says one, else by base name); then the names before a rename and the grabs of about its size."""
         from .register import clean_path
         arrs = self.deps.arrs() if self.deps.arrs else None
         if arrs is None or not arrs.radarrs:
-            return []
+            return [], []
         with self.exact_mu:
             if self.clock() - self.arr_index[0] > EXACT_NAME_TTL:
                 idx = {}
@@ -6277,20 +6300,31 @@ class Runner:
                 self.arr_index = (self.clock(), idx)
             hit = self.arr_index[1].get(clean_path(str(row["lib_path"])))
         if hit is None:
-            return []
+            return [], []
         from . import qualify as Q
         ident, orig = Q.identity(row), str(hit[4] or "").replace("\\", "/")
         own = [str(hit[3] or ""), *((os.path.splitext(os.path.basename(orig))[0], os.path.basename(os.path.dirname(orig))) if orig else ())]
         if good := [c for c in own if Q._has_group(c) and Q._matches(c, ident, strict=True)]:
-            return good  # the file record itself says it: no history call
-        base = os.path.basename(str(row["lib_path"]))
-        ev = arrs.radarrs[hit[0]].get("/api/v3/history/movie", movieId=hit[1])
-        # the event of this very file: by its file id where the event says one, else by the name it was imported under
-        return [str(e.get("sourceTitle")) for e in ev or [] if isinstance(e, dict) and e.get("sourceTitle")
-                and str(e.get("eventType") or "").lower() in ("downloadfolderimported", "moviefolderimported")
-                and ((e.get("data") or {}).get("fileId") not in (None, "") and str((e["data"]).get("fileId")) == str(hit[2])
-                     or (e.get("data") or {}).get("fileId") in (None, "")
-                     and os.path.basename(str((e.get("data") or {}).get("importedPath") or "")) == base)]
+            return good, []  # the file record itself says it: no history call
+        base, size = os.path.basename(str(row["lib_path"])), int(row.get("size") or 0)
+        ev = [e for e in arrs.radarrs[hit[0]].get("/api/v3/history/movie", movieId=hit[1]) or [] if isinstance(e, dict)]
+        kind = lambda e: str(e.get("eventType") or "").lower()  # noqa: E731
+        data = lambda e: e["data"] if isinstance(e.get("data"), dict) else {}  # noqa: E731
+        mine = lambda e: data(e).get("fileId") in (None, "") or str(data(e)["fileId"]) == str(hit[2])  # noqa: E731
+        by_id = [e for e in ev if kind(e) in ("downloadfolderimported", "moviefolderimported")
+                 and data(e).get("fileId") not in (None, "") and str(data(e)["fileId"]) == str(hit[2])]
+        by_base = [e for e in ev if kind(e) in ("downloadfolderimported", "moviefolderimported")
+                   and data(e).get("fileId") in (None, "") and os.path.basename(str(data(e).get("importedPath") or "")) == base]
+        first = [str(e["sourceTitle"]) for e in by_id + by_base if e.get("sourceTitle")]
+        before = []  # a rename's old name: its file stem, then its folder
+        for e in ev:
+            if kind(e) == "moviefilerenamed" and mine(e):
+                src = str(data(e).get("sourceRelativePath") or data(e).get("sourcePath") or "").replace("\\", "/")
+                before += [os.path.splitext(os.path.basename(src))[0], os.path.basename(os.path.dirname(src))] if src else []
+        grabs = sorted((abs(int(data(e)["size"]) / size - 1), str(e["sourceTitle"])) for e in ev
+                       if kind(e) == "grabbed" and e.get("sourceTitle") and str(data(e).get("size") or "").isdigit() and size
+                       and .98 <= int(data(e)["size"]) / size <= 1.15)
+        return first, before + [t for _, t in grabs]
 
     def _torrent_names(self, row):
         with self.exact_mu:
@@ -6408,7 +6442,7 @@ class Runner:
         """ready, refused, unsure or taken. A refusal is recorded by the demote's own code (_note_par2_miss,
         _note_nzb_miss); a no_exact_nzb that would start a replacement is only kept (see _demote_inner)."""
         try:
-            q = self.deps.qualify({**self._exact_row(row), "lib_path": self.disk[id], "ahead": True})
+            q = self._qualify_named(row, {"lib_path": self.disk[id], "ahead": True})
         except Exception as e:  # noqa: BLE001  # a site or provider in trouble: not asked again at once
             log.warning("look-ahead: qualify failed: %s", type(e).__name__)
             self.ahead_hold = now + 300.0
@@ -6810,8 +6844,8 @@ class Runner:
                 self.own_read.add(id)
             from . import substitute as sub
             # qualify's read of the file also makes the offload's scan, when nothing about the file or its plan changes
-            q = self.deps.qualify({**self._exact_row(row), "lib_path": disk, "bad_sources": st.kv_get(db, f"{sub.BAD_KEY}:{id}"),
-                                   "prescan": lambda: ops.prescan_open(id, disk, ls.st_size, head_frac)})
+            q = self._qualify_named(row, {"lib_path": disk, "bad_sources": st.kv_get(db, f"{sub.BAD_KEY}:{id}"),
+                                          "prescan": lambda: ops.prescan_open(id, disk, ls.st_size, head_frac)})
             read = int(getattr(q, "read_bytes", 0) or 0)
             if read:  # a whole-upload read (a download) counts against the night's cap, whatever the verdict
                 with self.mu:
