@@ -511,7 +511,7 @@ def test_demote_skips_gate_nlink_qualify_never_and_wanted(w):
     w.row("link", 2, p, "whole")
     os.link(p, p + ".other")
     w.run()
-    assert "link" not in w.ops("demote")
+    assert "link" not in w.ops("demote") and "link" in w.runner.two_names and "gate" not in w.runner.two_names
     w.qualify_ok = False
     w.run()
     assert w.ops("demote") == []
