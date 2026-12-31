@@ -7476,7 +7476,7 @@ def _plan(a, rep, work, beside, due):
     if kept_lead and not why_b and min(kept_lead) < target[-1]:
         why_b = "leading pictures after the gap display between rebuilt ones"
     N = len(target)
-    if long_gap or getattr(a, "video_copy", True) is False:  # the video is encoded for certain: a refusal that needs no encode comes now, not after the sound's
+    if strat[vtn]["strategy"] != "copy":  # the video is encoded for certain: a refusal that needs no encode comes now, not after the sound's (13 s a try)
         if why_b:
             raise JoinRefuse(why_b)
         if og_i and (why_og := og_open_why(h264c["sps"], og_i, N, kidx[-1])[2]):
