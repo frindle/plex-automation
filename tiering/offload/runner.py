@@ -29,6 +29,7 @@ import signal
 import stat as stat_mod
 import sys
 import threading
+import types
 import time
 import traceback
 from collections import deque
@@ -6206,15 +6207,17 @@ class Runner:
 
     def _ahead_one(self, db, id, row, now) -> str:
         """ready, refused or unsure. A refusal is recorded by the demote's own code (_note_par2_miss,
-        _note_nzb_miss: the replacement it starts for a no_exact_nzb episode starts here, once, instead)."""
+        _note_nzb_miss); a no_exact_nzb that would start a replacement is only kept (see _demote_inner)."""
         q = self.deps.qualify({**row, "lib_path": self.disk[id], "ahead": True})
         reasons = list(q.reasons)
         bad = {k: v for k, v in (getattr(q, "steps", None) or {}).items() if isinstance(v, dict) and not v.get("ok", True)}
         torrent_may = reasons == ["no_exact_nzb"] and ((cfg := torrent.load_cfg()) and cfg.offload or id in torrent.OFFLOAD_IDS)
-        if q.ok or torrent_may:  # a torrent copy is the demote's own step to find
+        # a replacement is the demote's turn, never the look-ahead's: the refusal is kept, the demote records it
+        held = reasons == ["no_exact_nzb"] and self._replace_on() and row.get("kind") != "movie"
+        if q.ok or torrent_may or held:  # a torrent copy is the demote's own step to find
             with self.mu:
                 self.nzb_ahead = {k: v for k, v in self.nzb_ahead.items() if now - v[2] < AHEAD_TTL}
-                self.nzb_ahead[str(id)] = [int(row.get("size") or 0), row.get("mtime_ns"), now]
+                self.nzb_ahead[str(id)] = [int(row.get("size") or 0), row.get("mtime_ns"), now] + (["refused"] if held else [])
             self._kv_set_copy(db, "nzb_ahead", self.nzb_ahead)
             return "ready" if q.ok else "unsure"
         if self._note_par2_miss(db, id, q, bad, now, int(row.get("size") or 0), row.get("mtime_ns")) \
@@ -6570,6 +6573,14 @@ class Runner:
                     and now < miss[0] + PAR2_MISS_DAYS * DAY:
                 log.info("demote %s skipped: its PAR2 could not prove it %.1f days ago, asked again after %d days",
                          id, (now - miss[0]) / DAY, PAR2_MISS_DAYS)
+                return
+            v = self.nzb_ahead.get(str(id))
+            if v and v[3:] == ["refused"] and v[:2] == [ls.st_size, ls.st_mtime_ns] and now - v[2] < AHEAD_TTL:
+                # the look-ahead found no exact NZB: no second search, the refusal and its replacement as ever
+                q = types.SimpleNamespace(reasons=["no_exact_nzb"])
+                log.info("demote %s skipped: qualify failed: no_exact_nzb (found ahead)", id)
+                st.log_event(db, id, "qualify_failed", {"reasons": list(q.reasons)})
+                self._note_nzb_miss(db, id, row, q, {}, now)
                 return
             # a peek: qualify takes its own count at its whole-file read. With that read switched
             # off no qualify makes one (a row is proven by its PAR2 or refused), so a counter the

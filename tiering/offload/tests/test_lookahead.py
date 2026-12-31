@@ -348,21 +348,43 @@ def test_a_par2_refusal_found_ahead_is_recorded_as_the_demote_does(tmp_path, mon
     assert "m1" not in w.runner.ahead_ids, "the plan leaves it out: no slot"
 
 
-def test_a_no_exact_nzb_episode_starts_its_replacement_once_here_and_not_in_the_demote(tmp_path, monkeypatch):
+def _episode_rig(tmp_path, monkeypatch):
+    tmp_path.mkdir(parents=True, exist_ok=True)
     w, ids, calls, answer = _rig(tmp_path, monkeypatch)
     answer["m1"] = Q(False, ["no_exact_nzb"])
     started = []
     monkeypatch.setattr(w.runner, "_replace_on", lambda: True)
     monkeypatch.setattr(w.runner, "_replace_one", lambda id, why: started.append(id))
-    w.state.rows["m1"]["kind"] = "episode"
+    ls = os.stat(w.state.rows["m1"]["lib_path"])  # the row says what the file is, as the scan keeps it
+    w.state.rows["m1"].update(kind="episode", size=ls.st_size, mtime_ns=ls.st_mtime_ns)
     w.run()
     w.runner._ahead_batch()
     w.runner.join()
-    assert started == ["m1"]
+    return w, calls, started
+
+
+def test_a_no_exact_nzb_episode_is_kept_ahead_and_recorded_with_its_replacement_at_the_demote(tmp_path, monkeypatch):
+    w, calls, started = _episode_rig(tmp_path, monkeypatch)
+    assert started == [] and "nzb_miss" not in w.state.kv and calls == [("m0", True), ("m1", True)]
     w.clock.t = NIGHT
     w.run()
     w.runner.join()
-    assert started == ["m1"] and ("m1", False) not in calls
+    assert ("m1", False) not in calls, "no second search"
+    assert started == ["m1"] and w.state.kv["nzb_miss"].keys() == {"m1"}
+    assert [e[1] for e in w.state.evlog if e[0] == "m1"] == ["qualify_failed"]
+
+
+def test_a_changed_or_old_kept_refusal_is_searched_again(tmp_path, monkeypatch):
+    for how in ("mtime", "old"):
+        w, calls, started = _episode_rig(tmp_path / how, monkeypatch)
+        if how == "mtime":
+            os.utime(w.state.rows["m1"]["lib_path"], ns=(5, 5))  # the file was replaced
+            w.clock.t = NIGHT
+        else:
+            w.clock.t = NIGHT + 3 * 86400  # past AHEAD_TTL from the noon look-up, in the window again
+        w.run()
+        w.runner.join()
+        assert ("m1", False) in calls, how
 
 
 def test_waits_while_a_player_is_on_an_offloaded_file(tmp_path, monkeypatch):
