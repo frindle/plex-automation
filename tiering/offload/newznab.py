@@ -239,6 +239,26 @@ _SAID = {"tvdbid": re.compile(r"0*([1-9][0-9]{0,9})"), "season": re.compile(r"[s
          "episode": re.compile(r"[eE]?0*([0-9]{1,4})"), "imdb": re.compile(r"(?:tt)?0*([1-9][0-9]{0,9})")}
 
 
+_TOTAL = re.compile(rb'<(?:\w+:)?response\b[^>]*?\btotal="(\d+)"')
+
+
+def _total(raw: bytes) -> int | None:
+    """The listings the site says the query has (its response total), None when it says nothing."""
+    m = _TOTAL.search(raw)
+    return int(m.group(1)) if m else None
+
+
+def _is_complete(total: int | None, read: int, last_sent: int, limit: int) -> bool:
+    return read >= total if total is not None else last_sent < limit
+
+
+def _too_big(total: int | None, limit: int, maxp: int, waiting: int) -> bool:
+    """A season question that would read more pages than it may, or as many as there are waiting
+    episodes (asking them one by one is no dearer): not read further."""
+    need = -(-total // limit) if total else 0
+    return bool(waiting) and (need > maxp or need >= waiting)
+
+
 def _said_int(name: str, value: str | None) -> int | None:
     m = _SAID[name].fullmatch((value or "").strip())
     return int(m.group(1)) if m else None
@@ -863,9 +883,10 @@ class NewznabClient:
         self._dropped_until: dict[str, float] = {}
         self._cache: collections.OrderedDict = collections.OrderedDict()  # link -> (ids, raw)
         self._cache_bytes = 0
-        self._answers: collections.OrderedDict = collections.OrderedDict()  # query -> (time, releases, complete, pages read)
+        self._answers: collections.OrderedDict = collections.OrderedDict()  # query -> (time, releases, complete, pages read, total)
         self._last_grab: float | None = None
         self._lock = threading.RLock()
+        self._season_locks: dict = {}  # query -> lock: one thread reads a season, the others take its answer
         self._wall = wall  # the clock that survives a restart (state_path only)
         self._state_path = state_path
         self._store = NzbStore(state_path)
@@ -1322,7 +1343,7 @@ class NewznabClient:
         if by_season and tvdb_id and season is not None and episode is not None and not dm and absolute is None:
             done: list = []
             whole = self._read_pages(ix, {k: p[k] for k in ("t", "limit", "extended", "tvdbid", "season")},
-                                     limit, ages, done, min(SEASON_PAGES, int(by_season)))
+                                     limit, ages, done, min(SEASON_PAGES, int(by_season)), int(by_season))
             if done and done[-1]:  # an incomplete answer may lack the episode: asked on its own
                 out = [r for r in whole if _in_episode(r, int(season), int(episode))]
         if out is None:
@@ -1354,7 +1375,7 @@ class NewznabClient:
             out = [replace(r, no_id=True) for r in self._read_pages(ix, p, limit, ages)]
         return out
 
-    def _saved(self, ix: Indexer, path: str, limit: int) -> tuple[float, list[Release], bool, int] | None:
+    def _saved(self, ix: Indexer, path: str, limit: int) -> tuple[float, list[Release], bool, int, int | None] | None:
         """(age, releases, complete) of the answer kept at ``path``, None when there is none to use."""
         raw = self._store._read(path)
         if raw is None:
@@ -1364,26 +1385,37 @@ class NewznabClient:
             age = self._wall() - then
             if 0 <= age < SEARCH_SAVED_S:
                 got = [self._parse_page(ix, page.encode()) for page in pages]
+                total = _total(pages[0].encode()) if got else None
                 return (age, [r for g, _ in got for r in g],
-                        bool(got) and got[-1][1] < limit, len(got))
+                        bool(got) and _is_complete(total, sum(n for _, n in got), got[-1][1], limit), len(got), total)
         except (ValueError, TypeError, NewznabError):
             pass  # not readable: ask the indexer
         return None
 
     def _read_pages(self, ix: Indexer, p: dict, limit: int, ages: list | None = None,
-                    done: list | None = None, maxp: int = SEARCH_PAGES) -> list[Release]:
+                    done: list | None = None, maxp: int = SEARCH_PAGES, waiting: int = 0,
+                    _held: bool = False) -> list[Release]:
         """Read up to SEARCH_PAGES pages of one query; each page spends one search. A query
         answered in full within SEARCH_KEEP_S is not asked again. ``ages``: see ``search_indexer``.
         ``done`` gets True when the answer is complete (its last page was short), else False; an
         incomplete answer read with fewer than ``maxp`` pages is asked again (once: it is then kept
-        with ``maxp`` pages, and reused as incomplete)."""
+        with ``maxp`` pages, and reused as incomplete). ``waiting``: the episodes that wait for this
+        season answer: when the site's total says the pages needed are over ``maxp`` or not fewer than
+        that, only page 1 is read and the answer stays incomplete (not asked again while kept). A season
+        question's complete answer is kept even when empty; one question at a time per query."""
         out: list[Release] = []
         pages: list[bytes] = []
         key = (ix, *sorted((k, str(v)) for k, v in p.items() if k != "offset"))
+        if done is not None and ages is None and not _held:
+            with self._lock:
+                lk = self._season_locks.setdefault(key, threading.Lock())
+            with lk:  # the second thread finds the first one's answer kept
+                return self._read_pages(ix, p, limit, ages, done, maxp, waiting, True)
         with self._lock:
             kept = self._answers.get(key)
             if kept and self._clock() - kept[0] < SEARCH_KEEP_S and (
-                    ages is not None or kept[2] or kept[3] >= maxp or done is None):
+                    ages is not None or kept[2] or kept[3] >= maxp or done is None
+                    or _too_big(kept[4], limit, maxp, waiting)):
                 self._answers.move_to_end(key)
                 if ages is not None:
                     ages.append(self._clock() - kept[0])
@@ -1396,7 +1428,8 @@ class NewznabClient:
             path = os.path.join(self._store.dir, hashlib.sha256(f"search|{ix.url}|{q}".encode()).hexdigest() + _SEARCH_END)
             saved = self._saved(ix, path, limit)
             if saved and (ages is not None or saved[0] < SEARCH_KEEP_S) and (
-                    ages is not None or saved[2] or saved[3] >= maxp or done is None):
+                    ages is not None or saved[2] or saved[3] >= maxp or done is None
+                    or _too_big(saved[4], limit, maxp, waiting)):
                 if ages is not None:
                     ages.append(saved[0])
                 if done is not None:
@@ -1404,7 +1437,7 @@ class NewznabClient:
                 return saved[1]
         if ages is not None:
             return out
-        complete = False
+        complete, read, total = False, 0, None
         for page in range(maxp):
             if page:
                 p["offset"] = page * limit
@@ -1432,14 +1465,22 @@ class NewznabClient:
             self._note(ix.name, None)
             out.extend(got)
             pages.append(raw)
-            if sent < limit:  # a short page is the last one; an item that cannot be used still fills it
+            read += sent
+            if not page:
+                total = _total(raw)
+            if total is not None and read >= total:
                 complete = True
                 break
-        if not out:  # nothing found may be the site's hiccup: a repair minutes later asks again
+            if sent < limit:  # a short page is the last one; an item that cannot be used still fills it
+                complete = total is None  # a site that sends fewer than we ask for has not sent it all
+                break
+            if not page and waiting and _too_big(total, limit, maxp, waiting):
+                break
+        if not out and not (complete and done is not None):  # nothing found may be the site's hiccup: a repair minutes later asks again
             return out
         with self._lock:
             self._answers.pop(key, None)
-            self._answers[key] = (self._clock(), tuple(out), complete, len(pages))
+            self._answers[key] = (self._clock(), tuple(out), complete, len(pages), total)
             while len(self._answers) > _SEARCHES_KEPT:
                 self._answers.popitem(last=False)
         if done is not None:

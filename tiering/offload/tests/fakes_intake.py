@@ -273,7 +273,8 @@ class _NzHandler(_Quiet):
         if o.match is not None and not o.match({k: v[0] for k, v in q.items()}):
             shown = []  # an indexer that finds releases only for some queries
         off = int(q.get("offset", ["0"])[0])
-        lim = int(q.get("limit", ["100000"])[0])
+        lim = min(int(q.get("limit", ["100000"])[0]), o.page_cap or 10**9)
+        total = (f'<newznab:response offset="{off}" total="{len(shown)}"/>' if o.send_total else "")
         for gid, rel in shown[off:off + lim]:
             items.append(
                 f"<item><title>{escape(rel['title'])}</title><guid>{gid}</guid>"
@@ -283,7 +284,7 @@ class _NzHandler(_Quiet):
                           for k, v in (rel.get("attrs") or {}).items())
                 + "</item>")
         body = ('<?xml version="1.0"?><rss xmlns:newznab="http://www.newznab.com/DTD/2010/feeds/attributes/">'
-                f"<channel>{o.extra_items}{''.join(items)}</channel></rss>").encode()
+                f"<channel>{total}{o.extra_items}{''.join(items)}</channel></rss>").encode()
         self.send_response(200)
         # truncate: promise more bytes than are sent, so the client sees an IncompleteRead
         self.send_header("Content-Length", str(len(body) + (50 if o.truncate else 0)))
@@ -303,6 +304,8 @@ class FakeNewznab(_Server):
         self.fail_body = None
         self.match = None  # query dict -> bool: releases are listed only when true
         self.truncate = False
+        self.send_total = False  # the response element with the total of listings
+        self.page_cap = None  # the most items the site sends a page, whatever the limit asked
         self.extra_items = ""  # raw XML put in front of the items
         super().__init__(_NzHandler)
 

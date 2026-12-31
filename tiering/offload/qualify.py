@@ -1875,7 +1875,8 @@ def _qualify(row: dict, noted: list, *, laps: list, reader, importer, indexers, 
     def searched():
         """The one search of this qualify, shared by the exact-NZB and restore steps."""
         if not memo:
-            memo.append(timed("search", _search, indexers, identity(row), _enough_for(row, identity(row))))
+            memo.append(timed("search", _search, indexers, identity(row), _enough_for(row, identity(row)), False,
+                              int(row.get("season_wait") or 0)))
         return memo[0]
 
     pack_memo: list = []
