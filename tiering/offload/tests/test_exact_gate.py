@@ -435,3 +435,19 @@ def test_the_next_name_gets_its_turn_the_same_night_and_the_first_exact_copy_end
     asked.clear()
     w.runner.deps.qualify = lambda r: (asked.append(1), Q(False, ["no_exact_nzb"]))[1]
     assert w.runner._qualify_named(row, {}).reasons == ["no_exact_nzb"] and len(asked) == 3
+
+
+def test_a_movie_miss_from_before_the_names_is_dropped_once_and_stays_dropped_after_a_restart(tmp_path, monkeypatch):
+    w = _w(tmp_path, monkeypatch)
+    mod = sys.modules[type(w.runner).__module__]
+    old, new = mod.NAMES_FROM - 3600, mod.NAMES_FROM + 3600
+    for id, kind in (("old", "movie"), ("new", "movie"), ("ep", "episode")):
+        w.row(id, None, str(tmp_path / f"{id}.mkv"), kind=kind)
+    w.state.kv["nzb_miss"] = {"old": old, "new": new, "ep": old}
+    w.state.kv["nzb_ahead"] = {"old": [1, 2, old, "refused"]}
+    w.runner._load_persisted(None)
+    assert w.runner.nzb_miss == {"new": new, "ep": old} and w.state.kv["nzb_miss"] == {"new": new, "ep": old}
+    assert w.state.kv["nzb_ahead"] == {}
+    w.runner._note_nzb_miss(None, "old", {"kind": "movie"}, Q(False, ["no_exact_nzb"]), {}, new + 5)  # a fresh miss of the same movie
+    w.runner._load_persisted(None)  # a restart
+    assert set(w.runner.nzb_miss) == {"old", "new", "ep"}
