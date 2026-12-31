@@ -34,7 +34,7 @@ from typing import Callable, NamedTuple, Protocol
 
 import blake3
 
-from . import livestitch, paths, subkeep, torrent
+from . import livestitch, paths, subkeep, torrent, windows
 from . import state as st
 
 log = logging.getLogger("tiering.offload")
@@ -319,6 +319,7 @@ def exchange_available() -> bool:
 
 def _exchange(a: str, b: str) -> None:
     """Atomically swap two directory entries (renameat2 RENAME_EXCHANGE)."""
+    windows.touch(a, b)  # a ctypes call: the audit hook cannot see it
     libc = _libc()
     fn = libc.renameat2
     fn.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]

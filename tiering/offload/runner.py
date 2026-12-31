@@ -39,7 +39,7 @@ from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Callable
 
-from . import alerting, backups, bgreads, classgate, escalate, fmtwatch, hotset, needs, ops, paths, plex_watch, plexdone, stitch, subkeep, torrent
+from . import alerting, backups, bgreads, classgate, escalate, fmtwatch, hotset, needs, ops, paths, plex_watch, plexdone, stitch, subkeep, torrent, windows
 
 log = logging.getLogger("tiering.runner")
 
@@ -7344,6 +7344,7 @@ def _state_module():
 
 def main(argv=None, env=None, deps=None) -> int:
     args = sys.argv[1:] if argv is None else argv
+    windows.install(env)  # before any library file is touched; empty setting: off
     if args[:1] == ["restub"]:
         from . import restub  # one-shot repair command, no runner lock or loop
         return restub.main(argv, env)
