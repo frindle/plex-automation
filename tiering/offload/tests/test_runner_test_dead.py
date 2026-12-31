@@ -44,6 +44,18 @@ def test_zeros_only_inside_the_spans():
     assert z.size("r") == 100  # everything else goes to the real reader
 
 
+def test_a_span_is_gone_also_while_nothing_answers_and_every_other_byte_still_needs_its_answer():
+    def cut_short(remote, off, n):
+        raise OSError("IncompleteRead")
+    inner = Inner(b"")
+    inner.read_range = cut_short
+    z = R._ZeroRanges(inner, [(10, 20)])
+    assert z.read_range("r", 12, 8) == bytes(8)
+    for off, n in ((30, 5), (15, 10), (5, 10)):  # outside, and partly outside
+        with pytest.raises(OSError):
+            z.read_range("r", off, n)
+
+
 def test_articles_of_the_spans_read_as_gone_too():
     data = bytes(range(1, 101))
     inner = Inner(data)
