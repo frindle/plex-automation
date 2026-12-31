@@ -1023,9 +1023,11 @@ def _build(db, id, pick, d: Deps, born=None, nohash=False) -> ops.Result:
         share = os.path.join(born["dir"], ".born")  # stands for the file name that is not known yet
     elif not share or not (old_stub or local):
         return fail("row is missing facts needed to substitute")
-    lib, why = ops._resolve_lib(share, d.path_map)
+    lib, why = ops._resolve_lib(born["dir"] if born else share, d.path_map)  # no file yet: its folder says the disk
     if why:
         return fail(why)
+    if born:
+        lib = os.path.join(lib, os.path.basename(share))
     old_ino = osize = held = None
     if born:
         old_name = None

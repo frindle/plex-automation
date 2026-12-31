@@ -179,6 +179,18 @@ def test_import_makes_a_born_row_and_defers_its_hash(tmp_path, monkeypatch):
     assert [e["kind"] for e in w.st.events(w.db, row["id"])].count("born") == 1
 
 
+def test_import_of_a_film_that_has_no_file_yet_goes_to_the_disk_its_folder_is_on(tmp_path, monkeypatch):
+    # as on the server: the share path is mapped onto disks, and nothing is in the folder (12-31: every such import was refused)
+    w = born_world(tmp_path, monkeypatch)
+    w.deps.path_map = [("/share", str(tmp_path / "lib")), ("/share", str(tmp_path / "disk9"))]
+    w.pairs = [("/movies", "/share")]  # Radarr's path to the share path
+    r = run(w)
+    assert r.ok, r.reason
+    (nid,), = w.db.execute("SELECT id FROM files WHERE id!='aaaaaaaaaaaaaaaa'").fetchall()
+    assert w.st.get(w.db, nid)["lib_path"] == "/share/Born.2000.Remux.mkv"
+    assert os.path.islink(tmp_path / "lib" / "Born.2000.Remux.mkv") and not (tmp_path / "disk9").exists()
+
+
 @pytest.mark.parametrize("probed,frac,play_ms", [({"duration_s": 7200.0}, 1 / 6, 7200000), ({}, 0.20, None)])
 def test_a_born_head_is_the_smaller_of_twenty_minutes_and_twenty_percent_of_the_new_files_play(
         tmp_path, monkeypatch, probed, frac, play_ms):
