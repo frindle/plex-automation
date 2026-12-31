@@ -782,10 +782,14 @@ class TvQueue(Queue):
             all_ = [e for e in c.get("/api/v3/episode", seriesId=s["id"], includeEpisodeFile="true") or [] if (e.get("episodeFile") or {}).get("path")]
             shared = collections.Counter(e["episodeFile"]["id"] for e in all_)
             seen |= {f"{i}-{e['id']}" for e in all_}
-            if not tagged:
-                all_ = [e for e in all_ if e["episodeFile"]["path"].lower().endswith(".avi")]
             busy = {q.get("episodeId") for q in c.get("/api/v3/queue/details", seriesId=s["id"]) or []}
             need, groups = collections.defaultdict(dict), collections.defaultdict(collections.Counter)
+            if not tagged:
+                for e in all_:  # the group this season's swapped episodes came from
+                    r = self.recs.get(f"{i}-{e['id']}") or {}
+                    if r.get("state") == "done" and r.get("release"):
+                        groups[e["seasonNumber"]][qualify._group(r["release"])] += 1
+                all_ = [e for e in all_ if e["episodeFile"]["path"].lower().endswith(".avi")]
             for e in sorted(all_, key=lambda e: (e["seasonNumber"], e["episodeNumber"])):
                 key, name, f = f"{i}-{e['id']}", f"{s['title']} S{e['seasonNumber']:02}E{e['episodeNumber']:02}", e["episodeFile"]
                 row, rec = L.row_of(f), self.recs.get(key) or {}
@@ -823,13 +827,13 @@ class TvQueue(Queue):
                     rec["ours"]["audioLanguages"] = "english"  # English sound is asked for, whatever ours has
                     ask[n] = rec, hours, list({norm(r.title): (r.title, r.size or 0) for r in hits[n]}.values())
                 best = next(iter(groups[season].most_common(1)), (None,))[0]
-                picks = pickrules.uhd_picks(ask, s["title"], gate, best) if tagged else pickrules.avi_picks(ask, gate)
+                picks = pickrules.uhd_picks(ask, s["title"], gate, best) if tagged else pickrules.avi_picks(ask, gate, best)
                 for n, (rel, why) in picks.items():
                     key, name, eid, f, row, _ = todo[n]
                     rel = rel[:4]
-                    self.want(key, name, "waits" if rel else "no", why, row["id"], f["size"], *(t for t, _ in rel))
+                    self.want(key, name, "waits" if rel or not tagged else "no", why, row["id"], f["size"], *(t for t, _ in rel))
                     if rel:
-                        eps[key] = {"radarr": i, "movie": eid, "row": row["id"], "size": f["size"], "kept": int(rel[0][1] * 0.2) + (32 << 20),
+                        eps[key] = {"radarr": i, "movie": eid, "row": row["id"], "size": f["size"], "kept": pickrules.kept(rel[0][1]),
                                     "tag": self.TAG if tagged else None, "show": f"{i}-{s['id']}", "releases": [list(x) for x in rel]}
                         found[i, eid] = [{"title": r.title, "size": r.size, "downloadUrl": r.link, "guid": r.guid, "rel": r, "sonarr": i} for r in hits[n]]
         gone = [k for k, r in self.recs.items() if k not in seen and r["state"] != "done"  # the tag, or the file
