@@ -138,7 +138,7 @@ def episode(c, eid: int) -> tuple[dict, str | None]:
     show, f = c.get(f"/api/v3/series/{ep['seriesId']}"), ep.get("episodeFile") or {}
     tag = {t["id"] for t in c.get("/api/v3/tag") or [] if (t.get("label") or "").lower() == TAG}
     tagged = bool(tag & set(show.get("tags") or []))
-    if not tagged:
+    if not tagged and not str(f.get("path")).lower().endswith(".avi"):  # an .avi: `substitute.avi_why` is its bar
         why = f"its show does not have the tag {TAG}"
     elif not f.get("path"):
         why = "it has no file"
@@ -189,7 +189,7 @@ def main(argv=None, env=None, deps=None, radarrs=None, sleep=time.sleep, clock=t
     ap.add_argument("--nzb", required=True)
     one = ap.add_mutually_exclusive_group(required=True)
     one.add_argument("--movie-id", type=int)
-    one.add_argument("--episode-id", type=int, help=f"replace this episode's file; its show has the tag {TAG} in Sonarr")
+    one.add_argument("--episode-id", type=int, help=f"replace this episode's file; its show has the tag {TAG} in Sonarr, or the file is an .avi")
     ap.add_argument("--radarr", "--sonarr", type=int, default=0,
                     help="index in TIERING's RADARR_URL (SONARR_URL) list; ids are per instance")
     ap.add_argument("--release-json", help="Radarr release fields (quality, releaseGroup) for the moviefile; "

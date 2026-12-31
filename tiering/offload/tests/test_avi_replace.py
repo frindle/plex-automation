@@ -1,0 +1,174 @@
+"""An .avi of ours (no GPU rebuild) replaced by an offloadable .mkv: the pick rule, the shows named in the plan file, the import, the undo.
+The worlds are the fakes of test_tvqueue and test_born."""
+import json
+import os
+import sys
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+sys.path.insert(0, os.path.join(HERE, "..", "..", ".."))
+
+import pytest  # noqa: E402
+import test_born as TB  # noqa: E402
+import test_tvqueue as TV  # noqa: E402
+
+_forget_lazy_imports = TB._forget_lazy_imports
+
+GB = 1e9
+E = "Show.S01E{n:02}."
+P1080, P720, SD = E + "1080p.WEB-DL.DD5.1.H.264-A", E + "720p.HDTV.x264-B", E + "DVDRip.x264-C"
+
+
+# ---- the pick
+
+def pick(*names, size=0.4 * GB, gate=lambda cls, sound: None, **ours):
+    from offload import pickrules
+    rec = {"title": "Show", "name": "Show.S01E01.HDTV.XviD-OLD", "size": size, "res": 480, "cut": [], "lang": [],
+           "ours": {"audioCodec": "MP3", "audioChannels": 2.0, "audioLanguages": "english", **ours}}
+    (got, why), = pickrules.avi_picks({1: (rec, 0.75, [(t.format(n=1), int(z * GB)) for t, z in names])}, gate).values()
+    return [(t, z / GB) for t, z in got], why
+
+
+def test_1080p_then_720p_then_sd_and_the_kept_part_no_larger_than_ours():
+    other = E + "1080p.WEB-DL.DD5.1.H.264-D"
+    got, why = pick((SD, 0.5), (P720, 1.2), (P1080, 4.5), (other, 3), (E + "1080p.WEB.x265-E", 1.8), (E + "1080p.WEB.x265-F", 1.1))
+    assert [z for _, z in got] == [1.8, 1.1, 3, 4.5, 1.2, 0.5] and why == ""
+
+
+@pytest.mark.parametrize("name,size,why", [
+    (E + "DVDRip.XviD-X", 0.4, "not named"), (E + "2160p.WEB.H.265-X", 3, "over 1080p"), (E + "1080i.HDTV.H.264-X", 3, "interlaced"),
+    (E + "GERMAN.1080p.WEB.H.264-X", 2, "dub alone"), (P1080, 5.5, "over 5 GB"), (SD, 0.3, "smaller"), (E + "1080p.WEB.HDR.H.265-X", 2, "HDR")])
+def test_what_is_not_picked(name, size, why):
+    got, said = pick((name, size), (P720, 1))
+    assert got == [] and said.startswith("one suitable release only")
+    assert why in pick((name, size))[1]
+
+
+def test_our_channels_and_a_closed_format():
+    two = (P1080, 2), (E + "1080p.WEB-DL.DD5.1.H.264-D", 2)
+    assert len(pick(*two, (P720, 1), audioChannels=5.1)[0]) == 2  # the third names no sound
+    assert len(pick(*two, (P720, 1))[0]) == 3
+    asked = []
+    assert "closed" in pick(*two, gate=lambda cls, sound: asked.append((cls, sound)) or "closed")[1]
+    assert asked[0] == ("mkv-avc-8b-sdr-none-prog-nocc-v1-hd", ("ac3", None))
+
+
+# ---- the queue
+
+def shows(tmp_path, monkeypatch, named, tags=()):
+    """Show 3, not tagged: episodes 1 and 2 are .avi files, 3 is not."""
+    names = [(t.format(n=n), z) for n in (1, 2, 3) for t, z in ((P1080, 2), (P720, 1))]
+    w = TV.T(tmp_path, monkeypatch, {1: {}, 2: {}, 3: {}}, names)
+    w.sonarr.tags = list(tags)
+    file, row_of, asked = w.sonarr.file, w.live.row_of, []
+    w.sonarr.file = lambda k: {
+        **file(k), "path": f"/m/{k}" + (".avi" if k < 3 and k not in w.live.swapped else ".mkv"), "size": 0.4 * GB, "sceneName": f"Show.S01E0{k}.HDTV.XviD-OLD",
+        "quality": {"quality": {"resolution": 480}}, "mediaInfo": {"runTime": "45:00", "resolution": "624x352", "audioCodec": "MP3", "audioChannels": 2}}
+    w.live.row_of = lambda f: {**row_of({**f, "path": os.path.splitext(f["path"])[0]}), "release_name": "Show.480p"}
+
+    def search(site, ages=None, **q):
+        asked.append(q)
+        return [TV.NS(title=t, size=int(z * GB), link=site + t, guid=t, resolution=1080, tvdbid=9, passworded=False) for t, z in names]
+    w.live.ix.search_indexer = search
+    (tmp_path / "plan.json").write_text(json.dumps({"gb_per_day": 100, "movies": [], **named}))
+    return w, asked
+
+
+def test_only_the_avi_episodes_of_a_named_show_are_swapped(tmp_path, monkeypatch):
+    w, asked = shows(tmp_path, monkeypatch, {"avi_shows": ["0-3"]})
+    got = w.rounds()
+    assert [r[-1] for r in w.live.runs] == [P1080.format(n=1), P1080.format(n=2)] and set(got) == {"E01", "E02"}
+    assert {s for s, _ in got.values()} == {"done"}
+    assert asked == [{"tvdb_id": 9, "season": 1, "cat": "5010,5030,5040"}] * 2  # once a search site
+    assert [x[1] for x in w.st.kv_get(w.db, "swap_bytes", [])] == [int(2 * GB * 0.2) + (32 << 20)] * 2
+    w.t[0] += 3600
+    assert w.rounds(1) == got  # an hour later they are .mkv files: still on record
+
+
+@pytest.mark.parametrize("named", [{}, {"avi_shows": []}, {"avi_shows": ["1-3", "0-33"]}])
+def test_a_show_that_is_not_named_is_left_alone(tmp_path, monkeypatch, named):
+    w, asked = shows(tmp_path, monkeypatch, named)
+    for _ in range(4):
+        w.q.round()
+    assert not w.live.runs and not asked and not w.q.eps and not w.q.recs
+
+
+def test_a_show_taken_off_the_plan_file_is_not_swapped_any_more(tmp_path, monkeypatch):
+    w, _ = shows(tmp_path, monkeypatch, {"avi_shows": ["0-3"]})
+    w.rounds(2, movies_ready=True)
+    (tmp_path / "plan.json").unlink()
+    w.t[0] += 3600
+    w.q.round()
+    assert not w.live.runs and not w.q.eps
+
+
+# ---- the import and the way back
+
+OURS = {"duration_s": 2600.0, "width": 624, "height": 352, "res": 360, "vcodec": "mpeg4", "hdr": [], "audio": [None], "subs": [], "subs_forced": [],
+        "audio_tracks": [{"lang": None, "channels": 2, "codec": "mp3", "lossless": False}]}
+NEW = {**OURS, "duration_s": 2609.0, "width": 1920, "height": 1080, "res": 1080, "vcodec": "h264", "audio": ["eng", "spa"], "subs": ["eng"],
+       "audio_tracks": [{"lang": x, "channels": 6, "codec": "ac3", "lossless": False} for x in ("eng", "spa")]}
+
+
+def avi_world(tmp_path, monkeypatch, **kw):
+    w = TB.R2.local_world(tmp_path, monkeypatch, **kw)
+    avi = os.path.splitext(w.lib)[0] + ".avi"
+    os.rename(w.lib, avi)
+    with w.db:
+        w.db.execute("UPDATE files SET lib_path=?", (avi,))
+    w.lib, w.row = avi, w.st.get(w.db, TB.OLD)
+    return w
+
+
+class Sonarr(TB.Sonarr):
+    def get(self, path, **q):
+        got = super().get(path, **q)
+        if path == "/api/v3/episode/7":
+            got["episodeFile"]["path"] = "/movies/Movie.avi"
+        return got
+
+
+def episode(tmp_path, monkeypatch, **kw):
+    monkeypatch.setattr(TB, "OURS", OURS)
+    return TB.episode(tmp_path, monkeypatch, Sonarr(tags=[]), new={**NEW, **kw.pop("new", {})}, base=avi_world, **kw)
+
+
+def test_an_avi_episode_becomes_an_mkv_passes_the_proofs_comparison_and_can_be_undone(tmp_path, monkeypatch):
+    from offload import swapproof
+    rc, w = episode(tmp_path, monkeypatch)
+    new = dict(w.db.execute("SELECT * FROM files WHERE id!=?", (TB.OLD,)).fetchone())
+    assert rc == 0 and os.listdir(tmp_path / "lib") == ["Movie.mkv"] and new["lib_path"].endswith("Movie.mkv") and new["state"] == "offloaded"
+    assert open(w.held, "rb").read() == b"the local original"
+    assert swapproof.compare(OURS, NEW, w.deps) is None
+    assert w.sub.undo_substitute(w.db, new["id"], w.deps).ok
+    assert os.listdir(tmp_path / "lib") == ["Movie.avi"] and open(w.lib, "rb").read() == b"the local original"
+
+
+@pytest.mark.parametrize("kw,why", [
+    ({"new": {"duration_s": 2700.0}}, "another cut"),
+    ({"new": {"res": 240}}, "another resolution"),
+    ({"new": {"audio": ["spa"], "audio_tracks": [{"lang": "spa", "channels": 6}]}}, "not English"),
+    ({"new": {"audio_tracks": [{"lang": "eng", "channels": 1}, {"lang": "spa", "channels": 6}]}}, "channels"),
+    ({"new": {"res": 2160}}, "not HEVC 2160"),
+    ({"proven": "format not proven: x"}, "format not proven"),
+    ({"sound": {"ok": False, "why": "no match"}}, "not our episode's"),
+])
+def test_an_avi_stays_when_the_release_is_not_as_good(tmp_path, monkeypatch, kw, why):
+    rc, w = episode(tmp_path, monkeypatch, **kw)
+    said = [e["detail"]["reason"] for e in w.st.events(w.db, TB.OLD) if e["kind"] == "substitute_failed"]
+    assert rc == 1 and len(said) == 1 and said[0].startswith(w.sub.UNFIT) and why in said[0]
+    assert os.listdir(tmp_path / "lib") == ["Movie.avi"] and open(w.lib, "rb").read() == b"the local original" and not w.sub.undo_all(w.db)
+
+
+@pytest.mark.parametrize("proven", [None, "format not proven: x"])
+def test_an_avi_film_is_held_to_the_same_bar(tmp_path, monkeypatch, proven):
+    from offload import classgate, switch_live
+    w = TB.upgraded(tmp_path, monkeypatch, base=avi_world)
+    w.movie["movieFile"] = {"path": "/movies/Movie.avi"}
+    with w.db:
+        w.db.execute("UPDATE files SET kind='movie', play_ms=2600000")
+    w.deps.probe = lambda b: NEW if b and TB.TS.DATA.startswith(b[:9]) else OURS
+    monkeypatch.setattr(classgate, "file_why", lambda stub: proven)
+    monkeypatch.setattr(switch_live, "default_map", lambda *a: {"ok": True, "new_s": 300.0, "why": "ok"})
+    r = TB.run(w)
+    assert r.ok is (proven is None) and os.listdir(tmp_path / "lib") == ["Movie.avi" if proven else "Movie.mkv"], r.reason

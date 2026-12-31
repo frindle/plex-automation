@@ -1,4 +1,4 @@
-"""A swap whose old file is an .mp4 and whose new release is an .mkv: the queue takes the row and the
+"""A swap whose old file is an .mp4 (or .avi) and whose new release is an .mkv: the queue takes the row and the
 Plex item keeps its path stem (the extension changes); any other extension change stays refused."""
 import os
 import sys
@@ -16,15 +16,17 @@ def test_a_known_mp4_takes_an_mkv_release_but_no_other_new_extension():
     row = {"rating_key": "9", "lib_path": "/lib/Movie (2020).mp4"}
     assert substitute.name_change(row, "/r/Some.Release.mkv", D) is None
     assert "another extension" in substitute.name_change(row, "/r/Some.Release.avi", D)
-    assert "another extension" in substitute.name_change({**row, "lib_path": "/lib/Movie (2020).avi"}, "/r/x.mkv", D)
+    assert substitute.name_change({**row, "lib_path": "/lib/Movie (2020).avi"}, "/r/x.mkv", D) is None
+    assert "another extension" in substitute.name_change({**row, "lib_path": "/lib/Movie (2020).mkv"}, "/r/x.mp4", D)
 
 
-def test_the_queue_takes_mp4_rows_but_not_other_containers(monkeypatch):
+def test_the_queue_takes_mp4_and_avi_rows_but_not_other_containers(monkeypatch):
     from offload import runner
     monkeypatch.setattr(runner, "_test_hold", lambda i: False)
     t = swapqueue.Live.test_row
     assert t(None, {"id": "a", "lib_path": "/l/a.MP4"}) is False
-    assert t(None, {"id": "a", "lib_path": "/l/a.avi"}) is True
+    assert t(None, {"id": "a", "lib_path": "/l/a.avi"}) is False
+    assert t(None, {"id": "a", "lib_path": "/l/a.ts"}) is True
 
 
 def test_an_undo_with_another_extension_queues_a_plex_record_for_the_restored_name(tmp_path, monkeypatch):
