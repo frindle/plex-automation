@@ -78,6 +78,20 @@ def test_other_places_do_not_count(env):
     assert lines(f) == []
 
 
+def test_a_listing_writes_nothing(env):
+    disk, f = env
+    os.listdir(str(disk / "data/Media/Movies/Film (2001)"))
+    list(os.scandir(str(disk / "data/Media/Movies/Film (2001)")))
+    assert lines(f) == []
+
+
+def test_reading_the_settings_turns_it_on(tmp_path):  # every job that runs our code beside the runner does that
+    from tiering.offload import runner
+    runner.Config.from_env({"TIERING_DB": str(tmp_path / "t.db"), "TIERING_OFFLOAD_WINDOWS": str(tmp_path / "w.tsv")})
+    assert windows._cfg["path"] == str(tmp_path / "w.tsv")
+    windows.configure("")
+
+
 def test_covered_unit_is_not_written_again(env):
     disk, f = env
     p = disk / "data/Media/Movies/Film (2001)/f.mkv"

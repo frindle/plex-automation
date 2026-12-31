@@ -6,8 +6,7 @@ library folder (under /mnt/<disk>/data/Media) appends one line `start<TAB>end<TA
 seconds, to a file next to the mover's own windows file. The mover ignores wakes inside
 [start - 120, end + 120] for that unit.
 
-One choke point for the whole service: a Python audit hook sees every open, listdir/scandir,
-rename, remove, link, symlink, mkdir and subprocess argument in the process (ffprobe/ffmpeg on a
+One choke point for the whole service: a Python audit hook sees every open, rename, remove, link, symlink, mkdir and subprocess argument in the process (ffprobe/ffmpeg on a
 library file, qualify and hash reads, promote/demote/restore/swap, deletes), and a new module
 needs no change. It runs before the action, so the line is written before the wake can be read.
 A wake is the instant of the open: a line covers LEASE seconds from the touch and is renewed by
@@ -32,8 +31,9 @@ PRUNE_EVERY = 86400      # at most once a day, whatever the restarts (marker fil
 RULES = [("data/Media/Movies", 1), ("data/Media/TV Shows", 2), ("data/Media/Music", 2)]
 MEDIA_ROOT, MEDIA_DEFAULT = "data/Media", 2
 
-# event -> how many leading arguments are paths
-_EVENTS = {"open": 1, "os.scandir": 1, "os.listdir": 1, "os.remove": 1, "os.rmdir": 1, "os.mkdir": 1,
+# event -> how many leading arguments are paths. Listings are left out: the wake log has no opens of
+# directories, and a line for each folder a scan passes would hide real plays there
+_EVENTS = {"open": 1, "os.remove": 1, "os.rmdir": 1, "os.mkdir": 1,
            "os.truncate": 1, "os.rename": 2, "os.link": 2, "os.symlink": 2}
 
 _cfg: dict | None = None

@@ -334,6 +334,7 @@ class Config:
     @classmethod
     def from_env(cls, env=None) -> "Config":
         e = os.environ if env is None else env
+        windows.install(e)  # here, so that jobs beside the runner are covered too; empty setting: off
         db = e.get("TIERING_DB", "")
         if not db:
             raise ValueError("TIERING_DB must be set")
@@ -7344,7 +7345,6 @@ def _state_module():
 
 def main(argv=None, env=None, deps=None) -> int:
     args = sys.argv[1:] if argv is None else argv
-    windows.install(env)  # before any library file is touched; empty setting: off
     if args[:1] == ["restub"]:
         from . import restub  # one-shot repair command, no runner lock or loop
         return restub.main(argv, env)
