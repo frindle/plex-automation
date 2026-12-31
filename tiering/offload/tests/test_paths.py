@@ -191,3 +191,87 @@ def test_given_stub_root_keeps_same_device_check(tmp_path, monkeypatch):
     monkeypatch.setattr(ops, "_dev", lambda p: -1 if "stubs" in str(p) else real(p))
     r = env.offload()
     assert not r.ok and "different filesystem" in r.reason
+
+
+# ---- /mnt/disk* rule: a drive in the array is used without a setting
+
+@pytest.fixture
+def mnt(tmp_path, monkeypatch):
+    """Fake /mnt: disk1, disk2, disk10 with the library; disk3 unmounted (empty folder); disks is no array disk."""
+    for n in ("disk2", "disk10", "disk1", "disk3", "disks"):
+        (tmp_path / n).mkdir()
+    for n in ("disk1", "disk2", "disk10", "disks"):
+        (tmp_path / n / "data" / "Media").mkdir(parents=True)
+    monkeypatch.setattr(paths, "_mounted", lambda d: os.path.basename(d) != "disk3")
+    return str(tmp_path)
+
+
+def test_wildcard_path_map_numeric_order_disk10_and_no_disks_folder(mnt):
+    got = paths.parse_path_map(f"/data={mnt}/disk*/data/Media")
+    assert got == [("/data", f"{mnt}/disk{n}/data/Media") for n in (1, 2, 10)]
+
+
+def test_wildcard_unmounted_drive_is_left_out_even_with_library_folder(mnt):
+    os.makedirs(f"{mnt}/disk3/data/Media")  # made on the root file system under the mount point
+    assert all("disk3" not in d for _s, d in paths.parse_path_map(f"/data={mnt}/disk*/data/Media"))
+
+
+def test_wildcard_drive_without_library_folder_is_left_out(mnt):
+    os.rmdir(f"{mnt}/disk2/data/Media")
+    assert [d for _s, d in paths.parse_path_map(f"/data={mnt}/disk*/data/Media")] == [
+        f"{mnt}/disk1/data/Media", f"{mnt}/disk10/data/Media"]
+
+
+def test_wildcard_gate_map_star_on_the_disk_side(mnt):
+    got = paths.parse_path_map(f"{mnt}/disk*/data/Media=/data/Media")
+    # longest prefix first (disk10 before disk1): the gate looks a path up by prefix, order is moot
+    assert sorted(got) == sorted((f"{mnt}/disk{n}/data/Media", "/data/Media") for n in (1, 2, 10))
+
+
+def test_wildcard_that_finds_nothing_is_an_error_not_an_empty_list(mnt, tmp_path):
+    with pytest.raises(ValueError, match="no mounted array disk"):
+        paths.parse_path_map(f"/data={mnt}/disk*/nothing/here")
+    with pytest.raises(ValueError):
+        paths.stub_roots(f"{tmp_path}/nomnt/disk*/.stubs")
+    with pytest.raises(ValueError):
+        paths.parse_path_map("/data=/mnt/disk*x/data")
+
+
+def test_stub_roots_wildcard_keeps_mounted_disks_and_explicit_entries(mnt):
+    assert paths.stub_roots(f"/extra/.stubs, {mnt}/disk*/.stubs") == [
+        "/extra/.stubs"] + [f"{mnt}/disk{n}/.stubs" for n in (1, 2, 10)]
+    assert paths.stub_roots("") == []
+
+
+def test_explicit_lists_are_unchanged_and_need_no_mount(mnt):
+    assert paths.parse_path_map("/s=/gone/d1,/s=/gone/d2") == [("/s", "/gone/d1"), ("/s", "/gone/d2")]
+    assert paths.stub_roots("/gone/d1/.stubs,/gone/d2/.stubs") == ["/gone/d1/.stubs", "/gone/d2/.stubs"]
+
+
+def test_pick_stub_root_expands_each_call_and_refuses_bad_rule(mnt, monkeypatch):
+    monkeypatch.setenv("TIERFS_STUB_ROOTS", f"{mnt}/disk*/.stubs")
+    os.makedirs(f"{mnt}/disk2/.stubs")
+    lib = f"{mnt}/disk2/data/Media/a.mkv"
+    got, why = ops._pick_stub_root(lib, None)
+    assert (got, why) == (f"{mnt}/disk2/.stubs", "")
+    monkeypatch.setenv("TIERFS_STUB_ROOTS", f"{mnt}/nodisk/disk*/.stubs")
+    got, why = ops._pick_stub_root(lib, None)
+    assert got == "" and "bad TIERFS_STUB_ROOTS" in why
+
+
+def test_runner_config_expands_once_makes_stubs_only_on_library_disks_and_fails_on_nothing(mnt, tmp_path):
+    from tiering.offload import runner
+    os.rmdir(f"{mnt}/disk10/data/Media")
+    ev = tmp_path / "ev"
+    ev.mkdir()
+    env = {"TIERING_DB": "/x/t.db", "TIERING_APPLY": "1", "TIERFS_EVENTS": f"{ev}/e.jsonl", "TIERFS_MOUNT": "/m",
+           "TIERFS_MANIFESTS": "/f", "TIERFS_STUB_ROOTS": f"{mnt}/disk*/.stubs",
+           "TIERING_PATH_MAP": f"/data={mnt}/disk*/data/Media",
+           "TIERING_GATE_PATH_MAP": f"{mnt}/disk*/data/Media=/data/Media"}
+    cfg = runner.Config.from_env(env)
+    assert [d for _s, d in cfg.path_map] == [f"{mnt}/disk1/data/Media", f"{mnt}/disk2/data/Media"]
+    assert cfg.stub_roots == ",".join(f"{mnt}/disk{n}/.stubs" for n in (1, 2, 10))
+    assert os.path.isdir(f"{mnt}/disk1/.stubs") and os.path.isdir(f"{mnt}/disk2/.stubs")
+    assert not os.path.exists(f"{mnt}/disk10/.stubs")  # no library there: nothing is written to it
+    with pytest.raises(ValueError):
+        runner.Config.from_env({**env, "TIERING_PATH_MAP": f"/data={mnt}/disk*/nowhere"})

@@ -9,6 +9,7 @@ share one share prefix (one per disk).
 from __future__ import annotations
 
 import os
+import re
 
 
 def _norm_prefix(p: str) -> str:
@@ -16,9 +17,51 @@ def _norm_prefix(p: str) -> str:
     return p if p == "/" else p.rstrip("/")
 
 
+def _mounted(path: str) -> bool:
+    """A real mount: an unmounted array disk is an empty folder on the root file system, which
+    has the device of its parent."""
+    return os.stat(path).st_dev != os.stat(os.path.dirname(path)).st_dev
+
+
+def expand_disks(pattern: str, need_tail: bool = True) -> list[str]:
+    """`/mnt/disk*/tail` -> every mounted array disk `/mnt/disk<N>` (N digits only, so not
+    /mnt/disks; numeric order) with `tail` appended. need_tail: the disk must hold that folder
+    (the library). Nothing found is an error, never an empty list: files would look gone."""
+    head, star, tail = pattern.partition("/disk*")
+    if not star or "*" in tail or "*" in head or (tail and not tail.startswith("/")):
+        raise ValueError(f"bad disk pattern {pattern!r}; only /mnt/disk* style is understood")
+    out = []
+    try:
+        names = os.listdir(head or "/")
+    except OSError:
+        names = []
+    for n in sorted((n for n in names if re.fullmatch(r"disk[0-9]+", n)), key=lambda n: int(n[4:])):
+        d = f"{head}/{n}"
+        if os.path.islink(d) or not os.path.isdir(d) or not _mounted(d):
+            continue
+        if not need_tail or os.path.isdir(d + tail):
+            out.append(d + tail)
+    if not out:
+        raise ValueError(f"{pattern!r} matches no mounted array disk"
+                         + (" that has the folder" if need_tail else ""))
+    return out
+
+
+def stub_roots(spec) -> list[str]:
+    """TIERFS_STUB_ROOTS as a list; an entry with /disk* expands to every mounted array disk."""
+    out: list[str] = []
+    for r in (spec or "").split(","):
+        r = r.strip()
+        if r:
+            out.extend(expand_disks(r, need_tail=False) if "*" in r else [r])
+    return out
+
+
 def parse_path_map(spec) -> list[tuple[str, str]]:
     """Parse `share=disk,share=disk` into (share_prefix, disk_prefix) pairs, longest
-    share prefix first (the order of equal-length entries is kept)."""
+    share prefix first (the order of equal-length entries is kept). One `*` form: a side
+    with /disk* (`/data=/mnt/disk*/data/Media`, or `/mnt/disk*/data/Media=/data/Media` for the
+    gate) becomes one entry per mounted array disk that has the folder."""
     pairs: list[tuple[str, str]] = []
     for item in (spec or "").split(","):
         item = item.strip()
@@ -27,6 +70,12 @@ def parse_path_map(spec) -> list[tuple[str, str]]:
         share, sep, disk = item.partition("=")
         if not sep or not share.strip() or not disk.strip():
             raise ValueError(f"bad path map entry {item!r}; expected share_prefix=disk_prefix")
+        if "*" in item:
+            starred = share if "*" in share else disk
+            for d in expand_disks(_norm_prefix(starred)):
+                pairs.append((_norm_prefix(d), _norm_prefix(disk)) if starred is share
+                             else (_norm_prefix(share), _norm_prefix(d)))
+            continue
         pairs.append((_norm_prefix(share), _norm_prefix(disk)))
     pairs.sort(key=lambda p: len(p[0]), reverse=True)  # sort is stable
     return pairs

@@ -386,7 +386,12 @@ def restub(db, reader, *, apply=False, cap=None, manifest_dir=None, tierfs_mount
     if stub_roots is None:
         stub_roots = os.environ.get("TIERFS_STUB_ROOTS", "")
     if isinstance(stub_roots, str):
-        stub_roots = [r.strip() for r in stub_roots.split(",") if r.strip()]
+        try:
+            stub_roots = paths.stub_roots(stub_roots)
+        except ValueError as e:
+            return {"ok": [], "rebuilt": [], "would_rebuild": [], "deferred": [], "no_manifest": {},
+                    "refused": {}, "failed": {}, "error": f"bad TIERFS_STUB_ROOTS: {e}",
+                    "dry_run": not apply}
     if cap is None:
         try:
             cap = int(os.environ.get("TIERING_RESTUB_CAP", DEFAULT_CAP))
