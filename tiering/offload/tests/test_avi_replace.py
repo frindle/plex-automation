@@ -102,6 +102,27 @@ def test_a_show_taken_off_the_plan_file_is_not_swapped_any_more(tmp_path, monkey
     assert not w.live.runs and not w.q.eps
 
 
+def test_a_show_taken_out_between_two_looks_is_not_swapped(tmp_path, monkeypatch):
+    w, _ = shows(tmp_path, monkeypatch, {"avi_shows": ["0-3"]})
+    w.rounds(3, movies_ready=True)
+    assert [r["state"] for r in w.q.recs.values()] == ["ready", "ready"]
+    (tmp_path / "plan.json").write_text(json.dumps({"gb_per_day": 100, "movies": [], "avi_shows": []}))
+    w.rounds(3)
+    assert not w.live.runs and w.q.eps
+
+
+def test_a_plan_file_that_cannot_be_read_does_not_end_a_halt(tmp_path, monkeypatch):
+    w, _ = shows(tmp_path, monkeypatch, {"avi_shows": ["0-3"]})
+    w.rounds(3, movies_ready=True)
+    w.q.stop_swaps("a swap failed its proof")
+    good = (tmp_path / "plan.json").read_text()
+    for text in ("{", good):
+        (tmp_path / "plan.json").write_text(text)
+        w.t[0] += 3600
+        w.rounds(2)
+    assert w.q.halt["halted"] and not w.live.runs
+
+
 # ---- the import and the way back
 
 OURS = {"duration_s": 2600.0, "width": 624, "height": 352, "res": 360, "vcodec": "mpeg4", "hdr": [], "audio": [None], "subs": [], "subs_forced": [],

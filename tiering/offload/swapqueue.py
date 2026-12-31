@@ -695,13 +695,15 @@ class TvQueue(Queue):
     def plan(self):
         return self.eps, self.cap, self.shows
 
-    def avi_shows(self) -> set:
-        """The shows whose .avi episodes the owner approved for replacement."""
+    def avi_shows(self) -> set | None:
+        """The shows whose .avi episodes the owner approved for replacement; None: the file cannot be read."""
         try:
             with open(os.path.join(self.base, "plan.json")) as f:
                 return set(json.load(f).get("avi_shows") or [])
+        except FileNotFoundError:
+            return set()
         except (OSError, ValueError, TypeError, AttributeError):
-            return set()  # `Queue.plan` alerts about a malformed file
+            return None  # `Queue.plan` alerts about a malformed file
 
     def search(self, force) -> bool:
         return True  # `look` asked already, a season at a time
@@ -710,6 +712,8 @@ class TvQueue(Queue):
         dead = (self.recs.get(key) or {}).get("refused") or []
         if sum(norm(t) not in dead for t, _ in e["releases"]) < 2:
             return "no", "one suitable release left only, nothing to go back to", None, GOOD_S
+        if not e["tag"] and e["show"] not in (self.avi_shows() or ()):  # asked again, as the tag is: taking the show out stops the swap
+            return "waits", "its show is not named in plan.json now", None, WAITS_S
         return super().check(key, e, force)
 
     def import_(self, key, e, cap, pick, mt):
@@ -763,6 +767,8 @@ class TvQueue(Queue):
         L, eps, found, seen, shows = self.live, {}, {}, set(), []
         gate = functools.lru_cache(None)(lambda cls, sound: classgate.not_proven(cls, [list(sound)]))
         undone, named = False, self.avi_shows()
+        if named is None:
+            return  # as an empty answer below: another set of shows would end a halt
         for i, c in enumerate(L.radarrs):
             tags = c.get("/api/v3/tag")
             tag = {t["id"] for t in tags or [] if (t.get("label") or "").lower() == self.TAG}
@@ -824,7 +830,7 @@ class TvQueue(Queue):
                     self.want(key, name, "waits" if rel else "no", why, row["id"], f["size"], *(t for t, _ in rel))
                     if rel:
                         eps[key] = {"radarr": i, "movie": eid, "row": row["id"], "size": f["size"], "kept": int(rel[0][1] * 0.2) + (32 << 20),
-                                    "tag": self.TAG if tagged else None, "releases": [list(x) for x in rel]}
+                                    "tag": self.TAG if tagged else None, "show": f"{i}-{s['id']}", "releases": [list(x) for x in rel]}
                         found[i, eid] = [{"title": r.title, "size": r.size, "downloadUrl": r.link, "guid": r.guid, "rel": r, "sonarr": i} for r in hits[n]]
         gone = [k for k, r in self.recs.items() if k not in seen and r["state"] != "done"  # the tag, or the file
                 and not (r.get("q") or r.get("before") or r.get("refused"))]
