@@ -223,8 +223,9 @@ class Recorder:
         self.calls = []
         self.ok = ok
 
-    def __call__(self, url, token, day, lines):
+    def __call__(self, url, token, day, lines, needs_you):
         self.calls.append((day, list(lines)))
+        self.needs_you = needs_you
         return self.ok
 
 
@@ -256,6 +257,59 @@ def test_tick_resends_only_on_change(tmp_path):
     es.append(entry('bad_chunk', '2026-11-21T08:30:00'))
     assert pd.tick(es, NOW, st, env=ENV, post_fn=rec) == ['2026-11-21']
     assert [c[1] for c in rec.calls] == [[PH('bad_chunk', 1)], [PH('bad_chunk', 2)]]
+
+
+def status(day='2026-11-20', counts='movies=50 episodes=12 gb=1300 failed=0 files=1950 freed_gb=4100 swaps=3 swaps_total=18 new_gb=62',
+           lists=' Missing_movies=6/14/205', ts='2026-11-21T00:04:00'):
+    return entry('digest_status', ts, f'digest_status id={day} ({counts}{lists})')
+
+
+STATUS = ['Offloaded: 50 movies and 12 episodes, 1.3 TB yesterday (total 1950 files, 4.1 TB freed)',
+          'Missing movies: 6 came back yesterday, 14 of 205 are back',
+          'Movie upgrades: 3 yesterday, 18 in all, 62 GB of new copies']
+
+
+def test_status_alone_is_posted_for_the_day_it_names_and_needs_nobody(tmp_path):
+    rec = Recorder()
+    assert pd.tick([status()], NOW, str(tmp_path / 's.json'), env=ENV, post_fn=rec) == ['2026-11-20']
+    assert rec.calls == [('2026-11-20', STATUS)] and rec.needs_you is False
+
+
+def test_status_goes_above_the_errors_and_errors_need_a_person(tmp_path):
+    rec = Recorder()
+    es = [entry('bad_chunk', '2026-11-20T10:00:00'), status()]
+    pd.tick(es, NOW, str(tmp_path / 's.json'), env=ENV, post_fn=rec)
+    assert rec.calls == [('2026-11-20', STATUS + [PH('bad_chunk', 1)])] and rec.needs_you is True
+
+
+def test_status_and_many_errors_stay_within_ten_lines(tmp_path):
+    rec = Recorder()
+    kinds = sorted(pd.ERROR_KINDS)[:14]
+    es = [entry(k) for k in kinds] + [entry('brand_new_kind'), status()]
+    pd.tick(es, NOW, str(tmp_path / 's.json'), env=ENV, post_fn=rec)
+    lines = rec.calls[0][1]
+    assert len(lines) == 10 and lines[:3] == STATUS
+    assert lines[3:] == [PH(k, 1) for k in kinds[:5]] + ['other error kinds: 9', 'unclassified alert kinds: 1']
+
+
+def test_newest_status_of_the_day_wins_and_a_first_report_has_no_news():
+    es = [status(lists=' Missing_movies=1/1/205'), status(lists=' Missing_movies=/14/205'), status(day='2026-11-19')]
+    assert pd.status_lines(es, DAY)[1] == 'Missing movies: 14 of 205 are back'
+    assert len(pd.status_lines([status(lists='')], DAY)) == 2
+
+
+def test_garbage_status_gives_no_line_and_numbers_are_capped():
+    good = status()['summary']
+    for bad in ('digest_status', 'digest_status id=2026-11-20', good + ' x', good.replace('50', '-1'), good.replace('50', '1e9'),
+                good.replace('Missing_movies', 'user@example.com'), good.replace('gb=1300', 'gb=/srv/x'), good[:-1], good[:-30] + ')'):
+        assert pd.status_lines([entry('digest_status', summary=bad), {'category': pd.CATEGORY}, None], DAY) == [], bad
+    assert pd.status_lines([status(lists=' Dollars_trilogy=1/2/3')], DAY) == [STATUS[0], STATUS[2]]
+    big = '=123456789'
+    lines = pd.status_lines([status(counts=re.sub(r'=\d+', big, good[good.index('movies'):good.index(' Missing')]),
+                                    lists=f' A_list{big}/123456789/123456789' * 2)], DAY)
+    assert len(lines) == 4
+    for ln in lines + STATUS:
+        assert len(ln) <= 200 and not PRIVATE_RE.search(ln), ln
 
 
 def test_failed_post_is_retried_next_tick(tmp_path):
