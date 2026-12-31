@@ -3,51 +3,11 @@ package tierfs
 import (
 	"errors"
 	"fmt"
-	"os"
 	"path/filepath"
-	"regexp"
-	"sort"
 	"strconv"
 	"strings"
-	"syscall"
 	"time"
 )
-
-// isMount tells a mounted array disk from the empty mount-point folder of an unmounted one
-// (that has the device of its parent). A variable so tests can stand in for mounts.
-var isMount = func(dir string) bool {
-	var a, b syscall.Stat_t
-	return syscall.Stat(dir, &a) == nil && syscall.Stat(filepath.Dir(dir), &b) == nil && a.Dev != b.Dev
-}
-
-var diskName = regexp.MustCompile(`^disk[0-9]+$`)
-
-// expandDisks turns /mnt/disk*/tail into one entry per mounted array disk /mnt/disk<N> (digits
-// only, so not /mnt/disks), in numeric order. Same rule as paths.expand_disks in the runner. No
-// disk is an error: an empty list would make the stub folders look gone.
-func expandDisks(pattern string) ([]string, error) {
-	head, tail, ok := strings.Cut(pattern, "/disk*")
-	if !ok || strings.Contains(head, "*") || strings.Contains(tail, "*") || (tail != "" && tail[0] != '/') {
-		return nil, fmt.Errorf("bad disk pattern %q; only /mnt/disk* style is understood", pattern)
-	}
-	ents, _ := os.ReadDir(head + "/")
-	var nums []int
-	for _, e := range ents {
-		if diskName.MatchString(e.Name()) && e.Type()&os.ModeSymlink == 0 && isMount(head+"/"+e.Name()) {
-			n, _ := strconv.Atoi(e.Name()[4:])
-			nums = append(nums, n)
-		}
-	}
-	sort.Ints(nums)
-	var out []string
-	for _, n := range nums {
-		out = append(out, filepath.Clean(fmt.Sprintf("%s/disk%d%s", head, n, tail)))
-	}
-	if len(out) == 0 {
-		return nil, fmt.Errorf("%q matches no mounted array disk", pattern)
-	}
-	return out, nil
-}
 
 // ParseSize reads a byte count such as 33554432, 32MiB, 32M or 1GiB.
 func ParseSize(s string) (int64, error) {
@@ -88,13 +48,8 @@ func ConfigFromEnv(getenv func(string) string) (Config, error) {
 			if !filepath.IsAbs(r) {
 				return c, fmt.Errorf("TIERFS_STUB_ROOTS: %q is not absolute", r)
 			}
-			if strings.Contains(r, "*") {
-				ds, err := expandDisks(r)
-				if err != nil {
-					return c, fmt.Errorf("TIERFS_STUB_ROOTS: %w", err)
-				}
-				c.StubRoots = append(c.StubRoots, ds...)
-				continue
+			if head, tail, ok := strings.Cut(r, "*"); ok && (!strings.HasSuffix(head, "/disk") || strings.Contains(tail, "*") || (tail != "" && tail[0] != '/')) {
+				return c, fmt.Errorf("TIERFS_STUB_ROOTS: bad disk pattern %q; only /mnt/disk* style is understood", r)
 			}
 			c.StubRoots = append(c.StubRoots, filepath.Clean(r))
 		}

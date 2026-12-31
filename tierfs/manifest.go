@@ -172,10 +172,17 @@ func loadChunks(dir string, m *Manifest) ([][32]byte, fileKey, error) {
 	return sums, keyOf(fi), nil
 }
 
-// stubAllowed reports whether path is exactly <root>/<id><ext> for a root.
+// stubAllowed reports whether path is exactly <root>/<id><ext> for a root. A root /mnt/disk*/... stands for every
+// /mnt/disk<N>, mounted now or not: the files of a disk that is away stay listed, as with an explicit list.
 func stubAllowed(roots []string, m *Manifest) bool {
 	for _, r := range roots {
-		if m.StubPath == filepath.Join(r, m.Name()) {
+		p := filepath.Join(r, m.Name())
+		if m.StubPath == p {
+			return true
+		}
+		head, tail, star := strings.Cut(p, "*")
+		num, ok := strings.CutPrefix(m.StubPath, head)
+		if rest := strings.TrimLeft(num, "0123456789"); star && ok && rest != num && rest == tail {
 			return true
 		}
 	}
