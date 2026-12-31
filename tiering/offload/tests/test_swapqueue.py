@@ -721,7 +721,7 @@ def test_the_proof_sweep_runs_without_a_plan_when_a_hold_waits(tmp_path, monkeyp
     q = w.queue()
     assert q.round() is False and calls == []  # no plan and no hold: nothing runs
     sub._put(w.db, sub.UNDO_KEY, "n1", {"old": "o1"})
-    assert q.round() is False and calls == [True] and w.booked() == 5
+    assert q.round() is False and calls == [True] and w.booked() == 0 and w.st.kv_get(w.db, "swap_proof_bytes")[0][1] == 5
 
 
 def test_after_the_second_unread_the_other_listing_is_tried(tmp_path, monkeypatch):
@@ -738,3 +738,14 @@ def test_after_the_second_unread_the_other_listing_is_tried(tmp_path, monkeypatc
     q.recs["0-1"]["next"] = 0
     w.drain(q)
     assert w.live.runs[-1][-1] == "Rel.1b" and q.recs["0-1"]["state"] == "done"
+
+
+def test_proofs_book_their_own_ledger_and_version_99s_entries_do_not_count(w, monkeypatch):
+    from offload import substitute as sub, swapproof
+    sub._put(w.db, sub.UNDO_KEY, "n1", {"old": "o1"})
+    w.st.kv_set(w.db, "swap_bytes", [[w.t[0], 300_000_000], [w.t[0], 5 * GB]])
+    q = w.queue()
+    assert q.spent() == 5 * GB and q.book(1, 6 * GB)  # the 0.3 GB entry is not new-copy data
+    monkeypatch.setattr(swapproof, "sweep", lambda db, d, book, alert, now, **kw: book(swapproof.BOOK) and None)
+    q.round()
+    assert w.st.kv_get(w.db, "swap_proof_bytes") == [[w.t[0], 300_000_000]] and q.spent() == 5 * GB + 1

@@ -368,3 +368,11 @@ def test_a_kept_swap_that_is_rolled_back_later_removes_its_import(tmp_path, monk
     # L is the old entry and the link fails again: rolled back, and the import goes with it
     assert w.sub.recover_swaps(w.db, w.deps)["back"] == 1 and w.sub.journal_all(w.db) == {}
     assert imp.removed == ["job1"] and w.sub._imports(w.db) == {}
+
+
+def test_version_99s_proof_bookings_do_not_use_up_the_limit(tmp_path, monkeypatch):
+    w = local_world(tmp_path, monkeypatch)
+    w.deps.swap_day_bytes = len(TS.DATA)
+    w.deps.plex_idle = lambda: True
+    w.st.kv_set(w.db, "swap_bytes", [[w.t[0], 300_000_000]] * 300)
+    assert w.sub.substitute_release(w.db, w.row, w.deps).ok

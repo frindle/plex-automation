@@ -25,6 +25,7 @@ log = logging.getLogger(__name__)
 BASE = "/state/swap-queue"
 KEY = "swap_queue"
 LEDGER = "swap_bytes"
+V99_PROOF = 300_000_000  # what version 99 booked here for every proof: not a new copy, not counted
 SEARCHED = "swap_searches"  # timestamps of the checks that searched
 HALT = "swap_queue_halt"
 GB = 1e9
@@ -344,18 +345,18 @@ class Queue:
             log.warning("swapqueue: status not written (%s)", type(e).__name__)
 
     def spent(self):
-        return sum(x[1] for x in st.kv_get(self.db, LEDGER, []) or [] if x[0] > self.clock() - 86400)
+        return sum(x[1] for x in st.kv_get(self.db, LEDGER, []) or [] if x[0] > self.clock() - 86400 and x[1] != V99_PROOF)
 
-    def book(self, n, cap) -> bool:  # as substitute._swap_room, but with what is really downloaded
+    def book(self, n, cap, ledger=LEDGER) -> bool:  # as substitute._swap_room, but with what is really downloaded
         fits = []
 
         def add(cur):
-            rows = [x for x in cur or [] if x[0] > self.clock() - 86400]
+            rows = [x for x in cur or [] if x[0] > self.clock() - 86400 and (ledger != LEDGER or x[1] != V99_PROOF)]
             if sum(x[1] for x in rows) + n <= cap:
                 fits.append(1)
                 rows.append([self.clock(), n])
             return rows
-        st.kv_update(self.db, LEDGER, add)
+        st.kv_update(self.db, ledger, add)
         return bool(fits)
 
     def unbook(self, t0, n) -> None:
@@ -643,7 +644,7 @@ class Queue:
         if movies:
             self.sync_halt(mt)
         proof = sub.undo_all(self.db) and swapproof.sweep(
-            self.db, self.live.proof_deps(), lambda n: self.book(n, cap or float("inf")), self.alert, self.clock(),
+            self.db, self.live.proof_deps(), lambda n: self.book(n, swapproof.DAY_CAP, swapproof.LEDGER), self.alert, self.clock(),
             stop=self.stop, torrents=self.live.torrents, relabel=self.live.relabel, pairs=getattr(self.cfg, "gate_path_map", ()))
         if movies:
             self.proof_status(movies)

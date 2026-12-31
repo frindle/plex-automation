@@ -32,6 +32,8 @@ BAD_SPOT_TRIES = 3  # a spot that does not decode is tried this often, an hour a
 LATER_S = 3600
 SPOTS = 12
 BOOK = 300_000_000  # 12 spots of about 25 MB each for a remux
+LEDGER = "swap_proof_bytes"  # its own day's ledger: the proofs must not use up the limit for new copies
+DAY_CAP = 30_000_000_000
 MIN_FRAMES = 30  # of the 2 s decoded: a zero-filled stretch gives one picture, a real one 47 or 48
 SPOT_S = 2  # seconds of picture decoded at each place
 
@@ -78,9 +80,9 @@ def compare(mine: dict, new: dict, d) -> str | None:
     return sub.hdr_kept(mine.get("hdr"), new.get("hdr"))
 
 
-def spot_cmd(path, t) -> list:
+def spot_cmd(path, t, hw=True) -> list:
     from . import stitch
-    return ["ffmpeg", "-nostdin", "-v", "error", "-nostats", "-progress", "pipe:1", *stitch.hw_dec(), "-ss", f"{t:.1f}", "-i", path,
+    return ["ffmpeg", "-nostdin", "-v", "error", "-nostats", "-progress", "pipe:1", *(stitch.hw_dec() if hw else []), "-ss", f"{t:.1f}", "-i", path,
             "-t", str(SPOT_S), "-map", "0:v:0", "-an", "-f", "null", "-"]
 
 
@@ -101,12 +103,18 @@ def spot_verdict(rc, out: bytes, err: bytes, path) -> str:
 
 
 def decode_spot(path, t, timeout=180) -> str:
-    """A couple of seconds of picture at second `t`, hardware decoding where the machine has it."""
-    try:
-        p = subprocess.run(spot_cmd(path, t), capture_output=True, timeout=timeout)
-    except (OSError, subprocess.TimeoutExpired):
-        return "later"
-    return spot_verdict(p.returncode, p.stdout, p.stderr, path)
+    """A couple of seconds of picture at second `t`, hardware decoding where the machine has it. "bad" only when
+    software decoding of the same 2 s fails too: a GPU that cannot decode a codec says nothing about the file."""
+    from . import stitch
+    for hw in ((True, False) if stitch.hw_dec() else (False,)):
+        try:
+            p = subprocess.run(spot_cmd(path, t, hw), capture_output=True, timeout=timeout)
+        except (OSError, subprocess.TimeoutExpired):
+            return "later"
+        v = spot_verdict(p.returncode, p.stdout, p.stderr, path)
+        if v != "bad":
+            return v
+    return v
 
 
 def original_head(db, u, d) -> bytes:

@@ -846,7 +846,7 @@ def _swap_room(db, d: Deps, n, take=False) -> bool:
     def book(cur):
         nonlocal fits
         now = d.clock()
-        rows = [e for e in cur or [] if e[0] > now - 86400]
+        rows = [e for e in cur or [] if e[0] > now - 86400 and e[1] != 300_000_000]  # not version 99's proof bookings
         fits = sum(e[1] for e in rows) + n <= d.swap_day_bytes
         return rows + [[now, n]] if take and fits else rows
     st.kv_update(db, "swap_bytes", book)
