@@ -180,7 +180,7 @@ def name_change(row, remote, d: Deps) -> str | None:
     lib, why = ops._resolve_lib(row["lib_path"], d.path_map)
     if why:
         return None  # build says why
-    if os.path.splitext(lib)[1].lower() == ".mp4" and os.path.splitext(str(remote))[1].lower() == ".mkv":
+    if os.path.splitext(lib)[1].lower() in (".mp4", ".avi") and os.path.splitext(str(remote))[1].lower() == ".mkv":
         return None  # the stem stays (_restore_name); settle_plex reads back whether Plex kept the item
     if ops._restore_name(remote, lib, True) != os.path.basename(lib):
         return ("its file name would differ from the library's (another extension): Plex would "
@@ -442,7 +442,7 @@ def same_cut(own: dict, new: dict, d: Deps, donor: bool = False, subs_kept: bool
     return None
 
 
-UNFIT = "not a copy the show's 2160p tag may bring"  # about the release itself: the same one is refused again
+UNFIT = "not a copy that may take our file's place"  # about the release itself: the same one is refused again
 OTHER_FILM = "not our film's cut, sound or HDR"  # as UNFIT, for a film upgrade: what `swapproof.compare` says
 
 
@@ -457,6 +457,19 @@ def uhd_why(own: dict, new: dict, d: Deps) -> str | None:
         return "its first sound track is not English 5.1 or better"
     eng = {k: [x for x in own.get(k) or [] if x in (ENG, None)] for k in ("subs", "subs_forced")}
     return same_cut({**own, "res": 2160, **eng}, new, d) or objects_kept(own, new)
+
+
+def avi_why(own: dict, new: dict, d: Deps) -> str | None:
+    """As `uhd_why`, for an .avi of ours (no GPU rebuild): another master with a larger picture will do, never a smaller
+    one; an .avi seldom labels its sound, so ours counts as English beside an English one (`_same_sound` compares them)."""
+    first = (_tracks(new) or [{}])[0].get("lang")
+    if not _tracks(own):
+        return "our own sound cannot be read"
+    if first not in (ENG, None):
+        return "its first sound track is not English"
+    if (new.get("res") or 0) < (own.get("res") or 0):
+        return f"another resolution: {new.get('res') or '?'} class against our {own['res']}"
+    return same_cut({**(_relabel(own, ENG) if first else own), "res": new.get("res")}, new, d)
 
 
 def _same_sound(row, old, stub, own: dict, new: dict, d: Deps) -> str | None:
@@ -1111,14 +1124,15 @@ def _build(db, id, pick, d: Deps, born=None, nohash=False) -> ops.Result:
             return fail(f"the new release cannot be imported or read ({type(e).__name__}: {e})")
         if why:
             return fail(f"cannot be rebuilt from another release ({why})")
-    episode = upgrade and row.get("kind") == "episode"
+    avi = lib.lower().endswith(".avi")
+    episode = upgrade and (row.get("kind") == "episode" or avi)  # an .avi film too: another master, often with subtitle files beside it
     if episode:  # on the release's first bytes, before the rest is fetched
         mine = own_facts(row, d)
         try:
             new = {**_probe(d, _read_region(d.reader, remote, 0, min(d.probe_len, size), "start")), "size": size}
         except Exception as e:  # noqa: BLE001  # remote faults, missing segments: asked again later
             return fail(f"the new release cannot be imported or read ({type(e).__name__}: {e})")
-        why = uhd_why(mine, new, d)
+        why = (avi_why if avi and new.get("res") != 2160 else uhd_why)(mine, new, d)
         if why:
             return fail(f"{UNFIT}: {why}")
     elif upgrade and row.get("kind") == "movie" and d.probe:  # the bar of proof (a), before the swap: after it a miss costs an undo and a halt

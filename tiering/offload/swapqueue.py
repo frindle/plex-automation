@@ -5,6 +5,7 @@
 Only a listed movie is touched. Each movie gets a record in kv (`swap_queue`, also in status.json): `ready`,
 `waits` (asked again soon, no try), `no`, `done`, `check` (imported, not as expected).
 `TvQueue` does the same for the episodes of the shows with the tag `2160p` in Sonarr (tv-status.json): it makes its own plan.
+And for the .avi episodes (no GPU rebuild) of the shows named in plan.json: "avi_shows": ["<Sonarr index>-<series id>", ...].
 A CHECK reads no movie data (the guards of the one-shot jobs this replaces, up to `born.main --dry-run`); a
 SWAP is the same check again, then the booking of the day's bytes (`swap_bytes`) and the import.
 """
@@ -78,7 +79,7 @@ class Live:
     def test_row(self, row):
         from . import runner
         # the test's own mark only: a test's kept copy stays on record for weeks after it
-        return runner._test_hold(row["id"]) or not row["lib_path"].lower().endswith((".mkv", ".mp4"))
+        return runner._test_hold(row["id"]) or not row["lib_path"].lower().endswith((".mkv", ".mp4", ".avi"))
 
     def shared(self, row) -> str:
         from . import ops, paths
@@ -412,7 +413,7 @@ class Queue:
             if row["id"] != e["row"]:
                 return "no", "another row", None, GOOD_S
             if L.test_row(row):
-                return "no", "test row or not .mkv/.mp4", None, GOOD_S
+                return "no", "test row or not .mkv/.mp4/.avi", None, GOOD_S
             why = L.multi(row)
             if why:
                 return "no", why, None, GOOD_S  # in status.json
@@ -694,13 +695,21 @@ class TvQueue(Queue):
     def plan(self):
         return self.eps, self.cap, self.shows
 
+    def avi_shows(self) -> set:
+        """The shows whose .avi episodes the owner approved for replacement."""
+        try:
+            with open(os.path.join(self.base, "plan.json")) as f:
+                return set(json.load(f).get("avi_shows") or [])
+        except (OSError, ValueError, TypeError, AttributeError):
+            return set()  # `Queue.plan` alerts about a malformed file
+
     def search(self, force) -> bool:
         return True  # `look` asked already, a season at a time
 
     def check(self, key, e, force=False):
         dead = (self.recs.get(key) or {}).get("refused") or []
         if sum(norm(t) not in dead for t, _ in e["releases"]) < 2:
-            return "no", "one suitable 2160p release left only, nothing to go back to", None, GOOD_S
+            return "no", "one suitable release left only, nothing to go back to", None, GOOD_S
         return super().check(key, e, force)
 
     def import_(self, key, e, cap, pick, mt):
@@ -729,46 +738,50 @@ class TvQueue(Queue):
             new = {"row": said[0], "tries": 0} if said and said[0] != r.get("row") else {}
             self.put(key, name=name, state=state, why=why, said=[state, why, *said], next=0, **new)
 
-    def listings(self, s, season, eps):
-        """The season's 2160p listings of every search site: asked for when an episode is new (once a day at most) or the saved answers get old."""
+    def listings(self, s, season, eps, tagged=True):
+        """The season's 2160p listings (for .avi files: all others) of every search site: asked for when an episode is new (once a day at most) or the saved answers get old."""
         from . import newznab
-        L, k, asked = self.live, f"{s['tvdbId']}-{season}", st.kv_get(self.db, SEASONS, None) or {}
+        L, k, asked = self.live, f"{s['tvdbId']}-{season}{'' if tagged else '-avi'}", st.kv_get(self.db, SEASONS, None) or {}
         at, had = asked.get(k) or (0, [])
         ask = self.clock() - at > (SEASON_S if set(eps) <= set(had) else 86400)
         out, all_said = [], True
         for site in L.ix.indexers:
             try:
                 with L.ix.background():
-                    out += L.ix.search_indexer(site, tvdb_id=s["tvdbId"], season=season, cat=5045, ages=None if ask else [])
+                    out += L.ix.search_indexer(site, tvdb_id=s["tvdbId"], season=season, cat=5045 if tagged else "5010,5030,5040", ages=None if ask else [])
             except newznab.NewznabError as x:
                 all_said = False
                 log.info("swapqueue: season search failed (%s)", type(x).__name__)
         if ask and all_said:
             st.kv_set(self.db, SEASONS, {**asked, k: [self.clock(), sorted(eps)]})
-        return [r for r in out if r.resolution == 2160 and r.tvdbid in (None, s["tvdbId"]) and not r.passworded]
+        return [r for r in out if (r.resolution == 2160) == tagged and r.tvdbid in (None, s["tvdbId"]) and not r.passworded]
 
     def look(self):
-        """Once an hour: which episodes of the tagged shows still need their 2160p release, and which listings would do for each."""
+        """Once an hour: which episodes of the tagged shows still need their 2160p release (and which .avi of the named shows another), and which listings would do for each."""
         import collections
         from . import born_batch, classgate, newznab, pickrules, qualify, register
         L, eps, found, seen, shows = self.live, {}, {}, set(), []
         gate = functools.lru_cache(None)(lambda cls, sound: classgate.not_proven(cls, [list(sound)]))
-        undone = False
+        undone, named = False, self.avi_shows()
         for i, c in enumerate(L.radarrs):
             tags = c.get("/api/v3/tag")
             tag = {t["id"] for t in tags or [] if (t.get("label") or "").lower() == self.TAG}
-            series = tag and c.get("/api/v3/series")
-            if tags is None or tag and not series:
+            wanted = tag or any(k.startswith(f"{i}-") for k in named)
+            series = wanted and c.get("/api/v3/series")
+            if tags is None or wanted and not series:
                 return  # no answer: the plan, the records and a halt stay as they are
-            shows += [(i, c, s) for s in series or [] if tag & set(s.get("tags") or [])]
-        for i, c, s in shows:
+            shows += [(i, c, s, bool(tag & set(s.get("tags") or []))) for s in series or []
+                      if tag & set(s.get("tags") or []) or f"{i}-{s['id']}" in named]
+        for i, c, s, tagged in shows:
             all_ = [e for e in c.get("/api/v3/episode", seriesId=s["id"], includeEpisodeFile="true") or [] if (e.get("episodeFile") or {}).get("path")]
             shared = collections.Counter(e["episodeFile"]["id"] for e in all_)
+            seen |= {f"{i}-{e['id']}" for e in all_}
+            if not tagged:
+                all_ = [e for e in all_ if e["episodeFile"]["path"].lower().endswith(".avi")]
             busy = {q.get("episodeId") for q in c.get("/api/v3/queue/details", seriesId=s["id"]) or []}
             need, groups = collections.defaultdict(dict), collections.defaultdict(collections.Counter)
             for e in sorted(all_, key=lambda e: (e["seasonNumber"], e["episodeNumber"])):
                 key, name, f = f"{i}-{e['id']}", f"{s['title']} S{e['seasonNumber']:02}E{e['episodeNumber']:02}", e["episodeFile"]
-                seen.add(key)
                 row, rec = L.row_of(f), self.recs.get(key) or {}
                 ms = row and row["play_ms"] or register.play_ms(f) or 0
                 if row and rec.get("before") and row["id"] == rec.get("was"):  # swapped and undone: our old row is back
@@ -792,7 +805,7 @@ class TvQueue(Queue):
             alts = [a["title"] for a in s.get("alternateTitles") or [] if a.get("title")]
             for season, todo in need.items():
                 hits = collections.defaultdict(list)
-                for r in self.listings(s, season, todo):
+                for r in self.listings(s, season, todo, tagged):
                     ep = re.search(r"(?i)(?<![a-z0-9])s\d+[ ._-]?e(\d+)", r.title)  # a listing without it is a pack
                     ep = ep and int(ep[1])
                     if ep in todo and newznab.title_matches(r.title, s["title"], s.get("year"), season, ep, alt_titles=alts) and \
@@ -804,20 +817,21 @@ class TvQueue(Queue):
                     rec["ours"]["audioLanguages"] = "english"  # English sound is asked for, whatever ours has
                     ask[n] = rec, hours, list({norm(r.title): (r.title, r.size or 0) for r in hits[n]}.values())
                 best = next(iter(groups[season].most_common(1)), (None,))[0]
-                for n, (rel, why) in pickrules.uhd_picks(ask, s["title"], gate, best).items():
+                picks = pickrules.uhd_picks(ask, s["title"], gate, best) if tagged else pickrules.avi_picks(ask, gate)
+                for n, (rel, why) in picks.items():
                     key, name, eid, f, row, _ = todo[n]
                     rel = rel[:4]
                     self.want(key, name, "waits" if rel else "no", why, row["id"], f["size"], *(t for t, _ in rel))
                     if rel:
                         eps[key] = {"radarr": i, "movie": eid, "row": row["id"], "size": f["size"], "kept": int(rel[0][1] * 0.2) + (32 << 20),
-                                    "tag": self.TAG, "releases": [list(x) for x in rel]}
+                                    "tag": self.TAG if tagged else None, "releases": [list(x) for x in rel]}
                         found[i, eid] = [{"title": r.title, "size": r.size, "downloadUrl": r.link, "guid": r.guid, "rel": r, "sonarr": i} for r in hits[n]]
         gone = [k for k, r in self.recs.items() if k not in seen and r["state"] != "done"  # the tag, or the file
                 and not (r.get("q") or r.get("before") or r.get("refused"))]
         if gone:
             self.recs = {k: r for k, r in self.recs.items() if k not in gone}
             self.save()
-        self.shows = sorted(f"{i}-{s['id']}" for i, _, s in shows)
+        self.shows = sorted(f"{i}-{s['id']}" for i, _, s, _ in shows)
         if self.halt["mt"] is None:
             self.halt["mt"] = self.shows  # stopped before the first look: that stands
         self.eps, L.found = eps, found

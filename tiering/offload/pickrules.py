@@ -113,6 +113,9 @@ SOUNDS = [(re.compile("(?i)" + rx), name, gate) for rx, name, gate in (  # gate:
 HDR10P_MAY_GO = {t.strip().lower() for t in os.environ.get("TIERING_HDR10P_MAY_GO", "").split("|") if t.strip()}  # titles where the owner lets HDR10+ go when Dolby Vision and HDR10 stay
 UHD_HDR = {"DV + HDR10": "hdr10-dv8", "HDR10+": "hdr10-none", "HDR10": "hdr10-none", "SDR 10 bit": "sdr-none"}  # best first: the format it promises
 
+AVC = re.compile(r"(?i)[xh][ .]?264|(?<![a-z0-9])avc(?![a-z0-9])")
+INTERLACED = re.compile(r"(?i)(?:1080|576|480)i(?![a-z0-9])")
+
 def uhd_says(t):
     """(HDR kind, sound, its gate word, channels, Atmos) by the name."""
     layers, s = name_layers(t), name_sound(t)
@@ -168,7 +171,40 @@ def uhd_picks(eps, title, gate, group=None):
                 bool(lang), -len(x), -ch, -size)
     for _, x in sorted(lines.items(), key=rank):
         for k, v in x.items(): out[k] += sorted(v, key=lambda r: (not FIXED.search(r[0]), -r[1]))
-    def why(k):
-        if out[k]: return f"one suitable 2160p release only, nothing to go back to: {out[k][0][0]}"
-        return "no suitable 2160p release " + (f"among {sum(no[k].values())}: " + ", ".join(f"{w} ({n})" for w, n in no[k].most_common(3)) if no[k] else "is listed")
-    return {k: (v, "") if len(v) > 1 else ([], why(k)) for k, v in out.items()}
+    return {k: two_or_none(v, no[k], "2160p release") for k, v in out.items()}
+
+def two_or_none(ok, no, what):
+    if len(ok) > 1: return ok, ""
+    if ok: return [], f"one suitable {what} only, nothing to go back to: {ok[0][0]}"
+    return [], f"no suitable {what} " + (f"among {sum(no.values())}: " + ", ".join(f"{w} ({n})" for w, n in no.most_common(3)) if no else "is listed")
+
+def avi_unfit(t, size, rec, gate):
+    """As `uhd_unfit`, for the place of an .avi of ours: H.264 or HEVC, SDR, up to 1080p."""
+    from . import newznab as N, qualify
+    res, hevc = N.parse_resolution(t) or 480, X265.search(t)
+    if FULL.search(t) or INTERLACED.search(t): return "a whole disc, MP4 or interlaced"
+    if res > 1080: return "over 1080p"
+    if not hevc and not AVC.search(t): return "H.264 or HEVC not named"
+    if name_layers(t): return "HDR"
+    if not N.english_kept(t, rec["title"], frozenset(rec["lang"])): return "a dub alone or burned-in subtitles"
+    if size > qualify.size_limit(rec): return "over 5 GB larger than ours"
+    why = gate(f"mkv-{'hevc' if hevc else 'avc'}-{10 if TEN.search(t) else 8}b-sdr-none-prog-nocc-v1-hd", uhd_says(t)[2] or ("ac3", None))
+    if why: return why
+    lost, unk, _ = judge(rec, [t, res, size], N.edition_of, N.language_tags)
+    if (own_sound(rec["ours"], "")["ch"] or 0) <= 2: unk = [x for x in unk if x != "ch?"]  # any sound covers stereo; the import looks
+    return "worse than ours: " + ", ".join(lost + unk) if lost or unk else None
+
+def avi_picks(eps, gate):
+    """For .avi files of ours; `eps` and the answer as `uhd_picks`. 1080p, else 720p, else SD; of one resolution the largest whose
+    part kept on disk (20 %) is no more than our whole file, else the smallest."""
+    from . import newznab as N
+    out = {}
+    for k, (rec, _, names) in eps.items():
+        rec, ok, no = {**rec, "res": rec["res"] or 480}, [], collections.Counter()
+        for t, size in names:
+            why = avi_unfit(t, size, rec, gate)
+            if why: no[why] += 1
+            else: ok.append((t, size))
+        ok.sort(key=lambda r: (-(N.parse_resolution(r[0]) or 480), r[1] * 0.2 > rec["size"], -r[1] if r[1] * 0.2 <= rec["size"] else r[1]))
+        out[k] = two_or_none(ok, no, "release")
+    return out

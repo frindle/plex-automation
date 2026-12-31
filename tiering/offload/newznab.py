@@ -1352,7 +1352,7 @@ class NewznabClient:
                        season: int | None = None, episode: int | None = None,
                        air_date: str | None = None, absolute: int | None = None,
                        limit: int = 100, query: str | None = None, ages: list | None = None,
-                       by_season: int = 0, cat: int | None = None) -> list[Release]:
+                       by_season: int = 0, cat: int | str | None = None) -> list[Release]:
         """With ``ages`` only the kept answers are read (their ages go in there), the indexer is not asked.
         ``by_season``: how many episodes of this season wait (6 or more): an episode is read from the
         season's answer (one query for all of them, up to that many pages, at most SEASON_PAGES)
