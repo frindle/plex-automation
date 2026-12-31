@@ -95,6 +95,16 @@ def rebuild_why(path, cls):
     return f"{cls.split('-')[0]} has no GPU rebuild"
 
 
+def file_why(path):
+    """Why this file's format or one of its sounds is not proven on the running code, None when all are."""
+    g = ClassGate({})
+    g.refresh()
+    cls, audio = facts(path) or ("no picture", [])
+    if cls not in g.allowed["classes"]:
+        return f"format not proven: {cls}"
+    return formats.audio_why(audio, formats.PROVEN.get(cls, []) + g.allowed["audio_class"].get(cls, []))
+
+
 class ClassGate:
     def __init__(self, path_map, is_test=lambda id: False, allowed_file=ALLOWED, cache_file=CACHE,
                  report_file=REPORT, clock=time.time):

@@ -551,3 +551,136 @@ def test_pending_manifest_carries_cue_gap(tmp_path, monkeypatch):
     assert run(w).ok
     new = w.db.execute("SELECT id FROM files WHERE id!='aaaaaaaaaaaaaaaa'").fetchall()
     assert TS.man(w, new[0][0])["cue_gap"] == 4321
+
+
+# ---- an episode of a show with the tag 2160p in Sonarr (--episode-id)
+
+OURS = {"duration_s": 3000.0, "res": 1080, "vcodec": "hevc", "hdr": ["pq"], "audio": ["eng"], "subs": ["eng", "spa"],
+        "subs_forced": ["spa"], "audio_tracks": [{"lang": "eng", "channels": 6, "objects": True}]}
+UHD = {**OURS, "duration_s": 3004.0, "res": 2160, "hdr": ["pq", "dv"], "subs": ["eng"], "subs_forced": []}
+
+
+class Sonarr(QRadarr):
+    """Episode 7 of show 3; its file 11 is the library file of the test's row."""
+    def __init__(self, tags=(5,), file=11, other=12, **kw):
+        super().__init__(**kw)
+        self.tags, self.file, self.other = list(tags), file, other
+
+    def get(self, path, **q):
+        f = {"episodeFileId": self.file, **({"episodeFile": {"id": self.file, "path": "/movies/Movie.mkv"}} if self.file else {})}
+        got = {"/api/v3/episode/7": {"id": 7, "seriesId": 3, "seasonNumber": 2, **f},
+               "/api/v3/series/3": {"id": 3, "path": "/movies", "tags": self.tags},
+               "/api/v3/tag": [{"id": 4, "label": "other"}, {"id": 5, "label": "2160P"}],
+               "/api/v3/episode": [{"id": 7, "episodeFileId": self.file}, {"id": 8, "episodeFileId": self.other}],
+               "/api/v3/episodefile/11": {"id": 11, "quality": "old"}}
+        return got[path] if path in got else super().get(path)
+
+
+def episode(tmp_path, monkeypatch, sonarr, *extra, new=UHD, proven=None, sound=None, base=R2.local_world):
+    import json
+    from offload import born, classgate, switch_live
+    w = born_world(tmp_path, monkeypatch, base=base)
+    h = RP.hand(tmp_path, monkeypatch, w)
+    h.env["TIERING_ARR_PATH_MAP"] = f"/movies={tmp_path / 'lib'}"
+    with w.db:
+        w.db.execute("UPDATE files SET kind='episode', play_ms=3000000")
+    w.deps.probe = lambda b: new if b and TS.DATA.startswith(b[:9]) else OURS
+    monkeypatch.setattr(classgate, "file_why", lambda stub: proven)
+    monkeypatch.setattr(switch_live, "default_map", lambda *a: sound or {"ok": True, "new_s": 304.0, "why": "ok"})
+    (tmp_path / "e.nzb").write_bytes(GOOD)
+    (tmp_path / "e.json").write_text(json.dumps({**REL, "sceneName": "Show.S02E07.2160p-GRP"}))
+    rc = born.main(["--nzb", str(tmp_path / "e.nzb"), "--sonarr", "0", "--episode-id", "7", *extra], env=h.env, deps=w.deps,
+                   radarrs=[sonarr], sleep=lambda s: None)
+    return rc, w
+
+
+def ours_untouched(w):
+    assert os.listdir(w.tmp / "lib") in (["Movie.mkv"], ["Movie.mkv", "Movie.en.srt"], ["Movie.en.srt", "Movie.mkv"])
+    assert open(w.lib, "rb").read() == b"the local original" and w.st.get(w.db, OLD)["state"] == "whole"
+    assert os.listdir(w.tmp / "stubs") == [] and os.listdir(w.tmp / "man") == [] and not w.sub.undo_all(w.db)
+
+
+@pytest.mark.parametrize("base", [R2.local_world, TS.world])
+def test_an_episode_is_replaced_and_sonarr_gets_the_quality(tmp_path, monkeypatch, base):
+    s = Sonarr()
+    rc, w = episode(tmp_path, monkeypatch, s, base=base)
+    new = TS.new_row(w)
+    assert rc == 0 and new["id"] != OLD and new["kind"] == "episode" and new["release_name"] == "Show.S02E07.2160p-GRP"
+    assert s.posts == [("/api/v3/command", {"name": "RescanSeries", "seriesId": 3})]
+    (path, body), = s.puts
+    assert path == "/api/v3/episodefile/11" and body["quality"] == REL["quality"]
+
+
+@pytest.mark.parametrize("new,why", [
+    ({"vcodec": "av1"}, "not HEVC 2160"),
+    ({"res": 1080}, "not HEVC 2160"),
+    ({"audio": ["fra", "eng"], "audio_tracks": [{"lang": "fra", "channels": 6}, *OURS["audio_tracks"]]}, "not English 5.1"),
+    ({"audio_tracks": [{"lang": "eng", "channels": 2, "objects": True}]}, "not English 5.1"),
+    ({"audio_tracks": [{"lang": "eng", "channels": 8}]}, "lacks the Atmos"),
+    ({"hdr": ["dv"]}, "lacks the HDR10"),
+    ({"duration_s": 2900.0}, "another cut"),
+    ({"subs": []}, "fewer subtitle tracks"),
+])
+def test_an_episode_release_that_is_not_better_is_refused_on_its_first_bytes(tmp_path, monkeypatch, new, why):
+    rc, w = episode(tmp_path, monkeypatch, Sonarr(), new={**UHD, **new})
+    ours_untouched(w)
+    said = [e["detail"]["reason"] for e in w.st.events(w.db, OLD) if e["kind"] == "substitute_failed"]
+    assert rc == 1 and len(said) == 1 and said[0].startswith(w.sub.UNFIT) and why in said[0]
+    assert sum(n for _, _, n in w.reader.reads) <= w.deps.probe_len
+
+
+@pytest.mark.parametrize("kw,why", [
+    ({"proven": "format not proven: x"}, "format not proven"),
+    ({"sound": {"ok": False, "new_s": None, "why": "no_match"}}, "not our episode's"),
+])
+def test_an_episode_whose_file_is_not_proven_or_another_one_is_taken_back(tmp_path, monkeypatch, kw, why):
+    rc, w = episode(tmp_path, monkeypatch, Sonarr(), **kw)
+    ours_untouched(w)
+    assert rc == 1 and why in w.st.events(w.db, OLD)[-1]["detail"]["reason"]
+
+
+def test_a_subtitle_file_beside_the_episode_needs_the_same_start(tmp_path, monkeypatch):
+    from offload import paths
+    disk = tmp_path / "disk2"
+    disk.mkdir()
+    (disk / "Movie.en.srt").write_text("x")
+    monkeypatch.setattr(paths, "disk_paths", lambda p, pairs: [str(tmp_path / "lib"), str(disk)])  # the share's folder on two disks
+    rc, w = episode(tmp_path, monkeypatch, Sonarr())
+    ours_untouched(w)
+    assert rc == 1 and "another second" in w.st.events(w.db, OLD)[-1]["detail"]["reason"]
+
+
+@pytest.mark.parametrize("sonarr,why", [
+    ({"tags": [4]}, "does not have the tag 2160p"),
+    ({"file": 0}, "it has no file"),
+    ({"other": 11}, "holds several episodes"),
+])
+def test_no_episode_without_the_tag_a_file_or_with_two_in_one_file(tmp_path, monkeypatch, caplog, sonarr, why):
+    rc, w = episode(tmp_path, monkeypatch, Sonarr(**sonarr))
+    ours_untouched(w)
+    assert rc == 1 and why in caplog.text and not w.importer.calls
+
+
+def test_quality_only_for_an_episode_whose_tag_is_gone(tmp_path, monkeypatch):
+    s = Sonarr(tags=[])
+    rc, w = episode(tmp_path, monkeypatch, s, "--quality-only")
+    assert rc == 0 and len(s.puts) == 1 and not w.importer.calls
+
+
+@pytest.mark.parametrize("spot,state", [("ok", "offloaded"), ("bad", "whole")])
+def test_the_swap_proof_covers_an_episode(tmp_path, monkeypatch, spot, state):
+    from offload import swapproof
+    rc, w = episode(tmp_path, monkeypatch, Sonarr())
+    nid, seen, alerts, t = TS.new_row(w)["id"], [], [], time.time()
+    w.deps.stat_verdict = lambda path: "ok"
+    for n in range(3):  # a place that does not decode is tried three times, an hour apart
+        swapproof.sweep(w.db, w.deps, lambda n: True, lambda kind, id, **kw: alerts.append(kind), t + n * 3601,
+                        decode=lambda path, at: seen.append(at) or spot)
+    assert rc == 0 and w.st.by_path(w.db, w.lib)["state"] == state
+    if spot == "ok":
+        assert len(seen) == 12 and not alerts and swapproof.get(w.db, nid)["a"] and not swapproof.get(w.db, nid).get("b")
+        swapped_ago(w, nid, 6)
+        swapproof.sweep(w.db, w.deps, lambda n: True, lambda *a, **kw: None, t + 9000)
+        assert swapproof.get(w.db, nid)["b"]
+    else:
+        assert alerts == ["swap_proof_failed"] and open(w.lib, "rb").read() == b"the local original"

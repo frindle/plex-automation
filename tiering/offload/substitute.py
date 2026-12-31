@@ -58,6 +58,7 @@ import blake3
 
 from . import backups as bk
 from . import ops
+from . import paths
 from . import probe as probe_mod
 from . import sha256resume
 from .newznab import nzb_named_resolution
@@ -432,6 +433,37 @@ def same_cut(own: dict, new: dict, d: Deps, donor: bool = False, subs_kept: bool
         if any(x not in nf for x in forced):
             return ("it lacks the forced subtitle track ours has (translates foreign-language "
                     "parts)")
+    return None
+
+
+UNFIT = "not a copy the show's 2160p tag may bring"  # about the release itself: the same one is refused again
+
+
+def uhd_why(own: dict, new: dict, d: Deps) -> str | None:
+    """None when `new` may take our episode's place (`born.py --episode-id`), else why not: HEVC and 2160p, English
+    sound of 5.1 or more first, our cut, and nothing of ours lost but subtitles in other languages."""
+    own, new = assume_lang(own, new)
+    first = (_tracks(new) or [{}])[0]
+    if new.get("vcodec") != "hevc" or new.get("res") != 2160:
+        return f"its picture is {new.get('vcodec') or '?'} {new.get('res') or '?'}, not HEVC 2160"
+    if first.get("lang") != ENG or (first.get("channels") or 0) < 6:
+        return "its first sound track is not English 5.1 or better"
+    eng = {k: [x for x in own.get(k) or [] if x in (ENG, None)] for k in ("subs", "subs_forced")}
+    return same_cut({**own, "res": 2160, **eng}, new, d) or objects_kept(own, new)
+
+
+def _same_sound(row, old, stub, own: dict, new: dict, d: Deps) -> str | None:
+    """None when the sound five minutes in is our episode's (`old`: our file or its stub), else why not. A subtitle
+    file beside the episode is timed to our file: then both must start at the same second."""
+    from . import switch_live
+    m = switch_live.default_map(300.0, old, stub, own["duration_s"], new["duration_s"])
+    if not m["ok"]:
+        return f"its sound is not our episode's ({m['why']})"
+    folder, name = os.path.split(os.path.splitext(row["lib_path"])[0])
+    beside = [n for p in paths.disk_paths(folder, ops._path_pairs(d.path_map)) or [folder] for n in os.listdir(p)]
+    if abs(m["new_s"] - 300) > 1 and any(
+            n.startswith(name + ".") and n.lower().endswith((".srt", ".ass", ".ssa", ".sub", ".sup", ".vtt")) for n in beside):
+        return "it starts at another second than ours, and a subtitle file lies beside the episode"
     return None
 
 
@@ -1054,6 +1086,16 @@ def _build(db, id, pick, d: Deps, born=None, nohash=False) -> ops.Result:
             return fail(f"the new release cannot be imported or read ({type(e).__name__}: {e})")
         if why:
             return fail(f"cannot be rebuilt from another release ({why})")
+    episode = upgrade and row.get("kind") == "episode"
+    if episode:  # on the release's first bytes, before the rest is fetched
+        mine = own_facts(row, d)
+        try:
+            new = {**_probe(d, _read_region(d.reader, remote, 0, min(d.probe_len, size), "start")), "size": size}
+        except Exception as e:  # noqa: BLE001  # remote faults, missing segments: asked again later
+            return fail(f"the new release cannot be imported or read ({type(e).__name__}: {e})")
+        why = uhd_why(mine, new, d)
+        if why:
+            return fail(f"{UNFIT}: {why}")
     if local and not _swap_room(db, d, size, take=True):
         return fail(READS_SPENT)
     nid = id if born else ops.new_id(db)
@@ -1104,6 +1146,10 @@ def _build(db, id, pick, d: Deps, born=None, nohash=False) -> ops.Result:
             why = stitch.rebuild_blockers(stub, middle=False)
             if why:
                 raise ops.OpsError(f"cannot be rebuilt from another release ({why})")
+        why = None
+        if episode:
+            from . import classgate
+            why = classgate.file_why(stub) or _same_sound(row, lib if local else old_stub, stub, mine, new, d)
     except Exception as e:  # noqa: BLE001  # remote faults, missing segments, disk faults
         _rollback_prepared(db, rec, d)
         if isinstance(e, _Stopping):
@@ -1113,6 +1159,9 @@ def _build(db, id, pick, d: Deps, born=None, nohash=False) -> ops.Result:
         if isinstance(e, _WrongBytes):
             return bad_release(str(e))  # the upload or its assembly serves wrong bytes
         return fail(f"the new release cannot be imported or read ({type(e).__name__}: {e})")
+    if why:
+        _rollback_prepared(db, rec, d)
+        return fail(f"{UNFIT}: {why}")
     manifest = {"v": 1, "id": nid, "ext": ext, "size": size, "mtime_ns": sst.st_mtime_ns,
                 "head_len": lay.head_len, "tail_len": lay.tail_len, "stub_path": stub,
                 "remote_path": remote, "head_b3": head_b3,

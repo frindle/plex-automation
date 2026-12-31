@@ -22,7 +22,11 @@ tierfs through AltMount. `python -m offload.born --nzb PATH --movie-id N [--dry-
    `.json` sidecar) onto the moviefile. A failure there ends the run with 3; `--quality-only`
    then does this step alone.
 
-The middle is not hashed unless TIERING_BORN_HASH=1 (see `substitute.born_hash`). Movies only.
+`--sonarr I --episode-id N` replaces an episode's file the same way, never adds one: its show has the
+tag `2160p` in Sonarr, and `substitute.uhd_why` and `_same_sound` hold the new file to HEVC, 2160p,
+English 5.1 and nothing worse than ours.
+
+The middle is not hashed unless TIERING_BORN_HASH=1 (see `substitute.born_hash`).
 """
 from __future__ import annotations
 
@@ -44,6 +48,7 @@ _RAR = re.compile(r"\.(?:rar|r\d{2,3})$", re.I)  # .rar, .part01.rar, .r00
 _OTHER_ARCHIVE = re.compile(r"\.(?:7z|zip|\d{3})$", re.I)  # AltMount is not proven on these here
 _EXTRAS = (".nfo", ".srr", ".sfv", ".txt", ".jpg", ".jpeg", ".png", ".url", ".srt", ".idx", ".sub")
 _SAMPLE = re.compile(r"(?<![a-z0-9])sample(?![a-z0-9])", re.I)
+TAG = "2160p"  # the owner sets it on a show in Sonarr: without it no 2160p episode is downloaded
 
 
 def _names(raw: bytes) -> list[str]:
@@ -127,14 +132,32 @@ def born_import(db, raw: bytes, title: str, movie: dict, pairs, d: sub.Deps, *, 
     return ops.Result(res.ok, "offloaded" if res.ok else None, 0, f"imported as {id}" if res.ok else res.reason)
 
 
+def episode(c, eid: int) -> tuple[dict, str | None]:
+    """(the episode in the shape of Radarr's movie record, why it is not to be replaced or None)."""
+    ep = c.get(f"/api/v3/episode/{eid}", includeEpisodeFile="true")
+    show, f = c.get(f"/api/v3/series/{ep['seriesId']}"), ep.get("episodeFile") or {}
+    tag = {t["id"] for t in c.get("/api/v3/tag") or [] if (t.get("label") or "").lower() == TAG}
+    if not tag & set(show.get("tags") or []):
+        why = f"its show does not have the tag {TAG}"
+    elif not f.get("path"):
+        why = "it has no file"
+    else:
+        same = c.get("/api/v3/episode", seriesId=show["id"], seasonNumber=ep["seasonNumber"]) or []
+        why = "its file holds several episodes" if sum(e.get("episodeFileId") == f["id"] for e in same) != 1 else None
+    return {"id": eid, "series": show["id"], "path": show.get("path"), "hasFile": bool(f.get("path")), "movieFile": f}, why
+
+
 _DONE = ("completed", "failed", "aborted")
 
 
-def _set_quality(c, movie_id: int, rel: dict, sleep, clock, timeout: float = 600.0, every: float = 5.0) -> str | None:
+def _set_quality(c, movie_id: int, rel: dict, sleep, clock, timeout: float = 600.0, every: float = 5.0,
+                 series: int | None = None) -> str | None:
     """Rescan the movie, wait for that command, then put `rel`'s non-empty values on its moviefile.
-    None when done, else a short reason (no titles or paths)."""
+    With `series` it is that show's episode `movie_id`. None when done, else a short reason (no titles or paths)."""
+    kind, scan = ("movie", {"name": "RescanMovie", "movieId": movie_id}) if series is None else (
+        "episode", {"name": "RescanSeries", "seriesId": series})
     try:
-        cid = (c.post("/api/v3/command", {"name": "RescanMovie", "movieId": movie_id}) or {}).get("id")
+        cid = (c.post("/api/v3/command", scan) or {}).get("id")
         if cid is None:
             return "rescan command not accepted"
         end = clock() + timeout
@@ -147,30 +170,35 @@ def _set_quality(c, movie_id: int, rel: dict, sleep, clock, timeout: float = 600
             sleep(every)
         if status != "completed":
             return f"rescan {status}"
-        fid = (c.get(f"/api/v3/movie/{movie_id}").get("movieFile") or {}).get("id")  # a rescan can change it
-        if fid is None:
-            return "the movie has no file after the rescan"
-        mf = c.get(f"/api/v3/moviefile/{fid}")
+        it = c.get(f"/api/v3/{kind}/{movie_id}")
+        fid = (it.get(f"{kind}File") or {}).get("id") or it.get(f"{kind}FileId")  # a rescan can change it
+        if not fid:
+            return f"the {kind} has no file after the rescan"
+        mf = c.get(f"/api/v3/{kind}file/{fid}")
         mf.update({k: v for k, v in rel.items() if v})
-        c.put(f"/api/v3/moviefile/{fid}", mf)
-        log.info("movie %s: quality set to %s", movie_id, (mf.get("quality") or {}).get("quality", {}).get("name"))
+        c.put(f"/api/v3/{kind}file/{fid}", mf)
+        log.info("%s %s: quality set to %s", kind, movie_id, (mf.get("quality") or {}).get("quality", {}).get("name"))
     except (register.ArrError, AttributeError, TypeError) as ex:
-        return f"{type(ex).__name__} {ex}" if isinstance(ex, register.ArrError) else "unexpected Radarr answer"
+        return f"{type(ex).__name__} {ex}" if isinstance(ex, register.ArrError) else "unexpected arr answer"
     return None
 
 
 def main(argv=None, env=None, deps=None, radarrs=None, sleep=time.sleep, clock=time.monotonic) -> int:
     ap = argparse.ArgumentParser(prog="offload.born", description=__doc__.split("\n")[0])
     ap.add_argument("--nzb", required=True)
-    ap.add_argument("--movie-id", type=int, required=True)
-    ap.add_argument("--radarr", type=int, default=0,
-                    help="index in TIERING's RADARR_URL list; movie ids are per instance")
+    one = ap.add_mutually_exclusive_group(required=True)
+    one.add_argument("--movie-id", type=int)
+    one.add_argument("--episode-id", type=int, help=f"replace this episode's file; its show has the tag {TAG} in Sonarr")
+    ap.add_argument("--radarr", "--sonarr", type=int, default=0,
+                    help="index in TIERING's RADARR_URL (SONARR_URL) list; ids are per instance")
     ap.add_argument("--release-json", help="Radarr release fields (quality, releaseGroup) for the moviefile; "
                     "default: the NZB's .json sidecar")
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--quality-only", action="store_true",
                     help="the import is done (exit 3 last time): set only the moviefile's quality")
     args = ap.parse_args(sys.argv[1:] if argv is None else argv)
+    tv = args.episode_id is not None
+    kind, item, arr = ("episode", args.episode_id, "Sonarr") if tv else ("movie", args.movie_id, "Radarr")
     e = os.environ if env is None else env
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     try:
@@ -178,30 +206,33 @@ def main(argv=None, env=None, deps=None, radarrs=None, sleep=time.sleep, clock=t
         cfg = runner.Config.from_env(env)
         d = deps or wiring.substitute_deps(cfg, env)
         if radarrs is None:
-            radarrs = register.clients_from_env(e)[0]
+            radarrs = register.clients_from_env(e)[1 if tv else 0]
         if not 0 <= args.radarr < len(radarrs):
-            log.error("--radarr %s: %d Radarr instance(s) configured", args.radarr, len(radarrs))
+            log.error("--%s %s: %d %s instance(s) configured", arr.lower(), args.radarr, len(radarrs), arr)
             return 2
         radarrs = [radarrs[args.radarr]]  # the lookup and the rescan both go to this one
         if deps is None:
             from . import notify
-            d.notify = notify.notify_from_env(env=e, radarrs=radarrs, sonarrs=[])
+            d.notify = notify.notify_from_env(env=e, radarrs=[] if tv else radarrs, sonarrs=radarrs if tv else [])
         pairs = paths.parse_path_map(e.get("TIERING_ARR_PATH_MAP") or "")
         raw = ops._read_restore_nzb(args.nzb)
         db = st.open_db(cfg.db)
     except Exception as ex:  # noqa: BLE001  # a setting or file that cannot be read
         log.error("settings: %s: %s", type(ex).__name__, ex)
         return 2
-    movie = None
+    movie = why = None
     for c in radarrs:
         try:
-            movie = c.get(f"/api/v3/movie/{args.movie_id}")
+            movie, why = episode(c, item) if tv else (c.get(f"/api/v3/movie/{item}"), None)
             break
-        except register.ArrError as ex:
-            log.warning("movie lookup failed: %s", ex)
+        except (register.ArrError, KeyError, TypeError, AttributeError) as ex:
+            log.warning("%s lookup failed: %s", kind, ex)
     if not movie:
-        log.error("no Radarr knows movie %s", args.movie_id)
+        log.error("no %s knows %s %s", arr, kind, item)
         return 2
+    if why and not args.quality_only:
+        log.error("episode %s is not replaced: %s", item, why)
+        return 1
     title = re.sub(r"\.nzb(\.gz)?$", "", os.path.basename(args.nzb), flags=re.I)
     rj = args.release_json or re.sub(r"\.nzb(\.gz)?$", "", args.nzb, flags=re.I) + ".json"
     try:
@@ -226,9 +257,9 @@ def main(argv=None, env=None, deps=None, radarrs=None, sleep=time.sleep, clock=t
     if rel is None:
         log.warning("quality: no usable release file; quality not set")
         return 0
-    why = _set_quality(radarrs[0], args.movie_id, rel, sleep, clock)
+    why = _set_quality(radarrs[0], item, rel, sleep, clock, series=movie["series"] if tv else None)
     if why:
-        log.error("movie %s imported, quality not set: %s", args.movie_id, why)
+        log.error("%s %s imported, quality not set: %s", kind, item, why)
         return 3
     return 0
 

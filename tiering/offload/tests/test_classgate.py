@@ -219,3 +219,23 @@ def test_a_dts_entry_without_its_profile_is_worked_out_again_once(tmp_path, monk
     monkeypatch.setattr(classgate, "rebuild_why", lambda p, c: None)
     assert cg.fill([row]) == 1 and cg.cache[str(f)][3] == [["dts", "?"]]
     assert cg.fill([row]) == 0 and not cg.ok(row)  # not each pass again, and a sound without a name opens nothing
+
+
+def test_file_why_judges_one_file_by_the_allowed_file_of_the_running_code(tmp_path, monkeypatch):
+    allowed = {"classes": [CLS], "gate": classgate.gate_tag(), "audio_class": {CLS: [["truehd", "8ch"]]}}
+    (tmp_path / "a.json").write_text(json.dumps(allowed))
+    monkeypatch.setattr(classgate.ClassGate.__init__, "__defaults__",
+                        (classgate.ClassGate.__init__.__defaults__[0], str(tmp_path / "a.json"), str(tmp_path / "none"),
+                         str(tmp_path / "none"), time.time))
+    got = [(CLS, [["truehd", "8ch"], ["eac3", None]])]
+    monkeypatch.setattr(classgate, "facts", lambda path: got[0])
+    assert classgate.file_why("x") is None
+    got[0] = (CLS, [["truehd", "6ch"]])
+    assert "audio not proven" in classgate.file_why("x")
+    got[0] = ("mkv-av1-10b-hdr10-none-prog-nocc-v1-uhd", [])
+    assert "format not proven" in classgate.file_why("x")
+    got[0] = None
+    assert "format not proven" in classgate.file_why("x")
+    (tmp_path / "a.json").write_text(json.dumps({**allowed, "gate": "another deploy"}))
+    got[0] = (CLS, [])
+    assert "format not proven" in classgate.file_why("x")

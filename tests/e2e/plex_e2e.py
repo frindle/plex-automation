@@ -1519,7 +1519,9 @@ def sc_t():
         + ("" if state0 != "whole" else " (whole: this run proves the Plex side only, not the offload path)"))
     _transcode_once("T", plex, row, md, "lower bitrate", 0, "transcode")
     _transcode_once("T", plex, row_of(id), md, "other container", 1, None)
-    if state0 == "offloaded":
+    if (manifest_of(id) or {}).get("pending"):  # as in S: a born row is read remote, with no want events, and never fetched whole
+        say("INFO", "T", "the row's manifest is pending: no want events and no promote expected")
+    elif state0 == "offloaded":
         ev = tail_events(ev0, id)
         if ev is None:
             say("INFO", "T", "no tierfs events file visible here; want events not counted")
