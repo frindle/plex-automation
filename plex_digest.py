@@ -5,10 +5,12 @@ Why: the tiering runner's alerts land in the activity log (category tiering-aler
 queue builds one digest email a day, at 05:07 covering yesterday, and takes a few count lines per app:
 POST {DIGEST_QUEUE_URL}/api/digest-lines  {"app": "plex", "day": "YYYY-MM-DD", "lines": [...], "needs_you": true}
 with "Authorization: Bearer {DIGEST_QUEUE_TOKEN}". At most 10 lines of 200 characters; the last POST for a day wins.
-Only ERRORS go in. Every alert kind the tiering code can send is in ERROR_KINDS (something failed or a person must act)
+Errors go in, below the day's status: the runner's one `digest_status` alert (tiering/offload/daystatus.py) becomes 2 to 4
+lines at the top (offloaded, movies back, upgrades), and needs_you is true only when there are error lines. Every alert kind the tiering code can send is in ERROR_KINDS (something failed or a person must act)
 or INFO_KINDS (done, recovered, by design, retrying); tests/unit/test_plex_digest.py fails when a new kind is in neither.
 
-Privacy: a line is `<phrase>: <count>` (a fixed phrase from PHRASES) and nothing else (no ids, titles, paths, reasons). A kind in neither set is never
+Privacy: an error line is `<phrase>: <count>` (a fixed phrase from PHRASES), a status line fixed words and capped counts (and a
+backfill list's label, letters only); nothing else (no ids, titles, paths, reasons). A kind in neither set is never
 printed by name (an unknown name could carry anything); it is counted under "unclassified alert kinds". The queue
 refuses a line with an "@", a currency sign or word, an amount like 12.99 or six digits in a row, so counts are capped.
 Nothing here logs the URL or the token."""
@@ -150,6 +152,7 @@ INFO_KINDS = frozenset({
     'background_replace', 'background_replace_failed',  # a failed try changes nothing and is retried in 6 hours
     'bg_budget_spent',
     'demote_retrying',
+    'digest_status',  # the day's counts: status_lines, not an error line
     'lost_recovered',
     'orphan_stubs_removed',
     'parity_repaired',
@@ -160,6 +163,12 @@ INFO_KINDS = frozenset({
 })
 
 _KIND_RE = re.compile(r'[a-z0-9_]{1,64}\Z')
+# exactly what daystatus.py writes, about the day in its id (it is sent just after that day's midnight)
+_STATUS_RE = re.compile(
+    r'digest_status id=(\d{4}-\d\d-\d\d) \(movies=(\d{1,9}) episodes=(\d{1,9}) gb=(\d{1,9}) failed=(\d{1,9}) files=(\d{1,9}) '
+    r'freed_gb=(\d{1,9}) swaps=(\d{1,9}) swaps_total=(\d{1,9}) new_gb=(\d{1,9})((?: [A-Za-z_]{1,20}=\d{0,9}/\d{1,9}/\d{1,9}){0,2})\)\Z',
+    re.ASCII)
+_MONEY_RE = re.compile(r'\b(?:usd|eur|gbp|dollars?)\b', re.I)  # the queue refuses the whole day for one such word
 
 
 def _kind_of(entry):
@@ -191,8 +200,34 @@ def _local_day(ts, tz, naive_tz=None):
     return _in_zone(t, tz, naive_tz).date().isoformat()
 
 
-def lines_for_day(entries, day, tz=None, naive_tz=None):
-    """Count lines for the tiering-alert errors of one local day.
+def _size(gb):
+    return f'{gb / 1000:.1f} TB' if gb >= 1000 else f'{gb} GB'
+
+
+def status_lines(entries, day):
+    """The status lines of `day` ('YYYY-MM-DD') from its newest well-formed digest_status entry (the log is oldest
+    first), or [] when it has none."""
+    m = None
+    for e in entries:
+        if isinstance(e, dict) and e.get('category') == CATEGORY:
+            hit = _STATUS_RE.match(str(e.get('summary')))
+            if hit and hit[1] == day:
+                m = hit
+    if m is None:
+        return []
+    movies, episodes, gb, failed, files, freed, swaps, swapped, new = (min(int(x), MAX_COUNT) for x in m.groups()[1:10])
+    out = [f'Offloaded: {movies} movies and {episodes} episodes, {_size(gb)} yesterday' + (f', {failed} failed' if failed else '')
+           + f' (total {files} files, {_size(freed)} freed)']
+    for item in m[11].split():
+        label, counts = item.replace('_', ' ').split('=')
+        more, back, want = (x and min(int(x), MAX_COUNT) for x in counts.split('/'))
+        if not _MONEY_RE.search(label):
+            out.append(f'{label}: ' + (f'{more} came back yesterday, ' if more != '' else '') + f'{back} of {want} are back')
+    return out + [f'Movie upgrades: {swaps} yesterday, {swapped} in all, {_size(new)} of new copies']
+
+
+def lines_for_day(entries, day, tz=None, naive_tz=None, room=MAX_LINES):
+    """Count lines (at most `room`) for the tiering-alert errors of one local day.
 
     entries: activity-log dicts (ts, category, summary). day: 'YYYY-MM-DD'. tz: the zone whose calendar day counts
     (the queue's, i.e. the host's), or None for this machine's; naive_tz: the zone of naive ts (None: this machine's). Returns [] when there were none. Most frequent kind first (ties by name), at most MAX_LINES: the
@@ -216,8 +251,8 @@ def lines_for_day(entries, day, tz=None, naive_tz=None):
     ranked = sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))
     extra = 1 if unclassified else 0
     other = 0
-    if len(ranked) + extra > MAX_LINES:
-        keep = MAX_LINES - extra - 1
+    if len(ranked) + extra > room:
+        keep = room - extra - 1
         other = sum(n for _, n in ranked[keep:])
         ranked = ranked[:keep]
     out = [f'{PHRASES[k]}: {min(n, MAX_COUNT)}' for k, n in ranked]
@@ -287,10 +322,12 @@ def tick(entries, now, state_path, env=None, post_fn=post, tz=None, naive_tz=Non
     sent = []
     for back in (1, 0):
         day = (now - dt.timedelta(days=back)).date().isoformat()
-        lines = lines_for_day(entries, day, tz, naive_tz)
+        status = status_lines(entries, day)
+        errors = lines_for_day(entries, day, tz, naive_tz, MAX_LINES - len(status))
+        lines = status + errors
         if not lines or state.get(day) == _fingerprint(lines):
             continue
-        if post_fn(env['DIGEST_QUEUE_URL'], env['DIGEST_QUEUE_TOKEN'], day, lines):
+        if post_fn(env['DIGEST_QUEUE_URL'], env['DIGEST_QUEUE_TOKEN'], day, lines, needs_you=bool(errors)):
             state[day] = _fingerprint(lines)
             sent.append(day)
     new = {d: state[d] for d in sorted(state)[-KEEP_STATE_DAYS:]}
