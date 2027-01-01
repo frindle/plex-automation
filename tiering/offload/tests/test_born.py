@@ -867,15 +867,18 @@ def _small(tmp_path, monkeypatch, others=3, **sc):
     """A missing movie whose search finds `others` more uploads; each proof says right, the grabs are counted."""
     import test_usenet_read as TU
     from offload import substitute
+    from test_substitute_swap import facts
     w = born_world(tmp_path, monkeypatch)
     w.cues = _cued(w, tmp_path)
-    w.raw = TU.nzb_of(("m.mkv", ["o1", "o2"], 10))
-    up = [TU.nzb_of(("m.mkv", [f"u{k}", f"v{k}"], 10)) for k in range(others)]
+    half = len(w.reader.files[REMOTE]) // 2  # an article each: the proof compares the sizes
+    w.raw = TU.nzb_of(("m.mkv", ["o1", "o2"], half))
+    up = [TU.nzb_of(("m.mkv", [f"u{k}", f"v{k}"], half)) for k in range(others)]
     w.stat.update(dict.fromkeys([w.raw, *up], "ok"))
     w.store, w.proved, w.indexers = {}, [], type("Ix", (), {"grabs": 7})()
     w.deps.archive = lambda raw, title: w.store.setdefault(f"/arch/{len(w.store)}", raw) and list(w.store)[-1]
     w.deps.read_nzb = lambda p: w.store[p]
-    w.deps.indexers, w.deps.small, w.deps.probe = w.indexers, True, lambda head: {"duration_s": 7200.0}
+    w.deps.indexers, w.deps.small = w.indexers, True
+    w.deps.probe = lambda head: facts(width=3840, height=2160)
 
     def score(row, ix, own, stop_at=None, verify=None, fit=None):
         from offload import backups

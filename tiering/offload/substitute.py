@@ -1339,7 +1339,7 @@ def _build(db, id, pick, d: Deps, born=None, nohash=False) -> ops.Result:
     keep["play_ms"] = keep["play_ms"] or pms
     if d.small:
         from . import shortstart
-        part = {**keep, "id": nid, "state": "offloaded", "lib_path": share, "stub_path": stub, "remote_path": remote,
+        part = {**keep, "id": nid, "state": "offloaded", "lib_path": new_share, "stub_path": stub, "remote_path": remote,
                 "size": size, "head_len": lay.head_len, "tail_len": lay.tail_len, "nzb_path": nzb_path, "release_name": title}
         try:
             why = shortstart.gather(db, part, d) if seams else "no cue-aligned cut"
