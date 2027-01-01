@@ -388,15 +388,8 @@ class Queue:
         return bool(fits)
 
     def unbook(self, t0, n) -> None:
-        """Give back a booking whose download did not happen (the newest one of that size since t0)."""
-        def drop(cur):
-            rows = list(cur or [])
-            for k in range(len(rows) - 1, -1, -1):
-                if rows[k][1] == n and rows[k][0] >= t0:
-                    del rows[k]
-                    break
-            return rows
-        st.kv_update(self.db, LEDGER, drop)
+        from .substitute import copy_unbook
+        copy_unbook(self.db, n, t0)
 
     def search(self, force) -> bool:
         """Spend one of the day's searches; False when they are used up (a swap's re-check is never blocked)."""
@@ -546,6 +539,8 @@ class Queue:
         if key is None or not gate_ok():
             return None
         e = movies[key]
+        from .redownload import waiting
+        cap -= waiting(self.db)  # a lost film goes before a better copy
         if self.spent() + int(self.recs[key]["gb"] * GB + 0.5) > cap:
             return None  # not a smaller one out of order
         if sum(t > self.clock() - 86400 for t in st.kv_get(self.db, self.SEARCHED, []) or []) >= 2 * SEARCHES:

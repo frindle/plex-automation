@@ -907,7 +907,8 @@ def day_bytes(e) -> int:
     return int(float(e.get("TIERING_SWAP_GB_PER_DAY") or 100) * 1e9)
 
 
-def copy_room(db, n, cap, now, take=False) -> bool:
+def copy_room(db, n, cap, now, take=False) -> bool | None:
+    """None: more than a whole day's `cap`."""
     fits = False
 
     def book(cur):
@@ -916,7 +917,19 @@ def copy_room(db, n, cap, now, take=False) -> bool:
         fits = sum(e[1] for e in rows) + n <= cap
         return rows + [[now, n]] if take and fits else rows
     st.kv_update(db, "swap_bytes", book)
-    return fits
+    return fits if n <= cap else None
+
+
+def copy_unbook(db, n, since) -> None:
+    """Give back a booking whose download did not happen (the newest one of that size since then)."""
+    def drop(cur):
+        rows = list(cur or [])
+        for k in range(len(rows) - 1, -1, -1):
+            if rows[k][1] == n and rows[k][0] >= since:
+                del rows[k]
+                break
+        return rows
+    st.kv_update(db, "swap_bytes", drop)
 
 
 def _defer_until(db, id, reason, d: Deps) -> None:

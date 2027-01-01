@@ -135,6 +135,15 @@ def w(tmp_path, monkeypatch):
     return W(tmp_path, monkeypatch)
 
 
+def test_a_lost_film_that_waits_for_room_goes_before_a_better_copy(w):
+    """30 GB a swap, 100 GB a day, 60 GB wanted by a lost film: one swap, not three. One the arr cannot have holds nothing."""
+    w.st.kv_set(w.db, "lost_pending", {"x": {"needs": 50 * GB}, "big": {"too_big": 200 * GB}})
+    w.st.kv_set(w.db, "redownloads", {"y": {"needs": 10 * GB}, "gone": {"needs": 90 * GB, "stalled": True}})
+    w.drain(w.queue())
+    assert w.booked() == 30 * GB and len(w.live.runs) == 1
+    assert w.live.searches < 10  # and it does not search in vain meanwhile
+
+
 def test_no_plan_builds_nothing(tmp_path, monkeypatch):
     w = W(tmp_path, monkeypatch)
     os.remove(os.path.join(w.tmp, "plan.json"))

@@ -342,6 +342,12 @@ func TestRemoteFirstHoldsOnlyToTheNextCueWhenTheManifestHasThem(t *testing.T) {
 	if _, ok := h.cueThrough(far, far+1); ok {
 		t.Error("a read with its next cue too far away would be served remote-first")
 	}
+	next := h.m.CueNext
+	h.m.CueNext = append(next[:len(next):len(next)], 0) // made for another head or tail: the file's longest distance decides
+	if _, ok := h.cueThrough(off, off+1); ok {
+		t.Error("a cue_next of another length was used")
+	}
+	h.m.CueNext = next
 	h.badRemote.Store(-1)
 	if end, ok := h.cueThrough(off, off+1); !ok || end != off+2*w.m.ChunkSize {
 		t.Errorf("held through %d, want %d", end-off, 2*w.m.ChunkSize)

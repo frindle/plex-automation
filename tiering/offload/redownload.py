@@ -71,6 +71,7 @@ NOTE_REQUESTED = "lost: re-download requested"
 NOTE_DONE = "lost: re-downloaded"
 BACKOFF_BASE = 600.0  # after an arr error the row is left alone this long, doubling each time
 BACKOFF_CAP = DAY
+ASKED_TTL = 3600.0  # somebody who opened or played a file this long ago still waits for it: no day's limit, whole when its copy is bad
 CONFIRM_DELAY = 3600.0  # a lost verdict must hold twice, this far apart, before anything is deleted
 NOTE_NO_ITEM = "lost: no arr item; nothing deleted"
 NOTE_REPLACED = "lost: the arr already has another file; nothing deleted"
@@ -79,6 +80,23 @@ NOTE_L_OTHER = "lost: another file is at L; nothing deleted"
 TERMINAL_NOTES = (NOTE_DONE, NOTE_NO_ITEM, NOTE_REPLACED, NOTE_L_OTHER)
 NO_ITEM_TRIES = 5  # a confirmed row no arr item holds is let go after this many tries (10 min doubling)
 RESTORE_STALE = 6 * 3600.0  # a restore started this long ago with no word back is started again
+
+
+def held(e) -> bool:
+    """A pending row that waits for nothing but room in the day's limit for new copies."""
+    return bool(e.get("needs") or e.get("too_big"))
+
+
+def still_asked(e, now) -> bool:
+    """Somebody opened or played the file of this row within ASKED_TTL."""
+    return now - float(e.get("asked") or 0) < ASKED_TTL
+
+
+def waiting(db) -> int:
+    """Bytes that lost files wait for in the day's limit: a swap for a better copy leaves them free."""
+    from . import state as st
+    return sum(int(e.get("needs") or 0) for k in ("lost_pending", "redownloads")
+               for e in (st.kv_get(db, k, {}) or {}).values() if not e.get("stalled"))
 
 
 def is_lost_note(note) -> bool:
@@ -493,7 +511,8 @@ class Redownload:
     def __init__(self, *, state, arrs, l_ok, busy, healthy, alert, kv_get, kv_set,
                  enabled=True, max_per_night=3, clock=time.time, detach_l=None, id_lock=None,
                  confirm=None, confirm_delay_s=CONFIRM_DELAY, restore_start=None, has_restore=None,
-                 watching=None, l_missing=None, relink_l=None, reattach=None, l_link=None, l_foreign=None, room=None):
+                 watching=None, l_missing=None, relink_l=None, reattach=None, l_link=None, l_foreign=None, room=None,
+                 unroom=None):
         self.state, self.arrs = state, arrs
         # detach_l(row) -> restore() or None: remove L (the tierfs symlink) so the arr has no file to
         # move to its recycle bin; restore() puts it back. None: not available.
@@ -511,7 +530,9 @@ class Redownload:
         self.l_missing = l_missing or (lambda row: False)
         self.l_foreign = l_foreign or (lambda row: False)
         self.relink_l, self.reattach, self.l_link = relink_l, reattach, l_link
-        self.room = room or (lambda db, n, take: True)  # does a new copy of n bytes fit in the day's limit? take books it
+        # does a new copy of n bytes fit in the day's limit (None: in no day's)? take books it; unroom(db, n, since) gives it back
+        self.room = room or (lambda db, n, take: True)
+        self.unroom = unroom or (lambda db, n, since: None)
         # ``_work``: the weekly thread (process) and the runner's lost pass (retry_pending) both reach
         # run_pending; one at a time, so a row is acted on once. It is held across the slow confirm.
         # ``_lock``: only a read-modify-write of kv, never held across a network call or the confirm:
@@ -536,18 +557,42 @@ class Redownload:
                 self._save_pending(db, p)
 
     def asked(self, db, id):
-        """Somebody opened or played the lost file: the day's limit for new copies does not hold it up."""
-        if (self.pending(db).get(id) or {}).get("needs"):
+        """Somebody opened or played the lost file: for ASKED_TTL the day's limit for new copies does not hold it up."""
+        if held(self.pending(db).get(id) or {}):
             self._backoff_clear(db, id)
-        self._pend_set(db, id, asked=True)
+        self._pend_set(db, id, asked=self.clock())
 
-    def _no_room(self, db, id, n, now, take=False):
-        """A replacement the arr fetches is a new copy like any other. None when it fits (`take` books it) or
-        somebody waits for it; else the row waits, which is no failed try, and nothing is asked until there is room."""
-        if not n or (self.pending(db).get(id) or {}).get("asked") or self.room(db, n, take):
+    def _book(self, db, id, ent, n, now, take=True) -> bool:
+        """A replacement the arr fetches is a new copy like any other. True when it fits (`take` books it, `ent` says so) or
+        somebody waits for it. Else `ent` says what it waits for (`waiting`); one over the whole day's limit gets its alert."""
+        ent.pop("needs", None)
+        ent.pop("too_big", None)
+        if not n or still_asked(ent, now):
+            return True
+        fits = self.room(db, n, take)
+        if fits:
+            if take:
+                ent["booked"] = [now, n]
+            return True
+        ent["too_big" if fits is None else "needs"] = n
+        if fits is None:
+            self._once(db, "lost_no_way_back", id, reason=f"its replacement ({n / 1e9:.0f} GB) is over the day's limit for new "
+                       "copies; it is fetched when somebody opens it")
+        return False
+
+    def _unbook(self, db, ent) -> None:
+        """Nothing was requested: the day gets the bytes back."""
+        at, n = ent.pop("booked", None) or (0, 0)
+        if n:
+            self.unroom(db, n, at)
+
+    def _no_room(self, db, id, ent, n, now, take=False):
+        """None when `_book` finds room; else the row waits, which is no failed try, and nothing is asked until then."""
+        if self._book(db, id, ent, n, now, take):
             return None
-        self._pend_set(db, id, needs=n)
-        return self._defer(db, id, now, 3600.0, f"no room for {n / 1e9:.1f} GB in the day's limit for new copies")
+        self._pend_set(db, id, needs=ent.get("needs"), too_big=ent.get("too_big"))
+        return self._defer(db, id, now, DAY if ent.get("too_big") else 3600.0,
+                           f"no room for {n / 1e9:.1f} GB in the day's limit for new copies")
 
     def _tracked(self, db) -> dict:
         return dict(self.kv_get(db, "redownloads", {}) or {})
@@ -741,9 +786,12 @@ class Redownload:
         the search alone, with a back-off, and say nothing more (the request was announced once)."""
         if now < float(ent.get("search_next") or 0):
             return
-        if self._search_step(db, id, ent, now):
+        done = self._search_step(db, id, ent, now)
+        if done:
             ent.pop("search_next", None)
             ent.pop("search_fails", None)
+        elif done is None:  # no room in the day's limit: no failed try
+            ent["search_next"] = now + 3600.0
         else:
             n = int(ent.get("search_fails") or 0) + 1
             ent["search_fails"] = n
@@ -753,6 +801,7 @@ class Redownload:
         self.kv_set(db, "redownloads", tracked)
 
     def _rollback(self, db, id, ent, why):
+        self._unbook(db, ent)
         link = ent.get("l_link")
         if link and self.reattach is not None:
             try:
@@ -813,19 +862,20 @@ class Redownload:
         night = self.kv_get(db, "redownload_night", {}) or {}
         if night.get("day") != day:
             night = {"day": day, "n": 0}
-        mass = len(p) > self.max_per_night  # also those a backup could be swapped in for: a bad night starts nothing
+        lost = sum(not held(e) for e in p.values())  # those that wait for room were looked at on a night within the limit
+        mass = lost > self.max_per_night  # also those a backup could be swapped in for: a bad night starts nothing
         if mass:
             if destructive and night.get("mass") != day:
                 night["mass"] = day
                 self.kv_set(db, "redownload_night", night)
-                self.alert("mass_loss", "-", lost=len(p), limit=self.max_per_night)
+                self.alert("mass_loss", "-", lost=lost, limit=self.max_per_night)
                 for id in sorted(p):
-                    self.state.log_event(db, id, "mass_loss", {"lost": len(p)})
+                    self.state.log_event(db, id, "mass_loss", {"lost": lost})
             if destructive:
                 log.error("redownload: %d rows lost (limit %d a night); replacing none. To act on them, set "
                           "TIERING_REDOWNLOAD_MAX_PER_NIGHT to at least %d and restart; to forget the list "
                           "(the next nightly check marks again what is still lost) run the runner once with "
-                          "--reset-redownload", len(p), self.max_per_night, len(p))
+                          "--reset-redownload", lost, self.max_per_night, lost)
         for id in sorted(p):
             may_delete = destructive and not mass and night["n"] < self.max_per_night
             res = self._act(db, id, now, may_delete, not mass)
@@ -876,10 +926,11 @@ class Redownload:
         if not self.l_ok(row) and self.l_foreign(row):
             return self._l_not_ours(db, id, row)  # another file is at L: nothing to confirm, restore or delete
         ent = self.pending(db).get(id) or {}
-        out = self._no_room(db, id, ent.get("needs"), now)
-        if out is not None:
-            return out
         can_restore = may_restore and self._restore_first(db, row, now)
+        if not can_restore:  # a way back that asks the arr for nothing needs no room
+            out = self._no_room(db, id, dict(ent), ent.get("needs"), now)
+            if out is not None:
+                return out
         day = self._day(now)
         # confirming is a full STAT of the NZB on every provider: no more than the guards need.
         # While the second look is not due, while a restore of the row runs, and (a row that can only
@@ -1125,11 +1176,12 @@ class Redownload:
             self.state.log_event(db, id, "redownload_skipped",
                                  {"reason": "L or the row changed during the lookup"})
             return "wait"
-        out = self._no_room(db, id, item.get("release_size") or int(row.get("size") or 0), now, take=True)
+        ent = {**item, "searches": 0, "last_search": None, "requested_ts": now, "stalled": False, "deleted": False,
+               "asked": (self.pending(db).get(id) or {}).get("asked"),
+               "bytes": item.get("release_size") or int(row.get("size") or 0)}
+        out = self._no_room(db, id, ent, ent["bytes"], now, take=True)
         if out is not None:
             return out
-        ent = {**item, "searches": 0, "last_search": None, "requested_ts": now,
-               "stalled": False, "deleted": False}
         if item.get("file_id") is None:
             # the arr has no file record for it (L was already gone): there is nothing to delete
             return self._requested(db, id, {**ent, "deleted": True}, now)
@@ -1243,14 +1295,19 @@ class Redownload:
         self._once(db, "redownload_failed", id, reason=reason)
         return "wait"
 
-    def _search_step(self, db, id, ent, now) -> bool:
-        """Monitor the item if it is not, then search. Updates ent. True when searched."""
+    def _search_step(self, db, id, ent, now) -> bool | None:
+        """Monitor the item if it is not, then search. Updates ent. True when searched, None when the day has no room for what
+        it would download. Each search has one booking: the request's own, or a new one when that is a day old or given back."""
+        if now - float((ent.get("booked") or [0])[0]) >= DAY and not self._book(db, id, ent, ent.get("bytes") or 0, now):
+            log.info("redownload %s: no room in the day's limit for new copies; the search waits", id)
+            return None
         try:
             changed = self.arrs.ensure_monitored(ent)
             if changed:
                 self.state.log_event(db, id, "redownload_monitored", {"ids": len(changed)})
             self.arrs.search(ent)
         except ArrError as e:
+            self._unbook(db, ent)
             self.state.log_event(db, id, "redownload_error", {"reason": f"search: {e}"})
             log.error("redownload %s: search failed: %s", id, e)
             return False

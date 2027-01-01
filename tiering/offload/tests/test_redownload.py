@@ -638,6 +638,130 @@ def test_a_request_books_its_size_first_and_waits_for_room_without_a_failed_try(
     assert radarr.deleted == ["/api/v3/moviefile/10"] and asked[-1] == (n, True)
 
 
+class Day:
+    """The day's limit as the runner wires it: what is booked, and what was given back."""
+
+    def __init__(self, cap):
+        self.cap, self.rows = cap, []
+
+    def room(self, db, n, take):
+        fits = sum(self.rows) + n <= self.cap
+        if fits and take:
+            self.rows.append(n)
+        return fits if n <= self.cap else None
+
+    def unroom(self, db, n, since):
+        assert since == NOW or since > NOW
+        self.rows.remove(n)
+
+
+def _day(radarr, cap=100, size=40):
+    radarr.releases = [{"guid": "g", "rejected": False, "size": size}]
+    day = Day(cap)
+    return day, W(arrs_for(radarr), room=day.room, unroom=day.unroom)
+
+
+def test_a_delete_that_fails_gives_the_booking_back(radarr):
+    day, w = _day(radarr)
+    w.state.rows["a"]["size"] = 40
+    real = w.rd._delete_file
+    w.rd._delete_file = lambda *a: (_ for _ in ()).throw(rd.ArrError("status 503"))
+    for k in range(4):  # a 40 GB film would fill the day at the third try
+        w.process(LOST_A if not k else [], now=NOW + k * 90000)
+        assert day.rows == [] and w.rd.pending(None)["a"].get("needs") is None
+    w.rd._delete_file = lambda *a: 1 / 0  # the run ends there: the next pass asks the arr and rolls back
+    with pytest.raises(ZeroDivisionError):
+        w.rd._delete_and_request(None, "a", w.rd.arrs.find(LIB), NOW + 5)
+    assert day.rows == [40]
+    w.rd._resume(None, NOW + 10)
+    assert day.rows == [] and radarr.deleted == []
+    w.rd._delete_file = real
+    w.process([], now=NOW + 9 * 90000)
+    assert radarr.deleted and day.rows == [40]
+
+
+def test_rows_waiting_for_room_are_no_mass_loss():
+    a = FakeArr(movies=[movie(i, 10 + i, f"/share/Movies/M{i}/M{i}.mkv") for i in range(1, 5)])
+    a.releases = [{"guid": "g", "rejected": False, "size": 40}]
+    try:
+        day = Day(39 + 40)
+        day.rows = [79]
+        w = W(arrs_for(a), ids=("1", "2", "3", "4"), max_per_night=2, room=day.room, unroom=day.unroom)
+        lost = [{"id": i, "title": i, "articles": 1} for i in ("1", "2", "3", "4")]
+        w.process(lost[:2])
+        w.process(lost[2:3], now=NOW + 60)
+        assert a.deleted == [] and [w.rd.pending(None)[i]["needs"] for i in "123"] == [40, 40, 40]
+        w.process(lost[3:], now=NOW + 120)
+        assert w.alerts == [] and w.rd.pending(None)["4"]["needs"] == 40
+        w.rd.asked(None, "2")  # somebody opens one of them
+        w.process([], now=NOW + 180)
+        assert a.deleted == ["/api/v3/moviefile/12"] and day.rows == [79]
+    finally:
+        a.close()
+
+
+def test_a_replacement_over_the_whole_days_limit_alerts_once_and_holds_no_place(radarr, monkeypatch):
+    from tiering.offload import state as st
+    day, w = _day(radarr, size=120)
+    monkeypatch.setattr(st, "kv_get", lambda db, k, d=None: w.kv.get(k, d))
+    w.process(LOST_A)
+    for k in (1, 2, 25, 26, 50):
+        w.process([], now=NOW + k * 3601)
+    assert w.alerts == [("lost_no_way_back", "a")] and radarr.deleted == []
+    assert rd.waiting(None) == 0 and rd.held(w.rd.pending(None)["a"])
+    radarr.releases[0]["size"] = 30  # a smaller one turned up
+    w.process([], now=NOW + 80 * 3601)
+    assert radarr.deleted and day.rows == [30]
+
+
+def test_a_backup_is_swapped_in_also_on_a_day_with_no_room(radarr):
+    started = []
+    day, w = _day(radarr, cap=50)
+    day.rows = [50]
+    w.process(LOST_A)
+    assert w.rd.pending(None)["a"]["needs"] == 40
+    w.rd.has_restore, w.rd.restore_start = lambda row: True, lambda db, row: started.append(row["id"]) or "started"
+    w.process([], now=NOW + 3601)
+    assert started == ["a"] and radarr.deleted == []
+
+
+@pytest.mark.parametrize("ago", [3500, 3700])
+def test_a_file_opened_within_the_hour_is_not_held_up_by_the_days_limit(radarr, ago):
+    day, w = _day(radarr, cap=50)
+    day.rows = [50]
+    w.process(LOST_A)
+    w.clock_now = NOW + 100
+    w.rd.asked(None, "a")
+    w.process([], now=NOW + 100 + ago)
+    assert bool(radarr.deleted) is (ago == 3500) and day.rows == [50]
+
+
+@pytest.mark.parametrize("first", ["took nothing", "failed"])
+def test_each_search_that_can_download_has_one_booking(radarr, first, monkeypatch):
+    """A repeat after three days, or one after a search that did not go through, books again; and it waits for room."""
+    from tiering.offload import state as st
+    day, w = _day(radarr, cap=50)
+    monkeypatch.setattr(st, "kv_get", lambda db, k, d=None: w.kv.get(k, d))
+    real, n = w.rd.arrs.search, []
+    w.rd.arrs.search = lambda ent: n.append(1) or (real(ent) if first != "failed" or len(n) > 1
+                                                   else (_ for _ in ()).throw(rd.ArrError("status 503")))
+    w.process(LOST_A)
+    assert radarr.deleted and len(n) == 1 and day.rows == ([40] if first != "failed" else [])
+    day.rows = [50]  # another day, full of something else
+    later = NOW + (4 * 86400 if first != "failed" else 60)
+
+    def again(now):
+        w.rd.track(None, now) if first != "failed" else w.rd._resume(None, now)
+    again(later)
+    assert len(n) == 1 and day.rows == [50] and rd.waiting(None) == 40
+    assert not w.kv["redownloads"]["a"].get("search_fails")
+    day.rows = []
+    again(later + 3600)
+    assert len(n) == 2 and day.rows == [40] and rd.waiting(None) == 0
+    again(later + 7200)
+    assert len(n) == 2 and day.rows == [40]
+
+
 @pytest.mark.parametrize("earlier", [0, 2])
 def test_more_lost_files_than_a_nights_limit_start_nothing_also_with_a_backup(earlier):
     """Counted is what is open now: a night that finds one more on top of those not mended yet is over the limit too."""

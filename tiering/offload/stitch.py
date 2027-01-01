@@ -1203,27 +1203,15 @@ def open_layout(path):
     return Mp4Layout(path) if mp4stitch.is_mp4(path) else MkvLayout(path)
 
 
-def cue_gap(stub_path, head_len):
-    """Upper bound in bytes on the distance from any byte of the middle to the next video cue
-    (tierfs holds a remote-first read back by it, see livestitch.listable). 0: the layout has no
-    video cues, so take() never stitches it. None: it could not be read; write no key then."""
-    try:
-        pos = sorted(p for _t, p in open_layout(stub_path).vcues())
-    except Exception:  # noqa: BLE001  # unsupported container, unreadable index
-        return None
-    if not pos:
-        return 0
-    return max([b - a for a, b in zip(pos, pos[1:])] + [pos[0] - head_len, 0])
-
-
 def cue_keys(stub_path, head_len, chunk, end) -> dict:
     """A manifest's keys for how far tierfs verifies ahead of a remote-first read (cueThrough): cue_gap, and cue_next, a
     byte per chunk of the middle [head_len, end) in base64: how many chunks after it have to be there first, which is
     livestitch.listable's rule ("" without cues). {}: the index could not be read; tierfs keeps its default."""
-    gap = cue_gap(stub_path, head_len)
-    if gap is None:
+    try:
+        pos = sorted(p for _t, p in open_layout(stub_path).vcues())
+    except Exception:  # noqa: BLE001  # unsupported container, unreadable index
         return {}
-    pos = sorted(p for _t, p in open_layout(stub_path).vcues()) if gap else []
+    gap = max([b - a for a, b in zip(pos, pos[1:])] + [pos[0] - head_len, 0]) if pos else 0
     n = -(-(end - head_len) // chunk) if pos else 0
     out = bytearray(n)
     for k in range(n):
