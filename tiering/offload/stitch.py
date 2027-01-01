@@ -817,9 +817,33 @@ def cue_hole_kept(m):
     h = cue_hole(m)
     if h[0] <= CUE_HOLE_MAX_S or not m.vcues() or not m.whole or m.size < 2 * _tail_base():  # a cut-off copy or a file too small to cut keeps nothing
         return h
-    if m.size - m.vcues()[-1][1] - _tail_base() <= min(END_KEEP_BYTES, END_KEEP_FRAC * m.size):
+    last = m.vcues()[-1][1]
+    if m.size - last - _tail_base() <= min(END_KEEP_BYTES, END_KEEP_FRAC * m.size) and _on_disk(m.path, last, m.size):
         return cue_hole(m, end=False)
     return h
+
+
+def _on_disk(path, at, size):
+    """whether this disk holds every byte of the file from `at` on: not a release still on Usenet, nor the stub made from one (head and tail only)"""
+    try:
+        with open(path, "rb") as f:
+            return os.lseek(f.fileno(), at, os.SEEK_HOLE) >= size
+    except (OSError, TypeError):  # a URL, a RangeFile
+        return False
+
+
+def short_index(path):
+    """whether the video cues of this Matroska file stop early: only a punch that ends at the last of them may take it"""
+    try:
+        m = open_layout(path)
+    except OSError:
+        return True  # cannot tell
+    except Exception:  # noqa: BLE001  # not Matroska
+        return False
+    try:
+        return isinstance(m, MkvLayout) and bool(m.vcues()) and cue_hole(m)[0] > CUE_HOLE_MAX_S
+    finally:
+        m.f.close()
 
 
 def keep_cues(stub, stop=None):

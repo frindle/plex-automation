@@ -1464,6 +1464,9 @@ def _offload(db, row, stub_root, manifest_dir, tierfs_mount, apply, open_check,
             if why:
                 return _abort_offload(db, id, why, lib, stub, manifest_dir, step, to_whole=True)
         cut = plan["cut"]
+        if not cut and stitch.short_index(stub):  # the gate let it pass for the cut at its last cue (cue_hole_kept)
+            return _abort_offload(db, id, "the video cues stop early and the punch has no cut at the last one", lib, stub,
+                                  manifest_dir, step, to_whole=True)
         ps = prescan_check(id, stub, size, head_len, tail_len, plan)
         tap, why = (ps.tap, "") if ps else _offload_tap(plan, stub, id)
         if why:

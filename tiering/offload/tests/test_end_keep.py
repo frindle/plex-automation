@@ -8,9 +8,9 @@ sys.path.insert(0, HERE)
 sys.path.insert(0, os.path.join(HERE, "..", "..", ".."))
 
 import pytest  # noqa: E402
-import test_short_index_offload as SI  # noqa: E402
 from test_hdrkeep import _probe_unknown, _setup, needs_punch  # noqa: E402
 from test_subkeep import make_mkv as make_big  # noqa: E402
+from tiering.offload import ops  # noqa: E402
 from tiering.offload import state as st  # noqa: E402
 from tiering.offload import stitch as sx  # noqa: E402
 
@@ -78,6 +78,33 @@ def test_the_punch_ends_at_the_last_cue_and_keeps_what_is_behind_it(tmp_path, mo
 def test_over_the_cap_the_file_stays_whole(tmp_path, monkeypatch):
     _probe_unknown(monkeypatch)
     data, _ = short(MANY, 30)
+    e = _setup(tmp_path, data)
+    try:
+        r = e.offload()
+        assert not r.ok and open(e.lib, "rb").read() == data
+    finally:
+        e.db.close()
+
+
+def test_a_release_that_is_not_on_disk_keeps_nothing_behind_its_last_cue(tmp_path):
+    """a swap and a born import write the head and the tail only: no punch ends at the last cue there"""
+    data, _ = short(FEW, 39)
+    assert sx.rebuild_blockers(sx.RangeFile(lambda at, n: data[at:at + n], len(data))).startswith("video cues stop at 76 s")
+    stub = tmp_path / "s.mkv"
+    lay = ops.plan_layout(str(stub), len(data))
+    with open(stub, "wb") as f:
+        f.truncate(len(data))
+        f.write(data[:lay.head_len])
+        f.seek(len(data) - lay.tail_len)
+        f.write(data[len(data) - lay.tail_len:])
+    assert sx.rebuild_blockers(str(stub), middle=False).startswith("video cues stop at 76 s")
+
+
+@needs_punch
+def test_without_a_cut_at_the_last_cue_the_file_stays_whole(tmp_path, monkeypatch):
+    _probe_unknown(monkeypatch)
+    monkeypatch.setattr(ops, "seam_cut", lambda *a: None)  # as after a read error there: the whole middle would be punched
+    data, _ = short(FEW, 39)
     e = _setup(tmp_path, data)
     try:
         r = e.offload()
