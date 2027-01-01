@@ -540,8 +540,7 @@ def _drop_import(db, d: Deps, job) -> bool:
     if rm is None:
         return False
     remote = rec.get("remote")
-    if db.execute("SELECT 1 FROM files WHERE remote_path=? OR twin_remote_path=? LIMIT 1",
-                  (remote, remote)).fetchone():
+    if db.execute("SELECT 1 FROM files WHERE ? IN (remote_path, twin_remote_path, twin2_remote_path) LIMIT 1", (remote,)).fetchone():
         _del(db, IMPORTS_KEY, job)  # a row holds this path: it is no candidate now, and stays
         return True
     if any(j != job and r.get("remote") == remote and not r.get("refused") for j, r in imp.items()):

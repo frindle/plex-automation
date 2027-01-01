@@ -67,12 +67,13 @@ import xml.etree.ElementTree as ET
 from xml.etree.ElementTree import ParseError
 
 from .altmount import AltMountAuthError, AltMountError, ImportFailed, ImportTimeout
-from .newznab import (BadRelease, GrabBudgetSpent, NzbWait, IndexerDropped, IndexersUnavailable, RateLimited, ItemFailed, NewznabError, NotNzb, Release, SearchResult, archive_nzb, nzb_segment_ids, parse_resolution,
+from .newznab import (BadRelease, GrabBudgetSpent, NzbTaken, NzbWait, IndexerDropped, IndexersUnavailable, RateLimited, ItemFailed, NewznabError, NotNzb, Release, SearchResult, archive_nzb, nzb_segment_ids, parse_resolution,
                       read_archived, title_matches, edition_of, english_kept, language_tags)
 from .newznab import (_after_title, _clean as _nz_clean, _DATE, fold, base_title, episode_nzb, episode_span,
                       pack_matches)
 from .nntp_stat import ROUND_LIMIT, SOFT as _SOFT, NntpUnavailable, ProviderCfg, iter_nzb_ids, round_limit
-from .usenet_read import CannotTell, UsenetFile
+from .state import twin_fields, twins
+from .usenet_read import CannotTell, UsenetFile, nzb_gap, spot_check
 from . import par2 as par2_mod
 from . import paths
 from . import probe as probe_mod
@@ -909,9 +910,34 @@ def score_restore(row: dict, indexers, own_ids: frozenset | None,
             "candidates": verified, "rejected": rejected, "why": why}
 
 
-def find_twin(found, name: str, own_ids: frozenset, lib_path: str, *, indexers, importer,
-              reader, verify, grabs: int = TWIN_GRABS, own_link: str | None = None,
-              uses_path=None, same=None):
+def spot_ok(raw: bytes, cfgs, pool: bool = False) -> bool | None:
+    """``usenet_read.spot_check`` as a yes, a no or None (a provider did not answer)."""
+    try:
+        return not spot_check(raw, cfgs, pool=pool)
+    except Exception:  # noqa: BLE001  # no answer says nothing about the articles
+        return None
+
+
+def whole_copy(raw: bytes, stats, tmp_dir: str) -> bool | None:
+    """Does this upload name every part, with every article on EACH of two or more providers and a few of them right by
+    their checksum? None: it cannot be told (one provider only, or one that did not answer)."""
+    cfgs = [x for s in stats for x in s.cfgs]
+    if len(cfgs) < 2:
+        return None
+
+    def each(path):
+        return {"total": 1, "missing": 0 if all(s.whole_on_each(path) for s in stats) else 1}
+    return not nzb_gap(raw) and (_stat_ok(raw, [("each", each)], tmp_dir, {}) and spot_ok(raw, cfgs))
+
+
+def find_twin(*a, **kw):
+    """The first of ``find_twins``, or None."""
+    return next(iter(find_twins(*a, **kw)), None)
+
+
+def find_twins(found, name: str, own_ids: frozenset, lib_path: str, *, indexers, importer,
+               reader, verify, grabs: int = TWIN_GRABS, own_link: str | None = None,
+               uses_path=None, same=None, want: int = 1, unsure: dict | None = None) -> list:
     """A second upload of the very same file, for a promote to read from when the first
     one fails. It has the same release name, no message-id in common with ``own_ids``,
     ``verify(raw)`` says every article is there, and once imported it has the local
@@ -919,40 +945,57 @@ def find_twin(found, name: str, own_ids: frozenset, lib_path: str, *, indexers, 
     every chunk it reads from it against the chunk list. `same(path)` takes the place of the
     bytes' comparison for a file that is offloaded (`lib_path` is then its stub, for the size).
 
-    Best effort: returns {title, nzb, remote_path} or None, and raises nothing of its
-    own. At most ``grabs`` NZBs are grabbed (cached per client); the listing ``own_link``
-    names (the one our upload came from) is never grabbed again."""
+    Best effort: returns up to ``want`` of {title, nzb, remote_path}, and raises nothing of its
+    own. At most ``grabs`` NZBs are downloaded (one that is stored costs nothing); the listing ``own_link``
+    names (the one our upload came from) is never grabbed again. ``unsure`` takes what kept a listing
+    from being judged (an NZB not had now, no answer): fewer than ``want`` is then no final answer.
+    Its "altmount_suspect" is the content key of an upload AltMount failed though our checks passed."""
+    unsure = {} if unsure is None else unsure
     try:
         size = os.path.getsize(lib_path)
     except OSError:
-        return None
+        return []
     seen: list[frozenset] = []
+    got: list[dict] = []
     for rel in _find_exact(found, name, size):
         if own_link and rel.link == own_link:
             continue
         if getattr(rel, "fallback", False):
             continue  # found by a title search only: maybe a same-named show
         if grabs <= 0:
+            unsure["NZB limit"] = ""
             break
-        grabs -= 1
+        had = getattr(indexers, "grabs", None)
         try:
             ids, raw = indexers.fetch_nzb_ids(rel)
+        except NzbTaken:  # never downloaded again: no later night has it
+            continue
         except NzbWait:
+            unsure["an NZB has to wait"] = ""
             continue
         except GrabBudgetSpent:
+            unsure["grab budget"] = ""
             break
-        except _ERRORS:
+        except BadRelease:  # found without an NZB on two nights
             continue
+        except _ERRORS as e:
+            unsure[type(e).__name__] = ""
+            continue
+        finally:
+            grabs -= had is None or indexers.grabs > had  # so the next night gets further down the list
         if not ids or ids & own_ids or any(ids & s for s in seen):
             continue  # our own upload, or one already tried
         seen.append(ids)
         if nzb_problem(raw, size):
             _strike(indexers, rel)
             continue
+        if getattr(indexers, "is_bad", lambda r: False)(_content_rel(content_key(raw))):
+            continue  # struck before, whichever indexer lists it
         path = None  # bound before verify, which can raise too: the handler below drops it
         try:
             v = verify(raw)
             if v is None:
+                unsure["no answer from a provider"] = ""
                 break  # a provider could not be asked: more tries would not help
             if not v:
                 continue
@@ -960,11 +1003,17 @@ def find_twin(found, name: str, own_ids: frozenset, lib_path: str, *, indexers, 
             if reader.size(path) != size or not (same(path) if same else _same_samples(reader, path, lib_path, size)):
                 _drop_import(importer, path, uses_path)
                 continue  # the same name, other bytes (a repack, say)
-        except _ERRORS:
+        except _ERRORS as e:
+            if isinstance(e, ImportFailed):  # as for our own upload: no proof that this one is bad
+                unsure["altmount_suspect"] = content_key(raw)
+            else:
+                unsure[type(e).__name__] = ""
             _drop_import(importer, path, uses_path)
             continue
-        return {"title": rel.title, "nzb": raw, "remote_path": path}
-    return None
+        got.append({"title": rel.title, "nzb": raw, "remote_path": path})
+        if len(got) >= want:
+            break
+    return got
 
 
 def _same_samples(reader, remote_path: str, lib_path: str, size: int) -> bool:
@@ -1814,7 +1863,7 @@ def _qualify_row(row: dict, *, reader, importer, indexers, stat_primary, stat_se
                        stat_primary=stat_primary, stat_secondary=stat_secondary,
                        archive_dir=archive_dir, clock=clock, reads=reads, uses_path=uses_path,
                        par2=par2, full_read=full_read, stop=stop, fields=fields, bg=bg)
-        if res.reasons == ["no_exact_nzb"] and not row.get("ahead"):  # the look-ahead reads nothing of the file
+        if res.reasons == ["no_exact_nzb"] and not row.get("ahead") and not row.get("need_twins"):  # the look-ahead reads nothing of the file
             hush()
             guess = res.fields.get("remote_path")  # an import the refuted guess left behind
             res = _torrent_only(row, res, indexers=indexers, stat_primary=stat_primary,
@@ -1822,7 +1871,8 @@ def _qualify_row(row: dict, *, reader, importer, indexers, stat_primary, stat_se
             if res.ok:
                 _drop_import(importer, guess, uses_path)
         if not res.ok:  # fields["remote_path"] is only set once our own import succeeded
-            _drop_import(importer, res.fields.get("remote_path"), uses_path)
+            for path in (res.fields.get("remote_path"), *(r for r, _ in twins(res.fields))):
+                _drop_import(importer, path, uses_path)
         if not row.get("ahead"):  # the look-ahead logs a count per batch, not a line per file
             _log_timings(row, res, laps, subs)
         return res
@@ -1878,7 +1928,7 @@ def _torrent_only(row: dict, res: QualifyResult, *, indexers, stat_primary, stat
     return QualifyResult(True, [], {
         "sha256": twin["sha256"], "nzb_path": None, "remote_path": f"/torrent/{twin['info_hash']}", "nzb_path2": path2,
         "restore_score": sc["count"], "restore_note": sc["note"], "last_check_ts": now, "last_stat_ok_ts": now,
-        "twin_nzb_path": None, "twin_remote_path": None,
+        **twin_fields([]),
     }, {"torrent": {"ok": True, "twin": twin}}, int(row.get("size") or 0))
 
 
@@ -2453,6 +2503,34 @@ def _qualify(row: dict, noted: list, *, laps: list, reader, importer, indexers, 
         if not has_pack:
             return fail("restore", "no_restore_path", count=0, why="found by a title search only")
 
+    # 2c. a picture class that is open only as three copies of the same bytes (classgate "twins"): ours and two more,
+    # each whole on every provider. Before the read, which is for nothing without them
+    if row.get("need_twins"):
+        unsure, more, left = {}, [], row["need_twins"]()  # the NZB downloads left of the top-ups' own day limit
+        stats = [s for s in (stat_primary, stat_secondary) if s is not None]
+        g0 = getattr(indexers, "grabs", 0)
+        try:
+            own = whole_copy(nzb_bytes, stats, archive_dir)
+            if own is None or left <= 0:
+                unsure["grab budget" if left <= 0 else "two providers must answer"] = ""
+            elif own:
+                more = find_twins(
+                    found, name, nzb_segment_ids(nzb_bytes), str(lib_path), indexers=indexers, importer=importer, reader=reader,
+                    verify=lambda raw: whole_copy(raw, stats, archive_dir), grabs=min(left, 2 * TWIN_GRABS), own_link=own_link,
+                    uses_path=uses_path, want=2, unsure=unsure)
+                if getattr(found, "partial", False):
+                    unsure["a search site was not asked"] = ""
+            fields.update(twin_fields([(t["remote_path"], None) for t in more]))  # named first: a fail drops the imports
+            fields.update(twin_fields([(t["remote_path"], archive_nzb(t["nzb"], archive_dir, t["title"])) for t in more]))
+        except (IndexersUnavailable, *_ERRORS) as e:
+            return fail("copies", "copies_unsure", error=type(e).__name__)
+        finally:
+            row["need_twins"](getattr(indexers, "grabs", 0) - g0)
+        lap("copies")
+        if len(more) < 2:
+            return fail("copies", "copies_unsure" if unsure else "few_identical_copies", found=len(more),
+                        **({"why": next(iter(unsure)), "upload": unsure.get("altmount_suspect", "")} if unsure else {}))
+
     # 3. the local file read in full, the remote copy proven by its PAR2 or read in full
     if not lib_path:
         return fail("hash", "no_lib_path")
@@ -2673,7 +2751,7 @@ def _qualify(row: dict, noted: list, *, laps: list, reader, importer, indexers, 
     fields["last_stat_ok_ts"] = now
     lap("stat")
 
-    fields["twin_nzb_path"] = fields["twin_remote_path"] = None  # set again in step 6
+    fields.update({**twin_fields([]), **fields})  # set in step 6, or already in 2c
 
     # 5. restore path: a different upload, checked on every provider like nzb_path
     fields["nzb_path2"] = None  # a stored one belongs to the release that was; set again below
@@ -2740,9 +2818,9 @@ def _qualify(row: dict, noted: list, *, laps: list, reader, importer, indexers, 
     # first fails mid-stream. Best effort, and last, so it only spends the grabs the
     # required steps left: a file without one still qualifies.
     try:
-        twin = find_twin(searched(), name, nzb_segment_ids(nzb_bytes), str(lib_path),
+        twin = None if fields["twin_remote_path"] else find_twin(searched(), name, nzb_segment_ids(nzb_bytes), str(lib_path),
                          indexers=indexers, importer=importer, reader=reader,
-                         verify=lambda raw: _stat_ok(raw, providers, archive_dir, {}),
+                         verify=lambda raw: _stat_ok(raw, providers, archive_dir, {}) and spot_ok(raw, cfgs, pool=True),
                          own_link=own_link, uses_path=uses_path)
     except (IndexersUnavailable, *_ERRORS):
         twin = None

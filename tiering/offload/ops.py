@@ -2713,8 +2713,7 @@ def _repair_stub_ends(db, reader, row, man, stub, fpath, bad, step):
     from . import restub
     id = row["id"]
     sources = [man["remote_path"]]
-    if row.get("twin_remote_path") and row["twin_remote_path"] not in sources:
-        sources.append(row["twin_remote_path"])
+    sources += [r for r, _ in st.twins(row) if r and r not in sources]
     st.log_event(db, id, "promote_stub_damaged", {"part": bad})
     try:
         kind, why = restub.rebuild_ends(reader, man, stub, sources, fill=fpath)
@@ -2994,7 +2993,8 @@ class _Sources:
     copy that fails a chunk goes to the back for the rest of the promote, so the chunks
     after it start on the copy that works."""
 
-    def __init__(self, paths):
+    def __init__(self, paths, name=""):
+        self.name = name  # the row, for the log
         self._paths = list(dict.fromkeys(p for p in paths if p))
         self._extra = []  # the torrent: after the Usenet copies (before them once lead_extra), never demoted or hedged to
         self._lead = False
@@ -3097,7 +3097,7 @@ def _fetch_chunk(reader, remote, off, n, digest, retry_s, abort=None, other_firs
             if _is_torrent(path):
                 continue
             moved = src.demote(path)
-            log.warning("chunk at %d: %s from one copy; reading it from the twin%s", off,
+            log.warning("chunk at %d of %s: %s from one copy; reading it from the twin%s", off, src.name,
                         type(e).__name__, " (first choice from now on)" if moved else "")
     raise _Aborted()  # no copy at all (not reached: a promote always has remote_path)
 
@@ -3735,7 +3735,7 @@ def _fill_middle(reader, row, stub, lib, chunk_size, digests, fpath, want, retry
         for k in done - filled if learn else ():
             os.pwrite(cfd, digests[k], 32 * k)
         t_prog, n_prog = _mono(), len(done)  # after the listing: seam chunks are not throughput
-        src = _Sources([row["remote_path"], row.get("twin_remote_path")])
+        src = _Sources([row["remote_path"], *(r for r, _ in st.twins(row))], row["id"][:8])
         hedge_s = _env_s("TIERING_PROMOTE_HEDGE_S", DEFAULT_HEDGE_S) if len(src) > 1 else 0.0
         wide = _stream_fetches()
         need_w = max(wide, _need_fetches()) if rescue is not None else wide  # a pool cannot grow later

@@ -365,6 +365,7 @@ def test_the_very_same_file_is_looked_for_first_and_becomes_the_twin(tmp_path, m
             asked.append((name, stub, kw["verify"](make_nzb(["alt-Alpha@t"])), kw["same"]("/twin")))
             return {"title": name, "nzb": make_nzb(["alt-Alpha@t"]), "remote_path": "/twin"}
         monkeypatch.setattr(weekly, "find_twin", find_twin)
+        monkeypatch.setattr(weekly, "spot_ok", lambda raw, cfgs, pool=False: pool)  # the fake providers answer STAT alone
         monkeypatch.setattr(weekly.ops, "same_chunks", lambda reader, path, man, id: (path, man, id))
         monkeypatch.setattr(weekly, "score_with_packs", lambda *a, **k: pytest.fail("three backups are enough"))
         e.run(importer=object(), manifest_dir="/man")
@@ -373,6 +374,29 @@ def test_the_very_same_file_is_looked_for_first_and_becomes_the_twin(tmp_path, m
         assert row["twin_remote_path"] == "/twin" and os.path.exists(row["twin_nzb_path"])
         e.run(importer=object(), manifest_dir="/man", now=DAY15 + 31 * 86400)
         assert len(asked) == 1  # it has one
+    finally:
+        e.close()
+
+
+def test_a_row_that_went_by_its_twins_gets_a_lost_one_back(tmp_path, monkeypatch):
+    e = Env(tmp_path, ["Alpha"])
+    try:
+        rid = f"{0:016x}"
+        _set(e, rid, [[f"b{k}-Alpha@t"] for k in range(3)], tmp_path)
+        for srv in (e.prim, e.sec):
+            srv.ids |= {f"b{k}-Alpha@t" for k in range(3)} | {"one-Alpha@t"}
+        n1 = nz.archive_nzb(make_nzb(["one-Alpha@t"]), str(tmp_path / "arch"), "one")
+        e.state.rows[rid].update(stub_path="/stub", twin_nzb_path=n1, twin_remote_path="/one")
+        seen = []
+        monkeypatch.setattr(weekly, "find_twin", lambda found, name, own, stub, **kw: seen.append("one-Alpha@t" in own) or {
+            "title": name, "nzb": make_nzb(["two-Alpha@t"]), "remote_path": "/two"})
+        e.run(importer=object(), manifest_dir="/man")
+        assert seen == []  # one is enough for any other row
+        e.state.rows[rid]["sha256"] = "s"
+        e.state.kv_set(None, wbk.BY_TWINS + rid, "s")
+        monkeypatch.setattr(wbk, "load", lambda *a: [])  # no other backup at all: looked for all the same
+        e.run(importer=object(), manifest_dir="/man", now=DAY15 + 31 * 86400)
+        assert seen == [True] and [r for r, _ in wbk.st.twins(e.state.rows[rid])] == ["/one", "/two"]
     finally:
         e.close()
 
@@ -646,5 +670,32 @@ def test_a_torrent_only_rows_short_list_is_topped_up_beside_its_restore_nzb(tmp_
         rec = e.state.kv[f"backups:{rid}"]
         assert len(rec["list"]) > 1 and all(x["nzb"].startswith(str(tmp_path / "arch")) for x in rec["list"])
         assert any(x[:2] == (rid, "backup_added") for x in e.state.events)
+    finally:
+        e.close()
+
+
+def test_a_hindrance_while_looking_for_the_same_file_is_not_a_months_answer(tmp_path, monkeypatch):
+    e = Env(tmp_path, ["Alpha"])
+    try:
+        rid = f"{0:016x}"
+        _set(e, rid, [[f"b{k}-Alpha@t"] for k in range(3)], tmp_path)
+        for srv in (e.prim, e.sec):
+            srv.ids |= {f"b{k}-Alpha@t" for k in range(3)}
+            srv.ids |= {"2-Alpha@t", "3-Alpha@t"}
+        e.state.rows[rid].update(stub_path="/stub", sha256="s")
+        e.state.kv_set(None, wbk.BY_TWINS + rid, "s")
+        asked, summary = [], {}
+
+        def find_twin(*a, unsure, **kw):
+            asked.append(1)
+            if len(asked) == 1:
+                unsure["altmount_suspect"] = "key"
+                return None
+            return {"title": "x", "nzb": make_nzb([f"{len(asked)}-Alpha@t"]), "remote_path": f"/{len(asked)}"} if len(asked) < 4 else None
+        monkeypatch.setattr(weekly, "find_twin", find_twin)
+        for night in range(6):
+            e.run(importer=object(), manifest_dir="/man", now=DAY15 + night * 86400, summary=summary)
+        assert summary["suspect"] == {rid: "key"}  # the runner doubts that upload when the night is over
+        assert len(asked) == 3 and len(wbk.st.twins(e.state.rows[rid])) == 2  # asked every night until it had both
     finally:
         e.close()

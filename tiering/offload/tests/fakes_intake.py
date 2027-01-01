@@ -12,6 +12,7 @@ import subprocess
 import threading
 import time
 import urllib.parse
+import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from xml.sax.saxutils import escape
 
@@ -376,6 +377,26 @@ class _NntpHandler(socketserver.StreamRequestHandler):
                 w.write(b"500 what\r\n")
 
 
+def yenc(data: bytes, part: int, total: int, begin: int, size: int, line=64) -> list[bytes]:
+    """One yEnc part as article body lines. '.' is not escaped, so lines that start
+    with one are dot-stuffed on the wire."""
+    out, cur = [], bytearray()
+    for b in data:
+        e = (b + 42) & 0xFF
+        if e in (0, 10, 13, 61) or (e in (9, 32) and not cur):
+            cur += bytes([61, (e + 64) & 0xFF])
+        else:
+            cur.append(e)
+        if len(cur) >= line:
+            out.append(bytes(cur))
+            cur = bytearray()
+    if cur:
+        out.append(bytes(cur))
+    return ([f"=ybegin part={part} total={total} line={line} size={size} name=a b.mkv".encode(),
+             f"=ypart begin={begin} end={begin + len(data) - 1}".encode()] + out +
+            [f"=yend size={len(data)} part={part} pcrc32={zlib.crc32(data):08x}".encode()])
+
+
 class FakeNntp:
     """STAT and BODY server. ``cert`` is a (certfile, keyfile) pair to serve TLS."""
 
@@ -439,7 +460,7 @@ def self_signed_cert(tmp_path):
 COLUMNS = (
     "id", "lib_path", "stub_path", "remote_path", "size", "mtime_ns", "sha256", "head_len",
     "tail_len", "head_b3", "tail_b3", "nzb_path", "nzb_path2", "twin_nzb_path",
-    "twin_remote_path", "play_ms", "title", "year", "imdb_id",
+    "twin_remote_path", "twin2_nzb_path", "twin2_remote_path", "play_ms", "title", "year", "imdb_id",
     "tvdb_id", "season", "episode", "release_name", "arr_file_id", "alt_titles", "series_type",
     "air_date", "absolute", "rating_key", "kind", "is4k", "state",
     "step", "restore_score", "restore_note", "last_check_ts", "last_stat_ok_ts", "last_ok_ts",
@@ -552,6 +573,8 @@ class _ArrHandler(_Quiet):
                 self.send_response(404)
                 self.end_headers()
                 return
+        elif u.path == "/api/v3/history":  # nothing grabbed by the arrs themselves (arrgrabs)
+            data = {"records": []}
         elif u.path == "/api/v3/release":
             data = o.releases
         elif u.path == "/api/v3/series":

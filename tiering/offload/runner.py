@@ -43,6 +43,7 @@ from typing import Callable
 from . import alerting, backups, bgreads, classgate, escalate, fmtwatch, hotset, needs, newznab, ops, paths, plex_watch, plexdone, stitch, subkeep, torrent, windows
 from . import nntp_stat, pacing, pagestart
 from .redownload import ASKED_TTL, held, still_asked, waiting
+from .state import twins
 
 log = logging.getLogger("tiering.runner")
 
@@ -722,7 +723,7 @@ def _viewer_pos(row, plex=None, clock=time.monotonic):
 
 def _test_dead(id, path=None) -> list:
     """The byte ranges TEST_DEAD_FILE (or TIERING_TEST_DEAD_FILE) lists for row `id`:
-    {"<row id>": [[lo, hi], ...]}. No file, a bad file or no entry: [] (the normal case)."""
+    {"<row id>": [[lo, hi], ...]}; "<row id>:own" lists those gone from its own upload alone. No file, a bad file or no entry: [] (the normal case)."""
     path = path or os.environ.get("TIERING_TEST_DEAD_FILE") or TEST_DEAD_FILE
     try:
         with open(path) as f:
@@ -808,6 +809,10 @@ def _test_row(id) -> bool:
 # failure path. {"<row id>": true}. "torrent" instead of true: such a row reads its torrent copy all the same;
 # without it a finished torrent brings the stretch and the test's rebuild never runs (4239b, 12-26).
 TEST_PAR2_FILE = "/state/test-par2.json"
+
+
+# Test only: rows that are on the list and still go only with two twins. {"<row id>": true}
+TEST_TWINS_FILE = "/state/test-twins.json"
 
 
 def _test_par2(id, path=None, want=True) -> bool:
@@ -899,7 +904,7 @@ class _HeldCopy:
         self.urgent, self.given = urgent, set()
 
     def read_range(self, remote, off, n):
-        if off not in self.given and not (_test_hold(self.id) or _test_dead(self.id) or _test_unreadable(self.id)):
+        if off not in self.given and not (_test_hold(self.id) or _test_dead(self.id) or _test_dead(self.id + ":own") or _test_unreadable(self.id)):
             try:
                 with open(os.environ.get("TIERING_TEST_HOLDCOPY_FILE") or TEST_HOLDCOPY_FILE) as f:
                     path = json.load(f)[self.id]["hold_path"]
@@ -923,10 +928,12 @@ class _ZeroRanges:
     """A reader that answers zeros inside `spans`, as AltMount does for articles that are gone.
     Everything else goes to the real reader."""
 
-    def __init__(self, inner, spans):
-        self.inner, self.spans = inner, spans
+    def __init__(self, inner, spans, only=None):
+        self.inner, self.spans, self.only = inner, spans, only  # only: gone from this copy alone, not from its twins
 
     def read_range(self, remote, off, n):
+        if self.only not in (None, remote):
+            return self.inner.read_range(remote, off, n)
         try:
             b = self.inner.read_range(remote, off, n)
         except Exception:  # noqa: BLE001  # nothing answers: a range marked gone needs no real bytes, every other one does
@@ -937,7 +944,7 @@ class _ZeroRanges:
 
     def read_articles(self, remote, off, n):  # the articles of a test-dead stretch are gone too
         b = self.inner.read_articles(remote, off, n)
-        return None if b is None else self._zero(b, off)
+        return None if b is None else b if self.only not in (None, remote) else self._zero(b, off)
 
     def _zero(self, b, off):
         for lo, hi in self.spans:
@@ -1210,18 +1217,20 @@ def load_deps(cfg: Config, short_lived: bool = False) -> Deps:
         if dead:
             log.warning("promote %s: TEST, %d stretch(es) read as gone (%s)", row["id"], len(dead),
                         os.environ.get("TIERING_TEST_DEAD_FILE") or TEST_DEAD_FILE)
-        arts = _Articles(reader, {row.get("remote_path"): row.get("nzb_path"),
-                                  row.get("twin_remote_path"): row.get("twin_nzb_path")},
+        arts = _Articles(reader, {row.get("remote_path"): row.get("nzb_path"), **dict(twins(row))},
                          int(row.get("size") or 0), ops._read_restore_nzb)
         arts = _Paced(arts, urgent)
         arts = pagestart.Reader(arts, begin, row["id"]) if begin is not None else arts
         rd = _HeldCopy(arts, row, urgent) if _test_holdcopy(row["id"]) else arts
         rd = _ZeroRanges(rd, dead) if dead else rd  # `dead` stays for this promote, also when the entry goes meanwhile
+        if own := _test_dead(row["id"] + ":own"):
+            log.warning("promote %s: TEST, %d stretch(es) of its own upload read as gone", row["id"], len(own))
+            rd = _ZeroRanges(rd, own, row.get("remote_path"))
         if (rh := _repair_hook(db, row, arts, dead, apply)) is not None:
             kw["repair"] = rh
         try:
             hook = (torrent.hook_for(db, cfg.db, row) if apply and _takes(ops.promote, "torrent")
-                    and (not dead or _test_par2(row["id"], want="torrent")) else None)
+                    and (not (dead or own) or _test_par2(row["id"], want="torrent")) else None)
         except Exception as e:  # noqa: BLE001  # the promote goes on without it
             log.warning("promote %s: no torrent copy: %s: %s", row["id"], type(e).__name__, e)
             hook = None
@@ -1690,10 +1699,7 @@ class Runner:
         only = self.cfg.only_paths
         if not only:
             return not self.cfg.only_spec  # an @file that never gave a path is not "every file"
-        p = _norm_only(str(row.get("lib_path") or ""))
-        # a row that moved (a substitute with another extension, an arr rename) keeps the
-        # entry of the path it came from; the entry must still be on the list
-        if p in only or self.only_follow.get(p) in only:
+        if self._listed(row):
             return True
         try:
             return bool(self.classgate and self.classgate.ok(row))  # the list stays the outer limit: a broken one returned above
@@ -1701,6 +1707,20 @@ class Runner:
             log.exception("offload by format: closed until the next pass")
             self.classgate.allowed = {"classes": set(), "audio_class": {}}
             return False
+
+    def _listed(self, row) -> bool:
+        p = _norm_only(str(row.get("lib_path") or ""))
+        # a row that moved (a substitute with another extension, an arr rename) keeps the
+        # entry of the path it came from; the entry must still be on the list
+        return p in self.cfg.only_paths or self.only_follow.get(p) in self.cfg.only_paths
+
+    def _needs_twins(self, row) -> bool:
+        """May the row go only with two identical uploads besides its own: neither listed nor requested, and of a class
+        that is open for those alone (classgate by_twins)?"""
+        if _test_par2(row["id"], TEST_TWINS_FILE):  # a setup's row: on the list, and through all of this all the same
+            return True
+        return bool(self.classgate and self.cfg.only_paths and row["id"] not in self.req_active
+                    and not self._listed(row) and self.classgate.by_twins(row))
 
     def refresh_only_paths(self):
         """Start of each pass: an `@file` allowlist is read again. A file that cannot be read,
@@ -1888,6 +1908,19 @@ class Runner:
         if old is not None:
             self._settle_doubts(old)
         return night
+
+    def _suspect(self, n, id, upload):
+        """AltMount failed `upload` for the row tonight (`n`), our own checks having passed."""
+        with self.mu:
+            rows = n.setdefault("suspect", [])
+            if id not in rows:
+                rows.append(id)
+            if upload:
+                n.setdefault("doubts", {})[str(id)] = upload
+            count = len(rows)
+            self._save_night()
+        if count >= SUSPECT_ALERT_ROWS:
+            self._once("altmount_suspect", f"night {n['start']}", rows=count)
 
     def _settle_doubts(self, night):
         """A night is over. Each upload AltMount failed to import on it (our own checks having
@@ -2258,6 +2291,8 @@ class Runner:
                 if "budget_s" in kw:  # one budget for both
                     kw["budget_s"] = max(0.0, end - self.clock())
                 fn(db, **kw)
+            for id, upload in (summary.get("suspect") or {}).items():
+                self._suspect(self._tonight(self.clock()), id, upload)
             if self.stop.is_set() and summary.get("finished") is False:
                 # a stop is not a night's check: it re-runs at the next start (rows checked go last)
                 log.info("nightly check ended by the runner stop; %d rows unchecked, it re-runs at start",
@@ -4235,7 +4270,7 @@ class Runner:
         one another row or another record still names."""
         nzb_dir = self.cfg.nzb_dir or os.path.join(os.path.dirname(os.path.abspath(self.cfg.db)), "nzb")
         nzb_dir = os.path.normpath(nzb_dir)
-        cols = ("nzb_path", "nzb_path2", "twin_nzb_path")
+        cols = ("nzb_path", "nzb_path2", "twin_nzb_path", "twin2_nzb_path")
         from . import newznab, substitute as sub
         id, kv = str(row.get("id")), getattr(self.state, "kv_list", None)
         mine, named = [row.get(c) for c in cols if row.get(c)], ""
@@ -4294,7 +4329,7 @@ class Runner:
                 return 0
             self._orphan_nzbs(db, row)
             cols = set(getattr(self.state, "COLUMNS", None) or FALLBACK_COLUMNS)
-            drop = {k: None for k in ("nzb_path", "nzb_path2", "twin_nzb_path") if k in cols}
+            drop = {k: None for k in ("nzb_path", "nzb_path2", "twin_nzb_path", "twin2_nzb_path") if k in cols}
             self.state.update_if(db, id, "failed", restore_note="orphan cleaned", lib_path=None, **drop)
             self.state.log_event(db, id, "orphan_stub_removed", {"id": id, "size": 0})
             return 0
@@ -4377,7 +4412,7 @@ class Runner:
         self._orphan_nzbs(db, row)
         # the path belongs to the file at L now (restored, or an arr's upgrade): register may take it
         cols = set(getattr(self.state, "COLUMNS", None) or FALLBACK_COLUMNS)
-        drop = {k: None for k in ("nzb_path", "nzb_path2", "twin_nzb_path") if k in cols}
+        drop = {k: None for k in ("nzb_path", "nzb_path2", "twin_nzb_path", "twin2_nzb_path") if k in cols}
         self.state.update_if(db, id, "failed", restore_note="orphan cleaned", lib_path=None, **drop)
         self.state.log_event(db, id, "orphan_stub_removed", {"id": id, "size": size})
         log.warning("orphan %s: stub and manifest removed (%d bytes)", id, size)
@@ -6884,7 +6919,9 @@ class Runner:
 
     def _note_nzb_miss(self, db, id, row, q, bad, now, at=None) -> bool:
         # every listing was read and struck (for a week too): asking again sooner spends searches on them
-        all_bad = list(q.reasons) == ["nzb_bad"] and (bad.get("nzb") or {}).get("partial") is False
+        # (or too few identical uploads of a file that goes only with them: nothing to replace)
+        all_bad = list(q.reasons) == ["few_identical_copies"] or (
+            list(q.reasons) == ["nzb_bad"] and (bad.get("nzb") or {}).get("partial") is False)
         if not (all_bad or list(q.reasons) == ["no_exact_nzb"]):
             return False
         if not all_bad and self._replace_on() and row.get("kind") != "movie" and night_start(now, self.cfg.window) is None:
@@ -7559,6 +7596,7 @@ class Runner:
             from . import substitute as sub
             # qualify's read of the file also makes the offload's scan, when nothing about the file or its plan changes
             q = self._qualify_named(row, {"lib_path": disk, "bad_sources": st.kv_get(db, f"{sub.BAD_KEY}:{id}"),
+                                          **({"need_twins": lambda used=0: backups.grabs_left(db, used)} if (by_twins := self._needs_twins(row)) else {}),
                                           "season_wait": self.season_waiting[(str(row.get("tvdb_id")), row.get("season"))],
                                           "prescan": lambda: ops.prescan_open(id, disk, ls.st_size, head_frac)})
             read = int(getattr(q, "read_bytes", 0) or 0)
@@ -7576,6 +7614,8 @@ class Runner:
                 # a partial search or a spent budget: not tonight, and nothing is recorded
                 log.info("demote %s not tonight: %s%s", id, ",".join(q.reasons), _struck_words(q))
                 self._retry_unsure(n, id, q, now)
+                if upload := ((getattr(q, "steps", None) or {}).get("copies") or {}).get("upload"):
+                    self._suspect(n, id, upload)  # AltMount failed an identical upload our checks passed
                 hs = (getattr(q, "steps", None) or {}).get("hash")
                 if isinstance(hs, dict) and hs.get("kind") == "read_fault":
                     # the upload is L but AltMount served other bytes: playback would too
@@ -7610,17 +7650,7 @@ class Runner:
                     # and not "unreachable". The upload is doubted when the night is over
                     # (_settle_doubts); the same night on several rows is AltMount in trouble:
                     # one alert, and no doubt for any of them.
-                    upload = str((bad.get("import") or {}).get("upload") or "")
-                    with self.mu:
-                        rows = n.setdefault("suspect", [])
-                        if id not in rows:
-                            rows.append(id)
-                        if upload:
-                            n.setdefault("doubts", {})[str(id)] = upload
-                        count = len(rows)
-                        self._save_night()
-                    if count >= SUSPECT_ALERT_ROWS:
-                        self._once("altmount_suspect", f"night {n['start']}", rows=count)
+                    self._suspect(n, id, str((bad.get("import") or {}).get("upload") or ""))
                 if list(q.reasons) == ["no_restore_path"]:
                     with self.mu:
                         self.restore_miss[str(id)] = now
@@ -7648,6 +7678,8 @@ class Runner:
                 return
             if twin:  # a row with no NZB of its own: ops refuses to punch it without this twin
                 torrent.set_twin(db, id, twin)
+            if by_twins:
+                st.kv_set(db, backups.BY_TWINS + str(id), fields.get("sha256"))
             hs = (getattr(q, "steps", None) or {}).get("hash") or {}
             if hs.get("path"):  # which proof ran (par2, par2-rar, full) and why a fallback: the morning report counts them
                 st.log_event(db, id, "qualify", {k: hs[k] for k in ("path", "why") if k in hs})
@@ -7655,7 +7687,7 @@ class Runner:
             if short and not (row.get("nzb_path") and (row.get("nzb_path2") or row.get("twin_nzb_path"))):
                 head_frac = self._head_frac(row)[0]  # no other release could fill a lost stretch: today's head
             block = self._demote_block(self.clock(), own=id, others=False, req=id in self.req_active, key=self._demote_key(disk))  # qualify takes a while
-            if block or self._wanted(row) or not self._may_demote(row):
+            if block or self._wanted(row) or not self._may_demote(row) or self._needs_twins(row) and len(twins(row)) < 2:
                 log.info("demote %s dropped after qualify: %s", id, block or "wanted again, or not allowed any more")
                 return
             # qualify read the whole file and takes minutes: a torrent may have started
@@ -7739,6 +7771,11 @@ class Runner:
 
     def run_forever(self):
         self.serving = self.cfg.apply
+        if self.cfg.apply:
+            try:
+                backups.clear_stale_twins(self._open())
+            except Exception as e:  # noqa: BLE001  # the next start does it
+                log.warning("stale second twins not cleared: %s", type(e).__name__)
         if self.cfg.apply and self.cfg.events:
             threading.Thread(target=self.follow_forever, daemon=True).start()
         guard = threading.Thread(target=self._arr_guard_forever, daemon=True)

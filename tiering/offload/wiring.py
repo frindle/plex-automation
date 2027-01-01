@@ -121,8 +121,8 @@ def _uses_path(e):
         from . import state as st
         db = st.open_db(e["TIERING_DB"])  # no TIERING_DB: KeyError, and nothing is removed
         try:
-            return bool(db.execute("SELECT 1 FROM files WHERE remote_path=? OR twin_remote_path=? "
-                                   "LIMIT 1", (path, path)).fetchone())
+            return bool(db.execute("SELECT 1 FROM files WHERE ? IN (remote_path, twin_remote_path, twin2_remote_path) "
+                                   "LIMIT 1", (path,)).fetchone())
         finally:
             db.close()
     return uses_path

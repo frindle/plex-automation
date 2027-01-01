@@ -55,6 +55,8 @@ def test_each_provider_is_made_to_send_articles_with_the_right_checksum(srv, cas
             with pytest.raises(usenet_read.CannotTell):  # no verdict on the copy
                 usenet_read.spot_check(raw, cfgs)
             return
+        assert usenet_read.spot_check(raw, cfgs, pool=True) == ""  # one pool: the first has every article right
+        assert usenet_read.spot_check(raw, cfgs[::-1], pool=True) == ""
         got = usenet_read.spot_check(raw, cfgs)
         assert (got == "") is (case == "whole") and {"damaged": "damaged", "gone": "lacks"}.get(case, "") in got
     finally:
@@ -138,6 +140,17 @@ def test_a_provider_that_does_not_answer_is_no_whole_copy(three):
         raise nntp_stat.NntpUnavailable("network", "x")
     three.r.deps = dataclasses.replace(three.r.deps, stat_both=away)
     assert "its own upload" in three.r._shorten(three.db, ID, True, 0.0).reason
+
+
+def test_a_film_that_went_by_its_identical_uploads_counts_no_other_release(three):
+    st.upsert(three.db, {"id": ID, "sha256": "s", "twin_nzb_path": "/n/twin.nzb"})
+    st.kv_set(three.db, backups.BY_TWINS + ID, "s")
+    _list(three, GOOD, GOOD)
+    assert shortstart.others(three.db, st.get(three.db, ID)) == shortstart.spares(three.db, st.get(three.db, ID)) == ["/n/twin.nzb"]
+    assert "2 of 3 copies" in three.r._short_why(three.db, ID, {}, small=True)
+    three.nzb["/n/twin2.nzb"] = _nzb("u1", "u2")
+    st.upsert(three.db, {"id": ID, "twin2_nzb_path": "/n/twin2.nzb"})
+    assert three.r._short_why(three.db, ID, {}, small=True) == ""
 
 
 def test_an_identical_twin_counts_first(three):

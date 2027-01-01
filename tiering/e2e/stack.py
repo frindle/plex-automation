@@ -423,6 +423,7 @@ class Stack:
             self.indexer.releases[f"{key}-twin"] = {"title": release, "nzb": nzb}
             for n in (self.nntp1, self.nntp2):
                 n.ids |= set(tw_ids)
+                n.bodies.update({m: fk.yenc(b"twin", i + 1, 6, i * 4 + 1, 24) for i, m in enumerate(tw_ids)})  # a few are fetched
             self.alt.storage_by_nzb[nzb] = f"{release}-twin"
             os.makedirs(os.path.join(self.remote, f"{release}-twin"), exist_ok=True)
             shutil.copyfile(disk_path, os.path.join(self.remote, f"{release}-twin",

@@ -1594,6 +1594,9 @@ class _Gate:
     def closed(self, row):
         return False
 
+    def by_twins(self, row):
+        return False
+
     def fill_bg(self, rows):
         self.asked.append([r["id"] for r in rows])
 

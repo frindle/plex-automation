@@ -34,6 +34,9 @@ class Gate:
     def closed(self, row):
         return row["id"] in self.shut
 
+    def by_twins(self, row):
+        return False
+
     def refresh(self):
         pass
 
@@ -490,3 +493,48 @@ def test_a_movie_miss_from_before_the_names_is_dropped_once_and_stays_dropped_af
     w.runner._note_nzb_miss(None, "old", {"kind": "movie"}, Q(False, ["no_exact_nzb"]), {}, new + 5)  # a fresh miss of the same movie
     w.runner._load_persisted(None)  # a restart
     assert set(w.runner.nzb_miss) == {"old", "new", "ep"}
+
+
+def test_a_file_that_goes_only_with_two_twins_says_so_and_stays_when_they_are_not_there(tmp_path, monkeypatch):
+    class Twins(Gate):
+        def by_twins(self, row):
+            return row["id"] in ("a", "b")
+
+    w = _w(tmp_path, monkeypatch, Twins(movies=["a", "b"]))
+    for i, id in enumerate("abc", 1):
+        w.row(id, i, w.movie(i), "whole", kind="movie")
+    w.cfg.only_paths = frozenset([w.movie(3), w.movie(2)])  # "b" is on the list: approved by hand, as it is
+    asked, real = {}, w.runner.deps.qualify
+
+    def qualify(row):
+        asked[row["id"]] = "need_twins" in row
+        return real(row)
+    w.runner.deps.qualify = qualify
+    for _ in range(3):
+        w.run()
+        w.clock.t += 60
+    assert asked == {"a": True, "b": False, "c": False} and sorted(w.ops("demote")) == ["b", "c"]
+
+
+def test_a_file_with_its_two_twins_goes_and_too_few_are_looked_for_again_in_a_week(tmp_path, monkeypatch):
+    class Twins(Gate):
+        def by_twins(self, row):
+            return True
+
+    w = _w(tmp_path, monkeypatch, Twins(movies=["a"]))
+    w.row("a", 1, w.movie(1), "whole", kind="movie", twin_nzb_path="/n1", twin_remote_path="/r1",
+          twin2_nzb_path="/n2", twin2_remote_path="/r2")
+    w.cfg.only_paths = frozenset(["/nothing"])
+    w.run()
+    assert w.ops("demote") == ["a"] and "by_twins:a" in w.state.kv
+    q = type("Q", (), {"reasons": ["few_identical_copies"]})()
+    assert w.runner._note_nzb_miss(None, "a", w.state.rows["a"], q, {}, w.clock.t) and "a" in w.state.kv["nzb_miss"]
+
+
+def test_a_setups_row_on_the_list_goes_through_the_twins_all_the_same(tmp_path, monkeypatch):
+    w = _w(tmp_path, monkeypatch)
+    w.row("a", 1, w.movie(1), "whole", kind="movie")
+    w.cfg.only_paths = frozenset([w.movie(1)])
+    (tmp_path / "twins.json").write_text('{"a": true}')
+    monkeypatch.setattr(sys.modules[type(w.runner).__module__], "TEST_TWINS_FILE", str(tmp_path / "twins.json"))
+    assert w.runner._needs_twins(w.state.rows["a"]) and not w.runner._needs_twins({**w.state.rows["a"], "id": "b"})

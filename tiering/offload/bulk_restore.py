@@ -684,7 +684,7 @@ def _providers(e) -> list:
 
 def _wire_restore(cfg, e) -> dict:
     import shutil
-    from . import altmount, bgreads, ops, usenet_read
+    from . import altmount, bgreads, ops, state, usenet_read
     from . import notify as notify_mod
     direct = e.get(DIRECT_ENV) == "1"
     reader = None if direct else altmount.WebDavReader()
@@ -696,8 +696,7 @@ def _wire_restore(cfg, e) -> dict:
             return reader
         if row["id"] not in made:
             made[row["id"]] = usenet_read.DirectReader(
-                {row.get("remote_path"): row.get("nzb_path"),
-                 row.get("twin_remote_path"): row.get("twin_nzb_path")},
+                {row.get("remote_path"): row.get("nzb_path"), **dict(state.twins(row))},
                 int(row.get("size") or 0), ops._read_restore_nzb, cfgs)
         return made[row["id"]]
 
