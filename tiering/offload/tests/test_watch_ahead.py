@@ -1,5 +1,7 @@
 """What stays on disk after a play, the order of what is fetched ahead, the speed of it and the room it leaves."""
 import os
+import threading
+from collections import deque
 import sys
 from types import SimpleNamespace
 
@@ -111,14 +113,14 @@ def test_no_limit_when_a_speed_is_zero():
 
 def test_every_read_of_a_promote_asks_for_its_bytes_through_both_readers(monkeypatch):
     asked = []
-    monkeypatch.setattr(runner.pacing, "ask", lambda n, watched=False: asked.append((n, watched)))
+    monkeypatch.setattr(runner.pacing, "ask", lambda n, watched=False: asked.append((n, watched() if callable(watched) else watched, callable(watched))))
     inner = SimpleNamespace(read_range=lambda r, o, n: b"x" * n, read_articles=lambda r, o, n: b"y" * n, close=lambda: "closed")
     on = [True]
     rd = runner._Paced(inner, lambda: on[0])
     assert rd.read_range("r", 0, 5) == b"xxxxx" and rd.read_articles("r", 0, 7) == b"y" * 7 and rd.close() == "closed"
     on[0] = False
     rd.read_range("r", 0, 3)
-    assert asked == [(5, True), (7, True), (3, False)]
+    assert asked == [(5, True, True), (7, True, True), (3, False, True)]  # a callable: asked again at each wait
     asked.clear()
     runner._Paced(inner, None).read_range("r", 0, 9)  # a by-hand command: no limit
     assert asked == []
@@ -134,3 +136,50 @@ def test_a_disk_is_never_filled_by_a_fetch_nobody_waits_for(monkeypatch):
     monkeypatch.setattr(runner.shutil, "disk_usage", lambda p: SimpleNamespace(free=60 * GB, total=500 * GB))  # 5% of 500 = 25 GB kept
     assert runner.Runner._ahead_no_room(me, row) is True
     assert runner.Runner._ahead_no_room(me, {**row, "size": 40 * GB}) is False
+
+
+# ---- review fixes
+
+def test_compose_and_example_default_to_half_a_year():
+    root = os.path.join(os.path.dirname(__file__), "..", "..", "..")
+    assert "TIERING_IDLE_DAYS:-182}" in open(os.path.join(root, "docker-compose.tiering.yml")).read()
+    assert "TIERING_IDLE_DAYS=182" in open(os.path.join(root, ".env.example")).read()
+
+
+def test_a_chunk_waiting_behind_a_viewer_goes_at_once_when_its_file_is_played():
+    c, played = Clock(), []
+    line = pacing.Line(clock=c.now, sleep=lambda s: (c.sleep(s), played.append(1)))
+    line.ask(MIB, watched=True)  # a viewer of another file holds the line
+    t0 = c.t
+    line.ask(MIB, watched=lambda: len(played) >= 1)  # ...and this file is played during the wait
+    assert c.t - t0 < pacing.GIVE_WAY_S
+
+
+def test_only_the_promote_that_runs_or_is_watched_holds_a_disk():
+    me = SimpleNamespace(mu=threading.Lock(), promote_todo=deque(), promote_running={"run", "refused"},
+                         cfg=SimpleNamespace(qualify_full_read=False), test_marked={}, ahead_holding={"run"}, ahead_idle={"refused", "wait"},
+                         promote_key={"run": "d1", "refused": "d2", "wait": "d3", "viewer": "d4"},
+                         _urgent=lambda i: i == "viewer")
+    assert runner.Runner._promote_disks(me, ["run", "refused", "wait", "viewer"]) == {"d1", "?"}
+
+
+def test_the_on_deck_episode_goes_before_its_followers_and_a_film_stays_behind():
+    items = season(7, 1, 12, 100) + [movie(900)]
+    d = want(items, deck=[{"ratingKey": "105"}, {"ratingKey": "900"}])
+    order = [(a.rating_key, a.priority) for a in plan_actions(d, set(d), set(), NOW)]
+    assert order[:6] == [("105", 1), ("106", 1), ("107", 1), ("108", 1), ("109", 1), ("110", 1)]
+    assert ("900", 2) in order
+
+
+def test_a_running_download_hands_the_slot_to_a_next_episode_between_chunks():
+    me = SimpleNamespace(mu=threading.Lock(), ahead_holding={"x"}, ahead_first=set(), ahead_first_n=1,
+                         ahead_slot=threading.Lock(), stop=threading.Event(), _urgent=lambda i: False,
+                         promote_started={}, clock=lambda: 1.0)
+    me.ahead_slot.acquire()
+    t = threading.Thread(target=runner.Runner._give_way, args=(me, "x"))
+    t.start()
+    assert me.ahead_slot.acquire(timeout=5)  # the next episode takes the slot
+    me.ahead_first_n = 0
+    me.ahead_slot.release()
+    t.join(10)
+    assert not t.is_alive() and "x" in me.ahead_holding  # and the download resumed when it was done

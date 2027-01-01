@@ -150,6 +150,8 @@ def desired_whole(items, plays, sessions, on_deck, synced_rks, now, cfg=Cfg()):
         if it is None:
             continue
         until = ts + idle
+        if reason == "on-deck" and it.get("type") == "episode":
+            reason = "on-deck:0"  # the episode that plays next goes before its own followers (next-eps:1...)
         add(rk, reason, until)
         if it.get("type") != "episode":
             continue
@@ -232,7 +234,7 @@ def plan_actions(desired, offloaded_rks, whole_rks, now):
     for rk in {_rk(r) for r in offloaded_rks}:
         if rk in desired:
             reason = desired[rk][0]
-            acts.append(Action("promote", rk, reason, _PRIO.get(reason.split(":")[0], 2),
+            acts.append(Action("promote", rk, reason, 1 if reason == "on-deck:0" else _PRIO.get(reason.split(":")[0], 2),
                                int(reason.split(":")[1]) if ":" in reason else 0))
     for rk in {_rk(r) for r in whole_rks}:
         if rk not in desired:
