@@ -685,8 +685,8 @@ class Queue:
             stop=self.stop, torrents=self.live.torrents, relabel=self.live.relabel, pairs=getattr(self.cfg, "gate_path_map", ()))
         if movies:
             self.proof_status(movies)
-        if proof == "failed":  # the new file did not play: undone, and nothing more is swapped
-            for x in [self] * bool(movies) + self.others:
+        if proof in ("failed", "episode failed"):  # the new file did not play: undone, and nothing more is swapped; after an episode no more episodes
+            for x in [self] * (bool(movies) and proof == "failed") + self.others:
                 x.stop_swaps("a swap failed its proof and was undone, swapping is stopped")
         if proof or not movies:
             return False

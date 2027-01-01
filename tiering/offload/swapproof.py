@@ -167,10 +167,10 @@ def prove_a(db, nid, u, new, d, book, decode):
 
 def sweep(db, d, book, alert, now, decode=decode_spot, stop=None, torrents=None, relabel=None, pairs=()) -> str | None:
     """One heavy step for the oldest swap that needs one (and every cheap alert). "failed" when a proof
-    failed (the swap is undone): the queue halts. "done" after a heavy step, else None. With `torrents` (Deluge's
+    failed (the swap is undone): both queues halt, "episode failed": the episodes' only. "done" after a heavy step, else None. With `torrents` (Deluge's
     status of every torrent) and `relabel(hash)`: the torrent that had a proven swap's original is labelled."""
     res = _heavy(db, d, book, alert, now, decode, stop)
-    if torrents and relabel and res != "failed":
+    if torrents and relabel and res not in ("failed", "episode failed"):
         _relabels(db, now, torrents, relabel, pairs)
     return res
 
@@ -257,6 +257,10 @@ def _stat(d, new):
         return "unchecked"
 
 
+def _failed(row) -> str:
+    return "episode failed" if row is not None and row["kind"] == "episode" else "failed"
+
+
 def _heavy(db, d, book, alert, now, decode, stop):
     from . import substitute as sub
     undo_all = sub.undo_all(db)
@@ -264,7 +268,7 @@ def _heavy(db, d, book, alert, now, decode, stop):
         if isinstance(r, dict) and r.get("undoing") and nid not in undo_all:
             st.kv_del(db, f"{KEY}:{nid}")
             alert("swap_proof_failed", nid, why=r["undoing"], undone=True)
-            return "failed"
+            return _failed(st.get(db, nid))
     todo = []
     for nid, u in undo_all.items():
         new = st.get(db, nid)
@@ -290,7 +294,7 @@ def _heavy(db, d, book, alert, now, decode, stop):
     _, _, nid, u, new, r = min(todo, key=lambda x: x[:2])
 
     def undo(why):
-        """The first time a proof fails the answer is "failed" (the queue halts), whatever happens to the undo."""
+        """The first time a proof fails the answer is `_failed` (the queue halts), whatever happens to the undo."""
         first = not r.get("told")
         if not (u.get("local") and u.get("held") or u.get("nohash")):  # a replacement of a lost upload: its original is no way back
             r.update(failed=None, next=now + DAY)
@@ -303,20 +307,20 @@ def _heavy(db, d, book, alert, now, decode, stop):
         if idle and not idle(new):  # somebody plays it: not now
             r.update(failed=why, next=now + LATER_S, told=True)
             put(db, nid, r)
-            return "failed" if first else "done"
+            return _failed(new) if first else "done"
         r.update(failed=why, undoing=why)
         put(db, nid, r)
         res = sub.undo_substitute(db, nid, d)
         if res.ok:
             st.kv_del(db, f"{KEY}:{nid}")
             alert("swap_proof_failed", nid, why=why, undone=True)
-            return "failed"
+            return _failed(new)
         r.update(undoing=None, next=now + LATER_S, told=True)  # refused: the swap stays
         if not r.get("undo_alerted"):
             r["undo_alerted"] = True
             alert("swap_proof_undo_refused", nid, why=why)
         put(db, nid, r)
-        return "failed" if first else "done"
+        return _failed(new) if first else "done"
     if r.get("failed"):
         return undo(r["failed"])
     if not r.get("a"):
