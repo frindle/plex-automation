@@ -4794,3 +4794,18 @@ def test_a_live_rebuilds_sound_is_made_in_blocks_at_any_width():
     live, whole = type("A", (), {"at": 5})(), type("A", (), {"at": None})()
     assert st.sound_by_blocks(live, ()) and st.sound_by_blocks(live, st.LIVE_RAMP_S)
     assert st.sound_by_blocks(whole, st.LIVE_RAMP_S) and not st.sound_by_blocks(whole, ())
+
+
+def test_a_live_rebuilds_sound_blocks_stay_short_and_run_at_the_higher_priority(monkeypatch):
+    chunks = [{"i0": i, "i1": i + 1} for i in range(40)]
+    cd = [30.0] * 40
+    blocks = lambda live: [sum(cd[c0:c1]) for c0, c1 in st.aux_ranges(chunks, cd, 0, live)]  # noqa: E731
+    assert max(blocks(True)) <= st.AUX_LIVE_S + 30.0 and max(blocks(False)) > 200.0
+    assert st.audio_nice() == 19
+    with st.live_audio(True):
+        assert st.audio_nice() == st.LIVE_AUDIO_NICE
+        with st.live_audio(False):
+            assert st.audio_nice() == st.LIVE_AUDIO_NICE  # another live piece still runs
+    assert st.audio_nice() == 19
+    with st.live_audio(False):
+        assert st.audio_nice() == 19

@@ -3994,6 +3994,20 @@ LIVE_AUDIO_NICE = 10  # while a live rebuild plans (a viewer waits): 42 of its f
 _live_plans, _live_lock = [0], threading.Lock()
 
 
+@contextlib.contextmanager
+def live_audio(on=True):
+    """a live rebuild's sound made for a piece (a plan, or a block) runs at LIVE_AUDIO_NICE while this holds"""
+    if on:
+        with _live_lock:
+            _live_plans[0] += 1
+    try:
+        yield
+    finally:
+        if on:
+            with _live_lock:
+                _live_plans[0] -= 1
+
+
 def audio_nice():
     return LIVE_AUDIO_NICE if _live_plans[0] > 0 else 19
 
@@ -6158,10 +6172,13 @@ def chunk_ranges(durs, chunk_s, ramp=(), ramp_from=0):
     return out
 
 
-def aux_ranges(chunks, cd, ramp_i):
+AUX_LIVE_S = 60.0  # a live rebuild's sound blocks stay this long: a 300 s block took ~35 s at the logged 8.5x, as long as the picture's lead (25-39 s)
+
+
+def aux_ranges(chunks, cd, ramp_i, live=False):
     """the chunk ranges of a long gap's other-track blocks: AUX_PIECE_S long, but from the chunk with interval ramp_i on
     (a live ramp: None without one) they start on AUX_RAMP_S, so the viewer's first piece waits for a short block"""
-    return chunk_ranges(cd, AUX_PIECE_S, AUX_RAMP_S if ramp_i is not None else (), next((c for c, ch in enumerate(chunks) if ch["i1"] > (ramp_i or 0)), 0))
+    return chunk_ranges(cd, AUX_LIVE_S if live else AUX_PIECE_S, tuple(x for x in AUX_RAMP_S if x <= AUX_LIVE_S) if live and ramp_i is not None else AUX_RAMP_S if ramp_i is not None else (), next((c for c, ch in enumerate(chunks) if ch["i1"] > (ramp_i or 0)), 0))
 
 
 def ramp_start(ivs, at):
@@ -7033,7 +7050,8 @@ def aux_fill(S, c):
         seen = S.__dict__.setdefault("aux_seen", set())
         while True:
             i0, i1 = S.aux_blocks[b][:2]
-            S.aux_by[i0:i1] = by = aux_block(S, i0, i1)
+            with live_audio(getattr(S, "live", False)):
+                S.aux_by[i0:i1] = by = aux_block(S, i0, i1)
             # a long gap's packets are known only now (the plan balanced a short gap's): move some next door where an
             # interval has no room for a picture (12-14, 1464: 1678 bytes for 1 s of 1080p left by its audio)
             kx, nn = S.kidx[i0:i1], S.kidx[i1] if i1 < len(S.kidx) else S.N
@@ -7324,21 +7342,13 @@ def plan(a, rep, work):
     if avistitch.is_avi(a.orig):
         return avistitch.plan(a, rep, work)
     due = []  # the steps started early whose own turn has come: their failure goes before that of any later step
-    live = getattr(a, "at", None) is not None
-    if live:
-        with _live_lock:
-            _live_plans[0] += 1
     try:
-        with ThreadPoolExecutor(2) as ex:
+        with live_audio(getattr(a, "at", None) is not None), ThreadPoolExecutor(2) as ex:
             return _plan(a, rep, work, ex.submit, due)
     except Exception:
         for f in due:
             f.result()
         raise
-    finally:
-        if live:
-            with _live_lock:
-                _live_plans[0] -= 1
 
 
 def _plan(a, rep, work, beside, due):
@@ -8364,7 +8374,7 @@ def _plan(a, rep, work, beside, due):
     if blocks:
         cd = [secs(ivs[ch["i1"] - 1]["end_t"] - ivs[ch["i0"]]["t"]) for ch in chunks]
         aux_blocks = [(chunks[c0]["i0"], chunks[c1 - 1]["i1"], c0, c1)
-                      for c0, c1 in aux_ranges(chunks, cd, ramp_start(ivs, getattr(a, "ramp_at", None)) if sound_by_blocks(a, ramp) else None)]
+                      for c0, c1 in aux_ranges(chunks, cd, ramp_start(ivs, getattr(a, "ramp_at", None)) if sound_by_blocks(a, ramp) else None, getattr(a, "at", None) is not None)]
         aux_of = [b for b, x in enumerate(aux_blocks) for _c in range(x[2], x[3])]
     lap("rest")
     rep["video_target"]["chunks"] = len(chunks)
@@ -8380,7 +8390,7 @@ def _plan(a, rep, work, beside, due):
         sps_shared=sps_shared, tvoids=tvoids, meta=meta, fb=fb, rpus=rpus, cc=cc, xpatch=xpatch, xkey=xkey,
         copy_video=strat[vtn]["strategy"] == "copy",
         # a long gap, or a short one with a live ramp: what aux_block and build_chunk make the other tracks' packets and the rates from
-        aux_blocks=aux_blocks, aux_of=aux_of, aux_have=[], aux_done=set(), aux_made=set(), aux_enc=aux_enc, thd_edges={},
+        live=getattr(a, "at", None) is not None, aux_blocks=aux_blocks, aux_of=aux_of, aux_have=[], aux_done=set(), aux_made=set(), aux_enc=aux_enc, thd_edges={},
         ahash=getattr(a, "ahash", None), otracks=orig.tracks, aux_cmd=aux_cmd, aux_make=aux_make, lay=lay, tol=tol, edge=edge, rm=rm, rmap=rmap, toffs=toffs, off=off, kept_by=kept_by, ps_est=ps_est)
 
 
