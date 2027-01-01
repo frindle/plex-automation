@@ -5649,7 +5649,7 @@ class Runner:
         state = self._nzb_state()
         try:
             with open(os.path.join(os.path.dirname(os.path.abspath(state)), "nzb-brake")) as f:
-                sites = {ln.split("\t")[0] for ln in f if ln.strip()}
+                sites = {":".join(ln.split("\t")[:2]) for ln in f if ln.strip()}  # site and the time of the stop: a second stop alerts again
         except OSError:
             sites = set()
         for site in sorted(sites):
@@ -5660,7 +5660,7 @@ class Runner:
         except Exception:  # noqa: BLE001
             problem = ""
         if problem:
-            self._once("nzb_list_problem", problem, reason=f"the list of downloaded NZBs is {problem}: no NZB is downloaded until it is restored")
+            self._once("nzb_list_problem", f"{problem}:{time.strftime('%Y-%m-%d')}", reason=f"the list of downloaded NZBs is {problem}: no NZB is downloaded until it is restored")
 
     def _pass(self, now, wait):
         db = self.db()

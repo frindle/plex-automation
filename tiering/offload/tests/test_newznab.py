@@ -1254,7 +1254,7 @@ def test_the_arr_history_is_read_at_most_once_an_hour(monkeypatch):
             return {"records": [{"data": {"guid": "G1"}}, {"data": {}}]}
     monkeypatch.setattr(arrgrabs.register, "clients_from_env", lambda e, timeout: ([C()], [C()]))
     monkeypatch.setitem(arrgrabs._seen, "t", None)
-    assert arrgrabs.taken({}, clock=lambda: 100.0) == {"G1"}
+    assert arrgrabs.taken({}, clock=lambda: 100.0) == {"G1"}  # the first good read
     assert arrgrabs.taken({}, clock=lambda: 200.0) == {"G1"} and calls == [1, 1]
     arrgrabs.taken({}, clock=lambda: 100.0 + arrgrabs.EVERY_S + 1)
     assert len(calls) == 4
@@ -1267,10 +1267,15 @@ def test_a_stopped_site_is_alerted_once_until_the_file_is_cleared(tmp_path):
     sent = []
     me = SimpleNamespace(_nzb_state=lambda: str(tmp_path / "newznab_state.json"), _once=lambda kind, id, **d: sent.append((kind, id)))
     runner.Runner._nzb_brake(me)
-    assert sent == [("nzb_repeat_stopped", "abcd1234")]
-    (tmp_path / "nzb-brake").unlink()
+    assert sent == [("nzb_repeat_stopped", "abcd1234:1")]
+    (tmp_path / "nzb-brake").write_text("abcd1234\t1\tkey\nabcd1234\t900\tkey\n")  # stopped again later: a new alert
+    sent.clear()
     runner.Runner._nzb_brake(me)
-    assert len(sent) == 1
+    assert [i for _, i in sent] == ["abcd1234:1", "abcd1234:900"]
+    (tmp_path / "nzb-brake").unlink()
+    sent.clear()
+    runner.Runner._nzb_brake(me)
+    assert sent == []
 
 
 def _client_with(opener_open):
@@ -1504,3 +1509,103 @@ def test_a_waiting_nzb_is_not_a_spent_budget_for_the_look_ahead(tmp_path):
             with pytest.raises(nz.NzbWait):
                 c.fetch_nzb(rel)
         assert "budget" in seen and len(s.gets) == 0
+
+
+def test_an_nzb_once_refused_as_taken_stays_refused_when_the_arrs_no_longer_say_so(tmp_path):
+    store = nz.NzbStore(str(tmp_path / "s.json"))
+    store.arr_taken = lambda: {"https://site/1"}
+    box, dl = _calls()
+    with pytest.raises(nz.NzbTaken):
+        store.fetch("http://h/1", "https://site/1", dl(make_nzb(["a@x"])))
+    store.arr_taken = lambda: set()  # older than their newest 1000, or they do not answer
+    with pytest.raises(nz.NzbTaken):
+        store.fetch("http://h/1", "https://site/1", dl(make_nzb(["a@x"])))
+    assert box == []
+
+
+def test_until_the_arrs_were_read_once_the_downloads_wait_and_are_not_dead(tmp_path):
+    store = nz.NzbStore(str(tmp_path / "s.json"))
+    store.arr_taken = lambda: None
+    box, dl = _calls()
+    with pytest.raises(nz.NzbWait) as w:
+        store.fetch("http://h/1", "g", dl(make_nzb(["a@x"])))
+    assert not isinstance(w.value, nz.BadRelease) and box == []
+
+
+def test_the_arr_history_is_read_once_by_threads_that_ask_together_and_not_taken_for_empty(monkeypatch, caplog):
+    from tiering.offload import arrgrabs
+    calls, gate = [], threading.Event()
+
+    class C:
+        def get(self, path, **kw):
+            calls.append(1)
+            gate.wait(5)
+            return {"records": [{"data": {"guid": "G1"}}]}
+    monkeypatch.setattr(arrgrabs.register, "clients_from_env", lambda e, timeout: ([C()], []))
+    for k, v in (("t", None), ("good", False), ("first", None), ("said", False), ("guids", frozenset())):
+        monkeypatch.setitem(arrgrabs._seen, k, v)
+    got = []
+    ts = [threading.Thread(target=lambda: got.append(arrgrabs.taken({}, clock=lambda: 100.0))) for _ in range(3)]
+    [t.start() for t in ts]
+    time.sleep(0.3)
+    gate.set()
+    [t.join(10) for t in ts]
+    assert got == [{"G1"}] * 3 and len(calls) == 1  # nobody saw an empty set
+
+
+def test_arrs_that_never_answer_make_the_downloads_wait_an_hour_then_go_on_with_a_log_line(monkeypatch, caplog):
+    from tiering.offload import arrgrabs
+    monkeypatch.setattr(arrgrabs.register, "clients_from_env", lambda e, timeout: (_ for _ in ()).throw(OSError("down")))
+    for k, v in (("t", None), ("good", False), ("first", None), ("said", False), ("guids", frozenset())):
+        monkeypatch.setitem(arrgrabs._seen, k, v)
+    assert arrgrabs.taken({}, clock=lambda: 100.0) is None
+    assert arrgrabs.taken({}, clock=lambda: 200.0) is None
+    with caplog.at_level("WARNING"):
+        assert arrgrabs.taken({}, clock=lambda: 100.0 + arrgrabs.EVERY_S + 1) == frozenset()
+        arrgrabs.taken({}, clock=lambda: 100.0 + arrgrabs.EVERY_S + 400)
+    assert sum("unreadable" in r.message or "not readable" in r.message for r in caplog.records) == 1
+
+
+def test_after_ten_voids_on_one_nzb_only_one_try_a_week(tmp_path, monkeypatch):
+    import urllib.error
+    store = nz.NzbStore(str(tmp_path / "s.json"))
+    box, dl = _calls()
+    clock = [1000.0]
+    monkeypatch.setattr(nz.time, "time", lambda: clock[0])
+
+    def down():
+        box.append(1)
+        raise urllib.error.HTTPError("http://h/1", 502, "proxy", {}, None)
+    for _ in range(10):
+        clock[0] += 7 * nz.NZB_RETRY_S  # past every wait
+        with pytest.raises(urllib.error.HTTPError):
+            store.fetch("http://h/1", "g", down)
+    clock[0] += 2 * nz.NZB_RETRY_S  # a day and more: still waiting
+    with pytest.raises(nz.NzbWait):
+        store.fetch("http://h/1", "g", dl(make_nzb(["a@x"])))
+    clock[0] += 6 * nz.NZB_RETRY_S
+    assert store.fetch("http://h/1", "g", dl(make_nzb(["a@x"])))
+
+
+def test_a_seed_that_broke_off_is_logged_and_named_by_the_list_problem(tmp_path, monkeypatch, caplog):
+    raw = make_nzb(["a@x"])
+    nz.NzbStore(str(tmp_path / "s.json")).fetch("http://h/1", "https://site/1", lambda: raw)
+    (tmp_path / "nzb-grabbed.log.born").unlink()  # a seed that never completed
+    os.utime(tmp_path / "nzb-grabbed.log", (0, 0))
+    assert nz.NzbStore(str(tmp_path / "s.json")).list_problem() == "not seeded"
+    monkeypatch.setattr(nz.os, "fsync", lambda fd: (_ for _ in ()).throw(OSError(5, "io")))
+    with caplog.at_level("ERROR"), pytest.raises(nz.NzbRefused):
+        nz.NzbStore(str(tmp_path / "s.json")).fetch("http://h/2", "g2", lambda: raw)
+    assert any("seed broke off" in r.message for r in caplog.records)
+
+
+def test_no_such_item_and_a_page_that_is_no_nzb_are_no_download_and_the_clock_is_the_clients(tmp_path, monkeypatch):
+    t = [1000.0]
+    store = nz.NzbStore(str(tmp_path / "s.json"), wall=lambda: t[0])
+    raw = make_nzb(["a@x"])
+    for exc in (nz.ItemFailed("no such item"), nz.NotNzb("not an nzb")):
+        for _ in range(2):  # two nights: neither is a try, neither blocks the second night for a day
+            with pytest.raises(type(exc)):
+                store.fetch("http://h/1", f"g{type(exc).__name__}", lambda exc=exc: (_ for _ in ()).throw(exc))
+            t[0] += 2 * 3600  # past the hour a void waits
+        assert store.fetch("http://h/1", f"g{type(exc).__name__}", lambda: raw) == raw

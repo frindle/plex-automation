@@ -805,6 +805,8 @@ def _counted(e: BaseException) -> bool:
     c = getattr(e, "counted", None)
     if c is not None:
         return c
+    if isinstance(e, ItemFailed):  # "no such item" (404, 410, code 300) and a page that is no NZB: nothing was served
+        return False
     if isinstance(e, urllib.error.HTTPError):
         return not (e.code == 429 or e.code >= 500)
     return not _refused(e)
@@ -833,7 +835,8 @@ class NzbStore:
     once more after a day. If one NZB is ever downloaded twice, ``nzb-brake`` stops every download
     from that site until a person deletes the file."""
 
-    def __init__(self, state_path: str | None):
+    def __init__(self, state_path: str | None, wall=None):
+        self._wall = wall or (lambda: time.time())  # the client's wall clock: the nights of a test move it
         self.dir = state_path and os.path.join(
             os.path.dirname(os.path.abspath(state_path)), "nzb-cache")
         self.list = state_path and os.path.join(os.path.dirname(self.dir), "nzb-grabbed.log")
@@ -887,7 +890,8 @@ class NzbStore:
         key, site, name, guid = self._tl.pend
         born = self.list + ".born"  # written once a complete seed is on disk: a list that is gone or empty after it is never made anew
         has_born = os.path.exists(born)
-        taken = bool(guid and self.arr_taken and guid in self._arr())  # read outside the list lock: a slow arr holds nobody
+        arr = self._arr() if guid and self.arr_taken else frozenset()  # read outside the list lock: a slow arr holds nobody
+        taken = arr is not None and guid in arr
         if has_born and not os.path.exists(self.list):
             raise NzbRefused("nzb list is gone: no downloads until a person restores it")
         try:
@@ -907,19 +911,21 @@ class NzbStore:
             if site in self._braked():
                 raise NzbRefused("nzb downloads from this site are stopped (a repeat was seen): delete nzb-brake")
             ent = [x + y for x, y in zip(self._entry(key), self._entry(name))] if name != key else list(self._entry(key))
-            now = time.time()
-            if taken:
+            now = self._wall()
+            if taken or ent[3]:  # once refused as taken, always: the arrs' history is only their newest grabs
                 if not ent[3]:
                     self._append(fd, f"{key}\t{site}\t{int(now)}\ttaken\n")
                 log.warning("nzb %s: taken by Radarr/Sonarr from the site already: not downloaded again", key[:10])
                 raise NzbTaken("Radarr or Sonarr took this NZB from the site already")
+            if arr is None:
+                raise NzbWait("the arrs' grabs are not read yet")
             if ent[1]:
                 log.warning("nzb %s: downloaded before, no longer kept: release unusable", key[:10])
                 raise BadRelease("this NZB was downloaded before and is no longer kept")
             if ent[0] >= 2 or (ent[0] == 1 and now - ent[2] < NZB_RETRY_S):
                 log.warning("nzb %s: a download was tried (%d): not again yet", key[:10], ent[0])
                 raise NzbWait("this NZB was requested before and did not arrive")
-            if ent[4] and now - ent[5] < (NZB_RETRY_S if ent[4] >= 3 else VOID_WAIT_S):  # 429/5xx/refused: the site may still have counted it
+            if ent[4] and now - ent[5] < (7 * NZB_RETRY_S if ent[4] >= 10 else NZB_RETRY_S if ent[4] >= 3 else VOID_WAIT_S):  # 429/5xx/refused: the site may still have counted it
                 raise NzbWait("this NZB was asked for a moment ago and the site did not answer")
             if write:
                 self._append(fd, f"{key}\t{site}\t{int(now)}\tstart\n")
@@ -940,6 +946,9 @@ class NzbStore:
                     return "gone"
                 if os.path.getsize(self.list) == 0:
                     return "empty"
+            if (os.path.exists(self.list) and not os.path.exists(self.list + ".born") and os.path.getsize(self.list) > 0
+                    and time.time() - os.path.getmtime(self.list) > 600):  # not a seed that another process is writing now
+                return "not seeded"
             path = self.list if os.path.exists(self.list) else os.path.dirname(self.list)
             return "" if os.access(path, os.W_OK) else "not writable"
         except OSError:
@@ -954,9 +963,10 @@ class NzbStore:
         except (OSError, ValueError):
             return 0
 
-    def _arr(self) -> frozenset:
+    def _arr(self):
         try:
-            return frozenset(self.arr_taken())
+            got = self.arr_taken()
+            return None if got is None else frozenset(got)
         except Exception as e:  # noqa: BLE001  # no answer = go on
             log.warning("nzb list: arr grabs not read (%s)", type(e).__name__)
             return frozenset()
@@ -972,12 +982,13 @@ class NzbStore:
                             and e.name[:-3] not in self._seen]
             except (FileNotFoundError, NotADirectoryError):
                 rows = []  # no store yet (or none that can be kept): nothing to put on the list
-            head = f"#\tseed\t{int(time.time())}\tseeded\n" if os.fstat(fd).st_size == 0 else ""
+            head = f"#\tseed\t{int(self._wall())}\tseeded\n" if os.fstat(fd).st_size == 0 else ""
             self._append(fd, head + "".join(f"{e.name[:-3]}\tseed\t{int(e.stat().st_mtime)}\tok\n" for e in rows))
             os.fsync(fd)
             if rows:
                 log.info("nzb list: %d kept NZBs put on the list", len(rows))
         except OSError as e:
+            log.error("nzb list: seed broke off (%s): no downloads until it is complete", type(e).__name__)
             raise NzbRefused(f"nzb list not seeded ({type(e).__name__}): no downloads") from None
 
     @staticmethod
@@ -1035,7 +1046,7 @@ class NzbStore:
                 fcntl.flock(fd, fcntl.LOCK_EX)
                 if what == "ok" and self._entry(key)[1]:
                     self._stop(key, site)
-                self._append(fd, f"{key}\t{site}\t{int(time.time())}\t{what}\n")
+                self._append(fd, f"{key}\t{site}\t{int(self._wall())}\t{what}\n")
             finally:
                 os.close(fd)
         except OSError as e:
@@ -1045,7 +1056,7 @@ class NzbStore:
         log.error("ALERT nzb repeat: one NZB downloaded twice from site %s; all downloads from it stop "
                   "until nzb-brake is deleted", site)
         with contextlib.suppress(OSError), open(self.brake, "a") as f:
-            f.write(f"{site}\t{int(time.time())}\t{key}\n")
+            f.write(f"{site}\t{int(self._wall())}\t{key}\n")
 
     def kept_json(self, name: str):
         """What keep_json kept under this hex name, None when nothing readable is there."""
@@ -1155,7 +1166,7 @@ class NewznabClient:
         self._season_locks: dict = {}  # query -> lock: one thread reads a season, the others take its answer
         self._wall = wall  # the clock that survives a restart (state_path only)
         self._state_path = state_path
-        self._store = NzbStore(state_path)
+        self._store = NzbStore(state_path, wall=self._wall)
         self._sync_depth = 0
         self._unsaved = False
         self._clamped = False
