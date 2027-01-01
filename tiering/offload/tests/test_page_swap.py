@@ -468,6 +468,15 @@ def test_a_page_open_on_a_known_loss_prepares_the_rebuild_at_once_with_no_new_ch
     assert h.wants == [(OLD, True)] and h.stats == [] and h.rd == [] and h.run.page_fix == {OLD}
 
 
+@pytest.mark.parametrize("lost", [True, False])
+def test_a_page_open_right_after_the_nights_check_still_gets_a_lost_file_its_swap(tmp_path, monkeypatch, lost):
+    w, h = _known(tmp_path, monkeypatch, backup=True)
+    h.run.state.upsert(w.db, {"id": OLD, "last_check_ts": w.t[0] - 60})
+    if not lost:
+        h.run.state.log_event(w.db, OLD, "articles_back", {})
+    assert h.run._page_check(w.db, "100") is lost and h.stats == ([{OLD}] if lost else [])
+
+
 @pytest.mark.parametrize("what", ["healthy", "back", "recovered", "backup", "swap"])
 def test_a_page_open_only_checks_a_file_with_no_known_loss_or_one_a_swap_has(tmp_path, monkeypatch, what):
     w, h = _known(tmp_path, monkeypatch, backup=what == "backup")

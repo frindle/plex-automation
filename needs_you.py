@@ -34,6 +34,7 @@ WHAT = {  # the push says only this: no title, path, host or id goes to a third 
     'history_shrunk': "Plex's play history shrank",
     'runner_crash_loop': 'the tiering runner keeps crashing',
     'mass_loss': 'many files are lost at once',
+    'first_minutes_mass': 'many offloaded files lack their first minutes',
     'l_gone_mass': 'many library files are missing at once',
     'l_superseded_mass': 'many library files are missing at once',
     'weekly_failed': 'the nightly file check has not worked for days',

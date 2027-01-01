@@ -1550,6 +1550,7 @@ class Runner:
         self.flagged: set = set()  # ids a weekly_flag event asked to promote
         self.replacing: set = set()  # ids a background replace is working on
         self.short_running = False  # the night's short starts are being made
+        self.first_mass: set = set()  # files that lacked a first minute in a night with too many of them (_first_minutes)
         self.night_swaps: set = set()  # ids a check swaps for a backup (running or waiting for a viewer): no promote meanwhile
         # id -> {lr, info, why, until, next, pause, busy}: a page-open swap that waits for the viewer to leave (kv page_wait:<id>)
         self.page_wait: dict = {}
@@ -2382,7 +2383,7 @@ class Runner:
         if known:
             log.info("play-screen open: %d row(s) with a known loss, the rebuild is prepared now", len(known))
         ids = {r["id"] for r in mine if r["state"] == "offloaded" and r["id"] not in known
-               and now - float(r.get("last_check_ts") or 0) > PAGE_CHECK_FRESH}
+               and (now - float(r.get("last_check_ts") or 0) > PAGE_CHECK_FRESH or ops._articles_gone(db, r["id"], r))}
         if not ids:
             return False
         log.info("play-screen open: checking %d offloaded row(s) now", len(ids))
@@ -2595,6 +2596,8 @@ class Runner:
 
     def _on_lost(self, db, lost, info, page=False):
         """Called by a check, once, with the rows it confirmed lost (`page`: a play-screen open's)."""
+        if not page:  # a mass loss waits for a person: the nightly check does not restore its share of it
+            lost = [lr for lr in lost if lr["id"] not in self.first_mass]
         self._hand_lost(db, self._night_swaps(db, self._undo_lost(db, lost), info, page), info, page)
 
     def _undo_lost(self, db, lost):
@@ -2637,8 +2640,9 @@ class Runner:
 
     def _first_minutes(self, db, until):
         """Every night: are the articles of the first minutes of each fully remote file still there? A piece that is gone
-        there leaves a player no time. The files that lack one get their full check now and are handed on together, so
-        a night on which many lack one is judged as a mass loss and starts no swaps. Ends at `until`."""
+        there leaves a player no time. The files that lack one get their full check now and are handed on together.
+        More than a night's limit of them, with those an earlier check lost and nothing mended yet, is a bad night at a
+        provider: one alert, no swap and no restore. Ends at `until`; what a cut-off look found says nothing of the rest."""
         from . import shortstart
         rows, n, skipped, lacking = [], 0, 0, set()
         for r in self.state.list_files(db, "offloaded"):
@@ -2658,7 +2662,8 @@ class Runner:
             return bool(per) and all(p["status"] == "missing" for p in per)
         for at in range(0, len(rows), 50):  # asked for together: most nights nothing is missing
             if self.stop.is_set() or self.clock() >= until:
-                break
+                log.info("first minutes: ended after %d of %d files, nothing is handed on", at, len(rows))
+                return
             part = [(r, ids_of(r, end)) for r, end in rows[at:at + 50]]
             skipped += sum(not ids for _, ids in part)
             n += sum(len(ids) for _, ids in part)
@@ -2669,6 +2674,15 @@ class Runner:
                     log.warning("%s: a piece of its first minutes is gone; full check now", r["id"])
                     lacking.add(r["id"])
         log.info("first minutes: %d articles of %d files asked for, %d files left to the monthly check", n, len(rows), skipped)
+        rd = self.redownloader()
+        unmended = (set(rd.pending(db)) if rd else set()) | self.night_swaps
+        open_now = lacking | {r["id"] for r, _ in rows if r["id"] in unmended}
+        self.first_mass = lacking if len(open_now) > self.cfg.redownload_max else set()
+        if self.first_mass:
+            self._alert("first_minutes_mass", "-", lost=len(open_now), limit=self.cfg.redownload_max,
+                        reason=f"{len(open_now)} files lack a piece of their first minutes, more than {self.cfg.redownload_max}")
+            return
+        needs.solved(self, "first_minutes")
         if not lacking or self.stop.is_set() or self.clock() >= until:
             return  # no time left: the next night finds them again
         lost, trouble = [], False
@@ -2697,11 +2711,15 @@ class Runner:
                                    remote=self.cfg.fully_remote)
             from . import shortstart
             told = self.state.kv_get(db, "no_full_backup") or []
-            new = [r for r in (rows if self.cfg.fully_remote else ()) if r.get("kind") == "movie" and r["id"] not in told
-                   and shortstart.no_spare(db, r)]
-            if new:  # each movie is named once, a night's together
-                self._alert("no_full_backup", "-", rows=len(new), reason=f"{len(new)} movie(s) do not go fully remote, no backup "
-                            "is as good as the file: " + ", ".join(sorted(str(r.get("title")) for r in new)))
+            bare = [r for r in (rows if self.cfg.fully_remote else ()) if r.get("kind") == "movie" and shortstart.no_spare(db, r)]
+            new = [r for r in bare if r["id"] not in told]
+            if new:  # told once per movie, a night's together; the digest shows the first 200 characters
+                path = os.path.join(os.path.dirname(self.cfg.db), "no-full-backup.txt")
+                with open(path + ".tmp", "w") as f:
+                    f.write("".join(f"{t}\n" for t in sorted(str(r.get("title")) for r in bare)))
+                os.replace(path + ".tmp", path)
+                self._alert("no_full_backup", "-", rows=len(new), reason=f"{len(new)} more movie(s), {len(bare)} in all, do not "
+                            f"go fully remote: no backup is as good as the file. All names: {path}")
                 self.state.kv_set(db, "no_full_backup", told + [r["id"] for r in new])
         except Exception as e:  # noqa: BLE001  # a proof never fails the night
             log.warning("backup proofs failed: %s", type(e).__name__)

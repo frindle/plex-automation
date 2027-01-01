@@ -378,8 +378,42 @@ def _all_lacking(w, monkeypatch, n):
     return lambda ids: {"all": {"status": "missing", "missing_ids": list(ids)}}
 
 
-def test_the_files_that_lack_a_first_minute_are_judged_together_as_the_nights_loss(live, monkeypatch):
+@pytest.mark.parametrize("case", ["tonight", "with what is not mended yet", "cut off"])
+def test_too_many_files_without_a_first_minute_get_one_alert_and_nothing_else(live, monkeypatch, case):
+    r, told, full, handed = live.r, [], [], []
+    stat = _all_lacking(live, monkeypatch, 5 if case == "tonight" else 2)
+    r.cfg = dataclasses.replace(r.cfg, redownload_max=2)
+    if case == "with what is not mended yet":
+        live.state.rows["m3"] = {**live.state.rows["m2"], "id": "m3", "nzb_path": "/n/3.nzb"}
+        live.small.add("m3")
+        was, stat = stat, lambda ids: was([i for i in ids if "/3." not in i]) if any("/3." not in i for i in ids) \
+            else {"all": {"status": "ok", "missing_ids": []}}
+        r.night_swaps.add("m3")
+    if case == "cut off":
+        real = stat
+
+        def stat(ids):
+            live.clock.t += 1000
+            return real(ids)
+        monkeypatch.setattr(r.state, "list_files", lambda db, s, f=r.state.list_files: f(db, s) * 30)
+    r.deps = dataclasses.replace(r.deps, stat_ids=stat, weekly=lambda db, only, lost_hook: full.append(only))
+    monkeypatch.setattr(r, "_alert", lambda kind, id, **d: told.append((kind, d.get("lost"))))
+    monkeypatch.setattr(r, "_hand_lost", lambda db, lost, info, page=False: handed.append(([x["id"] for x in lost], page)))
+    monkeypatch.setattr(r, "_undo_lost", lambda db, lost: lost)
+    monkeypatch.setattr(r, "_night_swaps", lambda db, lost, info, page=False: lost)
+    r._first_minutes(None, r.clock() + 500)
+    if case == "cut off":
+        assert told == [] and full == []
+        return
+    assert told == [("first_minutes_mass", 5 if case == "tonight" else 3)] and full == []
+    r._on_lost(None, [{"id": "m1"}, {"id": "x"}], {})  # the same night's check restores none of them
+    r._on_lost(None, [{"id": "m1"}], {}, page=True)  # somebody opened this one
+    assert handed == [(["x"], False), (["m1"], True)]
+
+
+def test_the_files_that_lack_a_first_minute_are_handed_on_together(live, monkeypatch):
     r, got = live.r, []
+    r.cfg = dataclasses.replace(r.cfg, redownload_max=5)
     stat = _all_lacking(live, monkeypatch, 5)
 
     def weekly(db, only, lost_hook, budget_s):
@@ -429,7 +463,7 @@ def test_a_movie_without_a_backup_as_good_as_the_file_is_named_once(three, monke
     r.cfg, r.deps = dataclasses.replace(r.cfg, apply=True), dataclasses.replace(r.deps, prove_backup=lambda *a: {"ok": True})
     monkeypatch.setattr(backups, "prove_some", lambda *a, **k: 0)
     monkeypatch.setattr(r, "_someone_watching", lambda *a, **k: False)
-    monkeypatch.setattr(r, "_alert", lambda kind, id, **d: named.append((kind, d["rows"], d["reason"].split(": ")[1])))
+    monkeypatch.setattr(r, "_alert", lambda kind, id, **d: named.append((kind, d["rows"], d["reason"])))
     r._prove_backups(e.db)
     st.kv_set(e.db, backups.NEXT + ID, 5.0)
     r._prove_backups(e.db)  # two good ones
@@ -443,7 +477,11 @@ def test_a_movie_without_a_backup_as_good_as_the_file_is_named_once(three, monke
         st.kv_set(e.db, k + "other", st.kv_get(e.db, k + ID))
     r._prove_backups(e.db)
     r._prove_backups(e.db)
-    assert named == [("no_full_backup", 2, "A, B")]  # one alert for both, once
+    (kind, n, why), = named  # one alert for both, once
+    path = why.split("All names: ")[1]
+    assert (kind, n) == ("no_full_backup", 2) and why.startswith("2 more movie(s), 2 in all") and len(why) - len(path) < 120
+    with open(path) as f:
+        assert f.read() == "A\nB\n"
 
 
 def test_which_articles_hold_the_first_bytes():
