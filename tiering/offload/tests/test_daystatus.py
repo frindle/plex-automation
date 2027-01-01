@@ -81,7 +81,7 @@ def test_the_counts_of_a_day_reach_the_mail(env):
     (kind, id, reason), = env.sent
     # a b c old today s1-s4: nine files on disk before; b's own cut is 70 GB, the others 80
     assert (kind, id, reason) == ("digest_status", "2026-11-20", "movies=2 episodes=1 gb=230 failed=1 files=9 freed_gb=710 "
-                                  "swaps=1 swaps_total=2 new_gb=62 Missing_movies=/3/5")
+                                  "swaps=1 swaps_total=2 new_gb=62 Missing_movies=/3/5 back_files=0 back_gb=0")
     entry = {"category": "tiering-alert", "summary": f"{kind} id={id} ({reason[:200]})"}  # as arr-webhook writes it
     assert plex_digest.status_lines([entry], "2026-11-20") == [
         "Offloaded: 2 movies and 1 episodes, 230 GB yesterday, 1 failed (total 9 files, 710 GB freed)",
@@ -97,7 +97,7 @@ def test_once_a_day_also_after_a_restart_and_only_yesterday_after_a_gap(env):
     env.radarrs[0].back = (1, 2, 4)
     env.run(NOW + 3 * DAY)
     assert [s[1] for s in env.sent] == ["2026-11-20", "2026-11-23"]
-    assert env.sent[1][2].endswith(" Missing_movies=1/4/5")
+    assert env.sent[1][2].endswith(" Missing_movies=1/4/5 back_files=0 back_gb=0")
 
 
 def test_a_radarr_that_is_down_is_one_log_line_and_a_later_try(env, caplog, monkeypatch):
@@ -118,7 +118,7 @@ def test_no_list_or_a_broken_one_leaves_its_line_out(env):
     env.run()
     env.lists(bad="{", noids={"label": "X", "tmdb": []}, title={"label": "Movie (2001)", "tmdb": [1]}, shape="[]")
     env.run(NOW + DAY)
-    assert len(env.sent) == 2 and all(s[2].endswith("new_gb=0") for s in env.sent) and env.radarrs[0].asked == 0
+    assert len(env.sent) == 2 and all(s[2].endswith("new_gb=0 back_files=0 back_gb=0") for s in env.sent) and env.radarrs[0].asked == 0
 
 
 def test_the_service_starts_it():
@@ -126,3 +126,13 @@ def test_the_service_starts_it():
 
     from tiering.offload import runner
     assert "daystatus.forever" in inspect.getsource(runner.Runner.run_forever)
+
+
+def test_files_put_back_for_watching_are_counted_apart_from_new_copies(env):
+    env.row("w1", state="whole", event="promoted", size=40 * GB)
+    env.row("w2", state="whole", event="promoted", size=10 * GB)
+    env.run()
+    assert env.sent[-1][2].endswith("new_gb=0 back_files=2 back_gb=50")
+    kind, id, reason = env.sent[-1]
+    lines = plex_digest.status_lines([{"category": "tiering-alert", "summary": f"{kind} id={id} ({reason})"}], "2026-11-20")
+    assert lines[-1].endswith("of new copies; 2 files (50 GB) put back for watching")  # the mail shows them, apart from new copies

@@ -82,6 +82,7 @@ from urllib.parse import quote
 import blake3
 
 from . import gpu as gpu_setup
+from . import pacing
 from . import stitch as sx
 from . import subkeep
 
@@ -390,6 +391,7 @@ class _Pieces:
         n = self._len(k)
         t0 = time.monotonic()
         try:
+            pacing.ask(n, True)  # a viewer waits for this piece: the viewers' line
             data = self.reader.read_range(self.remote, k * SERVE_PIECE, n)
         except Exception as e:  # noqa: BLE001  # the caller fails this answer only
             log.warning("replacement read of piece %d failed: %s", k, type(e).__name__)

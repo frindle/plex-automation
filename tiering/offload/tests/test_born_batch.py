@@ -299,6 +299,7 @@ def test_fetch_sends_newznab_user_agent(world, monkeypatch):
         return R()
 
     monkeypatch.setattr(bb.urllib.request, "urlopen", fake)
+    monkeypatch.setenv("TIERING_NEWZNAB_STATE", str(world.state))
     assert bb._fetch("https://indexer.invalid/api?t=get") == b"<nzb/>"
     assert seen["ua"] == bb.newznab.USER_AGENT
 

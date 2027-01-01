@@ -49,6 +49,7 @@ import contextlib
 import fcntl
 import threading
 import time
+import socket
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -774,35 +775,277 @@ _KEY_MARK = b"@APIKEY@"  # stands for the API key in a saved answer
 _SEARCH_END = ".search.gz"  # a saved answer, beside the NZBs in the store
 
 
-NZB_KEEP_S = 30 * 86400.0  # since the last use; longer than every retry wait (7 days)
+NZB_KEEP_S = 30 * 86400.0  # a kept JSON mark, since its last use; an NZB is never purged by age (the list below)
 NZB_STORE_MAX = 10 * 1000 ** 3  # bytes on disk; the longest unused go first
+VOID_WAIT_S = 3600.0  # after a request the site may not have counted (429, 5xx, refused), the same NZB waits this long; 3 in a row: NZB_RETRY_S
+NZB_RETRY_S = 86400.0  # a download that broke off may be tried once more, this long after
+_KEY_PARAMS = {"apikey", "api_key", "r", "i", "del", "o"}  # a person's key or a view option, not the NZB's name
+
+
+class NzbRefused(GrabBudgetSpent):
+    """No NZB is downloaded now: the list is not usable, or the site is stopped (nzb-brake). Callers treat it as
+    "not checked" (the grab budget kind), never as a dead release."""
+
+
+class NzbWait(GrabBudgetSpent):
+    """This NZB was requested and did not arrive: one more try only after NZB_RETRY_S (unsure, not dead)."""
+
+
+class NzbTaken(NzbWait):
+    """Radarr or Sonarr took this NZB from the site: not downloaded again by us, whoever took it (unsure, never dead)."""
+
+
+def _refused(e: BaseException) -> bool:
+    r = getattr(e, "reason", e)
+    return isinstance(r, (ConnectionRefusedError, socket.gaierror))
+
+
+def _counted(e: BaseException) -> bool:
+    """Whether the site may have counted the request as a download: not a 429, a 5xx or a refused connection."""
+    c = getattr(e, "counted", None)
+    if c is not None:
+        return c
+    if isinstance(e, urllib.error.HTTPError):
+        return not (e.code == 429 or e.code >= 500)
+    return not _refused(e)
+
+
+def _canonical(link: str, guid: str | None) -> str:
+    """The NZB's name on the list: for a link without a guid its host and id (or path) with the keys
+    dropped, so http/https or a changed key is one NZB."""
+    sp = urllib.parse.urlsplit(link)
+    host = (sp.hostname or "").lower()
+    if guid:
+        return guid if "://" in guid else f"{host}|{guid}"
+    q = sorted((k, v) for k, v in urllib.parse.parse_qsl(sp.query) if k.lower() not in _KEY_PARAMS)
+    ids = [v for k, v in q if k.lower() == "id"]
+    return f"{host}|id={ids[0]}" if ids else f"{host}|{sp.path}?{urllib.parse.urlencode(q)}"
 
 
 class NzbStore:
     """Every NZB that was downloaded, kept beside the state file: an indexer closes an account
     that fetches the identical NZB again and again (warning of 12-30: 54 repeats in a day).
-    Shared by all threads and processes. Without ``state_path`` nothing is kept."""
+    Shared by all threads and processes. Without ``state_path`` nothing is kept.
+
+    ``nzb-grabbed.log`` beside the store is never purged: one line ``name site time outcome`` for
+    every request, the ``start`` line synced before it goes out. An NZB on it that is no longer in
+    the store is not downloaded again (the release is unusable), a request that broke off is tried
+    once more after a day. If one NZB is ever downloaded twice, ``nzb-brake`` stops every download
+    from that site until a person deletes the file."""
 
     def __init__(self, state_path: str | None):
         self.dir = state_path and os.path.join(
             os.path.dirname(os.path.abspath(state_path)), "nzb-cache")
+        self.list = state_path and os.path.join(os.path.dirname(self.dir), "nzb-grabbed.log")
+        self.brake = state_path and os.path.join(os.path.dirname(self.dir), "nzb-brake")
+        self.arr_taken = None  # callable -> guids Radarr/Sonarr took from the sites (arrgrabs.taken); None = not asked
+        self._tl = threading.local()
+        self._seen: dict[str, list] = {}  # name -> [starts, oks, last start, taken, voids in a row, last void]
+        self._reconciled = False  # the kept NZBs were put on the list in this process
+        self._off = 0
+        self._mu = threading.Lock()
 
-    def fetch(self, link: str, guid: str | None, download) -> bytes:
-        """The NZB behind ``link``: the kept bytes, else those of ``download()``."""
+    def fetch(self, link: str, guid: str | None, download, gated: bool = False) -> bytes:
+        """The NZB behind ``link``: the kept bytes, else those of ``download()``. A ``gated``
+        download calls ``sending()`` itself just before the request goes out."""
         if not self.dir:
             return download()
         # a guid that is a URL names the NZB whatever proxy it is asked through; hashed: the link holds the API key
-        ident = guid if guid and "://" in guid else f"{urllib.parse.urlsplit(link).hostname}|{guid or link}"
-        name = hashlib.sha256(ident.encode()).hexdigest()
+        legacy = hashlib.sha256((guid if guid and "://" in guid else f"{urllib.parse.urlsplit(link).hostname}|{guid or link}").encode()).hexdigest()
+        name = hashlib.sha256(_canonical(link, guid).encode()).hexdigest()  # one identity: http/https, a changed key
         path = os.path.join(self.dir, name + ".gz")
-        raw = self._read(path)  # without the lock: a viewer never waits behind another download for a kept one
+        old = os.path.join(self.dir, legacy + ".gz")  # kept under the name of before
+        raw = self._read(path) or self._read(old)  # without the lock: a viewer never waits behind another download for a kept one
         if raw is None:
             with self._alone(name[:2]):  # a second thread that wants the same NZB waits for it
-                raw = self._read(path)
+                raw = self._read(path) or self._read(old)
                 if raw is None:
-                    raw = download()
+                    key = name
+                    name = legacy
+                    site = hashlib.sha256((urllib.parse.urlsplit(link).hostname or "").lower().encode()).hexdigest()[:8]
+                    self._tl.pend, self._tl.sent = (key, site, name, guid), False
+                    if not gated:
+                        self.sending()
+                    try:
+                        raw = download()
+                    except BaseException as e:
+                        self._outcome("ok" if getattr(e, "final", False) else "fail" if _counted(e) else "void")
+                        raise
+                    self._outcome("ok")  # a complete answer, kept or not: one download
                     self._keep(path, raw)
         return raw
+
+    def check(self) -> None:
+        """Raises when the NZB of the running fetch must not be downloaded (nothing is written)."""
+        self._decide(False)
+
+    def sending(self) -> None:
+        """Called right before the request: re-checks and writes the synced ``start`` line."""
+        self._decide(True)
+
+    def _decide(self, write: bool) -> None:
+        key, site, name, guid = self._tl.pend
+        born = self.list + ".born"  # written once a complete seed is on disk: a list that is gone or empty after it is never made anew
+        has_born = os.path.exists(born)
+        taken = bool(guid and self.arr_taken and guid in self._arr())  # read outside the list lock: a slow arr holds nobody
+        if has_born and not os.path.exists(self.list):
+            raise NzbRefused("nzb list is gone: no downloads until a person restores it")
+        try:
+            fd = os.open(self.list, os.O_RDWR | os.O_CREAT | os.O_APPEND, 0o600)
+        except OSError as e:
+            raise NzbRefused(f"nzb list not writable ({type(e).__name__}): no downloads") from None
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            self._entry(key)
+            if has_born and os.fstat(fd).st_size == 0:
+                raise NzbRefused("nzb list is empty: no downloads until a person restores it")
+            if not has_born or not self._reconciled:
+                self._seed(fd)  # raises when it could not be completed: then no born file, and the next start seeds again
+                self._reconciled = True
+                if not has_born:
+                    open(born, "w").close()
+            if site in self._braked():
+                raise NzbRefused("nzb downloads from this site are stopped (a repeat was seen): delete nzb-brake")
+            ent = [x + y for x, y in zip(self._entry(key), self._entry(name))] if name != key else list(self._entry(key))
+            now = time.time()
+            if taken:
+                if not ent[3]:
+                    self._append(fd, f"{key}\t{site}\t{int(now)}\ttaken\n")
+                log.warning("nzb %s: taken by Radarr/Sonarr from the site already: not downloaded again", key[:10])
+                raise NzbTaken("Radarr or Sonarr took this NZB from the site already")
+            if ent[1]:
+                log.warning("nzb %s: downloaded before, no longer kept: release unusable", key[:10])
+                raise BadRelease("this NZB was downloaded before and is no longer kept")
+            if ent[0] >= 2 or (ent[0] == 1 and now - ent[2] < NZB_RETRY_S):
+                log.warning("nzb %s: a download was tried (%d): not again yet", key[:10], ent[0])
+                raise NzbWait("this NZB was requested before and did not arrive")
+            if ent[4] and now - ent[5] < (NZB_RETRY_S if ent[4] >= 3 else VOID_WAIT_S):  # 429/5xx/refused: the site may still have counted it
+                raise NzbWait("this NZB was asked for a moment ago and the site did not answer")
+            if write:
+                self._append(fd, f"{key}\t{site}\t{int(now)}\tstart\n")
+                os.fsync(fd)
+                self._tl.sent = True
+        except OSError as e:
+            raise NzbRefused(f"nzb list not writable ({type(e).__name__}): no downloads") from None
+        finally:
+            os.close(fd)
+
+    def list_problem(self) -> str:
+        """Why no NZB can be downloaded for want of the list ("" when it is fine): gone, emptied, or not writable."""
+        if not self.list:
+            return ""
+        try:
+            if os.path.exists(self.list + ".born"):
+                if not os.path.exists(self.list):
+                    return "gone"
+                if os.path.getsize(self.list) == 0:
+                    return "empty"
+            path = self.list if os.path.exists(self.list) else os.path.dirname(self.list)
+            return "" if os.access(path, os.W_OK) else "not writable"
+        except OSError:
+            return "not writable"
+
+    def taken_count(self, t0: float, t1: float) -> int:
+        """NZBs the arrs took that we therefore did not fetch, first refused in [t0, t1)."""
+        try:
+            with open(self.list, "rb") as f:
+                rows = [ln.split("\t") for ln in f.read().decode("utf-8", "replace").splitlines()]
+            return len({p[0] for p in rows if len(p) == 4 and p[3] == "taken" and t0 <= float(p[2]) < t1})
+        except (OSError, ValueError):
+            return 0
+
+    def _arr(self) -> frozenset:
+        try:
+            return frozenset(self.arr_taken())
+        except Exception as e:  # noqa: BLE001  # no answer = go on
+            log.warning("nzb list: arr grabs not read (%s)", type(e).__name__)
+            return frozenset()
+
+    def _seed(self, fd: int) -> None:
+        """Every NZB in the store that is not on the list yet counts as downloaded (ok): at the first start (the store is older than
+        the list) and at each later start (an older version took some during a rollback). Raises NzbRefused when it could not be written.
+        Not seedable: NZBs purged before, and the state file's ``bad`` (keyed by indexer name) and ``attempts`` (by row)."""
+        try:
+            try:
+                with os.scandir(self.dir) as it:
+                    rows = [e for e in it if e.name.endswith(".gz") and not e.name.endswith((".json.gz", _SEARCH_END))
+                            and e.name[:-3] not in self._seen]
+            except (FileNotFoundError, NotADirectoryError):
+                rows = []  # no store yet (or none that can be kept): nothing to put on the list
+            head = f"#\tseed\t{int(time.time())}\tseeded\n" if os.fstat(fd).st_size == 0 else ""
+            self._append(fd, head + "".join(f"{e.name[:-3]}\tseed\t{int(e.stat().st_mtime)}\tok\n" for e in rows))
+            os.fsync(fd)
+            if rows:
+                log.info("nzb list: %d kept NZBs put on the list", len(rows))
+        except OSError as e:
+            raise NzbRefused(f"nzb list not seeded ({type(e).__name__}): no downloads") from None
+
+    @staticmethod
+    def _append(fd: int, text: str) -> None:
+        """Whole lines only: after a broken tail line a new one starts on its own line; a short write goes on."""
+        size = os.fstat(fd).st_size
+        if size and os.pread(fd, 1, size - 1) != b"\n":
+            text = "\n" + text
+        b = text.encode()
+        while b:
+            b = b[os.write(fd, b):]
+
+    def _braked(self) -> set:
+        try:
+            with open(self.brake) as f:
+                return {ln.split("\t")[0] for ln in f}
+        except OSError:
+            return set()
+
+    def _entry(self, key: str) -> list:
+        """[starts, oks, last start, taken, voids in a row, last void] of a name, reading only what was appended since the last look."""
+        with self._mu:
+            with open(self.list, "rb") as f:
+                f.seek(self._off)
+                data = f.read()
+            cut = data.rfind(b"\n") + 1
+            for ln in data[:cut].decode("utf-8", "replace").splitlines():
+                p = ln.split("\t")
+                if len(p) == 4:
+                    e = self._seen.setdefault(p[0], [0, 0, 0.0, 0, 0, 0.0])
+                    with contextlib.suppress(ValueError):
+                        if p[3] == "start":
+                            e[0], e[2] = e[0] + 1, float(p[2])
+                        elif p[3] == "ok":
+                            e[1], e[4] = e[1] + 1, 0
+                        elif p[3] == "fail":
+                            e[4] = 0
+                        elif p[3] == "taken":
+                            e[3] += 1
+                        elif p[3] == "void":  # the request may not have been counted by the site: not a try, but it waits
+                            e[0], e[4], e[5] = max(0, e[0] - 1), e[4] + 1, float(p[2])
+            self._off += cut
+            return self._seen.get(key, [0, 0, 0.0, 0, 0, 0.0])
+
+    def _outcome(self, what: str) -> None:
+        """The last line of a request that went out. A second ``ok`` for one NZB stops the site."""
+        pend = getattr(self._tl, "pend", None)
+        if not pend or not getattr(self._tl, "sent", False):
+            return
+        key, site = pend[:2]
+        self._tl.sent = False
+        try:
+            fd = os.open(self.list, os.O_RDWR | os.O_APPEND)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX)
+                if what == "ok" and self._entry(key)[1]:
+                    self._stop(key, site)
+                self._append(fd, f"{key}\t{site}\t{int(time.time())}\t{what}\n")
+            finally:
+                os.close(fd)
+        except OSError as e:
+            log.warning("nzb list: outcome not written (%s)", type(e).__name__)
+
+    def _stop(self, key: str, site: str) -> None:
+        log.error("ALERT nzb repeat: one NZB downloaded twice from site %s; all downloads from it stop "
+                  "until nzb-brake is deleted", site)
+        with contextlib.suppress(OSError), open(self.brake, "a") as f:
+            f.write(f"{site}\t{int(time.time())}\t{key}\n")
 
     def kept_json(self, name: str):
         """What keep_json kept under this hex name, None when nothing readable is there."""
@@ -867,8 +1110,11 @@ class NzbStore:
                            if not e.name.startswith("lock-") for st in (e.stat(),))
         total = sum(size for _, size, _ in files)
         for t, size, path in files:
+            nzb = path.endswith(".gz") and not path.endswith((".json.gz", _SEARCH_END))
             keep = SEARCH_SAVED_S if path.endswith(_SEARCH_END) else NZB_KEEP_S
-            if total > NZB_STORE_MAX or time.time() - t >= keep:
+            if total > NZB_STORE_MAX or (not nzb and time.time() - t >= keep):
+                if nzb:
+                    log.warning("nzb store: over its size, an NZB is dropped (its release becomes unusable)")
                 os.unlink(path)
                 total -= size
 
@@ -1323,8 +1569,10 @@ class NewznabClient:
         check_url(url)
         err: NewznabError | None = None
         data = b""
+        opened = False
         try:
             with self._opener.open(url, timeout=self.timeout) as r:
+                opened = True  # from here the site has answered: it counts the request
                 data = r.read(limit + 1)
                 want = r.headers.get("Content-Length")
                 if want and want.isdigit() and len(data) < int(want) <= limit:
@@ -1332,18 +1580,23 @@ class NewznabClient:
         except urllib.error.HTTPError as e:
             if e.code == 429:
                 err = RateLimited(f"indexer status 429{_limit_words(e)}", _retry_after(e.headers))
+                err.counted = False
             elif item and e.code in (404, 410):
                 err = ItemFailed(f"no such item (status {e.code})")
             else:
                 err = NewznabError(f"indexer status {e.code}")
+                err.counted = e.code < 500
         except (OSError, ValueError, http.client.HTTPException) as e:
             err = NewznabError(f"indexer unreachable: {type(e).__name__}")
+            err.counted = opened or not _refused(e)  # only a connection that was never made is no download; a timeout may have reached the site
         if err is not None:
             # raised out here, not in the handler: the transport errors name the URL (the
             # key), and nothing may keep them as __context__
             raise err
         if len(data) > limit:
-            raise NewznabError("response too large")
+            err = NewznabError("response too large")
+            err.final = True  # complete: the site counted it, asking again would be a second download
+            raise err
         return data
 
     # -- search
@@ -1679,9 +1932,15 @@ class NewznabClient:
             raise NewznabError("release has no link")
         if self.is_bad(rel):
             raise BadRelease("this release had no NZB before")
-        return self._store.fetch(rel.link, rel.guid, lambda: self._download_nzb(rel))
+        try:
+            return self._store.fetch(rel.link, rel.guid, lambda: self._download_nzb(rel), gated=True)
+        except NzbWait:
+            self._saw("budget")  # this NZB only: the look-ahead goes on with the other files
+            raise
 
     def _download_nzb(self, rel: Release) -> bytes:
+        if self._store.dir:
+            self._store.check()  # before a budget unit is spent on a request that will not go out
         with self._sync():
             wait = self._gate(rel.indexer)
             self._take("grab", rel.indexer, self._budget("grab", rel.indexer), GrabBudgetSpent)
@@ -1692,6 +1951,8 @@ class NewznabClient:
             self.grabs += 1
         if wait:
             self._sleep(wait)
+        if self._store.dir:
+            self._store.sending()
         try:
             raw = self._fetch(rel.link, NZB_MAX, item=True)
             if raw[:2] == b"\x1f\x8b":
@@ -1753,7 +2014,9 @@ def _error_for(code: str) -> NewznabError:
     """The exception for a newznab ``<error code=...>`` answer: a limit code is a
     RateLimited (the indexer is left alone), any other counts as one error."""
     if code in _LIMIT_CODES:
-        return RateLimited(f"indexer error {code}")
+        err = RateLimited(f"indexer error {code}")
+        err.counted = False  # a limit answer inside a 200 is no download
+        return err
     if code == "300":  # no such item
         return ItemFailed("no such item")
     return NewznabError(f"indexer error {code}")
@@ -1782,7 +2045,9 @@ def _gunzip_capped(raw: bytes, limit: int) -> bytes:
             chunk = d.decompress(data, limit + 1 - total)
             total += len(chunk)
             if total > limit:
-                raise NewznabError("nzb too large")
+                err = NewznabError("nzb too large")
+                err.final = True  # a complete answer: the site counted it
+                raise err
             out.append(chunk)
             data = d.unconsumed_tail
         bad = not d.eof

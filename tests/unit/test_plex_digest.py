@@ -421,3 +421,12 @@ def test_every_error_kind_has_a_short_distinct_phrase():
 def test_new_format_line():
     assert pd.lines_for_day([entry('new_format', summary='new_format id=mkv|mpeg2|ac3|none (video codec V_MPEG2)')] * 2,
                             '2026-11-20') == ['new file format the offload cannot handle (ask Claude to build it): 2']
+
+
+def test_files_waiting_for_an_nzb_an_arr_took_are_counted_and_the_new_errors_are_phrased():
+    lines = pd.status_lines([status(
+        counts='movies=1 episodes=0 gb=1 failed=0 files=2 freed_gb=3 swaps=0 swaps_total=0 new_gb=0 back_files=0 back_gb=0 nzb_taken=4',
+        lists='')], DAY)
+    assert lines[-1].endswith('; 4 files wait: Radarr/Sonarr took their NZB from the site')
+    assert {'nzb_repeat_stopped', 'nzb_list_problem'} <= pd.ERROR_KINDS
+    assert pd.PHRASES['nzb_list_problem'] and pd.PHRASES['nzb_repeat_stopped']

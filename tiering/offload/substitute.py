@@ -58,6 +58,7 @@ import blake3
 
 from . import backups as bk
 from . import ops
+from . import pacing
 from . import paths
 from . import probe as probe_mod
 from . import sha256resume
@@ -2410,6 +2411,7 @@ def _hash_build(db, nid, d, stop, out):
                     log.warning("%s: substitute hash build stopped: the row was retired", nid)
                     return None  # the rest of a retired row's file is never fetched
             n = min(cs, mid_end - off)
+            pacing.ask(n)  # nobody watches a hash build: it shares the 100 Mbit/s of the downloads nobody waits for
             raw = _read_chunk(d.reader, remote, off, n)
             if len(raw) != n:
                 raise _BadRelease(f"short read at {off}")

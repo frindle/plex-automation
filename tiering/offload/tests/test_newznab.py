@@ -668,15 +668,17 @@ def test_a_swap_reuses_the_nzb_the_service_downloaded(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("bad", [b"", b"no gzip"])
-def test_a_broken_kept_file_is_downloaded_again(tmp_path, bad):
+def test_a_broken_kept_file_is_never_downloaded_again(tmp_path, bad):
     raw = make_nzb(["a@x"])
     with contextlib.closing(FakeNewznab({"g1": {"title": "T", "nzb": raw}})) as s:
         c = _kept(tmp_path, s)
         c.fetch_nzb(_rel(s))
         [f] = (tmp_path / "nzb-cache").glob("*.gz")
         f.write_bytes(bad)
-        assert c.fetch_nzb(_rel(s)) == c.fetch_nzb(_rel(s)) == raw
-        assert len(s.gets) == 2
+        for _ in range(2):  # on the list and not in the store: the release is unusable, the site is not asked
+            with pytest.raises(nz.BadRelease):
+                c.fetch_nzb(_rel(s))
+        assert len(s.gets) == 1
 
 
 def test_a_kept_nzb_is_read_without_the_lock_or_the_right_to_touch_it(tmp_path, monkeypatch):
@@ -698,11 +700,12 @@ def test_a_url_guid_is_one_nzb_through_any_proxy(tmp_path):
     assert store.fetch("http://proxy/9", "https://site/details/7", lambda: b"") == raw
 
 
-def test_an_nzb_cut_off_on_the_way_is_not_kept(tmp_path):
+def test_a_complete_answer_without_the_end_tag_is_one_download_and_final(tmp_path):
     store = nz.NzbStore(str(tmp_path / "s.json"))
     raw = make_nzb(["a@x"])
-    assert store.fetch("http://h/1", "g", lambda: raw[:-6]) == raw[:-6]
-    assert store.fetch("http://h/1", "g", lambda: raw) == raw
+    assert store.fetch("http://h/1", "g", lambda: raw[:-6]) == raw[:-6]  # not kept
+    with pytest.raises(nz.BadRelease):  # the site counted it: never again
+        store.fetch("http://h/1", "g", lambda: raw)
 
 
 def test_guids_of_two_sites_are_kept_apart(tmp_path):
@@ -720,13 +723,10 @@ def test_the_store_drops_what_is_old_or_too_much(tmp_path, monkeypatch):
     [old] = (tmp_path / "nzb-cache").glob("*.gz")
     os.utime(old, (0, 0))
     store.fetch("http://h/new", None, lambda: raw)
-    assert len(kept()) == 1 and old.name not in kept()
-    before = kept()
-    monkeypatch.setattr(nz, "NZB_STORE_MAX", old.stat().st_size if old.exists() else len(raw) // 2)
-    [new] = (tmp_path / "nzb-cache").glob("*.gz")
-    os.utime(new, (new.stat().st_atime - 60, new.stat().st_mtime - 60))
+    assert len(kept()) == 2 and old.name in kept()  # an NZB is never purged by age: its list line would make it unusable
+    monkeypatch.setattr(nz, "NZB_STORE_MAX", old.stat().st_size * 2)
     store.fetch("http://h/third", None, lambda: raw)
-    assert not kept() & before
+    assert len(kept()) == 2 and old.name not in kept()  # over the size: the longest unused goes
 
 
 def test_without_a_place_to_keep_it_the_nzb_still_comes(tmp_path):
@@ -1089,3 +1089,418 @@ def test_a_429_keeps_what_the_site_says_about_its_limit_and_nothing_else():
         ": 429 Request limit reached 100 per hour"
     assert said(b"<html><style>a{width:100px}</style><h1>Too many requests</h1> site.example") == ": Too many requests"
     assert said(b"") == ""
+
+
+# ---- no NZB is downloaded twice from a site
+
+def _calls():
+    box = []
+
+    def dl(raw):
+        def f():
+            box.append(1)
+            return raw
+        return f
+    return box, dl
+
+
+def test_the_start_line_is_on_disk_before_the_request_goes_out(tmp_path):
+    store = nz.NzbStore(str(tmp_path / "s.json"))
+    seen = []
+
+    def dl():
+        seen.append((tmp_path / "nzb-grabbed.log").read_text().splitlines()[-1].split("\t")[3])
+        return make_nzb(["a@x"])
+    store.fetch("http://h/1", "g", dl)
+    assert seen == ["start"]
+    assert (tmp_path / "nzb-grabbed.log").read_text().count("\tok\n") == 1
+
+
+def test_a_request_that_failed_is_tried_once_more_a_day_later_and_no_more(tmp_path, monkeypatch):
+    store = nz.NzbStore(str(tmp_path / "s.json"))
+    box, _ = _calls()
+
+    def boom():
+        box.append(1)
+        raise OSError("reset")
+    with pytest.raises(OSError):
+        store.fetch("http://h/1", "g", boom)
+    with pytest.raises(nz.NzbWait) as w:  # unsure, not dead: callers take it as "not checked"
+        store.fetch("http://h/1", "g", boom)
+    assert isinstance(w.value, nz.GrabBudgetSpent) and not isinstance(w.value, nz.BadRelease)
+    assert len(box) == 1
+    monkeypatch.setattr(nz, "NZB_RETRY_S", 0.0)
+    with pytest.raises(OSError):
+        store.fetch("http://h/1", "g", boom)
+    with pytest.raises(nz.NzbWait):
+        store.fetch("http://h/1", "g", boom)
+    assert len(box) == 2
+
+
+def test_the_list_survives_a_restart_and_is_never_purged(tmp_path):
+    raw = make_nzb(["a@x"])
+    nz.NzbStore(str(tmp_path / "s.json")).fetch("http://h/1", "g", lambda: raw)
+    for f in (tmp_path / "nzb-cache").glob("*.gz"):
+        f.unlink()
+    again = nz.NzbStore(str(tmp_path / "s.json"))  # a new process: it reads the list
+    with pytest.raises(nz.BadRelease):
+        again.fetch("http://h/1", "g", lambda: raw)
+    os.utime(tmp_path / "nzb-grabbed.log", (0, 0))
+    again._trim()
+    assert (tmp_path / "nzb-grabbed.log").exists()
+
+
+def test_a_link_without_a_guid_is_one_nzb_whatever_its_key_or_scheme(tmp_path):
+    store = nz.NzbStore(str(tmp_path / "s.json"))
+    raw = make_nzb(["a@x"])
+    store.fetch("https://h/api?t=get&id=77&apikey=AAA", None, lambda: raw)
+    for f in (tmp_path / "nzb-cache").glob("*.gz"):
+        f.unlink()
+    with pytest.raises(nz.BadRelease):  # another key, another scheme: the same NZB, not fetched again
+        store.fetch("http://h/api?apikey=BBB&id=77&t=get", None, lambda: raw)
+
+
+def test_an_unwritable_list_means_no_download(tmp_path):
+    (tmp_path / "nzb-grabbed.log").mkdir()  # cannot be opened as a file
+    box, dl = _calls()
+    with pytest.raises(nz.NzbRefused):
+        nz.NzbStore(str(tmp_path / "s.json")).fetch("http://h/1", "g", dl(make_nzb(["a@x"])))
+    assert box == []
+
+
+def test_a_repeat_seen_anyway_stops_every_download_from_that_site(tmp_path):
+    store = nz.NzbStore(str(tmp_path / "s.json"))
+    raw = make_nzb(["a@x"])
+    store.fetch("http://h/1", "g", lambda: raw)
+    key, site = store._tl.pend[:2]
+    store._tl.sent = True  # a second success for the same NZB, as a process without the list would make
+    store._outcome("ok")
+    assert (tmp_path / "nzb-brake").read_text().startswith(site)
+    box, dl = _calls()
+    with pytest.raises(nz.NzbRefused):
+        store.fetch("http://h/2", "other", dl(raw))
+    assert box == []
+    assert nz.NzbStore(str(tmp_path / "s.json")).fetch("http://elsewhere/2", "o", dl(raw)) == raw  # another site goes on
+    (tmp_path / "nzb-brake").unlink()  # a person clears it
+    assert store.fetch("http://h/3", "third", dl(raw)) == raw
+
+
+_CHILD = """
+import sys, time
+sys.path.insert(0, {root!r})
+from tiering.offload import newznab as nz
+def dl():
+    open({marks!r}, "a").write("x"); time.sleep(0.3); return {raw!r}
+try:
+    nz.NzbStore({state!r}).fetch("http://h/1", "g", dl)
+except Exception as e:
+    open({marks!r}, "a").write("refused")
+"""
+
+
+def test_two_processes_asking_together_download_once(tmp_path):
+    import subprocess
+    import sys
+    raw = make_nzb(["a@x"])
+    root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", ".."))
+    code = _CHILD.format(root=root, marks=str(tmp_path / "marks"), raw=raw, state=str(tmp_path / "s.json"))
+    assert subprocess.run([sys.executable, "-c", code], timeout=60).returncode == 0
+    for f in (tmp_path / "nzb-cache").glob("*.gz"):
+        f.unlink()  # the kept copy is gone (purged, a full disk): two processes now ask for it at once
+    ps = [subprocess.Popen([sys.executable, "-c", code]) for _ in range(2)]
+    assert [p.wait(60) for p in ps] == [0, 0]
+    assert (tmp_path / "marks").read_text().count("x") == 1 and (tmp_path / "marks").read_text().count("refused") == 2
+    assert (tmp_path / "nzb-grabbed.log").read_text().count("\tstart\n") == 1
+    assert not (tmp_path / "nzb-brake").exists()
+
+
+def test_nzbs_kept_before_the_list_existed_are_put_on_it_at_the_first_start(tmp_path):
+    raw = make_nzb(["a@x"])
+    old = nz.NzbStore(str(tmp_path / "s.json"))
+    old.fetch("http://h/1", "https://site/details/7", lambda: raw)
+    (tmp_path / "nzb-grabbed.log").unlink()  # the store of the time had no list
+    (tmp_path / "nzb-grabbed.log.born").unlink()
+    store = nz.NzbStore(str(tmp_path / "s.json"))
+    assert store.fetch("http://h/9", "other", lambda: raw) == raw  # the first start seeds the list
+    for f in (tmp_path / "nzb-cache").glob("*.gz"):
+        f.unlink()
+    with pytest.raises(nz.BadRelease):  # purged since: still not fetched again
+        store.fetch("http://proxy/1", "https://site/details/7", lambda: raw)
+
+
+def test_what_radarr_or_sonarr_took_from_the_site_counts_as_downloaded(tmp_path):
+    store = nz.NzbStore(str(tmp_path / "s.json"))
+    store.arr_taken = lambda: {"https://site/details/7"}
+    box, dl = _calls()
+    with pytest.raises(nz.NzbTaken) as t:  # unsure, never dead
+        store.fetch("http://h/1", "https://site/details/7", dl(make_nzb(["a@x"])))
+    assert not isinstance(t.value, nz.BadRelease) and isinstance(t.value, nz.GrabBudgetSpent)
+    assert store.taken_count(0, time.time() + 5) == 1
+    with pytest.raises(nz.NzbTaken):
+        store.fetch("http://h/1", "https://site/details/7", dl(make_nzb(["a@x"])))
+    assert box == [] and store.taken_count(0, time.time() + 5) == 1  # counted once
+    assert store.fetch("http://h/2", "https://site/details/8", dl(make_nzb(["a@x"])))  # another one goes on
+    store.arr_taken = lambda: 1 / 0  # no answer = go on
+    assert store.fetch("http://h/3", "g3", dl(make_nzb(["a@x"])))
+
+
+def test_the_arr_history_is_read_at_most_once_an_hour(monkeypatch):
+    from tiering.offload import arrgrabs
+    calls = []
+
+    class C:
+        def get(self, path, **kw):
+            calls.append(kw["eventType"])
+            return {"records": [{"data": {"guid": "G1"}}, {"data": {}}]}
+    monkeypatch.setattr(arrgrabs.register, "clients_from_env", lambda e, timeout: ([C()], [C()]))
+    monkeypatch.setitem(arrgrabs._seen, "t", None)
+    assert arrgrabs.taken({}, clock=lambda: 100.0) == {"G1"}
+    assert arrgrabs.taken({}, clock=lambda: 200.0) == {"G1"} and calls == [1, 1]
+    arrgrabs.taken({}, clock=lambda: 100.0 + arrgrabs.EVERY_S + 1)
+    assert len(calls) == 4
+
+
+def test_a_stopped_site_is_alerted_once_until_the_file_is_cleared(tmp_path):
+    from types import SimpleNamespace
+    from tiering.offload import runner
+    (tmp_path / "nzb-brake").write_text("abcd1234\t1\tkey\n")
+    sent = []
+    me = SimpleNamespace(_nzb_state=lambda: str(tmp_path / "newznab_state.json"), _once=lambda kind, id, **d: sent.append((kind, id)))
+    runner.Runner._nzb_brake(me)
+    assert sent == [("nzb_repeat_stopped", "abcd1234")]
+    (tmp_path / "nzb-brake").unlink()
+    runner.Runner._nzb_brake(me)
+    assert len(sent) == 1
+
+
+def _client_with(opener_open):
+    c = nz.NewznabClient([], state_path=None)
+    c._opener = type("O", (), {"open": staticmethod(opener_open)})()
+    return c
+
+
+def test_a_429_a_5xx_and_a_refused_connection_are_no_download_a_broken_body_is(tmp_path, monkeypatch):
+    import http.client
+    import urllib.error
+    store = nz.NzbStore(str(tmp_path / "s.json"))
+    raw = make_nzb(["a@x"])
+    monkeypatch.setattr(nz, "VOID_WAIT_S", 0.0)
+    for n, exc in enumerate((urllib.error.HTTPError("http://h/1", 429, "slow", {}, None),
+                             urllib.error.HTTPError("http://h/1", 503, "down", {}, None),
+                             urllib.error.URLError(ConnectionRefusedError()))):
+        for _ in range(2):  # not a try however often (an hour's wait and the 3-in-a-row day are tested apart)
+            with pytest.raises(type(exc)):
+                store.fetch("http://h/1", f"g{n}", lambda exc=exc: (_ for _ in ()).throw(exc))
+        assert store.fetch("http://h/1", f"g{n}", lambda: raw) == raw
+    with pytest.raises(http.client.IncompleteRead):
+        store.fetch("http://h/2", "gb", lambda: (_ for _ in ()).throw(http.client.IncompleteRead(b"x", 5)))
+    with pytest.raises(nz.NzbWait):
+        store.fetch("http://h/2", "gb", lambda: raw)
+
+
+def test_the_client_tells_a_refused_connection_from_a_body_that_broke_off():
+    def refused(url, timeout):
+        raise ConnectionRefusedError()
+
+    def broke(url, timeout):
+        class R:
+            headers = {}
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def read(self, n):
+                raise TimeoutError()
+        return R()
+    with pytest.raises(nz.NewznabError) as a:
+        _client_with(refused)._fetch("https://h/x", 100, item=True)
+    with pytest.raises(nz.NewznabError) as b:
+        _client_with(broke)._fetch("https://h/x", 100, item=True)
+    assert nz._counted(a.value) is False and nz._counted(b.value) is True
+
+
+def test_an_answer_that_is_too_large_is_final_not_tried_again_a_day_later(tmp_path):
+    def big(url, timeout):
+        class R:
+            headers = {}
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def read(self, n):
+                return b"x" * n
+        return R()
+    store = nz.NzbStore(str(tmp_path / "s.json"))
+
+    def dl():
+        return _client_with(big)._fetch("https://h/x", 100, item=True)
+    with pytest.raises(nz.NewznabError) as e:
+        store.fetch("http://h/1", "g", dl)
+    assert e.value.final
+    with pytest.raises(nz.BadRelease):
+        store.fetch("http://h/1", "g", dl)
+
+
+def test_a_refusal_is_not_a_dead_release_for_the_callers():
+    assert issubclass(nz.NzbWait, nz.GrabBudgetSpent) and issubclass(nz.NzbRefused, nz.GrabBudgetSpent)
+    assert not issubclass(nz.NzbWait, nz.BadRelease)
+
+
+def test_a_list_that_is_gone_or_emptied_is_never_made_anew(tmp_path):
+    store = nz.NzbStore(str(tmp_path / "s.json"))
+    raw = make_nzb(["a@x"])
+    store.fetch("http://h/1", "g", lambda: raw)
+    log_ = tmp_path / "nzb-grabbed.log"
+    log_.unlink()
+    box, dl = _calls()
+    with pytest.raises(nz.NzbRefused):
+        nz.NzbStore(str(tmp_path / "s.json")).fetch("http://h/2", "g2", dl(raw))
+    assert box == [] and not log_.exists()
+    log_.write_text("")
+    with pytest.raises(nz.NzbRefused):
+        nz.NzbStore(str(tmp_path / "s.json")).fetch("http://h/2", "g2", dl(raw))
+    assert box == []
+
+
+def test_a_fetch_for_the_born_batch_needs_a_state_file(monkeypatch):
+    from tiering.offload import born_batch
+    monkeypatch.delenv("TIERING_NEWZNAB_STATE", raising=False)
+    monkeypatch.delenv("TIERING_DB", raising=False)
+    with pytest.raises(nz.NzbRefused):
+        born_batch._fetch("http://h/1", "g")
+
+
+def test_one_nzb_has_one_identity_over_http_and_https_and_the_name_of_before(tmp_path):
+    store = nz.NzbStore(str(tmp_path / "s.json"))
+    raw = make_nzb(["a@x"])
+    assert store.fetch("https://h/api?t=get&id=5&apikey=A", None, lambda: raw) == raw
+    assert store.fetch("http://h/api?apikey=B&id=5&t=get", None, lambda: b"") == raw  # a kept copy, no second request
+    # a copy kept under the name of before is found
+    legacy = hashlib.sha256(b"h|http://h/old?x=1").hexdigest()
+    (tmp_path / "nzb-cache" / (legacy + ".gz")).write_bytes(gzip.compress(raw))
+    assert store.fetch("http://h/old?x=1", None, lambda: b"") == raw
+
+
+def test_a_broken_line_or_a_short_write_does_not_swallow_the_next_line(tmp_path, monkeypatch):
+    store = nz.NzbStore(str(tmp_path / "s.json"))
+    raw = make_nzb(["a@x"])
+    store.fetch("http://h/1", "g", lambda: raw)
+    with open(tmp_path / "nzb-grabbed.log", "a") as f:
+        f.write("abc\tsite\t12")  # a write that was cut: no newline
+    real = os.write
+    monkeypatch.setattr(nz.os, "write", lambda fd, b: real(fd, b[:3]))  # and every write is short
+    store.fetch("http://h/2", "g2", lambda: raw)
+    fresh = nz.NzbStore(str(tmp_path / "s.json"))
+    for f in (tmp_path / "nzb-cache").glob("*.gz"):
+        f.unlink()
+    for g in ("g", "g2"):
+        with pytest.raises(nz.BadRelease):  # both downloads were read back from their own lines
+            fresh.fetch(f"http://h/{g}", g, lambda: raw)
+
+
+def test_a_request_the_site_did_not_answer_waits_an_hour_and_three_in_a_row_a_day(tmp_path, monkeypatch):
+    import urllib.error
+    store = nz.NzbStore(str(tmp_path / "s.json"))
+    raw = make_nzb(["a@x"])
+    box, dl = _calls()
+
+    def down():
+        box.append(1)
+        raise urllib.error.HTTPError("http://h/1", 524, "timeout", {}, None)
+    clock = [1000.0]
+    monkeypatch.setattr(nz.time, "time", lambda: clock[0])
+    for _ in range(2):
+        with pytest.raises(urllib.error.HTTPError):
+            store.fetch("http://h/1", "g", down)
+        with pytest.raises(nz.NzbWait):  # an hour, not a try
+            store.fetch("http://h/1", "g", dl(raw))
+        clock[0] += nz.VOID_WAIT_S + 1
+    with pytest.raises(urllib.error.HTTPError):
+        store.fetch("http://h/1", "g", down)
+    clock[0] += nz.VOID_WAIT_S + 1  # the third in a row: a day
+    with pytest.raises(nz.NzbWait):
+        store.fetch("http://h/1", "g", dl(raw))
+    clock[0] += nz.NZB_RETRY_S
+    assert store.fetch("http://h/1", "g", dl(raw)) == raw and len(box) == 4
+
+
+def test_a_timeout_after_the_request_went_out_counts_and_a_limit_answer_in_a_200_does_not(tmp_path):
+    import socket
+
+    def slow(url, timeout):
+        raise socket.timeout()
+    with pytest.raises(nz.NewznabError) as t:
+        _client_with(slow)._fetch("https://h/x", 100, item=True)
+    assert nz._counted(t.value) is True
+    err = nz._not_nzb(b'<error code="500" description="Request limit reached"/>')
+    assert isinstance(err, nz.RateLimited) and nz._counted(err) is False
+
+
+def test_a_failed_seed_leaves_no_born_file_and_the_next_start_seeds_again(tmp_path, monkeypatch):
+    raw = make_nzb(["a@x"])
+    nz.NzbStore(str(tmp_path / "s.json")).fetch("http://h/1", "https://site/1", lambda: raw)
+    for f in ("nzb-grabbed.log", "nzb-grabbed.log.born"):
+        (tmp_path / f).unlink()
+    real = nz.os.fsync
+    monkeypatch.setattr(nz.os, "fsync", lambda fd: (_ for _ in ()).throw(OSError(5, "io")))
+    box, dl = _calls()
+    with pytest.raises(nz.NzbRefused):
+        nz.NzbStore(str(tmp_path / "s.json")).fetch("http://h/2", "g2", dl(raw))
+    assert not (tmp_path / "nzb-grabbed.log.born").exists() and box == []
+    monkeypatch.setattr(nz.os, "fsync", real)
+    assert nz.NzbStore(str(tmp_path / "s.json")).fetch("http://h/2", "g2", dl(raw)) == raw
+    assert (tmp_path / "nzb-grabbed.log.born").exists()
+
+
+def test_the_list_problem_is_named_for_the_alert(tmp_path):
+    store = nz.NzbStore(str(tmp_path / "s.json"))
+    assert store.list_problem() == ""
+    store.fetch("http://h/1", "g", lambda: make_nzb(["a@x"]))
+    assert store.list_problem() == ""
+    (tmp_path / "nzb-grabbed.log").write_text("")
+    assert store.list_problem() == "empty"
+    (tmp_path / "nzb-grabbed.log").unlink()
+    assert store.list_problem() == "gone"
+
+
+def test_an_nzb_an_older_version_kept_is_put_on_the_list_at_the_next_start(tmp_path):
+    raw = make_nzb(["a@x"])
+    nz.NzbStore(str(tmp_path / "s.json")).fetch("http://h/1", "https://site/1", lambda: raw)
+    import gzip as gz
+    (tmp_path / "nzb-cache" / ("ab" * 32 + ".gz")).write_bytes(gz.compress(raw))  # kept by a version without the list
+    fresh = nz.NzbStore(str(tmp_path / "s.json"))
+    fresh.fetch("http://h/3", "https://site/3", lambda: raw)
+    assert ("ab" * 32 + "\tseed") in (tmp_path / "nzb-grabbed.log").read_text()
+
+
+def test_the_arr_history_is_asked_again_in_five_minutes_after_a_failed_read(monkeypatch):
+    from tiering.offload import arrgrabs
+    calls = []
+
+    def boom(e, timeout):
+        calls.append(1)
+        raise OSError("down")
+    monkeypatch.setattr(arrgrabs.register, "clients_from_env", boom)
+    monkeypatch.setitem(arrgrabs._seen, "t", None)
+    arrgrabs.taken({}, clock=lambda: 100.0)
+    arrgrabs.taken({}, clock=lambda: 200.0)
+    assert len(calls) == 1
+    arrgrabs.taken({}, clock=lambda: 100.0 + arrgrabs.RETRY_S + 1)
+    assert len(calls) == 2
+
+
+def test_a_waiting_nzb_is_not_a_spent_budget_for_the_look_ahead(tmp_path):
+    with contextlib.closing(FakeNewznab({"g1": {"title": "T", "nzb": make_nzb(["a@x"])}})) as s:
+        c = _kept(tmp_path, s)
+        rel = _rel(s)
+        c._store.arr_taken = lambda: {rel.guid}
+        with c.background() as seen:
+            with pytest.raises(nz.NzbWait):
+                c.fetch_nzb(rel)
+        assert "budget" in seen and len(s.gets) == 0

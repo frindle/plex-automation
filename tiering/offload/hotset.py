@@ -14,6 +14,7 @@ Inputs are plain dicts shaped like Plex's JSON. Extra keys used here:
 """
 from __future__ import annotations
 
+import bisect
 from dataclasses import dataclass
 
 DAY = 86400.0
@@ -21,14 +22,18 @@ FOREVER = float("inf")
 
 # Tie-break when two rules give the same expiry: earlier wins.
 _PRECEDENCE = ("section", "4k-line", "bitrate", "session", "on-deck", "synced",
-               "played", "season", "next-season", "new")
+               "played", "next-eps", "season", "next-season", "new")
 _RANK = {r: i for i, r in enumerate(_PRECEDENCE)}
+AHEAD = 5  # episodes after a watched one that are fetched first, in order, across the end of a season
+# promote order (lower first): a live session, the next AHEAD episodes, whatever else is wanted, the rest of the
+# season, the next season (only once the viewer is within near_end_eps of the end of this one)
+_PRIO = {"session": 0, "next-eps": 1, "season": 3, "next-season": 4}
 
 
 @dataclass(frozen=True)
 class Cfg:
     new_days: int = 30
-    idle_days: int = 60
+    idle_days: int = 182  # half a year after the last play by any account
     near_end_eps: int = 3
     keep_4k: bool = False
     max_stream_kbps: int = 0
@@ -41,6 +46,7 @@ class Action:
     rating_key: str
     reason: str
     priority: int  # 0 = now (live session)
+    seq: int = 0  # the place among the next episodes
 
 
 def _rk(v):
@@ -58,6 +64,34 @@ def _is_4k(item) -> bool:
     return str(item.get("videoResolution") or "").strip().lower() in ("4k", "2160")
 
 
+def _play_order(items) -> dict:
+    """{show: [(season, index, ratingKey)] in play order}: specials (season 0) are left out."""
+    out: dict = {}
+    for i in items:
+        sn, ix, show = _num(i.get("parentIndex")), _num(i.get("index")), _rk(i.get("grandparentRatingKey"))
+        if i.get("type") == "episode" and show is not None and sn and sn > 0 and ix is not None:
+            out.setdefault(show, []).append((sn, ix, _rk(i["ratingKey"])))
+    for v in out.values():
+        v.sort()
+    return out
+
+
+def _after(order, it, n=AHEAD) -> list:
+    sn, ix, show = _num(it.get("parentIndex")), _num(it.get("index")), _rk(it.get("grandparentRatingKey"))
+    if not sn or sn <= 0 or ix is None or show not in order:
+        return []  # a special, or nothing to order by
+    eps = order[show]
+    k = bisect.bisect_right(eps, (sn, ix, chr(0x10FFFF)))
+    return [e[2] for e in eps[k:k + n]]
+
+
+def next_episodes(items, rk, n=AHEAD):
+    """The ratingKeys of the n episodes that follow episode `rk` of its show, in play order: season by season
+    (a season that is missing is passed over), index by index; specials are neither counted nor followed."""
+    me = next((i for i in items if _rk(i.get("ratingKey")) == _rk(rk)), None)
+    return _after(_play_order(items), me, n) if me and me.get("type") == "episode" else []
+
+
 def desired_whole(items, plays, sessions, on_deck, synced_rks, now, cfg=Cfg()):
     by_rk = {}
     seasons = {}  # (show, season_no) -> [episode items]
@@ -71,6 +105,7 @@ def desired_whole(items, plays, sessions, on_deck, synced_rks, now, cfg=Cfg()):
             if show is not None and sn is not None:
                 seasons.setdefault((show, int(sn)), []).append(it)
 
+    order = _play_order(items)
     cands: dict[str, list] = {}
 
     def add(rk, reason, until):
@@ -115,6 +150,8 @@ def desired_whole(items, plays, sessions, on_deck, synced_rks, now, cfg=Cfg()):
         if it is None:
             continue
         until = ts + idle
+        if reason == "on-deck" and it.get("type") == "episode":
+            reason = "on-deck:0"  # the episode that plays next goes before its own followers (next-eps:1...)
         add(rk, reason, until)
         if it.get("type") != "episode":
             continue
@@ -122,6 +159,8 @@ def desired_whole(items, plays, sessions, on_deck, synced_rks, now, cfg=Cfg()):
         if show is None or sn is None:
             continue
         sn = int(sn)
+        for k, nxt in enumerate(_after(order, it), 1):
+            add(nxt, f"next-eps:{k}", until)
         for ep in seasons.get((show, sn), ()):
             add(_rk(ep["ratingKey"]), "season", until)
         idx = _num(it.get("index"))
@@ -135,7 +174,7 @@ def desired_whole(items, plays, sessions, on_deck, synced_rks, now, cfg=Cfg()):
 
     out = {}
     for rk, cs in cands.items():
-        until, reason = max(cs, key=lambda c: (c[0], -_RANK[c[1]]))
+        until, reason = max(cs, key=lambda c: (c[0], -_RANK[c[1].split(":")[0]]))
         if until > now:
             out[rk] = (reason, until)
     return out
@@ -195,9 +234,10 @@ def plan_actions(desired, offloaded_rks, whole_rks, now):
     for rk in {_rk(r) for r in offloaded_rks}:
         if rk in desired:
             reason = desired[rk][0]
-            acts.append(Action("promote", rk, reason, 0 if reason == "session" else 1))
+            acts.append(Action("promote", rk, reason, 1 if reason == "on-deck:0" else _PRIO.get(reason.split(":")[0], 2),
+                               int(reason.split(":")[1]) if ":" in reason else 0))
     for rk in {_rk(r) for r in whole_rks}:
         if rk not in desired:
             acts.append(Action("demote", rk, "idle", 5))
-    acts.sort(key=lambda a: (a.priority, a.rating_key))
+    acts.sort(key=lambda a: (a.priority, a.seq, a.rating_key))
     return acts

@@ -291,8 +291,9 @@ def test_promote_concurrency_cap(tmp_path, monkeypatch):
     for i in range(5):
         w.row(f"m{i}", i, w.movie(i), "offloaded")
         w.deck.append({"ratingKey": str(i)})
-    w.run()
-    assert w.maxc == 2
+    for _ in range(8):  # a row that finds the slot taken stays queued for the next pass: no worker waits for it
+        w.run()
+    assert w.maxc == 1  # two workers, but what nobody watches is fetched one file at a time
     assert sorted(w.ops("promote")) == [f"m{i}" for i in range(5)]
 
 
@@ -869,7 +870,7 @@ def test_config_defaults_and_overrides(tmp_path):
     assert c.apply is False and c.promote_concurrency == 2
     assert c.window == (120, 360) and c.demote_bytes_per_night == 200 * GB
     assert c.hot.never_sections == ("Adult",) and c.pass_seconds == 60
-    assert c.hot.new_days == 30 and c.hot.idle_days == 60 and c.hot.near_end_eps == 3
+    assert c.hot.new_days == 30 and c.hot.idle_days == 182 and c.hot.near_end_eps == 3
     assert c.alerts == str(tmp_path / "alerts.jsonl") and c.http == "127.0.0.1:8471"
     c = Config.from_env({"TIERING_DB": str(tmp_path / "t.db"), "TIERING_APPLY": "1",
                          "TIERING_GATE_PATH_MAP": "/a=/data/a", "TIERFS_STUB_ROOTS": "/d/s",
@@ -2320,3 +2321,14 @@ def test_request_keeps_the_read_cap(tmp_path, monkeypatch):
     _request(w, tmp_path, monkeypatch, ["a"])
     w.run()
     assert w.ops("demote") == []
+
+
+def test_a_play_from_before_this_version_does_not_fetch_an_offloaded_file_back(tmp_path, monkeypatch):
+    w = World(tmp_path, monkeypatch)
+    w.row("m1", 1, w.movie(1), "offloaded")
+    w.plays = [{"ratingKey": "1", "viewedAt": NIGHT - 100 * 86400}]  # inside 182 days, outside the old 60
+    w.run()
+    assert w.ops("promote") == []  # the first pass sets the start; an old play keeps only what is whole
+    w.plays = [{"ratingKey": "1", "viewedAt": NIGHT + 60}]
+    w.run()
+    assert w.ops("promote") == ["m1"]

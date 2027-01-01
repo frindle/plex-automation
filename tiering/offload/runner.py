@@ -40,7 +40,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Callable
 
 from . import alerting, backups, bgreads, classgate, escalate, fmtwatch, hotset, needs, newznab, ops, paths, plex_watch, plexdone, stitch, subkeep, torrent, windows
-from . import nntp_stat
+from . import nntp_stat, pacing
 
 log = logging.getLogger("tiering.runner")
 
@@ -124,7 +124,7 @@ ALERT_EVENTS = ("promote_short_remote", "takeover_orphan", "substitute_hash_fail
                 "parity_repaired", "parity_repair_failed")
 ONCE_KINDS = ALERT_EVENTS + ("l_missing", "l_gone", "promote_stuck", "lost_file",
                              "substitute_hash_gave_up", "orphan_l_incomplete", "lost_l_missing",
-                             "l_shuffle")  # alerted once per id, ever
+                             "l_shuffle", "nzb_repeat_stopped", "nzb_list_problem")  # alerted once per id, ever
 REPLACE_COOLDOWN_S = 6 * 3600.0  # a row a background replace was tried for waits this long for the next try
 BACKOFF_MAX = 6 * 3600.0  # promote retry delay: RETRY_DELAY doubling, capped here
 FAIL_ALERT_AFTER = 3  # failures in a row per id before an alert
@@ -299,6 +299,7 @@ class Config:
     stub_roots: str = ""
     apply: bool = False
     promote_concurrency: int = 2
+    ahead_keep_free_gb: float = 200.0  # a promote nobody waits for leaves this much of the disk free (at most 5% of it)
     demote_concurrency: int = 1  # demotes at once
     demote_per_disk: int = 1  # of those, at most this many on one array disk
     window: tuple = (120, 360)
@@ -408,6 +409,7 @@ class Config:
             stub_roots=stub_roots,
             apply=apply,
             promote_concurrency=max(1, int(e.get("TIERING_PROMOTE_CONCURRENCY") or 2)),
+            ahead_keep_free_gb=float(e.get("TIERING_AHEAD_KEEP_FREE_GB") or 200),
             demote_concurrency=max(1, int(e.get("TIERING_DEMOTE_CONCURRENCY") or 1)),
             demote_per_disk=max(1, int(e.get("TIERING_DEMOTE_PER_DISK") or 1)),
             window=parse_window(e.get("TIERING_DEMOTE_WINDOW") or "02:00-06:00"),
@@ -917,6 +919,30 @@ class _ZeroRanges:
         return getattr(self.inner, k)
 
 
+class _Paced:
+    """A promote's reader, asking `pacing` for every read from the providers (AltMount's and the direct one):
+    the speed of a file somebody watches is limited to the viewers' line, everything else shares the lower one and
+    gives way. Without `urgent` (a by-hand command) nothing is limited."""
+
+    def __init__(self, inner, urgent=None):
+        self.inner, self.urgent = inner, urgent
+
+    def _ask(self, n):
+        if self.urgent is not None:
+            pacing.ask(n, lambda: ops._hot(self.urgent))
+
+    def read_range(self, remote, off, n):
+        self._ask(n)
+        return self.inner.read_range(remote, off, n)
+
+    def read_articles(self, remote, off, n):
+        self._ask(n)
+        return self.inner.read_articles(remote, off, n)
+
+    def __getattr__(self, k):
+        return getattr(self.inner, k)
+
+
 class _Articles:
     """The reader, plus read_articles(remote, off, n): the posted file's bytes read straight from the
     providers (usenet_read, CRC-checked), with zeros where no provider has an article (as AltMount
@@ -1147,6 +1173,7 @@ def load_deps(cfg: Config, short_lived: bool = False) -> Deps:
         arts = _Articles(reader, {row.get("remote_path"): row.get("nzb_path"),
                                   row.get("twin_remote_path"): row.get("twin_nzb_path")},
                          int(row.get("size") or 0), ops._read_restore_nzb)
+        arts = _Paced(arts, urgent)
         rd = _HeldCopy(arts, row, urgent) if _test_holdcopy(row["id"]) else arts
         rd = _ZeroRanges(rd, dead) if dead else rd  # `dead` stays for this promote, also when the entry goes meanwhile
         if (rh := _repair_hook(db, row, arts, dead, apply)) is not None:
@@ -1523,6 +1550,11 @@ class Runner:
         self.played_devs: tuple = (0.0, frozenset())  # (time, disks) a live Plex session plays from, set each pass
         self.promote_dev: dict = {}  # id -> disk of a running promote
         self.promote_key: dict = {}  # id -> the demote key of the disk a planned promote writes to
+        self.ahead_holding: set = set()  # ids that hold ahead_slot: the only unwatched promotes that hold a disk
+        self.ahead_idle: set = set()  # unwatched promotes refused for room or waiting for the slot: they hold no disk
+        self.ahead_first: set = set()  # ids of this plan's next-episode promotes (and on-deck ones): they go first
+        self.ahead_first_n = 0  # next-episode promotes waiting for the slot: the running unwatched one gives way
+        self.ahead_slot = threading.Lock()  # one promote nobody watches at a time (the speed limit is shared anyway)
         self.paced: dict = {}  # id -> when a promote last read from a disk someone plays from
         self.watched: dict = {}  # id -> last want or live-session sighting: its promote goes first, wide
         self.page_fix: set = set()  # lost files whose play screen was opened: their promote rebuilds with no viewer yet
@@ -1933,7 +1965,20 @@ class Runner:
         """The demote keys a promote (planned, queued or running) holds: the disk it writes to. "?" = every disk: that
         disk is unknown, the promote is urgent (a viewer keeps all of Usenet), or a qualify may read whole uploads back."""
         with self.mu:
-            ids = {*planned, *self.promote_todo, *self.promote_running}
+            running, queued = set(self.promote_running), [*planned, *self.promote_todo]
+        # an unwatched promote that was refused for room or waits for the slot holds nothing (it would lock out the demotes
+        # that free the disk); a queued one holds only while a worker is free to take it
+        free = max(0, self.cfg.promote_concurrency - len(running))
+        ids = set(running)
+        for i in queued:
+            if i in ids:
+                continue
+            if self._urgent(i) or i in self.ahead_holding:
+                ids.add(i)
+            elif i not in self.ahead_idle and free > 0:
+                ids.add(i)
+                free -= 1
+        ids = {i for i in ids if self._urgent(i) or i in self.ahead_holding or i not in self.ahead_idle}
         # a test row's promote (its test plays and watches it) never holds the night's demotes
         return {"?" if self.cfg.qualify_full_read or self._urgent(i) else self.promote_key.get(i, "?")
                 for i in ids if not (self.test_marked.get(i, {}).get("row") or _test_row(i))}
@@ -5595,10 +5640,33 @@ class Runner:
         if done or skipped:
             log.info("cue_gap backfill: %d written, %d unknown", done, skipped)
 
+    def _nzb_state(self) -> str:
+        return os.environ.get("TIERING_NEWZNAB_STATE") or os.path.join(os.path.dirname(os.path.abspath(self.cfg.db)), "newznab_state.json")
+
+    def _nzb_brake(self):
+        """Two things that stop NZB downloads and need a person, one alert each: a repeat of one NZB stopped a site (nzb-brake
+        beside the indexer state; delete the file to clear it), and the list of downloaded NZBs is gone, empty or not writable."""
+        state = self._nzb_state()
+        try:
+            with open(os.path.join(os.path.dirname(os.path.abspath(state)), "nzb-brake")) as f:
+                sites = {ln.split("\t")[0] for ln in f if ln.strip()}
+        except OSError:
+            sites = set()
+        for site in sorted(sites):
+            self._once("nzb_repeat_stopped", site, reason="one NZB was downloaded twice from a search site: downloads from it are off "
+                       "until the file nzb-brake beside newznab_state.json is deleted")
+        try:
+            problem = newznab.NzbStore(state).list_problem()
+        except Exception:  # noqa: BLE001
+            problem = ""
+        if problem:
+            self._once("nzb_list_problem", problem, reason=f"the list of downloaded NZBs is {problem}: no NZB is downloaded until it is restored")
+
     def _pass(self, now, wait):
         db = self.db()
         cfg, st = self.cfg, self.state
         self._arr_guard(db)
+        self._nzb_brake()
         self._retry_scans(db)
         self._torrent_janitor(db, now)
         self.refresh_only_paths()
@@ -5711,7 +5779,22 @@ class Runner:
                 sec = str((it or {}).get("section") or "").strip().lower()
                 if it is not None and sec not in never:
                     whole_rks.add(rk)
-        acts = hotset.plan_actions(desired, offloaded_rks, whole_rks, now)
+        # half a year of keeping is for what is whole; an offloaded file is fetched back only for a play (or a session,
+        # or a next episode of one) from this version on: the plays before it were judged at 60 days
+        try:
+            since = self.state.kv_get(db, "watch_ahead_since", None)
+        except Exception as e:  # a failed read is not "never stored": the start time stays, this pass uses now
+            log.error("kv read watch_ahead_since failed: %s", type(e).__name__)
+            since = now
+        else:
+            if since is None:
+                since = now
+                self._kv_set(db, "watch_ahead_since", now)
+        idle = cfg.hot.idle_days * DAY
+        old = {rk for rk in offloaded_rks if rk in desired
+               and desired[rk][0].split(":")[0] in ("played", "season", "next-eps", "next-season")
+               and desired[rk][1] - idle < since}
+        acts = hotset.plan_actions(desired, set(offloaded_rks) - old, whole_rks, now)
 
         # ---- promotes
         order = self._order_promotes([a for a in acts if a.kind == "promote"],
@@ -5740,6 +5823,7 @@ class Runner:
             log.info("promote %s waits for a viewer: the release was never hashed", id)
         pjobs = [(a, r) for a, r in pjobs if r["id"] not in held]
         pjobs = [(a, r) for a, r in pjobs if not (r["state"] == "offloaded" and _test_hold(r["id"]))]
+        self.ahead_first = {r["id"] for a, r in pjobs if a.priority <= 1}
         keep = {r["id"] for r in rows if r["state"] in ACTIVE_STATES}
         if self.flagged - keep:  # promoted, gone or no longer ours
             self.flagged &= keep
@@ -6084,7 +6168,7 @@ class Runner:
             else:
                 ahead = [e for e in eps if e.get("index") is not None and e["index"] >= cur]
                 behind = [e for e in eps if e not in ahead]
-            first = [str(e["ratingKey"]) for e in ahead]  # what auto-play opens next
+            first = hotset.next_episodes(list(by_rk.values()), rk) + [str(e["ratingKey"]) for e in ahead]  # what auto-play opens next: the next five first, across the season's end
             if cur is not None and isinstance(sn, int) and sn > 0:  # the finale plays into it
                 first.extend(str(e["ratingKey"]) for e in season(show, sn + 1))
             heads.append(first)
@@ -6195,6 +6279,36 @@ class Runner:
                     self.hash_waiting.add(id)
                     log.info("promote %s waits for a viewer: the release was never hashed", id)
                 return
+            if not wanted and not self._urgent(id):
+                if id not in self.flagged and self._ahead_no_room(cur):
+                    self.ahead_idle.add(id)
+                    log.info("promote %s waits: the disk would be left with less than %d GB free", id,
+                             self.cfg.ahead_keep_free_gb)
+                    return
+                first = id in self.ahead_first
+                if not first:  # a row that is not a next episode never sits on a worker waiting: the next episode needs it
+                    if self.ahead_first_n or not self.ahead_slot.acquire(blocking=False):
+                        if id not in self.ahead_idle:
+                            log.info("promote %s stays queued: the slot is taken", id)
+                        self.ahead_idle.add(id)
+                        return
+                    self.ahead_holding.add(id)
+                    self.ahead_idle.discard(id)
+                else:
+                    with self.mu:
+                        self.ahead_first_n += 1
+                    try:  # first come, first served among the next episodes; a viewer does not wait
+                        while not self.stop.is_set() and not self._urgent(id):
+                            if self.ahead_slot.acquire(timeout=1):
+                                self.ahead_holding.add(id)
+                                self.ahead_idle.discard(id)
+                                break
+                            self.ahead_idle.add(id)
+                    finally:
+                        with self.mu:
+                            self.ahead_first_n -= 1
+                with self.mu:
+                    self.promote_started[id] = self.clock()  # the wait for the slot is not "stuck"
             log.info("promote start %s%s", id, " (wanted)" if wanted else "")
             self.reader_stub[id] = cur.get("stub_path")
             self.promote_dev[id] = self._dev(cur)
@@ -6202,7 +6316,7 @@ class Runner:
             self.test_marked[id] = {"row": _test_row(id), "unread": bool(_test_dead(id) or _test_unreadable(id)),
                                     "route": _test_route(id)}
             kw = {"want": lambda: self.want_off.get(id), "urgent": lambda: self._urgent(id),
-                  "pause": lambda: self._yield_to_watched(id), "stop": self.stop.is_set}
+                  "pause": lambda: (self._yield_to_watched(id), self._give_way(id)), "stop": self.stop.is_set}
             res = self.deps.promote(db, cur, True, **{k: v for k, v in kw.items()
                                                       if _takes(self.deps.promote, k)})
             self._after(db, id, "promote", res)
@@ -6212,6 +6326,9 @@ class Runner:
             self._alert("promote_failed", id, reason=f"{type(e).__name__}: {e}")
             self._backoff(id, "promote", f"{type(e).__name__}")
         finally:
+            if id in self.ahead_holding:
+                self.ahead_holding.discard(id)
+                self.ahead_slot.release()
             with self.mu:
                 self.promote_running.discard(id)
                 self.promote_started.pop(id, None)
@@ -6223,6 +6340,37 @@ class Runner:
                 self.paced.pop(id, None)
                 self.reader_seen.pop(id, None)
                 self.test_marked.pop(id, None)
+
+    def _give_way(self, id) -> None:
+        """Between two chunks: an unwatched download that is not a next episode hands the slot to one that waits
+        (it resumes from its fill file once the slot is free again)."""
+        if id not in self.ahead_holding or id in self.ahead_first or not self.ahead_first_n:
+            return
+        self.ahead_holding.discard(id)
+        self.ahead_slot.release()
+        log.info("promote %s gives way to a next episode", id)
+        while not self.stop.is_set() and self.ahead_first_n and not self._urgent(id):
+            self.stop.wait(1)
+        while not self.stop.is_set() and not self._urgent(id):
+            if self.ahead_slot.acquire(timeout=1):
+                self.ahead_holding.add(id)
+                self.ahead_idle.discard(id)
+                with self.mu:
+                    self.promote_started[id] = self.clock()  # the wait is not "stuck" (STUCK_AFTER)
+                return
+
+    def _ahead_no_room(self, cur) -> bool:
+        """True when fetching the middle of this row would leave its disk with less than ahead_keep_free_gb free
+        (at most 5% of the disk). Nothing is failed: the row stays offloaded and is asked again next pass."""
+        try:
+            found = self._find_disk(cur)
+            if len(found) != 1:
+                return False
+            du = shutil.disk_usage(os.path.dirname(found[0]))
+        except OSError:
+            return False
+        need = max(0, int(cur.get("size") or 0) - int(cur.get("head_len") or 0) - int(cur.get("tail_len") or 0))
+        return du.free < need + min(self.cfg.ahead_keep_free_gb * 1e9, du.total // 20)
 
     def _strike_repaired(self, db, id):
         """A promote that rebuilt lost articles from the upload's PAR2 leaves it damaged: it is struck
