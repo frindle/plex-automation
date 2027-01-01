@@ -141,3 +141,33 @@ def test_import_failed_is_not_retried_the_same_night(tmp_path, monkeypatch):
         assert [e for e in st.events(rig.db) if e["kind"] == "qualify_failed"]
     finally:
         rig.close()
+
+
+def _slow_search():
+    return q.QualifyResult(False, ["restore_check_unsure"], {}, {"restore": {"ok": False, "why": "restore search slow"}})
+
+
+def test_a_cut_restore_search_is_tried_once_more_the_same_night_and_no_third_time(tmp_path, monkeypatch):
+    rig, id, calls = _rig(tmp_path, monkeypatch, _slow_search())
+    try:
+        r, now = rig.runner, rig.clock()
+        r._demote_one(rig.db, id, now)
+        nb = r.unsure_retry[id][2]
+        assert nb == now + runner.UNSURE_RETRY and id not in r._tonight(now)["tried"], "one more try tonight"
+        r._demote_one(rig.db, id, nb)
+        n = r._tonight(nb)
+        assert len(calls) == 2 and r.unsure_retry[id][2] == 0.0 and id in n["tried"], "a second cut: the next night"
+        assert not n.get("indexers_hold"), "the other rows are not held"
+        assert not _alerts(rig), "no AltMount alert"
+    finally:
+        rig.close()
+
+
+def test_other_restore_check_unsure_is_not_retried(tmp_path, monkeypatch):
+    res = q.QualifyResult(False, ["restore_check_unsure"], {}, {"restore": {"ok": False, "why": "indexers failed"}})
+    rig, id, calls = _rig(tmp_path, monkeypatch, res)
+    try:
+        rig.runner._demote_one(rig.db, id, rig.clock())
+        assert id not in rig.runner.unsure_retry
+    finally:
+        rig.close()

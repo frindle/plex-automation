@@ -811,3 +811,17 @@ def test_a_cut_search_ends_by_itself_and_keeps_its_mark_while_the_worker_goes_on
     assert done == [None]  # nothing told the running check to stop
     assert any(isinstance(v, dict) and v.get("total") == 5000 for v in kept.values())  # finished by itself, mark written
     assert not [t for t in threading.enumerate() if t.name == "restore-early"]
+
+
+def test_the_retry_after_a_cut_search_passes_from_the_mark_without_a_second_full_round(world, monkeypatch, kept):
+    import time as _t
+    _beside_read(world, monkeypatch)
+    monkeypatch.setattr(q, "hash_local_par2", lambda path, size, p, stop=None: (sha(world.content), "ok"))
+    done = _slow_big_candidate(world, monkeypatch, 3.0)
+    first = world.run()
+    assert first.reasons == ["restore_check_unsure"]
+    end = _t.monotonic() + 8
+    while _t.monotonic() < end and not any(isinstance(v, dict) and v.get("total") == 5000 for v in kept.values()):
+        _t.sleep(0.05)  # the cut check ends by itself
+    second = world.run()
+    assert second.ok and len(done) == 1  # the candidate's full check ran once in all

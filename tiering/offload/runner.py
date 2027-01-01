@@ -6887,8 +6887,10 @@ class Runner:
         """The indexers could not answer for the row's NZB (an error, a 429, a spent budget),
         or AltMount did not answer the import (import_unsure): not the row's trouble, so it
         is tried again UNSURE_RETRY later tonight, up to UNSURE_TRIES qualifies a night, not
-        a whole night later. Only those two steps: a later step's unsure has already read the
-        whole file, and a grab_failed counts the row's own failed nights, which a second try
+        a whole night later. Only those two steps, and one more, once a night: a restore search that
+        took too long (its kept mark of a finished check is there by the retry, so the second read of
+        the whole file ends with a pass; the other later steps' unsure reads the file again for
+        nothing, and their next try is the next night). A grab_failed counts the row's own failed nights, which a second try
         the same night would inflate. An AltMount that still does not answer on the last
         try alerts, once a night."""
         steps = getattr(q, "steps", None) or {}
@@ -6915,12 +6917,14 @@ class Runner:
             who, why = "indexers", (steps.get("nzb") or {}).get("why") or "partial search"
         elif reasons == ["import_unsure"]:
             who, why = "AltMount", (steps.get("import") or {}).get("error") or "no answer"
+        elif reasons == ["restore_check_unsure"] and rwhy == "restore search slow":
+            who, why = "restore search", rwhy
         else:
             return
         with self.mu:
             start, tries, _ = self.unsure_retry.get(id, (n["start"], 0, 0.0))
             tries = (tries if start == n["start"] else 0) + 1
-            last = tries >= UNSURE_TRIES
+            last = tries >= (2 if who == "restore search" else UNSURE_TRIES)  # that one: a single retry a night
             if who == "indexers" and not self._budget_only(q):  # the others that search would meet the same indexers: wait out the retry delay
                 n["indexers_hold"] = now + wait
                 self._save_night()
@@ -6934,6 +6938,9 @@ class Runner:
         if last:  # stays tried: the next night tries it again
             if who == "AltMount":
                 self._once("altmount_unreachable", f"night {n['start']}", tries=tries, error=why)
+            return
+        if who == "restore search":
+            log.info("demote %s: restore search cut; once more in %d min, when its check has ended", id, UNSURE_RETRY // 60)
             return
         log.info("demote %s: %s could not answer (%s); trying again in %d min (try %d of %d tonight)",
                  id, who, why, (wait if who == "indexers" else UNSURE_RETRY) // 60, tries + 1, UNSURE_TRIES)
