@@ -32,8 +32,10 @@ def pick(*names, size=0.4 * GB, gate=lambda cls, sound: None, **ours):
 def test_1080p_then_720p_then_sd_and_only_what_frees_space():
     got, why = pick((SD, 0.5), (P720, 1.2), (P1080, 4), (E + "1080p.WEB.x265-E", 0.7), (E + "1080p.WEB.H.264-F", 1.3), (E + "1080p.WEB.H.264-G", 1.1))
     assert [z for _, z in got] == [0.7, 1.3, 1.1, 1.2, 0.5] and why == ""  # 0.7 GB of HEVC is the better picture; 0.32 GB may stay on disk
-    got, why = pick((P1080, 4), (P720, 1.6), (P720, 1.5))
-    assert got == [] and "it would keep more on disk than 80 % of our file (3)" in why
+    got, why = pick((P1080, 4), (P720, 1.7), (P720, 1.6))
+    assert got == [] and "it would keep more on disk than 85 % of our file (3)" in why
+    got, _ = pick((E + "1080p.WEB.x265-E", 0.7), (E + "1080p.WEB.x265-F", 1.45), (P720, 0.5))
+    assert [z for _, z in got] == [0.7, 1.45, 0.5]  # 1.45 GB keeps 81 %: behind a smaller one of its resolution, before a lower one
 
 
 def test_a_season_stays_with_one_group_where_the_resolution_is_the_same():

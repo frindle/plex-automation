@@ -114,8 +114,8 @@ HDR10P_MAY_GO = {t.strip().lower() for t in os.environ.get("TIERING_HDR10P_MAY_G
 UHD_HDR = {"DV + HDR10": "hdr10-dv8", "HDR10+": "hdr10-none", "HDR10": "hdr10-none", "SDR 10 bit": "sdr-none"}  # best first: the format it promises
 
 AVC = re.compile(r"(?i)[xh][ .]?264|(?<![a-z0-9])avc(?![a-z0-9])")
-AVI_KEEPS = 0.8  # what stays on disk of a release that replaces an .avi is at most this share of the .avi
-AVI_BIG = "it would keep more on disk than 80 % of our file"
+AVI_KEEPS, AVI_WANTS = 0.85, 0.8  # what stays on disk of a release that replaces an .avi is at most this share of the .avi; of one resolution one under the second share goes first
+AVI_BIG = "it would keep more on disk than 85 % of our file"
 INTERLACED = re.compile(r"(?i)(?:1080|576|480)i(?![a-z0-9])")
 
 def uhd_says(t):
@@ -216,5 +216,5 @@ def avi_picks(eps, gate, group=None):
         for t, size in fit[k]:
             if res(t) == max(res(x) for x, _ in fit[k]) and _group(t): lines[_group(t)][k] = h264_size(size, t)
     group = group or max(lines, key=lambda g: (len(lines[g]), sum(lines[g].values())), default=None)
-    for v in fit.values(): v.sort(key=lambda r: (-res(r[0]), _group(r[0]) != group, -h264_size(r[1], r[0])))
+    for k, v in fit.items(): v.sort(key=lambda r: (-res(r[0]), kept(r[1]) > AVI_WANTS * eps[k][0]["size"], _group(r[0]) != group, -h264_size(r[1], r[0])))
     return {k: two_or_none(v, no[k], "release") for k, v in fit.items()}
