@@ -1552,7 +1552,7 @@ def test_a_viewer_who_came_in_behind_the_start_passes_the_end_before_the_pieces_
     # 12-31 f3e: the picture stopped 31 s at B, for eight pieces the viewer had never been near
     at, B = SIZE - 100, 7 * KIB  # a cue in the local tail; the picture at B lies in chunk 6
     ref = {"pos": 5 * KIB, "pos_at": at, "pos_len": 1, "rel_at": None, "rel_len": 0}
-    monkeypatch.setattr(sx, "end_patches", lambda S, index: (sx.b_patches(S), [(at, 0x77)], {"ok": 1}))
+    monkeypatch.setattr(sx, "end_patches", lambda S, index: (sx.b_patches(S), [(at, stub.data[at] ^ 1)], {"ok": 1}))
     built, go = [], threading.Event()
 
     def plan(a, rep, work):
@@ -1581,13 +1581,64 @@ def test_a_viewer_who_came_in_behind_the_start_passes_the_end_before_the_pieces_
         assert built == [1, 0]
         assert _avail(stub.fpath, _off(5)) and _avail(stub.fpath, _off(6))  # through B and on, while piece 0 is built
         data = open(stub.path, "rb").read()
-        assert data[B + 3] == 0x55 and data[at] != 0x77 and not _avail(stub.fpath, _off(4))
+        assert data[B + 3] == 0x55 and data[at] == stub.data[at] and not _avail(stub.fpath, _off(4))
         go.set()
         _wait(r)
     finally:
         go.set()
         r.close()
-    assert open(stub.path, "rb").read()[at] == 0x77 and _avail(stub.fpath, _off(4))
+    assert open(stub.path, "rb").read()[at] == stub.data[at] ^ 1 and _avail(stub.fpath, _off(4))
+
+
+def test_a_retry_holds_the_picture_at_the_end_again_before_its_original_bytes_go_back(stub, monkeypatch):
+    # the piece before B is built and read, the one behind the viewer fails: B's chunk was let go with its patch
+    monkeypatch.setattr(ls, "RETRY_PAUSES", (0.01, 0.01))
+    B, orig = 7 * KIB, open(stub.path, "rb").read()[7 * KIB + 3]
+    built, go, back, late = [], threading.Event(), [], []
+    write = sx.write_patches
+
+    def write_patches(path, patches):
+        if (B + 3, orig) in [tuple(x) for x in patches]:
+            back.append(_avail(stub.fpath, _off(6)))
+        return write(path, patches)
+    monkeypatch.setattr(sx, "write_patches", write_patches)
+    monkeypatch.setattr(sx, "end_patches", lambda S, index: (sx.b_patches(S), [], {"ok": 1}))
+    monkeypatch.setattr(sx, "chunk_span", lambda S, c: S.chunks[c])
+
+    def plan(a, rep, work):
+        S = _plan(a, rep, work)
+        S.copy_video, S.bpatch, S.nxt, S.after_v = False, [(3, orig ^ 1)], (B, B + 64), [(0, stub.data[B:B + 16])]
+        S.orig = SimpleNamespace(cues_crc=None, cue_refs=[], seg=0, _read=lambda pos, n: stub.data[pos:pos + n])
+        return S
+
+    def build(S, c):
+        built.append(c)
+        if built == [1, 0]:
+            late.append(json.load(open(os.path.join(ls.work_dir(stub.path, ID), ls.STATE)))["jobs"][0]["late"])
+            raise OSError("a read of the release failed")  # no encode fault, which would be tried again in place
+        if c == 0:
+            go.wait(10)
+        return _build(S, c)
+    r = ls.Rescue(stub.row, stub.path, stub.fpath, KIB, 14,
+                  lambda remote=None, skip=(): (BytesReader(os.urandom(SIZE)), remote or "/r/other.mkv"),
+                  encoder=("libx264", "veryfast"), plan=plan, build=build, want=lambda: _off(5))
+    with open(stub.fpath, "w") as f:
+        f.write(f"{_off(6)}\n")
+    try:
+        assert r.take(4)
+        r.seen(set(range(14)) - {4})
+        t = time.monotonic() + 10
+        while built != [1, 0, 0] and time.monotonic() < t:
+            time.sleep(0.01)
+        assert built == [1, 0, 0] and back == [False]  # held when the bytes went back
+        assert late == [[6]]  # and a restart in the middle finds it in the record, to hold it before its own undo
+        assert open(stub.path, "rb").read()[B + 3] == orig ^ 1 and _avail(stub.fpath, _off(6))  # patched, so open again
+        go.set()
+        _wait(r)
+    finally:
+        go.set()
+        r.close()
+    assert open(stub.path, "rb").read()[B + 3] == orig ^ 1 and _avail(stub.fpath, _off(6)) and _avail(stub.fpath, _off(4))
 
 
 def test_a_restart_holds_the_chunks_of_a_stretch_still_to_rebuild_and_opens_stale_holds(stub):

@@ -1731,9 +1731,9 @@ class Rescue:
             S.aud_drop, S.bpatch, S.drop_lead, S.xpatch = {}, [], [], ()  # end_patches and _late leave them alone
             with self._cv:
                 job["undo"], job["seq"] = undo, 1 + max(x["seq"] for x in self._jobs)
-                was, job["late"] = job["late"], self._late(S, job)
-                free = was - job["late"] - job["chunks"] - {k for x in self._jobs if x is not job and x["state"] != "applied"
-                                                            for k in x["chunks"] | x["late"]}
+                job["early"] = job["late"] - self._late(S, job)  # their patches stand until _again_state
+                free = job["early"] - job["chunks"] - {k for x in self._jobs if x is not job and x["state"] != "applied"
+                                                       for k in x["chunks"] | x["late"]}
             self._save(remote)
             sx.write_patches(self.stub, voids)
             _fsync_path(self.stub)
@@ -1819,8 +1819,9 @@ class Rescue:
         it returns."""
         spans = _merged(written)
         at = job.get("at")
-        passed = job.get("stand", ()) if at is not None and _covered(spans, at, job["B"]) and \
-            not _covered(spans, job["A"], job["B"]) else ()  # all built: the patches are next, and a download that read from A on may be at B
+        passed = job.get("early", set())
+        if at is not None and _covered(spans, at, job["B"]) and not _covered(spans, job["A"], job["B"]):
+            passed = passed | job.get("stand", set())  # all built: the patches are next, and a download that read from A on may be at B
         lines, opened, fin = [], set(), set()
         with self._cv:
             others = {k for x in self._jobs if x is not job and x["state"] != "applied"
@@ -2002,8 +2003,10 @@ class Rescue:
                 job["state"] = "wait"
             job.pop("fit_pre", None)  # a retry fits afresh: a torn read must not be thrown again
             undo, job["undo"], job["seq"] = job["undo"], [], 0
+            job.pop("early", None)
         if undo:
             with self._writing():
+                self._hold(job["late"])  # first: a viewer in the pieces that stay must not pass B on these bytes
                 sx.write_patches(self.stub, [(p, b) for p, b in undo])
                 _fsync_path(self.stub)
                 self._save(self._src[1] if self._src else self._src_remote)
