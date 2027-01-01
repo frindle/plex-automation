@@ -2332,3 +2332,25 @@ def test_a_play_from_before_this_version_does_not_fetch_an_offloaded_file_back(t
     w.plays = [{"ratingKey": "1", "viewedAt": NIGHT + 60}]
     w.run()
     assert w.ops("promote") == ["m1"]
+
+
+def test_plex_scan_asks_for_the_whole_file_only(tmp_path, monkeypatch):
+    """runner._plex_scan with real row shapes: item 1 is whole, item 2 has a second copy that is offloaded, a third file is unknown to Plex."""
+    from types import SimpleNamespace as NS
+    from offload import ops, state as st
+    w = World(tmp_path, monkeypatch)
+    db = st.open_db(str(tmp_path / "x.db"))
+    now = time.time()
+    row = lambda i, p, state: {"id": i, "lib_path": p, "size": 7, "state": state, "imported_ts": now - 86400}  # noqa: E731
+    rows = [row("a", "/lib/a.mkv", "whole"), row("b", "/lib/b.mkv", "whole"), row("b2", "/lib/b2.mkv", "offloaded"), row("c", "/lib/c.mkv", "whole")]
+    open_ = (True, False)
+    w.runner.plexdone = NS(status={(n, 7): open_ for n in ("a.mkv", "b.mkv", "b2.mkv", "c.mkv")}, errors={}, backup_ts=0)
+    asked = []
+    monkeypatch.setattr(plex_watch, "detect", lambda rk, kinds: asked.append((rk, kinds)))
+    monkeypatch.setattr(ops, "mover_running", lambda: "")
+    path_rks = {"/lib/a.mkv": ["1"], "/lib/b.mkv": ["2"], "/lib/b2.mkv": ["2"]}
+    items = {"1": {"section": "Movies", "files": ["/lib/a.mkv"]}, "2": {"section": "Movies", "files": ["/lib/b.mkv", "/lib/b2.mkv"]}}
+    for _ in range(4):
+        w.runner._plex_scan(db, rows, now, path_rks, items)
+        now += 10000
+    assert asked == [("1", ["credits"])]

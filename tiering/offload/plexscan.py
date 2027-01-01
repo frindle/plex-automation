@@ -15,6 +15,13 @@ TRIES = 3
 INTRO = False  # off until asking one episode is shown to leave the season's other markers alone
 WAIT = "plex_scan_wait"  # kv: no request before this time (Plex queues it at once and reads the file)
 DISK_BPS = 100e6
+DAY = 86400
+REQUESTS = 3  # in all per file, size and promote
+
+
+def _waits(t, now) -> bool:
+    """A time ahead that is at most a day away: a clock that ran ahead must not block everything."""
+    return 0 < (t or 0) - now <= DAY
 
 
 def step(db, rows, done, now, idle, find, ask, has_intro, skip=lambda r, rk: False) -> bool:
@@ -22,7 +29,7 @@ def step(db, rows, done, now, idle, find, ask, has_intro, skip=lambda r, rk: Fal
     `ask(rk, kinds)` sends the requests, `has_intro(rk)` is (an episode, has an intro marker)."""
     if not done.status or not idle():
         return False
-    if now < (st.kv_get(db, WAIT) or 0):
+    if _waits(st.kv_get(db, WAIT), now):
         return False
     back = dict(db.execute("SELECT id, MAX(ts) FROM events WHERE kind='promoted' GROUP BY id"))
     asked = st.kv_get(db, KEY, {}) or {}
@@ -34,9 +41,12 @@ def step(db, rows, done, now, idle, find, ask, has_intro, skip=lambda r, rk: Fal
         k, fin = f"{name}:{r['size']}", done.status.get((name, r["size"]))
         e = asked.get(k) or {}
         mark = e.get("ok") or e.get("at")
-        again = bool(mark) and back.get(r["id"], 0) > mark  # offloaded and promoted again, or Plex lost its queue
-        if (r["state"] != "whole" or not fin or all(fin) or (e.get("ok") and not again) or (e.get("n", 0) >= TRIES and not again)
-                or e.get("next", 0) > now or not (r["id"] in back or now - float(r.get("imported_ts") or 0) <= NEW_S)):
+        again = bool(mark) and back.get(r["id"], 0) > mark  # offloaded and promoted again
+        errs = getattr(done, "errors", {}).get((name, r["size"]))
+        lost = (bool(e.get("ok")) and not again and e.get("req", 1) < REQUESTS and getattr(done, "backup_ts", 0) >= e["ok"] + DAY
+                and list(errs or ()) == e.get("errs"))  # a backup a day later: still open, counts unchanged: Plex lost its queue
+        if (r["state"] != "whole" or not fin or all(fin) or (e.get("ok") and not again and not lost)
+                or (e.get("n", 0) >= TRIES and not again) or _waits(e.get("next"), now) or not (r["id"] in back or now - float(r.get("imported_ts") or 0) <= NEW_S)):
             continue
         rk = find(r["lib_path"])
         if rk is None or skip(r, rk):
@@ -47,10 +57,10 @@ def step(db, rows, done, now, idle, find, ask, has_intro, skip=lambda r, rk: Fal
             kinds = [n for n, f in (("voiceActivity", fin[0]), ("credits", fin[1])) if not f]
             ep, intro = has_intro(rk) if INTRO else (False, True)
             ask(rk, kinds + ["intro"] * (ep and not intro))
-            asked[k] = {"ok": now}
+            asked[k] = {"ok": now, "req": (e.get("req", 0) + 1) if lost else 1, "errs": list(errs or ())}
             st.kv_set(db, WAIT, now + max(600.0, 2 * (r["size"] or 0) / DISK_BPS))
         except Exception as ex:  # noqa: BLE001  # Plex did not answer: a day later
-            asked[k] = {"n": e.get("n", 0) + 1, "next": now + 86400, "at": now}
+            asked[k] = {"n": e.get("n", 0) + 1, "next": now + DAY, "at": now}
             log.warning("plex scan request for %s failed (%s), try %d", r["id"], type(ex).__name__, asked[k]["n"])
         st.kv_set(db, KEY, asked)
         return True

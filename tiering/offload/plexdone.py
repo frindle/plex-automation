@@ -24,6 +24,10 @@ def _finished(rx, x) -> bool:
     return any(m.group(1) is None or int(m.group(1)) >= GIVE_UP for m in rx.finditer(x))
 
 
+def _count(rx, x) -> int:
+    return max((int(m.group(1)) for m in rx.finditer(x) if m.group(1)), default=0)
+
+
 def _ran(rx, x) -> bool:
     return any(m.group(1) is None for m in rx.finditer(x))
 
@@ -31,6 +35,7 @@ def _ran(rx, x) -> bool:
 class PlexDone:
     def __init__(self, folder):
         self.folder, self.key, self.done, self.tried, self.said = folder, None, frozenset(), frozenset(), ""
+        self.errors, self.backup_ts = {}, 0.0  # (name, size) -> (voice, credits error counts); when the newest backup was written
         self.status = {}  # (name, size) -> (voices ran, credits ran: a given-up check is not) in the newest backup
 
     def _load(self, now) -> bool:
@@ -42,6 +47,8 @@ class PlexDone:
             db = sqlite3.connect(f"file:{quote(path)}?mode=ro&immutable=1", uri=True)
             try:
                 rows = [(os.path.basename(f), n, x) for f, n, x in db.execute(_SQL)]
+                self.errors = {(f, n): (_count(_VOICES, x), _count(_CREDITS, x)) for f, n, x in rows}
+                self.backup_ts = os.path.getmtime(path)
                 self.tried = frozenset((f, n) for f, n, x in rows if _ERRORS.search(x))
                 self.status = {(f, n): (_ran(_VOICES, x), _ran(_CREDITS, x)) for f, n, x in rows}
                 self.done = frozenset((f, n) for f, n, x in rows
