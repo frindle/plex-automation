@@ -37,6 +37,19 @@ func TestHandlePendingStreamOutlastsARemoteGap(t *testing.T) {
 	}
 }
 
+// The same when a killed promote left its fill file behind: nobody brings the bytes, so the gap is waited out.
+func TestHandlePendingStreamOutlastsARemoteGapAfterAKilledPromote(t *testing.T) {
+	w, h, off := pendingEnv(t)
+	end := w.promoteRuns(t)
+	w.promoteChunk(t, w.m.HeadLen+w.m.ChunkSize)
+	end()
+	time.AfterFunc(time.Second, func() { w.rs.failFirst.Store(0) })
+	b, errno := w.readAs(ctxPid(streamPid), h, off, 4096)
+	if errno != 0 || !bytes.Equal(b, w.data[off:off+4096]) {
+		t.Fatalf("errno %v", errno)
+	}
+}
+
 // Every remote slot taken for longer than the slot wait: waited out the same way, and the event
 // that tells of the full slots still goes out.
 func TestHandlePendingStreamOutlastsBusySlots(t *testing.T) {

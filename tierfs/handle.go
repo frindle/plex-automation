@@ -150,7 +150,7 @@ func (h *handle) Read(ctx context.Context, dest []byte, off int64) (fuse.ReadRes
 			// A pending manifest no promote works on (the hash build has the row, its NZB is gone): the remote is
 			// the stream's only copy. A connection gap is waited out for as long as any other player read waits,
 			// not answered as an error after one remote window.
-			for err != nil && m.Pending && kind != readerPlayer && !h.fillFileExists() && ctx.Err() == nil && !h.closed.Load() &&
+			for err != nil && m.Pending && kind != readerPlayer && (!h.fillFileExists() || !h.promoteAlive()) && ctx.Err() == nil && !h.closed.Load() &&
 				time.Since(began) < h.srv.cfg.WaitTimeout {
 				if errors.Is(err, errSlotTimeout) {
 					h.srv.ev.EmitSlotTimeout(m.ID) // told as before, also when a later try gets through
