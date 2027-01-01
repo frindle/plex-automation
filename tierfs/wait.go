@@ -106,12 +106,16 @@ func (h *handle) sendWant(off int64, force bool) {
 	}
 }
 
-// maybeWant is the player pre-warm: once a read has gone through a quarter of
-// the head, ask for the start of the middle. A short head is 300 s, so a
-// rebuild has 225 s left to show its first picture; a page that is only opened
-// reads less than that quarter.
+// maybeWant is the player pre-warm: once a read reaches the last quarter of
+// the head, ask for the start of the middle. A short head is 300 s: there the
+// first quarter is enough, so a rebuild has 225 s left to show its first
+// picture; a page that is only opened reads less than that.
 func (h *handle) maybeWant(readEnd int64) {
-	if readEnd < h.m.HeadLen/4 {
+	at := h.m.HeadLen * 3 / 4
+	if h.m.Short {
+		at = h.m.HeadLen / 4
+	}
+	if readEnd < at {
 		return
 	}
 	h.wantNow()

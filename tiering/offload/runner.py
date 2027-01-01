@@ -5919,14 +5919,14 @@ class Runner:
         kv_list = getattr(self.state, "kv_list", None)
         if not (self.cfg.apply and self.cfg.manifests and kv_list):
             return
-        try:
-            for id in kv_list(db, ops.SHORTEN_KEY):
+        for id in kv_list(db, ops.SHORTEN_KEY):
+            try:
                 with ops._id_lock(db, id) as mine:
                     if mine:
                         why = ops.settle_shorten(db, id, self.cfg.manifests)
                         log.info("shorten %s: settled after a stop%s", id, f"; not freed: {why}" if why else "")
-        except Exception as e:  # noqa: BLE001
-            log.error("a stopped shorten was not settled: %s: %s", type(e).__name__, e)
+            except Exception as e:  # noqa: BLE001  # the others still get their turn, this one again at the next pass
+                log.error("shorten %s: not settled after a stop: %s: %s", id, type(e).__name__, e)
 
     def _short_why(self, db, id, stats) -> str:
         """Why row `id` may not get the short start right now, "" when it may. ops.shorten asks before it reads the

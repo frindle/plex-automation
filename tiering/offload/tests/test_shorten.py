@@ -7,6 +7,7 @@ import os
 import shutil
 import subprocess
 import sys
+import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -42,6 +43,7 @@ def offloaded(root, build=mkv, **kw):
     e.data = build(e.lib)
     os.utime(e.lib, ns=(MTIME_NS, MTIME_NS))
     e.sha = e.row["sha256"] = hashlib.sha256(e.data).hexdigest()
+    e.row["play_ms"] = PLAY_MS
     st.upsert(e.db, e.row)
     r = e.offload(**kw)
     assert r.ok, r
@@ -89,6 +91,7 @@ def assert_short(e, head):
 def test_a_shortened_row_equals_one_offloaded_with_the_short_head(tmp_path, build):
     a = offloaded(tmp_path / "a", build)
     head = st.get(a.db, ID)["head_len"]
+    assert "short" not in facts(a)[1]
     used = os.stat(a.stub).st_blocks * 512
     r = shorten(a)
     assert r.ok, r
@@ -97,7 +100,7 @@ def test_a_shortened_row_equals_one_offloaded_with_the_short_head(tmp_path, buil
     assert used - os.stat(a.stub).st_blocks * 512 > (head - row["head_len"]) // 2
     assert row["head_len"] >= len(a.data) // 10 and (head - row["head_len"]) % ops.CHUNK_SIZE == 0
     b = offloaded(tmp_path / "b", build, head_frac=(row["head_len"] - MIB // 2) / len(a.data))
-    assert facts(a) == facts(b)
+    assert facts(a) == facts(b) and facts(a)[1]["short"] is True  # tierfs asks for its middle sooner
     kept = [f(x.stub, ID) for f in (subkeep.path_for, subkeep.ahash_path) for x in (a, b)]
     assert os.path.exists(kept[0]) and open(kept[0], "rb").read() == open(kept[1], "rb").read()
     assert os.path.exists(kept[2]) == os.path.exists(kept[3]) == (build is mkv)
@@ -330,6 +333,29 @@ def test_a_stop_of_the_runner_ends_the_read(env):
     assert not r.ok and r.reason == ops.STOPPED
     assert facts(env) == before
     assert [p for p in os.listdir(env.root / "stubs") if p.endswith((".low", ".tmp"))] == []
+
+
+@pytest.mark.parametrize("at", ["tierfs", "holders"])
+def test_a_viewer_who_comes_during_a_wait_is_not_kept_waiting(env, at):
+    before, came = facts(env), []
+    t0 = time.monotonic()
+    r = shorten(env, wait_s=30, stop=lambda: bool(came), **{
+        "tierfs": {"head_of": lambda name: came.append(1)}, "holders": {"open_check": lambda p: came.append(1) or [1]}}[at])
+    assert not r.ok and r.reason == ops.STOPPED and time.monotonic() - t0 < 10
+    assert facts(env) == before and st.kv_get(env.db, ops.SHORTEN_KEY + ID) is None
+
+
+def test_the_next_cue_is_looked_for_from_the_new_start(env, monkeypatch):
+    """tierfs reads that far ahead before it serves a byte: a gap in the part given up counts from now on"""
+    from tiering.offload import stitch
+    before = facts(env)
+    gaps = {before[0]["head_len"]: 5}
+    monkeypatch.setattr(stitch, "cue_gap", lambda stub, head: gaps.get(head, 7))
+    assert shorten(env).ok and facts(env)[1]["cue_gap"] == 7
+    other = offloaded(env.root / "b")
+    monkeypatch.setattr(stitch, "cue_gap", lambda stub, head: None)
+    assert shorten(other).ok and "cue_gap" not in facts(other)[1]
+    other.db.close()
 
 
 def test_a_row_whose_lock_is_taken_is_busy(env):

@@ -34,7 +34,7 @@ def test_last_seen_is_the_newest_of_added_and_any_accounts_play(monkeypatch):
     meta, hist = {"addedAt": 100}, []
     asked = []
     monkeypatch.setattr(plex_watch, "_get", lambda path: asked.append(path) or {"Metadata": [meta]})
-    monkeypatch.setattr(plex_watch, "_paged", lambda path, q: asked.append((path, q)) or hist)
+    monkeypatch.setattr(plex_watch, "_paged", lambda path, q, whole: asked.append((path, q)) or hist)
     assert plex_watch.last_seen("7") == 100
     assert asked == ["/library/metadata/7", ("/status/sessions/history/all", "metadataItemID=7")]  # no accountID: everyone
     meta["lastViewedAt"] = 200
@@ -48,6 +48,18 @@ def test_last_seen_is_the_newest_of_added_and_any_accounts_play(monkeypatch):
     del meta["addedAt"]
     with pytest.raises(KeyError):
         plex_watch.last_seen("7")
+
+
+def test_a_history_that_ends_early_is_no_answer(tmp_path, monkeypatch):
+    now, pages = 1e9, [{"Metadata": [{"ratingKey": "7", "viewedAt": 5}], "totalSize": 2}, {"totalSize": 2}]
+    monkeypatch.setattr(plex_watch, "_get", lambda path, params=None, start=None, size=None, token=None:
+                        {"Metadata": [{"addedAt": 100}]} if start is None else pages[start])
+    db = st.open_db(tmp_path / "s.db")
+    assert shortstart.unquiet(db, "7", now) != ""
+    pages[1]["Metadata"] = [{"ratingKey": "7", "viewedAt": 6}]
+    assert shortstart.unquiet(db, "7", now) == ""
+    pages[1] = {"totalSize": 2}
+    assert len(plex_watch._paged("/library/onDeck")) == 1  # the other lists are read as before
 
 
 def test_quiet_is_182_days_without_a_play_and_a_silent_plex_is_not_quiet(tmp_path, monkeypatch):
@@ -282,6 +294,20 @@ def test_every_pass_settles_a_stopped_cut_first(tmp_path, monkeypatch, apply):
     assert got == ([("m1", w.cfg.manifests)] if apply else [])
 
 
+def test_a_stopped_cut_that_cannot_be_settled_does_not_hold_up_the_next(tmp_path, monkeypatch):
+    w = _nights(tmp_path, monkeypatch, n=2, clock_t=NOON)
+    w.state.kv.update({oops.SHORTEN_KEY + i: {"k": 1} for i in ("m1", "m2")})
+    got = []
+    monkeypatch.setattr(oops, "_id_lock", lambda db, id: contextlib.nullcontext(True))
+
+    def settle(db, id, manifests):
+        got.append(id)
+        raise oops.OpsError("no")
+    monkeypatch.setattr(oops, "settle_shorten", settle)
+    w.run()
+    assert sorted(got) == ["m1", "m2"]
+
+
 def test_the_night_step_waits_for_a_watched_fetch(tmp_path, monkeypatch):
     w = _nights(tmp_path, monkeypatch, n=2)
     seen = []
@@ -332,11 +358,11 @@ def test_a_fresh_offload_gets_the_short_head_by_the_same_rule(tmp_path, monkeypa
 OTHER = TB.nzb("Movie.2000.2160p.WEB-DL.mkv")
 
 
-def _born(tmp_path, monkeypatch, *extra, other=OTHER, stat="ok", secs="300", dry=False, **movie):
+def _born(tmp_path, monkeypatch, *extra, other=OTHER, stat="ok", secs="300", dry=False, play_s=7200.0, **movie):
     from offload import born, shortstart as ss
     w = TB.born_world(tmp_path, monkeypatch)
     w.stat[other] = stat
-    w.deps.probe = lambda head: {"duration_s": 7200.0}
+    w.deps.probe = lambda head: {"duration_s": play_s}
     w.kept = []
     w.deps.archive = lambda raw, title: w.kept.append((raw, title)) or f"/arch/{title}"
     h = TB.RP.hand(tmp_path, monkeypatch, w)
@@ -374,6 +400,11 @@ def test_an_import_that_may_not_be_short_is_refused_not_made_longer(tmp_path, mo
         w = _born(tmp_path, monkeypatch, **kw)
     assert w.rc == 1 and w.new is None and not w.importer.calls
     assert f"no short start: {why}" in caplog.text
+
+
+def test_an_import_of_unknown_play_time_gets_no_fifth_of_the_file_instead(tmp_path, monkeypatch, caplog):
+    w = _born(tmp_path, monkeypatch, play_s=None)
+    assert w.rc == 1 and w.new is None and "the play time is unknown" in caplog.text
 
 
 # ---- the swap queue

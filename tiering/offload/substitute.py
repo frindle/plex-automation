@@ -1091,6 +1091,8 @@ def _build(db, id, pick, d: Deps, born=None, nohash=False) -> ops.Result:
                               else ops.head_share(pms, d.head_min_s))
     except Exception as e:  # noqa: BLE001  # import, size, layout, remote faults
         return fail(f"the new release cannot be imported or read ({type(e).__name__}: {e})")
+    if d.backup and not pms:  # the day's booking counts a head of minutes, not a fifth of the file
+        return fail("the play time is unknown: a short start cannot be sized")
     ext = os.path.splitext(remote)[1]
     if (born or nohash) and ext.lower() != ".mkv":
         return fail(f"the imported file is {ext or 'unnamed'}, not .mkv")
@@ -1225,6 +1227,7 @@ def _build(db, id, pick, d: Deps, born=None, nohash=False) -> ops.Result:
     gap = _sx.cue_gap(stub, lay.head_len)
     if gap is not None:  # unknown: tierfs keeps its default lookahead
         manifest["cue_gap"] = gap
+    manifest.update(ops.short_mark(pms, size, lay.head_len))
     if born or nohash:
         manifest["born"] = True  # the runner leaves its hash build to TIERING_BORN_HASH
     ops.write_manifest(d.manifest_dir, manifest)

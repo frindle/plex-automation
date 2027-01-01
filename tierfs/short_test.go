@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -100,5 +101,27 @@ func TestHandleOpenTakesTheReloadedHead(t *testing.T) {
 	}
 	if n := stubFds(e.m.StubPath); n != 1 {
 		t.Fatalf("%d stub fds open, want 1", n)
+	}
+}
+
+// A crash between the longer chunk list and the manifest with the short head, then a restart of tierfs: the
+// file is listed with its old head, and the sums are the old list's. A list that does not end in it is refused.
+func TestLongerChunkListBesideTheOldManifest(t *testing.T) {
+	e := rvSetup(t, bigData(), "http://127.0.0.1:1", nil, nil)
+	want := e.s.get(e.m.Name()).sums
+	m2 := *e.m
+	m2.HeadLen -= 2 * e.m.ChunkSize
+	writeChunks(t, e.mdir, &m2, e.data)
+	good, bad, _, err := scanManifests(e.mdir, e.s.cfg.StubRoots, nil)
+	if l, ok := good[e.m.Name()]; err != nil || !ok || !slices.Equal(l.sums, want) {
+		t.Fatalf("the longer list: err %v, bad %v", err, bad)
+	}
+	p := filepath.Join(e.mdir, e.m.ID+".chunks")
+	b, _ := os.ReadFile(p)
+	if err := os.WriteFile(p, append(b, make([]byte, 32)...), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if good, _, _, _ := scanManifests(e.mdir, e.s.cfg.StubRoots, nil); len(good) != 0 {
+		t.Fatal("a list that does not end in the manifest's was taken")
 	}
 }

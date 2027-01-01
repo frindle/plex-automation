@@ -42,6 +42,8 @@ type Manifest struct {
 	// before it, so it rewrites chunks before the lost one: a remote-first read waits until the
 	// remote has verified that far ahead, as the fill does before it lists a chunk.
 	CueGap *int64 `json:"cue_gap,omitempty"`
+	// Short: the head is only about five minutes of play, so the middle is asked for sooner (maybeWant).
+	Short bool `json:"short,omitempty"`
 }
 
 var (
@@ -155,10 +157,12 @@ func loadChunks(dir string, m *Manifest) ([][32]byte, fileKey, error) {
 		return nil, fileKey{}, fmt.Errorf("chunk list: %w", err)
 	}
 	want := 32 * m.NumChunks()
-	if fi.Size() != want {
+	// A crash while the head is being shortened (ops.shorten) leaves the longer list beside the old manifest:
+	// it ends in the old one, which chunks_b3 proves.
+	if fi.Size() < want {
 		return nil, fileKey{}, fmt.Errorf("chunk list is %d bytes, want %d", fi.Size(), want)
 	}
-	b, err := io.ReadAll(io.LimitReader(f, want+1))
+	b, err := io.ReadAll(io.NewSectionReader(f, fi.Size()-want, want+1))
 	if err != nil || int64(len(b)) != want {
 		return nil, fileKey{}, errors.New("chunk list changed while reading")
 	}

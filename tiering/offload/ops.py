@@ -1532,6 +1532,7 @@ def _offload(db, row, stub_root, manifest_dir, tierfs_mount, apply, open_check,
         gap = stitch.cue_gap(stub, head_len)
         if gap is not None:  # unknown: tierfs keeps its default lookahead
             man["cue_gap"] = gap
+        man.update(short_mark(row.get("play_ms"), size, head_len))
         write_manifest(manifest_dir, man)
         _point("offload.manifest_written")
         _record_off(db, id, 3, after_step)
@@ -1789,6 +1790,13 @@ def tierfs_head(name) -> int | None:
         return None
 
 
+def short_mark(play_ms, size, head_len) -> dict:
+    """{"short": True} for the manifest of a head of about five minutes: tierfs then asks for the middle at a quarter
+    of it, not at three quarters. A chunk more than that is still one (shorten keeps the chunk grid); the normal head
+    of any file over half an hour is longer."""
+    return {"short": True} if play_ms and play_ms * (head_len - CHUNK_SIZE) <= 310_000 * size else {}
+
+
 def shorten(db, id, manifest_dir, *, play_ms, head_min_s, ok, apply=False, open_check=None, head_of=None,
             wait_s=60.0, stop=None) -> Result:
     """Cut an offloaded row's local head down to `head_min_s` of play and punch what it gives up. The remote is not
@@ -1880,8 +1888,19 @@ def _shorten(db, id, manifest_dir, play_ms, head_min_s, ok, apply, open_check, h
     new = b"".join(digests) + blob
     facts = {"head_len": short, "head_b3": head_b3, "punch_lo": lo2, "dev": s.st_dev, "ino": s.st_ino,
              "seams_b3": seams_b3(stub, size, short, tail, lo2, hi)}
-    mfacts = {"head_len": short, "head_b3": head_b3, "chunks_b3": blake3.blake3(new).hexdigest()}
-    j = {"k": k, "row": {x: row[x] for x in facts}, "man": {x: man[x] for x in mfacts}}
+    mfacts = {"head_len": short, "head_b3": head_b3, "chunks_b3": blake3.blake3(new).hexdigest(),
+              "cue_gap": stitch.cue_gap(stub, short), **short_mark(play_ms, size, short)}
+    if mfacts["cue_gap"] is None:  # the middle is longer now, so the old gap says nothing; tierfs keeps its default lookahead
+        man.pop("cue_gap", None)
+        del mfacts["cue_gap"]
+    j = {"k": k, "row": {x: row[x] for x in facts}, "man": {x: man.get(x) for x in mfacts}}
+
+    def soon(done, poll=0.2):  # a play that starts now waits for this row's lock: nothing is waited for then
+        def look():
+            if stop is not None and stop():
+                raise Stopping()
+            return done()
+        return _wait_for(look, wait_s, poll)
     st.kv_set(db, SHORTEN_KEY + id, j)
     try:
         _point("shorten.journal")
@@ -1892,17 +1911,17 @@ def _shorten(db, id, manifest_dir, play_ms, head_min_s, ok, apply, open_check, h
         if not st.update_if(db, id, "offloaded", **facts):
             raise _StateMoved("the row left state offloaded")
         _point("shorten.facts")
-        why = "" if _wait_for(lambda: head_of(os.path.basename(stub)) == short, wait_s) else \
+        why = "" if soon(lambda: head_of(os.path.basename(stub)) == short) else \
             "tierfs did not take the shorter head over"
         why = why or ok()
         with open(manifest_path(manifest_dir, id)) as f:
             if json.load(f) != {**man, **mfacts}:  # another writer (a new import path) took the old one back
                 why = why or "the manifest changed meanwhile"
-        if not why and not _wait_for(lambda: not open_check(stub), wait_s, poll=1.0):
+        if not why and not soon(lambda: not open_check(stub), poll=1.0):
             why = "the stub is held open"
         if why:
             raise OpsError(why)
-    except (OpsError, _StateMoved, OSError, ValueError):
+    except (Stopping, OpsError, _StateMoved, OSError, ValueError):
         settle_shorten(db, id, manifest_dir)
         raise
     st.kv_set(db, SHORTEN_KEY + id, {**j, "punch": True})  # from here on it is finished, never taken back
@@ -1973,7 +1992,7 @@ def _unshorten(db, row, j, manifest_dir) -> None:
     _point("shorten.back")
     with open(manifest_path(manifest_dir, id)) as f:
         man = json.load(f)
-    write_manifest(manifest_dir, {**man, **j["man"]})
+    write_manifest(manifest_dir, {k: v for k, v in {**man, **j["man"]}.items() if v is not None})
     if not st.update_if(db, id, row["state"], **j["row"]):
         raise _StateMoved("the row moved on while its shorter head was taken back")
 
