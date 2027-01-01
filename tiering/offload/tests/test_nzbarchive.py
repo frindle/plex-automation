@@ -37,11 +37,11 @@ def test_the_same_upload_is_found_by_name_size_and_posting_date(tmp_path):
     path = _put(tmp_path, "Some.Movie.2020.1080p-GRP", _nzb())
     idx = _built(tmp_path)
     size = 1_400_000
-    assert idx.find("some movie 2020 1080p-GRP", size, POSTED + 3600) == ("hit", path)  # a spelling, a size within 2 %, an hour
-    assert idx.find("Some.Movie.2020.1080p-GRP", size * 1.015, POSTED)[0] == "hit"
+    assert idx.find("some movie 2020 1080p-GRP", size, POSTED + 3600) == ("hit", path)  # a spelling, an hour
+    assert idx.find("Some.Movie.2020.1080p-GRP", size * 1.15, POSTED + 5 * 86400)[0] == "hit"  # as far off as the sites' listings are
     assert idx.find("Some.Movie.2020.1080p-GRP", size, None)[0] == "hit"  # no usenetdate: name and size are enough
-    assert idx.find("Some.Movie.2020.1080p-GRP", size * 1.05, POSTED)[0] == "miss"  # another size
-    assert idx.find("Some.Movie.2020.1080p-GRP", size, POSTED + 3 * 86400)[0] == "miss"  # another posting: another upload
+    assert idx.find("Some.Movie.2020.1080p-GRP", size * 1.25, POSTED)[0] == "miss"  # another size
+    assert idx.find("Some.Movie.2020.1080p-GRP", size, POSTED + 6 * 86400)[0] == "miss"  # another posting: another upload
     assert idx.find("Other.Movie", size, POSTED)[0] == "miss"
 
 
@@ -79,7 +79,7 @@ def test_a_listing_of_an_archived_upload_is_served_from_the_archive_without_a_re
         assert c.archive_index.ready.wait(10)
         rel = _rel(s, "Film.2020-GRP", 1_400_000, POSTED)
         assert c.fetch_nzb(rel) == nz.read_archived(path) and not s.gets
-        other = _rel(s, "Film.2020-GRP", 1_400_000, POSTED + 5 * 86400)  # another posting: fetched as today
+        other = _rel(s, "Film.2020-GRP", 1_400_000, POSTED + 9 * 86400)  # another posting: fetched as today
         assert c.fetch_nzb(other) == raw and s.gets  # a request went out
 
 

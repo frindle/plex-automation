@@ -1,6 +1,6 @@
 """The service's own archive of NZBs (``TIERING_NZB_DIR``, files ``<name>.<sha256>.nzb.gz``) as an index of (release name, size,
 posting date). Before a listing's NZB is fetched from a search site, ``find`` looks whether the archive holds that very upload: the
-same normalized release name, a size within 2 %, and a posting date within a day of the listing's ``usenetdate`` (where the listing
+same normalized release name, a size within 16 %, and a posting date within 5.5 days of the listing's ``usenetdate`` (where the listing
 has none, name and size are enough). Another posting date is another upload, fetched as before. An archived file that cannot be read is
 named by its file name only: a listing of that name is not fetched either (unsure).
 
@@ -16,8 +16,10 @@ import zlib
 
 log = logging.getLogger(__name__)
 
-SIZE_TOL = 0.02
-DATE_TOL_S = 86400.0
+# Measured on 902 listings whose NZB was there to compare (01-01): sites list an upload up to 5 days off and up to 16 % larger. This
+# catches 767 of our own 769 and takes 59 of 133 other uploads for ours (a second copy less); 2 % and a day caught only 730.
+SIZE_TOL = 0.16
+DATE_TOL_S = 5.5 * 86400.0
 _NAME = re.compile(r"^(?P<name>.+)\.(?P<sha>[0-9a-f]{64})\.nzb(?:\.gz)?$")
 _SEG = re.compile(rb'<segment\b[^>]*?\bbytes="(\d+)"')
 _FILE_DATE = re.compile(rb'<file\b[^>]*?\bdate="(\d+)"')
