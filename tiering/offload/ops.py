@@ -45,7 +45,7 @@ log = logging.getLogger("tiering.offload")
 
 MIB = 1024 * 1024
 TAIL_BASE = 32 * MIB
-SMALL_START = 4 * MIB  # a fully remote file keeps its container's header and this much after it
+SMALL_START = 4 * MIB  # a fully remote file keeps its container's header and this much after it, or `small_start`
 CHUNK = 8 * MIB
 CHUNK_SIZE = 4 * MIB  # granularity of the chunk list
 PUNCH_SLACK = 64 * MIB  # most a punched stub may use past its kept head and tail
@@ -210,15 +210,46 @@ def head_share(play_ms, head_min_s: float = 1200.0) -> float:
     return min(0.20, head_min_s * 1000.0 / play_ms)
 
 
-def small_head(path) -> int:
+def small_start(size, play_ms) -> int:
+    """What a fully remote file keeps after its header. More for a big picture rate: before the first picture about 22 s
+    of play are read, and the slowest stream measured brings 70 MB in 4.5 s (15.6 MB/s, two films, job 4921)."""
+    return max(SMALL_START, int(size * 22_000 / play_ms) - 70 * 10 ** 6 if play_ms else 0)
+
+
+def small_head(path, play_ms=None) -> int:
     """The local start of a fully remote file: all before its first picture (header, track facts, an index at the
-    front) and SMALL_START after it. ValueError: no picture index, so nothing could be rebuilt either."""
+    front) and `small_start` after it. ValueError: no picture index, so nothing could be rebuilt either."""
     from . import stitch
     lay = stitch.open_layout(path)
     try:
-        return min(p for _t, p in lay.vcues()) + SMALL_START
+        return min(p for _t, p in lay.vcues()) + small_start(os.path.getsize(path), play_ms)
     finally:
         lay.f.close()
+
+
+def is_small(manifest_dir, id) -> bool:
+    """Does the file keep only its smallest part (TIERING_FULLY_REMOTE when it was cut down)?"""
+    try:
+        with open(manifest_path(manifest_dir, id)) as f:
+            return bool(json.load(f).get("small"))
+    except (OSError, ValueError, TypeError):
+        return False
+
+
+def same_chunks(reader, remote, manifest_dir, id) -> bool:
+    """Is what is behind `remote` the offloaded file `id`? Six of its chunks from start to end, by our chunk list."""
+    with open(manifest_path(manifest_dir, id)) as f:
+        man = json.load(f)
+    with open(chunks_path(manifest_dir, id), "rb") as f:
+        blob = f.read()
+    n, cs, end = len(blob) // 32, man["chunk_size"], man["size"] - man["tail_len"]
+    if not n or blake3.blake3(blob).hexdigest() != man["chunks_b3"]:
+        return False
+    for k in sorted({(n - 1) * i // 5 for i in range(6)}):
+        off = man["head_len"] + k * cs
+        if blake3.blake3(reader.read_range(remote, off, min(cs, end - off))).digest() != blob[32 * k:32 * k + 32]:
+            return False
+    return True
 
 
 def small_tail(path, size: int) -> int:
@@ -1893,7 +1924,7 @@ def _shorten(db, id, manifest_dir, play_ms, head_min_s, ok, apply, open_check, h
         return no("AVI is not supported")
     if not play_ms or play_ms <= 0:
         return no("play time unknown")
-    want = plan_layout(stub, size, head_share(play_ms, head_min_s)).head_len if head_min_s else small_head(stub)
+    want = plan_layout(stub, size, head_share(play_ms, head_min_s)).head_len if head_min_s else small_head(stub, play_ms)
     k = (head - want) // cs  # the chunk grid stays
     cut = seam_cut(stub, size, head - k * cs, tail) if k > 0 else None
     if k <= 0 or cut and cut[0] >= lo:

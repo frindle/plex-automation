@@ -112,14 +112,7 @@ def check(env=None) -> None:
     clients(env)
 
 
-def qualify_from_env(env=None):
-    """Return `qualify(row) -> QualifyResult` with real clients built from env.
-
-    The clients are built on the first call, not here: a dry run plans demotes without
-    qualifying anything, so it starts before the providers, indexers and AltMount exist."""
-    qualify = _mod("qualify")
-    e = dict(os.environ if env is None else env)
-
+def _uses_path(e):
     def uses_path(path):
         from . import state as st
         db = st.open_db(e["TIERING_DB"])  # no TIERING_DB: KeyError, and nothing is removed
@@ -128,13 +121,23 @@ def qualify_from_env(env=None):
                                    "LIMIT 1", (path, path)).fetchone())
         finally:
             db.close()
+    return uses_path
+
+
+def qualify_from_env(env=None):
+    """Return `qualify(row) -> QualifyResult` with real clients built from env.
+
+    The clients are built on the first call, not here: a dry run plans demotes without
+    qualifying anything, so it starts before the providers, indexers and AltMount exist."""
+    qualify = _mod("qualify")
+    e = dict(os.environ if env is None else env)
 
     def run(row):
         c = clients(e)
         return qualify.qualify(row, reader=c.reader, importer=c.importer, indexers=c.indexers,
                                stop=lambda: _mod("substitute").STOP.is_set(),  # lazy: wiring loads without substitute
                                stat_primary=c.stat_primary, stat_secondary=c.stat_secondary,
-                               archive_dir=c.archive, reads=read_counter(e), uses_path=uses_path,
+                               archive_dir=c.archive, reads=read_counter(e), uses_path=_uses_path(e),
                                par2=e.get("TIERING_QUALIFY_PAR2", "1").strip().lower() not in ("0", "false", "no", "off"),
                                full_read=e.get("TIERING_QUALIFY_FULL_READ", "0").strip().lower() in ("1", "true", "yes", "on"))
     return run
@@ -151,6 +154,7 @@ def weekly_from_env(env=None):
         return weekly.run_weekly(db, stat_primary=c.stat_primary, stat_secondary=c.stat_secondary,
                                  indexers=c.indexers, report_path=c.report, reader=c.reader,
                                  manifest_dir=e.get("TIERFS_MANIFESTS") or None, archive_dir=c.archive,
+                                 importer=c.importer, uses_path=_uses_path(e),
                                  is_test=_mod("runner")._test_row, **kw)
     return run
 

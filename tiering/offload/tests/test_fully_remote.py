@@ -227,13 +227,17 @@ def test_a_page_start_takes_the_twin_for_a_bad_piece_and_names_one_no_copy_has(p
     assert e.store.get(ID, base + cs, cs) is None
 
 
-@pytest.mark.parametrize("case", ["stopped", "no room", "no chunk list", "local already"])
+@pytest.mark.parametrize("case", ["stopped", "no room", "no chunk list", "local already", "not fully remote"])
 def test_a_page_start_that_does_not_run_reads_nothing(page, monkeypatch, case):
     e, rd = page, Remote(own=page.data)
     if case == "no room":
         monkeypatch.setattr(pagestart.livestitch, "SSD_RESERVE", 1 << 60)
     if case == "no chunk list":
         os.unlink(e.chunks)
+    if case == "not fully remote":
+        import json
+        with open(ops.manifest_path(str(e.root / "manifests"), ID), "w") as f:
+            json.dump({**e.man, "small": False}, f)
     if case == "local already":
         monkeypatch.setattr(pagestart, "START_S", 1.0)
     assert e.fetch(rd, stop=lambda: case == "stopped") is None and rd.asked == []
@@ -273,7 +277,9 @@ def live(tmp_path, monkeypatch):
     w = SS._nights(tmp_path, monkeypatch, n=2, fully_remote=True)
     for k in (1, 2):  # 2 h each, 300 s of it: 417 MB
         w.state.rows[f"m{k}"].update(rating_key=str(k), head_len=5 * 2 ** 20, nzb_path=f"/n/{k}.nzb")
-    w.wants, w.r = [], w.runner
+    w.wants, w.r, w.small = [], w.runner, {"m1", "m2"}
+    from offload import ops as oops
+    monkeypatch.setattr(oops, "is_small", lambda man, id: id in w.small)
     monkeypatch.setattr(w.r, "_want", lambda ev: w.wants.append((ev["id"], ev.get("page", False))))
     return w
 
@@ -285,6 +291,9 @@ def test_a_pressed_play_asks_for_the_file_once_a_minute(live):
     assert live.wants == [("m2", False)]
     live.clock.t += 61
     live.r._play_pressed("2")
+    assert len(live.wants) == 2
+    live.small.clear()  # a file with today's start: tierfs asks for it, as before
+    live.r._play_pressed("1")
     assert len(live.wants) == 2
 
 
@@ -322,10 +331,46 @@ def test_every_night_the_first_minutes_are_asked_for_and_a_file_that_lacks_one_i
     r.deps = dataclasses.replace(r.deps, stat_ids=stat_ids, weekly=lambda db, only, lost_hook: full.append(only))
     r._first_minutes(None)
     assert full == [{"m2"}] and asked == [94, 47, 47]  # 300 of 7,200 s are 42 of 1,000 articles, and 5 more
-    live.state.rows["m2"]["head_len"] = 2 * 10 ** 9  # today's head holds them
+    live.small.remove("m2")  # today's head holds them
     full.clear()
     r._first_minutes(None)
     assert full == [] and asked[3:] == [47]
+
+
+def test_a_high_picture_rate_keeps_more_of_the_start():
+    h2 = 7200_000
+    assert ops.small_start(20 * 10 ** 9, h2) == ops.small_start(10 ** 9, None) == ops.SMALL_START
+    assert ops.small_start(90 * 10 ** 9, h2) == 205 * 10 ** 6  # 100 Mbit/s
+
+
+def test_a_copy_is_the_same_file_only_when_its_chunks_say_so(page):
+    e, md = page, str(page.root / "manifests")
+    assert ops.same_chunks(Remote(own=e.data), "own", md, ID)
+    last = len(e.data) - e.man["tail_len"] - 10
+    assert not ops.same_chunks(Remote(own=e.data[:last] + b"x" + e.data[last + 1:]), "own", md, ID)
+    with open(e.chunks, "ab") as f:
+        f.write(bytes(32))
+    assert not ops.same_chunks(Remote(own=e.data), "own", md, ID)
+
+
+def test_a_movie_without_a_backup_as_good_as_the_file_is_named_once(three, monkeypatch):
+    e, named = three, []
+    r = e.r
+    r.cfg, r.deps = dataclasses.replace(r.cfg, apply=True), dataclasses.replace(r.deps, prove_backup=lambda *a: {"ok": True})
+    monkeypatch.setattr(backups, "prove_some", lambda *a, **k: 0)
+    monkeypatch.setattr(r, "_someone_watching", lambda *a, **k: False)
+    monkeypatch.setattr(r, "_alert", lambda kind, id, **d: named.append((kind, id)))
+    r._prove_backups(e.db)
+    st.kv_set(e.db, backups.NEXT + ID, 5.0)
+    r._prove_backups(e.db)  # two good ones
+    _list(e, {"ok": False, "why": "fewer channels"}, None)
+    r._prove_backups(e.db)  # one is not looked at yet
+    assert named == []
+    _list(e, {"ok": False, "why": "fewer channels"}, {"ok": False, "why": "a noticeably smaller picture"})
+    st.upsert(e.db, {"id": ID, "nzb_path2": "/n/b.nzb"})
+    r._prove_backups(e.db)
+    r._prove_backups(e.db)
+    assert named == [("no_full_backup", ID)]
 
 
 def test_which_articles_hold_the_first_bytes():

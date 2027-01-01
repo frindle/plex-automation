@@ -415,8 +415,9 @@ def test_an_unknown_verdict_is_no_alarm_and_a_row_without_a_list_is_counted(tmp_
 # ---- the top-up caps follow the configured budget
 
 def test_the_caps_are_40_percent_of_the_day():
-    assert wbk.fill_caps((10, 30)) == (2, 4, 12)
-    assert wbk.fill_caps((100, 500)) == (20, 40, 200)
+    assert wbk.fill_caps((10, 30)) == (3, 4, 12)
+    assert wbk.fill_caps((100, 500)) == (50, 40, 200)
+    assert wbk.fill_caps((6000, 7300)) == (730, 500, 2920)  # the owner's 500 a day
 
 
 def test_the_day_is_the_sum_of_the_configured_indexers():

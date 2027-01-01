@@ -1,6 +1,7 @@
 """The ranked list of backups per offloaded file (offload.backups): kept in the state db, read by the
 substitute before any search, STATed by the nightly check, topped up a few rows a night inside the
 indexer budgets, and swapped in the same night when a piece is on no copy and a backup is proven."""
+import contextlib
 import dataclasses
 import os
 import sys
@@ -17,7 +18,7 @@ from fakes_intake import make_nzb  # noqa: E402
 from test_substitute_swap import OLD  # noqa: E402
 from test_weekly import DAY15, Env  # noqa: E402
 from tiering.offload import backups as wbk  # noqa: E402  (the weekly tests' copy of the package)
-from tiering.offload import newznab as nz  # noqa: E402
+from tiering.offload import newznab as nz, weekly  # noqa: E402
 
 
 # ---- the list in the state database, and the substitute reading it
@@ -299,6 +300,87 @@ def test_the_top_up_takes_files_below_three_copies_first_movies_before_tv_and_a_
     kw["now"] += bk.FILL_RETRY_S
     bk.fill(w.db, rows, search=lambda row, *a: seen.append(row["id"]) or {"unsure": len(seen) != 2}, **kw)
     assert len(seen) == 2 + bk.UNSURE_MAX
+    seen.clear()  # one site's budget is spent, the other still finds something for every row: nothing stops
+    kw["now"] += bk.FILL_RETRY_S
+    bk.fill(w.db, rows, search=lambda row, *a: seen.append(row["id"]) or {"unsure": True, "candidates": [
+        {"nzb": make_nzb([row["id"] + "@t"]), "title": "x", "resolution": 1080}]}, **{**kw, "archive": lambda r, n, t: r["id"]})
+    assert len(seen) == 7
+
+
+def test_the_top_ups_of_a_day_download_500_nzbs_at_most(tmp_path, monkeypatch):
+    w = TS.world(tmp_path, monkeypatch)
+    from offload import backups as bk
+    rows = _offloaded(w, bk, *((k, "movie", 1, {}) for k in "abcd"))
+    got, seen = [0], []
+
+    def search(row, ids, need, over):
+        seen.append(row["id"])
+        while not over() and got[0] % 200 != 199:  # 200 a file
+            got[0] += 1
+        got[0] += not over()
+        return {}
+    kw = dict(search=search, archive=None, day=(6000, 7300), spent=lambda: (got[0], 0))
+    bk.fill(w.db, rows, now=1e6, **kw)
+    assert seen == ["a", "b", "c"] and got[0] == bk.NIGHT_GRABS
+    bk.fill(w.db, rows, now=1e6 + 3600, **kw)  # a second run the same night
+    assert len(seen) == 3
+    bk.fill(w.db, rows, now=1e6 + 86400, **kw)
+    assert seen[3:] == ["d"]
+
+
+def test_the_very_same_file_is_looked_for_first_and_becomes_the_twin(tmp_path, monkeypatch):
+    e = Env(tmp_path, ["Alpha"])
+    try:
+        rid = f"{0:016x}"
+        _set(e, rid, [[f"b{k}-Alpha@t"] for k in range(3)], tmp_path)  # a full list
+        for srv in (e.prim, e.sec):
+            srv.ids |= {f"b{k}-Alpha@t" for k in range(3)}
+        e.state.rows[rid]["stub_path"] = "/stub"
+        asked = []
+
+        def find_twin(found, name, own, stub, **kw):
+            asked.append((name, stub, kw["verify"](make_nzb(["alt-Alpha@t"])), kw["same"]("/twin")))
+            return {"title": name, "nzb": make_nzb(["alt-Alpha@t"]), "remote_path": "/twin"}
+        monkeypatch.setattr(weekly, "find_twin", find_twin)
+        monkeypatch.setattr(weekly.ops, "same_chunks", lambda reader, path, man, id: (path, man, id))
+        monkeypatch.setattr(weekly, "score_with_packs", lambda *a, **k: pytest.fail("three backups are enough"))
+        e.run(importer=object(), manifest_dir="/man")
+        assert asked == [("Alpha.2020.1080p.BluRay-GRP", "/stub", True, ("/twin", "/man", rid))]
+        row = e.state.rows[rid]
+        assert row["twin_remote_path"] == "/twin" and os.path.exists(row["twin_nzb_path"])
+        e.run(importer=object(), manifest_dir="/man", now=DAY15 + 31 * 86400)
+        assert len(asked) == 1  # it has one
+    finally:
+        e.close()
+
+
+def test_the_top_up_takes_nothing_worse_than_the_file(tmp_path, monkeypatch):
+    e, fits = Env(tmp_path, ["Alpha"]), []
+    try:
+        _set(e, f"{0:016x}", [["b-Alpha@t"]], tmp_path)
+        for srv in (e.prim, e.sec):
+            srv.ids |= {"b-Alpha@t"}
+        monkeypatch.setattr(weekly, "score_with_packs", lambda *a, fit=None, **k: fits.append(fit) or {})
+        e.run()
+        assert len(fits) == 1 and not fits[0].donor and fits[0].same_res
+    finally:
+        e.close()
+
+
+def test_the_top_up_leaves_the_last_of_each_sites_budget_to_plays(tmp_path, monkeypatch):
+    e, on = Env(tmp_path, ["Alpha"]), []
+    try:
+        @contextlib.contextmanager
+        def background():
+            on.append("in")
+            yield set()
+            on.append("out")
+        monkeypatch.setattr(e.indexers, "background", background, raising=False)
+        monkeypatch.setattr(wbk, "fill", lambda db, rows, **k: on.append("fill"))
+        e.run()
+        assert on == ["in", "fill", "out"]
+    finally:
+        e.close()
 
 
 def test_proofs_for_fully_remote_files(tmp_path, monkeypatch):
@@ -424,6 +506,25 @@ def test_a_loss_with_a_proven_backup_swaps_the_same_night_and_keeps_the_old_stub
     assert TR.owner_id(w) != OLD and h.calls == [OLD] and h.rd == []
     assert os.path.exists(w.row["stub_path"])  # the old release's stub: an undo and an open player still work
     assert OLD not in h.run.flagged and OLD not in h.run.night_swaps
+
+
+def test_a_fully_remote_file_does_not_wait_for_a_repair_stays_small_and_keeps_its_other_copies(tmp_path, monkeypatch):
+    import json
+    w, h, lost = _night(tmp_path, monkeypatch, ruled_out=False)
+    from offload import backups as bk, ops as oops
+    man = oops.manifest_path(w.deps.manifest_dir, OLD)
+    was = json.load(open(man)) if os.path.exists(man) else {}
+    with open(man, "w") as f:
+        json.dump({**was, "small": True}, f)
+    bk.add(w.db, w.row, [{**bk.new_entry("good.nzb", b"g"), "proven": {"ok": True, "crc": True}},
+                         {**bk.new_entry("bad.nzb", b"b"), "proven": {"ok": False}}])
+    monkeypatch.setattr(oops, "small_start", lambda size, ms: oops.MIB)
+    assert h.run._night_swaps(w.db, lost, {}) == []
+    h.run.join()
+    new = w.st.get(w.db, TR.owner_id(w))
+    assert new["id"] != OLD and new["head_len"] == oops.MIB
+    assert json.load(open(oops.manifest_path(w.deps.manifest_dir, new["id"])))["small"] is True
+    assert [(e["nzb"], e["proven"]) for e in bk.load(w.db, new)] == [("good.nzb", None)]
 
 
 def test_a_loss_without_a_proven_backup_goes_the_old_way(tmp_path, monkeypatch):

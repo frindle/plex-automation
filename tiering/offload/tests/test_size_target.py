@@ -36,6 +36,17 @@ def pick(row, *releases, fit=None):
         s.close()
 
 
+@pytest.mark.parametrize("row", [UHD, FHD])
+def test_a_movie_takes_a_bigger_copy_before_a_remux_and_a_worse_one_last(row):
+    res = "2160p" if row is UHD else "1080p"
+    remux, big, less = (f"Movie.2020.{res}.REMUX-AAA", 21 * GB), (f"Movie.2020.{res}.WEB-DL.H264-ZZZ", 60 * GB), \
+        (f"Movie.2020.{res}.WEB-DL.H264-BBB", 6 * GB)
+    assert pick(row, less, remux, big) == big[0]
+    assert pick(row, less, remux) == remux[0]
+    ours = {**row, "release_name": f"Movie.2020.{res}.REMUX-GRP"}
+    assert pick(ours, big, remux) == remux[0]  # ours is one: the closest
+
+
 @pytest.mark.parametrize("row", [UHD, FHD, {**FHD, "kind": "episode"}])
 def test_a_release_over_the_limit_comes_after_one_under_it(row):
     res = "2160p" if row is UHD else "1080p"
@@ -53,18 +64,20 @@ def test_only_releases_over_the_limit_take_the_smallest():
                 ("Movie.2020.2160p.REMUX-BBB", 60 * GB)) == "Movie.2020.2160p.REMUX-BBB"
 
 
-def test_a_noticeably_smaller_picture_comes_after_one_that_keeps_it_and_before_one_over_the_limit():
+@pytest.mark.parametrize("kind, second", [("movie", 2), ("episode", 0)])
+def test_a_noticeably_smaller_picture_comes_after_one_that_keeps_it(kind, second):
+    row = {**UHD, "kind": kind}
     small, kept, big = ("Movie.2020.2160p.WEB-DL.H264-AAA", 10 * GB), ("Movie.2020.2160p.WEB-DL.H264-ZZZ", 20 * GB), \
         ("Movie.2020.2160p.WEB-DL.H264-BBB", 80 * GB)
-    assert pick(UHD, small, big, kept) == kept[0]
-    assert pick(UHD, small, big) == small[0]
+    assert pick(row, small, big, kept) == kept[0]
+    assert pick(row, small, big) == (small, kept, big)[second][0]  # an episode's before one over the limit
 
 
 def test_an_unknown_size_counts_as_under_the_limit():
     assert pick(UHD, ("Movie.2020.2160p.WEB-DL.H264-AAA", 0),
                 ("Movie.2020.2160p.WEB-DL.H264-ZZZ", 19 * GB)) == "Movie.2020.2160p.WEB-DL.H264-AAA"
-    assert pick({**UHD, "size": None}, ("Movie.2020.2160p.REMUX-AAA", 80 * GB),
-                ("Movie.2020.2160p.REMUX-ZZZ", 60 * GB)) == "Movie.2020.2160p.REMUX-AAA"
+    assert pick({**UHD, "size": None}, ("Movie.2020.2160p.WEB-DL.H264-AAA", 80 * GB),
+                ("Movie.2020.2160p.WEB-DL.H264-ZZZ", 60 * GB)) == "Movie.2020.2160p.WEB-DL.H264-AAA"
 
 
 def test_a_season_pack_keeps_its_place():
@@ -114,11 +127,31 @@ def _sized(gb):
             '</segments></file></nzb>').encode()
 
 
-@pytest.mark.parametrize("state,gb,ok", [("whole", 80, False), ("whole", 19, True), ("offloaded", 80, True)])
+def test_a_worse_backup_never_replaces_a_file_but_a_waiting_viewer_gets_it(tmp_path, monkeypatch):
+    for idle in (True, False):
+        (sub := tmp_path / str(idle)).mkdir()
+        w = over_world(sub, monkeypatch, bytes_=8 * GB, idle=idle, found=None)
+        res = w.sub.choose(w.db, w.row, w.deps)
+        assert res["ok"] is not idle
+        res = w.sub.choose(w.db, w.row, w.deps, only="plan.nzb")
+        assert not res["ok"] and "smaller picture" in res["rejected"][0]["why"]
+
+
+def test_a_remux_is_the_last_backup_unless_ours_is_one():
+    from tiering.offload import backups as bk
+    own = {"name": "Movie.2020.2160p.WEB-DL", "title": "Movie", "size": 18 * GB, "res": 2160, "cut": frozenset(), "lang": frozenset()}
+    remux, web = (bk.new_entry(n, diff={"title": f"Movie.2020.2160p.{n}", "resolution": 2160, "bytes": b * GB})
+                  for n, b in (("Remux", 19), ("WEB-DL.DV.HDR10.HEVC", 60)))
+    assert bk._ranked([remux, web], own)[0] is web
+    assert bk._ranked([remux, web], {**own, "name": "Movie.2020.2160p.Remux"})[0] is remux
+
+
+@pytest.mark.parametrize("state,gb,ok", [("whole", 80, False), ("whole", 19, True), ("offloaded", 80, True), ("movie", 80, True)])
 @pytest.mark.parametrize("apply", [True, False])
-def test_a_file_that_still_plays_never_takes_a_release_over_the_limit(tmp_path, monkeypatch, state, gb, ok, apply):
+def test_an_episode_that_still_plays_never_takes_a_release_over_the_limit_a_movie_may(
+        tmp_path, monkeypatch, state, gb, ok, apply):
     w = over_world(tmp_path, monkeypatch, found=None)  # the stored 80 GB one, and a search
-    w.row = {**w.row, "state": state}
+    w.row = {**w.row, "state": "whole" if state == "movie" else state, "kind": "movie" if state == "movie" else "episode"}
     w.stat[_sized(gb)] = "ok"
     w.deps.probe = lambda head: {}  # live it is always set; the same cut here, only the size decides
     for f in ("same_cut", "class_kept"):

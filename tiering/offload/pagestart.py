@@ -44,7 +44,7 @@ class Store:
             return None  # no chunk list yet: nothing could be checked
         base, cs, mid_end = man["head_len"], man["chunk_size"], man["size"] - man["tail_len"]
         n = -(-(min(mid_end, int(man["size"] * START_S * 1000 / play_ms)) - base) // cs) if play_ms else 0
-        if n <= 0 or blake3.blake3(blob).hexdigest() != man["chunks_b3"]:
+        if n <= 0 or not man.get("small") or blake3.blake3(blob).hexdigest() != man["chunks_b3"]:
             return None
         e = self._open(id, man["chunks_b3"], base, cs, n * cs)
         if e is None:

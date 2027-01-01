@@ -1177,7 +1177,7 @@ def load_deps(cfg: Config, short_lived: bool = False) -> Deps:
     reader = altmount.WebDavReader()
     reads = bgreads.ReadCounter(cfg.db, cfg.max_bg_reads)
     begin = pagestart.Store(os.path.join(os.path.dirname(os.path.abspath(cfg.db)), "page-start")) \
-        if cfg.fully_remote and not short_lived else None
+        if not short_lived else None
 
     def page_start(row, play_ms, stop):
         begin.sweep()
@@ -2225,8 +2225,7 @@ class Runner:
             if _accepts(fn, "stop"):
                 kw["stop"] = self.stop.is_set
             with self.check_mu, nntp_stat.later():  # serves later: a demote's STATs come first
-                if self.cfg.fully_remote:
-                    self._first_minutes(db)
+                self._first_minutes(db)
                 fn(db, **kw)
             if self.stop.is_set() and summary.get("finished") is False:
                 # a stop is not a night's check: it re-runs at the next start (rows checked go last)
@@ -2294,7 +2293,7 @@ class Runner:
         self.play_told = {k: t for k, t in self.play_told.items() if now - t < 60} | {rk: now}
         try:
             for r in self.state.list_files(self._open(), "offloaded"):
-                if str(r.get("rating_key")) == str(rk):
+                if str(r.get("rating_key")) == str(rk) and ops.is_small(self.cfg.manifests, r["id"]):
                     self._want({"id": r["id"], "ts": now})
         except Exception as e:  # noqa: BLE001  # tierfs and the next pass ask too
             log.warning("a pressed play was not passed on: %s", type(e).__name__)
@@ -2629,7 +2628,7 @@ class Runner:
         for r in self.state.list_files(db, "offloaded"):
             ms = self.durations.get(r["id"]) or r.get("play_ms")
             end = min(r["size"], int(r["size"] * pagestart.START_S * 1000 / ms)) if ms else 0
-            if r.get("nzb_path") and end > r["head_len"]:
+            if r.get("nzb_path") and ops.is_small(self.cfg.manifests, r["id"]) and end > r["head_len"]:
                 rows.append((r, end))
 
         def ids_of(r, end):
@@ -2669,6 +2668,11 @@ class Runner:
                 backups.prove_some(db, rows, lambda row, path: self.deps.prove_backup(db, row, path),
                                    stop=lambda: self.stop.is_set() or self.clock() >= end, s=self.state, now=now,
                                    remote=self.cfg.fully_remote)
+            from . import shortstart
+            for r in rows if self.cfg.fully_remote else ():
+                if r.get("kind") == "movie" and shortstart.no_spare(db, r):  # named once in the digest, not just missing
+                    self._once("no_full_backup", r["id"], reason=f"{r.get('title')}: no backup is as good as the file, "
+                               "so it does not go fully remote")
         except Exception as e:  # noqa: BLE001  # a proof never fails the night
             log.warning("backup proofs failed: %s", type(e).__name__)
 
@@ -2702,7 +2706,8 @@ class Runner:
                       and not torrent.twin_of(db, id)
                       and (self._page_backup(db, row) if page
                            else backups.best_proven(db, row, self.state) is not None
-                           and backups.par2_ruled_out(db, row, ops._read_restore_nzb, now, self.state)))
+                           and (ops.is_small(self.cfg.manifests, id)  # a whole copy now, not a repair some night
+                                or backups.par2_ruled_out(db, row, ops._read_restore_nzb, now, self.state))))
                 watched = ok and self._someone_watching(row, now, swap=True)
                 mine = ok and (page or not watched)
                 if mine and watched:
@@ -6168,7 +6173,7 @@ class Runner:
         if row["state"] != "offloaded" or row.get("punch_lo") is None or not ms:
             return 0
         if self.cfg.fully_remote:
-            return row["head_len"] - ops.SMALL_START
+            return row["head_len"] - ops.small_start(row["size"], ms)
         if row.get("kind") != "movie":
             return 0
         return int(row["head_len"] - row["size"] * ops.head_share(ms, self.cfg.short_start_s))

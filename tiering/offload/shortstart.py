@@ -60,6 +60,13 @@ def others(db, row) -> list[str]:
         e["nzb"] for e in backups.load(db, row) if (p := e.get("proven") or {}).get("ok") and p.get("crc")]
 
 
+def no_spare(db, row) -> bool:
+    """True when every release known for the row was looked at and none loses nothing against it (`others`: a proof asks for the
+    same cut, resolution, HDR, sound and subtitles, and for a picture that is not noticeably smaller)."""
+    return not others(db, row) and bool(st.kv_get(db, backups.NEXT + str(row["id"]))) \
+        and all(e.get("proven") for e in backups.load(db, row))
+
+
 def copies(db, row, read_nzb, whole) -> str:
     """Why the row does not have COPIES whole uploads, or "". Each names every part of its files, has every article on every
     provider (`whole(path)`, asked now) and shares no article with the others; the others were opened before (`others`).
