@@ -107,7 +107,7 @@ class Deps:
     indexers: object
     importer: object
     reader: object
-    stat_raw: Callable
+    stat_raw: Callable  # raw NZB -> "ok"|"missing"|"unchecked": every article is on some provider
     read_nzb: Callable
     archive: Callable
     ids_of: Callable
@@ -120,6 +120,8 @@ class Deps:
     head_frac: float | None = None
     head_min_s: float = 1200.0  # TIERING_HEAD_MIN_S: a swap keeps this much play time as its head
     backup: tuple | None = None  # (NZB bytes, title) of another release: archived as the new row's backup (nzb_path2)
+    stat_both: Callable | None = None  # as stat_raw, but every article is on every provider (shortstart.gather)
+    fetched: bool = False  # set by the build: it began to download the new file, so the swap queue keeps its booking
     small: bool = False  # only the smallest part is downloaded (fully remote), or the build is refused: NOT_SMALL
     clock: Callable = time.time
     spawn: Callable = None  # spawn(fn): run the hash build; default: a daemon thread
@@ -144,6 +146,7 @@ class Deps:
 
 NOT_SMALL = "cannot start with its smallest part"  # born answers it with rc NOT_SMALL_RC; the normal head is the way then
 LOCAL_OPEN = "the local file is open; deferred"  # not a failure: the runner keeps no cooldown for it
+OVER_DAY = "bigger than the whole day's limit for new copies"
 NO_ROOM = "no room in the day's limit for new copies"  # born answers it with rc NO_ROOM_RC
 SMALL_MORE = 150 * 10 ** 6  # beside the small start: header, tail and the proofs of its copies (about 28 MB each)
 READS_SPENT = "the cap on whole-file background reads is spent; deferred"
@@ -675,12 +678,17 @@ def _choose(db, row, d: Deps, apply=True, avoid=frozenset(), only=None, late=Non
     subs_kept = _subs_kept(row, d, mine)
     taken: dict = {}
 
+    def too_big(raw, n=None):
+        return _capped(d) and not only and (n or bk.media_bytes(raw) or 0) > d.swap_day_bytes
+
     def accept(rel, raw):
         """Import the candidate and probe its first bytes beside our own: None, or why not.
         A dry run imports nothing, so it cannot probe: its pick is unproven."""
         if local and row.get("kind") == "episode" and not only and not d.donor and (limit := qualify.size_limit(row)) \
                 and (bk.media_bytes(raw) or 0) > limit:
             return OVER_LIMIT
+        if too_big(raw):
+            return OVER_DAY
         if not apply:
             return None
         title = (rel.title if rel is not None else row.get("release_name")) or "release"
@@ -768,6 +776,9 @@ def _choose(db, row, d: Deps, apply=True, avoid=frozenset(), only=None, late=Non
         if not ids or ids & own:
             continue  # no ids, or the same upload: not an alternative
         planned_ids |= ids
+        if too_big(raw, named.get(p2, {}).get("bytes")):
+            refuse(OVER_DAY, mark=False)
+            continue
         if late is not None and (n := named.get(p2, {}).get("bytes") or bk.media_bytes(raw)) \
                 and n > qualify.size_limit(row):
             late.append((n, p2))  # over the size limit: `choose` comes back to it after the live search
@@ -897,12 +908,14 @@ def prove_backup(db, row, d: Deps, path) -> dict:
         _refuse_import(db, d, res.get("job"))
 
 
+def _capped(d: Deps) -> bool:
+    """Does a new copy ask for room in the day's limit? Somebody who waits for a picture (a stream, a page open) never does."""
+    return d.swap_day_bytes is not None and d.plex_idle is not None and not d.page_open  # no plex_idle: a viewer's live switch
+
+
 def _swap_room(db, d: Deps, n, take=False) -> bool:
-    """Does a new copy of `n` bytes fit in the last 24 h's cap? `take` books it. Somebody who waits for a picture
-    (a stream, a page open) never asks."""
-    if d.swap_day_bytes is None or d.plex_idle is None or d.page_open:  # no plex_idle: a viewer's live switch
-        return True
-    return copy_room(db, n, d.swap_day_bytes, d.clock(), take)
+    """Does a new copy of `n` bytes fit in the last 24 h's cap? `take` books it."""
+    return not _capped(d) or copy_room(db, n, d.swap_day_bytes, d.clock(), take)
 
 
 def day_bytes(e) -> int:
@@ -947,10 +960,12 @@ def _defer_until(db, id, reason, d: Deps, n=0) -> None:
     st.kv_set(db, f"substitute_defer:{id}", {"until": d.clock() + DEFER_S, "reason": reason, "bytes": n})
 
 
-def _swap_size(db, row) -> int:
+def _swap_size(db, row, d: Deps) -> int:
     """What a swap will download: the new file once, whole (the start now, the rest for its hashes). That of the first backup
-    on the list, else taken to be ours."""
-    return next((n for e in bk.load(db, row) if (n := (e.get("diff") or {}).get("bytes"))), int(row.get("size") or 0))
+    on the list a day has room for, else of the smallest one, else taken to be ours."""
+    known = [n for e in bk.load(db, row) if (n := (e.get("diff") or {}).get("bytes"))]
+    return next((n for n in known if d.swap_day_bytes is None or n <= d.swap_day_bytes),
+                min(known, default=int(row.get("size") or 0)))
 
 
 def _deferred(db, id, d: Deps) -> str | None:
@@ -1273,10 +1288,6 @@ def _build(db, id, pick, d: Deps, born=None, nohash=False) -> ops.Result:
         why = mine.get("duration_s") and swapproof.compare(mine, new, d)  # ours unread: no refusal, proof (a) is asked as before
         if why:
             return fail(f"{OTHER_FILM}: {why}")
-    if not born and not _swap_room(db, d, size, take=True):
-        res = fail(READS_SPENT)
-        _defer_until(db, id, READS_SPENT, d, size)
-        return res
     nid = id if born else ops.new_id(db)
     stub = os.path.join(stub_root, f"{nid}{ext}")
     target = os.path.join(d.tierfs_mount, f"{nid}{ext}") if d.tierfs_mount else stub
@@ -1290,12 +1301,20 @@ def _build(db, id, pick, d: Deps, born=None, nohash=False) -> ops.Result:
            "nzb_path": nzb_path, "old_nzb": row.get("nzb_path"),
            "old_nzb2": row.get("nzb_path2"), "old_state": state, "old_note": row.get("restore_note"),
            "dead": dead and os.path.join(os.path.dirname(share), dead), "ts": d.clock(),
-           "watch": _watch_snapshot(d, row),
-           # what born downloads, by hand or for born_batch (the swap queue books its own)
-           "booked": lay.head_len + lay.tail_len + (SMALL_MORE if d.small else 0)
-           if pick["source"] == "born" and d.swap_day_bytes is not None else 0}
-    if rec["booked"] and not copy_room(db, rec["booked"], d.swap_day_bytes - first(db, rec["ts"]), d.clock(), take=True):
-        return fail(NO_ROOM)
+           "watch": _watch_snapshot(d, row)}
+    # booked now; `read` is what stays booked when the build is undone
+    rec["read"] = lay.head_len + lay.tail_len + (SMALL_MORE if d.small else 0)
+    if pick["source"] != "born":
+        rec["booked"] = size if _capped(d) else 0  # the start now, the rest for its hashes
+        if not _swap_room(db, d, size, take=True):
+            res = fail(READS_SPENT)
+            _defer_until(db, id, READS_SPENT, d, size)
+            return res
+    else:  # by hand or for born_batch; the swap queue has no cap here, it books its own
+        rec["booked"] = 0 if d.swap_day_bytes is None else rec["read"]
+        if rec["booked"] and not copy_room(db, rec["booked"], d.swap_day_bytes - first(db, rec["ts"]), d.clock(), take=True):
+            return fail(NO_ROOM)
+    d.fetched = True
     # the journal comes first: a crash from here on is rolled back or forward by recover_swaps
     journal_put(db, rec)
     try:
@@ -1356,14 +1375,11 @@ def _build(db, id, pick, d: Deps, born=None, nohash=False) -> ops.Result:
                 "size": size, "head_len": lay.head_len, "tail_len": lay.tail_len, "nzb_path": nzb_path, "release_name": title}
         try:
             why = shortstart.gather(db, part, d) if seams else "no cue-aligned cut"
-        except Exception as e:  # noqa: BLE001  # a search site or provider did not answer: asked again later
-            bk.forget(db, nid)
-            _rollback_prepared(db, rec, d)
-            return fail(f"the new release cannot be imported or read ({type(e).__name__}: {e})")
+        except Exception as e:  # noqa: BLE001  # no NZBs left today, or a search site or provider did not answer
+            why = f"{type(e).__name__}: {e}"
         if why:
-            bk.forget(db, nid)
             _rollback_prepared(db, rec, d)
-            return fail(f"{NOT_SMALL}: {why}")
+            return fail(why if why == LOCAL_OPEN else f"{NOT_SMALL}: {why}")
         keep2 = {"nzb_path2": bk.load(db, part)[0]["nzb"]}
     manifest = {"v": 1, "id": nid, "ext": ext, "size": size, "mtime_ns": sst.st_mtime_ns,
                 "head_len": lay.head_len, "tail_len": lay.tail_len, "stub_path": stub,
@@ -1390,6 +1406,8 @@ def _build(db, id, pick, d: Deps, born=None, nohash=False) -> ops.Result:
         # proven. The whole file is read now (L keeps serving the local copy meanwhile); a zero
         # run, a short read or a spent read budget leaves L and the local file as they were
         out: dict = {}
+        rec["read"] = size
+        journal_put(db, rec)
         if hash_build(db, nid, d, out=out) is not True:
             _rollback_prepared(db, rec, d)
             if out.get("kind") == "cap":
@@ -1554,8 +1572,10 @@ def _rollback_prepared(db, rec, d: Deps) -> None:
             _unlink_quiet(p)
     with db:
         db.execute("DELETE FROM files WHERE id=? AND lib_path IS NULL", (nid,))
-    if rec.get("booked"):
+    if rec.get("booked", 0) > rec.get("read", 0):  # only what was not downloaded is free again
         copy_unbook(db, rec["booked"], rec["ts"])
+        copy_room(db, rec["read"], float("inf"), rec["ts"], take=True)
+    bk.forget(db, nid)
     journal_drop(db, nid)
     _discard_import(db, d, rec.get("remote"))  # recovery has no build to do it; a path a row uses stays
 
@@ -2567,9 +2587,9 @@ def substitute_release(db, row, d: Deps, apply=True) -> ops.Result:
         if wait:
             return ops.Result(False, row["state"], int(row.get("step") or 0), wait)
     if apply and (row.get("state") == "whole" and d.reads is not None and not d.reads.available()
-                  or not _swap_room(db, d, _swap_size(db, row))):
+                  or not _swap_room(db, d, _swap_size(db, row, d))):
         # the whole file would be read: with a cap spent nothing is imported or fetched first
-        _defer_until(db, row["id"], READS_SPENT, d, _swap_size(db, row))
+        _defer_until(db, row["id"], READS_SPENT, d, _swap_size(db, row, d))
         return ops.Result(False, row["state"], int(row.get("step") or 0), READS_SPENT)
     if apply and row.get("state") == "whole" and row.get("lib_path") and d.open_holders is not None:
         # a local file someone is reading is never swapped (build checks again before and after

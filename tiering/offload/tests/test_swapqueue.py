@@ -25,6 +25,8 @@ class Stop:
 class Live:
     """Answers per movie id; `swapped` movies show the new offloaded row."""
 
+    fetched = False
+
     def __init__(self):
         self.tags, self.sizes, self.watch, self.shared_why = {}, {}, set(), {}
         self.dry_rc, self.run_rcs, self.refused_now, self.swapped = {}, [], False, set()
@@ -587,7 +589,7 @@ def test_the_real_live_against_fake_services(tmp_path, monkeypatch):
     monkeypatch.setattr(born_batch, "_fetch", lambda url, guid=None: b"nzb")
     assert L.fetch(got[0]) == b"nzb"
     seen = []
-    monkeypatch.setattr(wiring, "substitute_deps", lambda cfg: NS())
+    monkeypatch.setattr(wiring, "substitute_deps", lambda cfg: NS(fetched=False))
     monkeypatch.setattr(born, "reject", lambda raw: None)
 
     from offload import nntp_stat as _ns  # the copy the queue itself uses
@@ -599,6 +601,7 @@ def test_the_real_live_against_fake_services(tmp_path, monkeypatch):
         if "--dry-run" in args:
             born.log.info("dry run: rejected: articles unchecked")
             return 1
+        deps.fetched = True  # the build sets it
         return 0
     monkeypatch.setattr(born, "main", main)
     args, rc = L.dry(0, m, {**got[0], "quality": {}}, b"nzb")
@@ -606,7 +609,7 @@ def test_the_real_live_against_fake_services(tmp_path, monkeypatch):
     assert seen[0][1].swap_day_bytes is None and seen[0][1].plex_idle is None and seen[0][1].notify == "notify"
     L.drop(args)
     assert not os.path.exists(args[1]) and not os.path.exists(args[-1])
-    assert L.run(0, args, row) == 0 and seen[1][1].plex_idle() is True
+    assert L.run(0, args, row) == 0 and seen[1][1].plex_idle() is True and L.fetched is True
     assert lanes == ["later", "now"]  # a check serves a swap later; the swap itself asks in the offloads' lane
     st.log_event(db, "r1", "substitute_failed", {"why": "it cannot be rebuilt"})
     assert L.refused("r1", time.time()) is True and L.refused("r2", time.time()) is False
@@ -645,6 +648,15 @@ def test_a_refusal_marks_the_movie_and_is_not_counted(w):
     w.drain(q)
     assert len(w.live.runs) == 3 and q.halt["streak"] == [] and not q.halt["halted"] and w.alerts == []
     assert {r["state"] for r in q.recs.values()} == {"no"} and w.booked() == 0  # given back: nothing was downloaded
+
+
+@pytest.mark.parametrize("rc", ["later", "unread", 5])
+def test_an_import_that_had_begun_to_download_stays_booked(w, rc):
+    w.plan["movies"] = w.plan["movies"][:1]
+    w.write()
+    w.live.run_rcs, w.live.fetched = [rc], True
+    w.drain(w.queue())
+    assert w.live.runs and w.booked() == 30 * GB * len(w.live.runs)  # a second try downloads again
 
 
 def test_a_deferral_is_later_again_without_a_try_or_bytes(w):

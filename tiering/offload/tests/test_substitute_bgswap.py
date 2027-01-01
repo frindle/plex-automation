@@ -148,6 +148,34 @@ def test_the_days_bytes_hold_back_an_offloaded_files_new_copy_unless_its_page_wa
         assert w.st.kv_get(w.db, "swap_bytes") == [[w.t[0], len(TS.DATA)]]
 
 
+@pytest.mark.parametrize("case", ["a viewer came", "killed", "not proven", "killed while it was read whole"])
+def test_a_swap_that_is_undone_keeps_booked_what_it_downloaded(tmp_path, monkeypatch, case):
+    whole = case in ("not proven", "killed while it was read whole")  # a local file's copy is read whole before the swap
+    w = (local_world if whole else TS.world)(tmp_path, monkeypatch)
+    n = len(TS.DATA)
+    w.deps.swap_day_bytes, w.deps.plex_idle = n, lambda: case != "a viewer came" or not w.reader.reads
+
+    def boom(*a, **k):
+        raise KeyboardInterrupt
+    if case == "killed":
+        monkeypatch.setattr(w.sub, "fetch_seams", boom)
+    if whole:
+        monkeypatch.setattr(w.sub, "hash_build", boom if "killed" in case else lambda *a, **k: False)
+    booked = lambda: [x for _, x in w.st.kv_get(w.db, "swap_bytes")]  # noqa: E731
+    if "killed" in case:
+        with pytest.raises(KeyboardInterrupt):
+            w.sub.substitute_release(w.db, w.row, w.deps)
+        assert booked() == [n]
+        rec, = w.sub.journal_all(w.db).values()
+        assert w.sub.recover_swaps(w.db, w.deps)["back"] == 1
+    else:
+        recs, put = [], w.sub.journal_put
+        monkeypatch.setattr(w.sub, "journal_put", lambda db, rec: (recs.append(rec), put(db, rec)))
+        assert not w.sub.substitute_release(w.db, w.row, w.deps).ok
+        rec = recs[-1]
+    assert booked() == [rec["read"]] and (rec["read"] == n if whole else 0 < rec["read"] < n)
+
+
 @pytest.mark.parametrize("said", ["less", "more"])
 def test_a_swap_asks_for_room_for_the_backup_not_for_our_file(tmp_path, monkeypatch, said):
     """A backup known to be too big is not imported; one that turns out bigger is noted with its real size."""

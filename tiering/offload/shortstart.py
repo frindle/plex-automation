@@ -71,7 +71,7 @@ def gather(db, row, d) -> str:
     from contextlib import nullcontext
 
     from .qualify import Fit, source_resolution
-    from .substitute import prove_backup
+    from .substitute import LOCAL_OPEN, prove_backup
     ix, now = d.indexers, d.clock()
     had = backups.grabbed(db, now)
     g0, most = getattr(ix, "grabs", 0), min(backups.NIGHT_GRABS, int(backups.day_budget(ix)[0] * backups.FILL_SHARE))
@@ -80,7 +80,7 @@ def gather(db, row, d) -> str:
         return had + getattr(ix, "grabs", 0) - g0
 
     def whole(raw):
-        return {"ok": True, "missing": False}.get(d.stat_raw(raw))
+        return {"ok": True, "missing": False}.get(d.stat_both(raw))
     if spent() >= most:
         raise OSError("the day's NZB downloads are used up")
     try:
@@ -94,6 +94,8 @@ def gather(db, row, d) -> str:
         for c in sc.get("candidates") or []])
     for e in backups.load(db, row):
         if len(others(db, row)) < COPIES - 1:
+            if d.plex_idle is not None and not d.plex_idle():
+                return LOCAL_OPEN  # somebody pressed play on the old file, whose lock the swap holds
             backups.set_proof(db, row, e["nzb"], prove_backup(db, row, d, e["nzb"]), now=now)
     why = copies(db, row, d.read_nzb, lambda p: whole(d.read_nzb(p)))
     if why and sc.get("unsure"):

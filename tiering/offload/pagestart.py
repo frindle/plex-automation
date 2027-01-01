@@ -73,9 +73,11 @@ class Store:
                     except Exception as x:  # noqa: BLE001  # the next copy, or once more
                         log.debug("page start of %s: %s", id[:8], type(x).__name__)
                         continue
-                    wrong += 1
                     if pending and not ops._right(data, want):  # real zeros, or an article that is gone: its CRC32 says
                         data = ops._from_articles(reader, p, off, size)
+                        if data is None:
+                            continue  # it cannot tell: no wrong chunk
+                    wrong += 1
                     if ops._right(data, want):
                         self._put(e, k, data)
                         return

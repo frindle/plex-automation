@@ -232,8 +232,12 @@ def substitute_deps(cfg, env=None, short_lived=False, live=False):
             return qualify.stat_sample(raw, providers, c.archive, {})
         return qualify.stat_nzb_bytes(raw, providers, c.archive, dead)
 
+    def on_each(path):
+        return {"total": 1, "missing": 0 if c.stat_primary.whole_on_each(path) else 1}
+
     return sub.Deps(
         indexers=c.indexers, importer=c.importer, reader=c.reader, stat_raw=stat_raw,
+        stat_both=lambda raw: qualify.stat_nzb_bytes(raw, [("each", on_each)], c.archive, {}),
         read_nzb=ops._read_restore_nzb,
         archive=lambda raw, title: nz.archive_nzb(raw, c.archive, title),
         ids_of=nz.nzb_segment_ids, score=qualify.score_restore,

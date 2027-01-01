@@ -127,6 +127,40 @@ def _sized(gb):
             '</segments></file></nzb>').encode()
 
 
+@pytest.mark.parametrize("asks", [True, False])
+def test_a_backup_over_the_whole_days_limit_is_passed_over_unless_a_viewer_waits(tmp_path, monkeypatch, asks):
+    w = over_world(tmp_path, monkeypatch, found=None, idle=asks)
+    w.nzbs["fit.nzb"], w.stat[b"f1,f2"] = b"f1,f2", "ok"
+    w.st.kv_set(w.db, "backups:aaaaaaaaaaaaaaaa", {"list": [
+        {"nzb": p, "hash": None, "seen": None, "proven": None, "diff": {"bytes": n}}
+        for p, n in (("plan.nzb", 120 * GB), ("fit.nzb", 30 * GB))]})
+    w.deps.swap_day_bytes = 100 * GB
+    assert w.sub._swap_size(w.db, w.row, w.deps) == 30 * GB  # the first one a day has room for
+    res = w.sub.choose(w.db, w.row, w.deps)
+    assert res["ok"] and res["path"] == ("fit.nzb" if asks else "plan.nzb")
+    assert [x["why"] for x in res["rejected"]] == ([w.sub.OVER_DAY] if asks else []) and not w.sub.bad_releases(w.db, w.row["id"])
+    assert w.sub.choose(w.db, w.row, w.deps, only="plan.nzb")["ok"]  # one named backup: its proof, no swap
+    w.deps.swap_day_bytes = 20 * GB
+    assert w.sub._swap_size(w.db, w.row, w.deps) == 30 * GB  # none fits: the smallest
+
+
+@pytest.mark.parametrize("gb", [101, 99])
+def test_a_search_result_over_the_whole_days_limit_is_not_imported(tmp_path, monkeypatch, gb):
+    w = over_world(tmp_path, monkeypatch, bytes_=120 * GB, found=None)
+    w.deps.swap_day_bytes, w.deps.probe, w.stat[_sized(gb)] = 100 * GB, lambda head: {}, "ok"
+    for f in ("same_cut", "class_kept"):
+        monkeypatch.setattr(w.sub, f, lambda *a, **k: None)
+
+    def score(row, indexers, own, stop_at=1, verify=None, fit=None, max_gone=None):
+        no = fit.accept(None, _sized(gb))
+        return {"candidate": None if no else {"title": "New", "nzb": _sized(gb), "resolution": 2160}, "note": no}
+    w.deps.score, w.deps.fit = score, q.Fit
+    w.deps.ids_of = lambda raw: frozenset({"u"}) if raw.startswith(b"<") else frozenset(raw.decode().split(","))
+    res = w.sub.choose(w.db, w.row, w.deps)
+    assert res["ok"] is (gb == 99) and len(w.importer.calls) == (gb == 99)
+    assert gb == 99 or w.sub.OVER_DAY in res["reason"]
+
+
 def test_a_worse_backup_never_replaces_a_file_but_a_waiting_viewer_gets_it(tmp_path, monkeypatch):
     for idle in (True, False):
         (sub := tmp_path / str(idle)).mkdir()

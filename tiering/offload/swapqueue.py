@@ -57,6 +57,7 @@ def norm(s) -> str:
 class Live:
     """The service's real questions; built when a plan first has movies. Tests put a fake in its place."""
     ARGS = ("--movie-id", "--radarr")
+    fetched = False  # the last import began to download
 
     def __init__(self, cfg, db):
         from . import notify, paths, register, runner
@@ -210,12 +211,13 @@ class Live:
         class H(logging.Handler):
             def emit(self, rec):
                 seen.append(rec.getMessage())
-        h, old = H(), born.log.level
+        h, old, d = H(), born.log.level, self.deps(i, row)
         born.log.addHandler(h)
         born.log.setLevel(logging.INFO)
         try:
-            rc = born.main(args, deps=self.deps(i, row), radarrs=self.radarrs)
+            rc = born.main(args, deps=d, radarrs=self.radarrs)
         finally:
+            self.fetched = d.fetched
             born.log.removeHandler(h)
             born.log.setLevel(old)
         if rc != 1:
@@ -393,8 +395,10 @@ class Queue:
         return bool(fits)
 
     def unbook(self, t0, n) -> None:
+        """Give a booking back, unless the download had begun."""
         from .substitute import copy_unbook
-        copy_unbook(self.db, n, t0)
+        if not self.live.fetched:
+            copy_unbook(self.db, n, t0)
 
     def search(self, force) -> bool:
         """Spend one of the day's searches; False when they are used up (a swap's re-check is never blocked)."""
@@ -593,7 +597,7 @@ class Queue:
                 rc = L.run(i, args + more, row)
             except Exception as x:  # noqa: BLE001  # the type only
                 rc = type(x).__name__
-            if rc == "later":  # later again: no try, and nothing downloaded to count
+            if rc == "later":  # later again: no try
                 self.unbook(t0, need)
                 self.put(key, tries=tries - 1, tried=0, q=None, why="deferred: the file is open, or Plex or AltMount did not answer")
                 return None

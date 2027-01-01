@@ -1198,12 +1198,19 @@ def load_deps(cfg: Config, short_lived: bool = False) -> Deps:
     begin = pagestart.Store(os.path.join(os.path.dirname(os.path.abspath(cfg.db)), "page-start")) \
         if not short_lived else None
 
+    def articles(row):
+        return _Articles(reader, {row.get("remote_path"): row.get("nzb_path"), **dict(twins(row))},
+                         int(row.get("size") or 0), ops._read_restore_nzb)
+
     def page_start(row, play_ms, stop):
         begin.sweep()
         if row is None:
             return None
-        dead = _test_dead(row["id"])
-        return begin.fetch(row, _ZeroRanges(reader, dead) if dead else reader, cfg.manifests, play_ms, stop)
+        dead, arts = _test_dead(row["id"]), articles(row)
+        try:
+            return begin.fetch(row, _ZeroRanges(arts, dead) if dead else arts, cfg.manifests, play_ms, stop)
+        finally:
+            arts.close()
 
     def promote(db, row, apply, want=None, urgent=None, pause=None, stop=None):
         if apply:
@@ -1217,9 +1224,7 @@ def load_deps(cfg: Config, short_lived: bool = False) -> Deps:
         if dead:
             log.warning("promote %s: TEST, %d stretch(es) read as gone (%s)", row["id"], len(dead),
                         os.environ.get("TIERING_TEST_DEAD_FILE") or TEST_DEAD_FILE)
-        arts = _Articles(reader, {row.get("remote_path"): row.get("nzb_path"), **dict(twins(row))},
-                         int(row.get("size") or 0), ops._read_restore_nzb)
-        arts = _Paced(arts, urgent)
+        arts = _Paced(articles(row), urgent)
         arts = pagestart.Reader(arts, begin, row["id"]) if begin is not None else arts
         rd = _HeldCopy(arts, row, urgent) if _test_holdcopy(row["id"]) else arts
         rd = _ZeroRanges(rd, dead) if dead else rd  # `dead` stays for this promote, also when the entry goes meanwhile

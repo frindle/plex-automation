@@ -566,7 +566,7 @@ def test_the_second_listing_is_saved_only_for_a_quiet_movie_and_a_usable_release
 def test_a_short_start_that_is_off_at_the_import_is_no_failed_try(monkeypatch):
     from offload import born, swapqueue
     L = object.__new__(swapqueue.Live)
-    L.radarrs, L.deps = [], lambda i, row: None
+    L.radarrs, L.deps = [], lambda i, row: types.SimpleNamespace(fetched=False)
     monkeypatch.setattr(born, "main", lambda a, **kw: born.log.info("%s: watched", born.NOT_SHORT) or 1)
     assert L.run(0, [], None) == "later"
     monkeypatch.setattr(born, "main", lambda a, **kw: 1)

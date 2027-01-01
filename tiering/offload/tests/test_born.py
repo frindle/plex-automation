@@ -874,6 +874,8 @@ def _small(tmp_path, monkeypatch, others=3, **sc):
     w.raw = TU.nzb_of(("m.mkv", ["o1", "o2"], half))
     up = [TU.nzb_of(("m.mkv", [f"u{k}", f"v{k}"], half)) for k in range(others)]
     w.stat.update(dict.fromkeys([w.raw, *up], "ok"))
+    w.up, w.both = up, {}  # both: what a provider that lacks an article of it makes of an upload
+    w.deps.stat_both = lambda raw: w.both.get(raw, "ok")
     w.store, w.proved, w.indexers = {}, [], type("Ix", (), {"grabs": 7})()
     w.deps.archive = lambda raw, title: w.store.setdefault(f"/arch/{len(w.store)}", raw) and list(w.store)[-1]
     w.deps.read_nzb = lambda p: w.store[p]
@@ -918,11 +920,12 @@ def test_an_import_with_three_whole_copies_downloads_only_its_smallest_part(tmp_
 
 @pytest.mark.parametrize("case", ["two copies", "one is not whole", "no search", "no grabs left", "no index", "a hole"])
 def test_without_three_whole_copies_an_import_does_not_start_small(tmp_path, monkeypatch, case):
-    """`NOT_SMALL`: born's caller takes today's head. A site that gave no answer is asked again later instead."""
+    """`NOT_SMALL`: born's caller takes today's head, also when a site gave no answer or the day's NZBs are used up. What was
+    downloaded stays booked."""
     from offload import backups, substitute
     w = _small(tmp_path, monkeypatch, others=1 if case != "one is not whole" else 2, **({"unsure": True} if case == "no search" else {}))
     if case == "one is not whole":
-        w.stat[list(w.stat)[-1]] = "missing"
+        w.both[w.up[-1]] = "missing"  # one provider has it all: not enough
     if case == "no grabs left":
         w.st.kv_set(w.db, backups.GRABBED, [w.deps.clock(), backups.NIGHT_GRABS])
     if case == "no index":
@@ -930,15 +933,37 @@ def test_without_three_whole_copies_an_import_does_not_start_small(tmp_path, mon
     if case == "a hole":
         w.reader.files[REMOTE] = bytes(len(w.reader.files[REMOTE]))
     r = run(w)
-    assert not r.ok and (substitute.NOT_SMALL in r.reason) is (case not in ("no search", "no grabs left", "a hole"))
+    assert not r.ok and (substitute.NOT_SMALL in r.reason) is (case != "a hole")
     nothing_left(w)
-    assert not w.st.kv_get(w.db, "swap_bytes")  # the room is free again
+    booked = [n for _, n in w.st.kv_get(w.db, "swap_bytes") or []]
+    assert booked == [] if case in ("no index", "a hole") else booked[0] > substitute.SMALL_MORE  # those two end before it
     assert w.db.execute("SELECT count(*) FROM files").fetchone()[0] == 1
     assert not w.db.execute("SELECT count(*) FROM kv WHERE key LIKE 'backups:%' AND key!='backups:aaaaaaaaaaaaaaaa'").fetchone()[0]
 
 
+def test_a_viewer_who_comes_ends_the_proofs_of_a_small_start(tmp_path, monkeypatch):
+    """The swap holds the old row's lock: it ends before the next proof, as a deferral, not as a release without copies."""
+    from offload import substitute
+    w = _small(tmp_path, monkeypatch)
+    w.deps.plex_idle = lambda: not w.proved
+    r = run(w)
+    assert r.reason == substitute.LOCAL_OPEN and len(w.proved) == 1
+    nothing_left(w)
+
+
+def test_a_kill_during_the_proofs_leaves_no_record_of_the_copies(tmp_path, monkeypatch):
+    from offload import substitute
+    w = _small(tmp_path, monkeypatch)
+    monkeypatch.setattr(substitute, "prove_backup", lambda *a: (_ for _ in ()).throw(KeyboardInterrupt()))
+    with pytest.raises(KeyboardInterrupt):
+        run(w)
+    left = lambda: w.db.execute("SELECT count(*) FROM kv WHERE key LIKE 'backups:%'").fetchone()[0]  # noqa: E731
+    n = left()
+    assert substitute.recover_swaps(w.db, w.deps)["back"] == 1 and left() == n - 1
+
+
 @pytest.mark.parametrize("case", ["imported", "fails", "killed", "a spent day", "a lost film waits", "ends wait", "the queue's"])
-def test_a_new_copy_is_booked_before_its_download_and_given_back_when_it_fails(tmp_path, monkeypatch, case):
+def test_a_new_copy_is_booked_before_its_download_and_stays_booked_when_it_fails(tmp_path, monkeypatch, case):
     from offload import substitute
     w = born_world(tmp_path, monkeypatch)
     cap, now = 10 ** 9, w.deps.clock()
@@ -960,6 +985,7 @@ def test_a_new_copy_is_booked_before_its_download_and_given_back_when_it_fails(t
             raise OSError("gone")
         return real(*a)
     monkeypatch.setattr(substitute, "_write_region", write)
+    assert not w.deps.fetched
     if case == "killed":
         with pytest.raises(KeyboardInterrupt):
             run(w)
@@ -967,10 +993,11 @@ def test_a_new_copy_is_booked_before_its_download_and_given_back_when_it_fails(t
     else:
         r = run(w)
         assert r.ok is (case in ("imported", "the queue's"))
+    assert w.deps.fetched is bool(seen)
     if case == "imported":
         assert seen[0] == booked() == [_new(w)["head_len"] + _new(w)["tail_len"]]
     elif case in ("fails", "killed"):
-        assert seen[0] and booked() == []
+        assert seen[0] and booked() == seen[0]
     elif case == "the queue's":
         assert seen and booked() == []
     else:

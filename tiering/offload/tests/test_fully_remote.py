@@ -258,10 +258,59 @@ def test_a_new_copy_without_a_chunk_list_is_fetched_ahead_too(page):
     e.store._drop(ID)
     hurt = bytearray(e.data)
     hurt[base + cs:base + cs + 2 * sub.ZERO_RUN] = bytes(2 * sub.ZERO_RUN)
-    zeros = Remote(own=bytes(hurt))
-    assert e.fetch(zeros) == base + cs and e.store.get(ID, base + cs, 10) is None
-    zeros.read_articles = lambda p, off, n: ops.Checked(hurt[off:off + n])  # the zeros are the film's own
-    assert e.fetch(zeros) is None and e.store.get(ID, base + cs, 10) == bytes(10)
+    assert e.fetch(Remote(own=bytes(hurt))) is None and e.store.get(ID, base + cs, 10) is None
+
+
+@pytest.mark.parametrize("case", ["the film's own", "an article is gone", "cannot tell"])
+def test_an_opened_page_tells_long_zeros_by_their_articles(page, srv, monkeypatch, case):
+    """The page start and the reader as load_deps wires them."""
+    import json
+    import types
+    from tiering.offload import altmount, wiring
+    e = page
+    base, cs = e.man["head_len"], e.man["chunk_size"]
+    with open(ops.manifest_path(str(e.root / "manifests"), ID), "w") as f:
+        json.dump({**{k: v for k, v in e.man.items() if k != "chunks_b3"}, "pending": True}, f)
+    data = bytearray(e.data)
+    data[base + cs:base + cs + 2 * sub.ZERO_RUN] = bytes(2 * sub.ZERO_RUN)
+    ids = [f"m{k}" for k in range(64)]
+    part = TU.post(srv, bytes(data), ids)
+    if case == "an article is gone":
+        del srv.bodies[ids[(base + cs) // part]]
+    monkeypatch.setattr(ops, "_read_restore_nzb", lambda p: TU.nzb_of(("a.mkv (1/64)", ids, part)))
+    rd = Remote(own=bytes(data))
+    monkeypatch.setattr(altmount, "WebDavReader", lambda *a, **k: rd)
+    monkeypatch.setattr(nntp_stat.ProviderCfg, "from_env", classmethod(
+        lambda cls, n, env=None: srv.cfg() if n == "primary" and case != "cannot tell" else None))
+    for f in ("qualify_from_env", "weekly_from_env", "check"):
+        monkeypatch.setattr(wiring, f, lambda env=None: None)
+    monkeypatch.setattr(wiring, "clients", lambda env=None: types.SimpleNamespace())
+    deps = runner.load_deps(runner.Config(db=str(e.root / "t.db"), manifests=str(e.root / "manifests"),
+                                          gate_path_map=[("/a", "/b")]))
+    row = {**st.get(e.db, ID), "remote_path": "own", "nzb_path": "own.nzb"}
+    assert deps.page_start(row, SH.PLAY_MS, lambda: False) == (base + cs if case == "an article is gone" else None)
+    asked = len(rd.asked)
+    deps.page_start(row, SH.PLAY_MS, lambda: False)
+    assert (len(rd.asked) == asked) is (case == "the film's own")  # all of it is there
+
+
+@pytest.mark.parametrize("case, both", [("whole", "ok"), ("one lacks an article", "missing"), ("one is away", "unchecked")])
+def test_a_copy_of_a_film_that_comes_in_small_is_whole_on_every_provider(srv, monkeypatch, tmp_path, case, both):
+    import types
+    from tiering.offload import wiring
+    ids, other = [f"m{k}" for k in range(4)], TU.FakeNntp([])
+    try:
+        srv.ids, other.ids = set(ids), set(ids) - ({ids[2]} if case == "one lacks an article" else set())
+        check = nntp_stat.Checker(srv.cfg(), other.cfg())
+        if case == "one is away":
+            other.close()
+        monkeypatch.setattr(wiring, "clients", lambda env: types.SimpleNamespace(
+            stat_secondary=None, stat_primary=check, archive=str(tmp_path), indexers=None, importer=None, reader=None))
+        d = wiring.substitute_deps(types.SimpleNamespace(manifests="/m", tierfs_mount="/t", path_map=None), env={})
+        raw = TU.nzb_of(("a.mkv (1/4)", ids, 10))
+        assert d.stat_raw(raw) == "ok" and d.stat_both(raw) == both
+    finally:
+        other.close()
 
 
 @pytest.mark.parametrize("twin", [None, "twin"])
