@@ -43,14 +43,22 @@ def test_no_cues_is_0_and_unreadable_is_none(tmp_path):
     assert sx.cue_gap(str(tmp_path / "missing.mkv"), 0) is None
 
 
+def test_keys_without_cues_or_without_an_index(tmp_path):
+    p = str(tmp_path / "a.mkv")
+    make_mkv(p, cues=False)
+    assert sx.cue_keys(p, 0, 4096, os.path.getsize(p)) == {"cue_gap": 0, "cue_next": ""}
+    assert sx.cue_keys(str(tmp_path / "missing.mkv"), 0, 4096, 9999) == {}
+
+
 def test_offload_manifest_carries_the_key_when_known(tmp_path, monkeypatch):
     if not _punch_supported():
         pytest.skip("no PUNCH_HOLE")
     monkeypatch.setattr(ops, "_sleep", lambda s: None)
-    monkeypatch.setattr(sx, "cue_gap", lambda stub, head_len: 1234)
+    monkeypatch.setattr(sx, "cue_keys", lambda stub, head, chunk, end: {"cue_gap": 1234, "cue_next": "AQI="})
     e = Env(tmp_path)
     assert e.offload().ok
-    assert json.load(open(e.manifest))["cue_gap"] == 1234
+    man = json.load(open(e.manifest))
+    assert (man["cue_gap"], man["cue_next"]) == (1234, "AQI=")
     e.db.close()
 
 
@@ -68,7 +76,7 @@ class Backfill:
     def __init__(self, tmp_path, monkeypatch, **cfg):
         self.dir = tmp_path
         self.gaps = {}
-        monkeypatch.setattr(sx, "cue_gap", lambda stub, head_len: self.gaps.get(stub, 5))
+        monkeypatch.setattr(sx, "cue_keys", lambda stub, head, chunk, end: {"cue_gap": self.gaps.get(stub, 5), "cue_next": "AQI="})
         self.me = SimpleNamespace(cfg=SimpleNamespace(cue_gap_backfill=True, apply=True,
                                                       manifests=str(tmp_path), **cfg),
                                   cue_gap_unknown=set(), mu=threading.Lock(),
@@ -76,7 +84,8 @@ class Backfill:
         self.rows = []
 
     def add(self, id, state="offloaded", **man):
-        ops.write_manifest(str(self.dir), {"v": 1, "id": id, "stub_path": f"/s/{id}", "head_len": 1, **man})
+        ops.write_manifest(str(self.dir), {"v": 1, "id": id, "stub_path": f"/s/{id}", "head_len": 1, "tail_len": 1, "size": 99,
+                                             "chunk_size": 8, **man})
         self.rows.append({"id": id, "state": state})
 
     def run(self):
@@ -91,8 +100,10 @@ def test_backfill_writes_only_offloaded_settled_manifests_missing_the_key(tmp_pa
     b.add("a")
     b.add("w", state="whole")
     b.add("p", pending=True)
-    b.add("k", cue_gap=9)
+    b.add("k", cue_gap=9, cue_next="")
+    b.add("o", cue_gap=9)  # from before cue_next
     b.run()
+    assert b.man("o")["cue_next"] == b.man("a")["cue_next"] == "AQI="
     assert b.man("a")["cue_gap"] == 5 and b.man("a")["head_len"] == 1
     assert "cue_gap" not in b.man("w") and "cue_gap" not in b.man("p") and b.man("k")["cue_gap"] == 9
 
@@ -100,19 +111,19 @@ def test_backfill_writes_only_offloaded_settled_manifests_missing_the_key(tmp_pa
 def test_backfill_remembers_unknown_and_skips_a_manifest_changed_meanwhile(tmp_path, monkeypatch):
     b = Backfill(tmp_path, monkeypatch)
     calls = []
-    real = sx.cue_gap
+    real = sx.cue_keys
 
-    def gap(stub, head_len):
+    def gap(stub, *a):
         calls.append(stub)
         if stub == "/s/u":
-            return None
+            return {}
         if stub == "/s/c" and "sha256" not in b.man("c"):  # the manifest is rewritten while the stub is read
             ops.write_manifest(str(tmp_path), {**b.man("c"), "sha256": "new"})
-        return real(stub, head_len)
+        return real(stub, *a)
 
     b.add("u")
     b.add("c")
-    monkeypatch.setattr(sx, "cue_gap", gap)
+    monkeypatch.setattr(sx, "cue_keys", gap)
     b.run()
     assert "cue_gap" not in b.man("u") and "cue_gap" not in b.man("c") and b.me.cue_gap_unknown == {"u"}
     b.run()
@@ -145,7 +156,7 @@ def test_backfill_opens_a_manifest_with_nothing_to_add_once(tmp_path, monkeypatc
     # the backfill runs at every pass over every offloaded row: one that has its gap, or is pending,
     # is not opened and parsed again until the file changes
     b = Backfill(tmp_path, monkeypatch)
-    b.add("k", cue_gap=9)
+    b.add("k", cue_gap=9, cue_next="")
     b.add("p", pending=True)
     b.run()
     opened = []
@@ -153,7 +164,7 @@ def test_backfill_opens_a_manifest_with_nothing_to_add_once(tmp_path, monkeypatc
     monkeypatch.setattr(json, "load", lambda f: (opened.append(f.name), real(f))[1])
     b.run()
     assert opened == []
-    ops.write_manifest(str(tmp_path), {"v": 1, "id": "p", "stub_path": "/s/p", "head_len": 1})  # settled since
+    ops.write_manifest(str(tmp_path), {k: v for k, v in b.man("p").items() if k != "pending"})  # settled since
     b.run()
     assert b.man("p")["cue_gap"] == 5 and b.man("k")["cue_gap"] == 9
 

@@ -41,6 +41,9 @@ type Manifest struct {
 	// before it, so it rewrites chunks before the lost one: a remote-first read waits until the
 	// remote has verified that far ahead, as the fill does before it lists a chunk.
 	CueGap *int64 `json:"cue_gap,omitempty"`
+	// CueNext says the same per chunk of the middle: how many chunks after it must be verified, through the
+	// one with the next video cue. CueGap is the file's longest distance, which most reads need not wait for.
+	CueNext []byte `json:"cue_next,omitempty"`
 	// Short: the head is only about five minutes of play, so the middle is asked for sooner (maybeWant).
 	Short bool `json:"short,omitempty"`
 	// Small: the head is the container's header and a few MB (a fully remote file), see pageOnly.

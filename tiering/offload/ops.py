@@ -1599,9 +1599,7 @@ def _offload(db, row, stub_root, manifest_dir, tierfs_mount, apply, open_check,
             "head_b3": cur["head_b3"], "tail_b3": cur["tail_b3"],
             "chunk_size": CHUNK_SIZE, "chunks_b3": blake3.blake3(chunks_blob).hexdigest(),
         }
-        gap = stitch.cue_gap(stub, head_len)
-        if gap is not None:  # unknown: tierfs keeps its default lookahead
-            man["cue_gap"] = gap
+        man.update(stitch.cue_keys(stub, head_len, CHUNK_SIZE, size - tail_len))
         man.update(short_mark(row.get("play_ms"), size, head_len))
         write_manifest(manifest_dir, man)
         _point("offload.manifest_written")
@@ -1960,11 +1958,12 @@ def _shorten(db, id, manifest_dir, play_ms, head_min_s, ok, apply, open_check, h
     facts = {"head_len": short, "head_b3": head_b3, "punch_lo": lo2, "dev": s.st_dev, "ino": s.st_ino,
              "seams_b3": seams_b3(stub, size, short, tail, lo2, hi)}
     mfacts = {"head_len": short, "head_b3": head_b3, "chunks_b3": blake3.blake3(new).hexdigest(),
-              "cue_gap": stitch.cue_gap(stub, short),
+              "cue_gap": None, "cue_next": None, **stitch.cue_keys(stub, short, man["chunk_size"], size - tail),
               **(short_mark(play_ms, size, short) if head_min_s else {"small": True, "short": False})}
     if mfacts["cue_gap"] is None:  # the middle is longer now, so the old gap says nothing; tierfs keeps its default lookahead
-        man.pop("cue_gap", None)
-        del mfacts["cue_gap"]
+        for x in ("cue_gap", "cue_next"):
+            man.pop(x, None)
+            del mfacts[x]
     j = {"k": k, "row": {x: row[x] for x in facts}, "man": {x: man.get(x) for x in mfacts}}
 
     def soon(done, poll=0.2):  # a play that starts now waits for this row's lock: nothing is waited for then

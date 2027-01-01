@@ -315,6 +315,42 @@ func TestRemoteFirstOffWhenTheCuesAreTooFarApart(t *testing.T) {
 	}
 }
 
+// cue_next: each chunk's own distance to the next video cue, in place of the file's longest one.
+func TestRemoteFirstHoldsOnlyToTheNextCueWhenTheManifestHasThem(t *testing.T) {
+	w := wSetup(t)
+	w.s.cfg.PlayerWaits = false
+	w.m.CueNext = bytes.Repeat([]byte{1}, int((w.m.MidEnd()-w.m.HeadLen+w.m.ChunkSize-1)/w.m.ChunkSize))
+	w.m.CueNext[8] = 255          // its next cue is too far away
+	w.setCueGap(t, cueAheadMax+1) // one long scene somewhere else in the file
+	h := w.open(t)
+	off := w.m.HeadLen + 4*w.m.ChunkSize
+	w.rs.zeroLo.Store(off + 2*w.m.ChunkSize)
+	w.rs.zeroHi.Store(off + 3*w.m.ChunkSize)
+	w.rs.zeroTimes.Store(1000)
+	b, errno := w.readAs(ctxPid(playerPid), h, off+100, 4096)
+	if errno != 0 || !bytes.Equal(b, w.data[off+100:off+100+4096]) {
+		t.Fatalf("errno %v", errno)
+	}
+	if w.s.m.RemoteFirst.Load() != 1 || w.s.m.WaitReads.Load() != 0 {
+		t.Errorf("remote-first %d, waits %d", w.s.m.RemoteFirst.Load(), w.s.m.WaitReads.Load())
+	}
+	h.badRemote.Store(off + 2*w.m.ChunkSize)
+	if _, ok := h.cueThrough(off+w.m.ChunkSize, off+w.m.ChunkSize+1); ok {
+		t.Error("a read whose lookahead holds the bad chunk would be served")
+	}
+	far := w.m.HeadLen + 8*w.m.ChunkSize
+	if _, ok := h.cueThrough(far, far+1); ok {
+		t.Error("a read with its next cue too far away would be served remote-first")
+	}
+	h.badRemote.Store(-1)
+	if end, ok := h.cueThrough(off, off+1); !ok || end != off+2*w.m.ChunkSize {
+		t.Errorf("held through %d, want %d", end-off, 2*w.m.ChunkSize)
+	}
+	if end, ok := h.cueThrough(w.m.MidEnd()-1, w.m.MidEnd()); !ok || end != w.m.MidEnd() {
+		t.Errorf("the last chunk is held past the middle: %d", end-w.m.MidEnd())
+	}
+}
+
 func TestManifestRejectsANegativeCueGap(t *testing.T) {
 	m := buildManifest(100<<20, "/s/"+testID+".mkv")
 	m.ChunksB3 = string(bytes.Repeat([]byte("a"), 64))

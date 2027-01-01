@@ -5778,7 +5778,7 @@ class Runner:
                     pass
 
     def _cue_gap_backfill(self, rows):
-        """Manifests written before cue_gap existed get it: at most CUE_GAP_BATCH per pass, only
+        """Manifests written before cue_gap and cue_next existed get them: at most CUE_GAP_BATCH per pass, only
         offloaded rows with a settled (not pending) manifest. A manifest that changed while the stub
         was read, or whose row is being promoted, is left for the next pass. A row whose gap cannot
         be told is not tried again until the process restarts."""
@@ -5801,11 +5801,11 @@ class Runner:
                 before = os.stat(mpath).st_mtime_ns
                 with open(mpath) as f:
                     man = json.load(f)
-                if "cue_gap" in man or man.get("pending") or not man.get("stub_path"):
+                if "cue_next" in man or man.get("pending") or not man.get("stub_path"):
                     seen[r["id"]] = key
                     continue
-                gap = stitch.cue_gap(man["stub_path"], int(man.get("head_len") or 0))
-                if gap is None:
+                keys = stitch.cue_keys(man["stub_path"], int(man.get("head_len") or 0), man["chunk_size"], man["size"] - man["tail_len"])
+                if not keys:
                     self.cue_gap_unknown.add(r["id"])
                     skipped += 1
                     continue
@@ -5820,7 +5820,7 @@ class Runner:
                         again = json.load(f)
                     if os.stat(mpath).st_mtime_ns != before or again != man:
                         continue
-                    man["cue_gap"] = gap
+                    man.update(keys)
                     ops.write_manifest(cfg.manifests, man)
                     done += 1
                 finally:
