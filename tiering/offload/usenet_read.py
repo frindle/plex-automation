@@ -51,6 +51,10 @@ class Permanent(CannotTell):
     """An article that is there but damaged, or an upload whose layout no later try will change."""
 
 
+class Damaged(Permanent):
+    """An article that came whole but is not what was posted: a wrong CRC32 or length."""
+
+
 class NoConnection(CannotTell):
     """No provider connection came free in time: busy, not a verdict, and not remembered."""
 
@@ -113,12 +117,12 @@ def ydecode(lines: list[bytes]) -> tuple[dict, bytes]:
         size = int(begin["size"])
         b, e = (int(part["begin"]), int(part["end"])) if part else (1, size)
         if e - b + 1 != len(out) or ("size" in end and int(end["size"]) != len(out)):
-            raise Permanent("part length")
+            raise Damaged("part length")
         crc = end.get("pcrc32") or (end.get("crc32") if part is None else None)
         if crc is None:
             raise Permanent("no part crc")
         if zlib.crc32(out) != int(crc, 16):
-            raise Permanent("part crc")
+            raise Damaged("part crc")
     except (KeyError, ValueError, TypeError):
         raise Permanent("bad yEnc header") from None
     return {"size": size, "begin": b, "end": e}, bytes(out)

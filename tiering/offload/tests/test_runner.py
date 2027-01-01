@@ -268,6 +268,23 @@ def test_a_row_that_was_never_hashed_is_fetched_for_a_viewer_only(tmp_path, monk
     assert w.ops("promote") == ["p"]
 
 
+def test_a_promote_that_could_not_settle_a_chunk_is_no_failure_and_not_asked_again_in_the_same_play(tmp_path, monkeypatch):
+    from offload import ops
+    assert runner.UNDECIDED == ops.REASON_UNDECIDED
+    w = World(tmp_path, monkeypatch)
+    w.row("p", 1, w.movie(1), "offloaded")
+    (tmp_path / "p.json").write_text('{"pending": true}')
+    w.promote_result["p"] = Res(False, "offloaded", reason=runner.UNDECIDED)
+    w.sessions = [{"ratingKey": "1"}]
+    for _ in range(4):
+        w.run()
+        w.clock.t += 1800
+    assert w.ops("promote") == ["p"] and not w.runner.fails and not w.runner.retry_after
+    w.clock.t += runner.HASH_GAVE_UP_RETRY
+    w.run()
+    assert w.ops("promote") == ["p", "p"]
+
+
 def test_promote_concurrency_cap(tmp_path, monkeypatch):
     w = World(tmp_path, monkeypatch, promote_concurrency=2)
     w.delay = 0.05

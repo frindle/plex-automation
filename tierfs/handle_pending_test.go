@@ -7,6 +7,8 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"os"
+	"path/filepath"
 	"sync"
 	"syscall"
 	"testing"
@@ -147,6 +149,20 @@ func TestHandlePendingStreamTakesWhatAPromoteBrought(t *testing.T) {
 	}
 }
 
+// promoteRuns holds the lock a running promote has on the manifest; its end is a promote that was killed.
+func (w *wEnv) promoteRuns(t *testing.T) (end func()) {
+	t.Helper()
+	f, err := os.Open(filepath.Join(w.mdir, w.m.ID+".json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { f.Close() })
+	return func() { f.Close() }
+}
+
 // lostEnv: a handle on a pending manifest whose remote answers zeros in [lo, hi), for good.
 func lostEnv(t *testing.T, lo, hi int64) (*wEnv, *handle) {
 	w := wSetup(t)
@@ -174,7 +190,8 @@ func TestHandlePendingLostChunkWaitsForThePromote(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			w, h := lostEnv(t, c.lo, c.hi)
-			w.promoteChunk(t, w.m.HeadLen) // the promote runs
+			w.promoteRuns(t)
+			w.promoteChunk(t, w.m.HeadLen)
 			if name == "its first bytes" { // the stream came by the chunk before
 				if _, errno := w.readAs(ctxPid(streamPid), h, at-2*w.m.ChunkSize, 4096); errno != 0 {
 					t.Fatal(errno)
@@ -199,6 +216,52 @@ func TestHandlePendingLostChunkWithoutAPromoteIsServed(t *testing.T) {
 	b, errno := w.readAs(ctxPid(streamPid), h, m.HeadLen+100, 4096)
 	if errno != 0 || !bytes.Equal(b, make([]byte, 4096)) {
 		t.Fatalf("errno %v", errno)
+	}
+}
+
+// A killed promote leaves its fill file behind: the lost chunk is served at once, as before there was a promote for
+// such rows, also to a read that was waiting when it died. What the fill lists still comes from the stub.
+func TestHandlePendingLostChunkOfAKilledPromoteIsServedAtOnce(t *testing.T) {
+	m := wSetup(t).m
+	lost := m.HeadLen + 2*m.ChunkSize
+	for _, waiting := range []bool{false, true} {
+		w, h := lostEnv(t, lost, lost+m.ChunkSize)
+		w.s.cfg.FillStall = 10 * time.Second
+		end := w.promoteRuns(t)
+		w.promoteChunk(t, m.HeadLen)
+		began, limit := time.Now(), time.Second
+		if waiting {
+			limit = 2 * time.Second
+			time.AfterFunc(time.Second, end)
+		} else {
+			end()
+		}
+		b, errno := w.readAs(ctxPid(streamPid), h, lost+100, 4096)
+		if d := time.Since(began); errno != 0 || !bytes.Equal(b, make([]byte, 4096)) || d > limit {
+			t.Errorf("waiting %v: errno %v after %v", waiting, errno, d)
+		}
+		if len(w.wants(t)) == 0 {
+			t.Errorf("waiting %v: no want for a new promote", waiting)
+		}
+		local := w.s.m.BytesLocal.Load()
+		if _, errno := w.readAs(ctxPid(streamPid), h, m.HeadLen+100, 4096); errno != 0 || w.s.m.BytesLocal.Load() != local+4096 {
+			t.Errorf("waiting %v: a listed chunk did not come from the stub, errno %v", waiting, errno)
+		}
+	}
+}
+
+// A promote that lives but lists nothing for the whole wait limit ends in the remote's bytes, not in an error.
+func TestHandlePendingLostChunkIsServedAtTheWaitLimit(t *testing.T) {
+	m := wSetup(t).m
+	for _, stall := range []time.Duration{300 * time.Millisecond, time.Hour} { // below the limit, and off
+		w, h := lostEnv(t, m.HeadLen, m.HeadLen+m.ChunkSize)
+		w.s.cfg.WaitTimeout, w.s.cfg.FillStall = 2*time.Second, stall
+		w.promoteRuns(t)
+		w.fillLine(t, "wait")
+		b, errno := w.readAs(ctxPid(streamPid), h, m.HeadLen+100, 4096)
+		if errno != 0 || !bytes.Equal(b, make([]byte, 4096)) {
+			t.Errorf("stall %v: errno %v", stall, errno)
+		}
 	}
 }
 

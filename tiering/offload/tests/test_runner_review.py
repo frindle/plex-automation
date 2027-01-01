@@ -668,6 +668,12 @@ def test_f26_resume_hashes_skips_a_row_not_linked_yet(w):
     w.runner.join()
     assert started == []
     w.state.rows["n"]["lib_path"] = w.movie(2)
+    fill = os.path.join(w.cfg.manifests, "n.fill")
+    open(fill, "w").close()  # a promote read the middle already and could not settle a chunk of it
+    w.runner._resume_hashes()
+    w.runner.join()
+    assert started == []
+    os.unlink(fill)
     w.runner._resume_hashes()
     w.runner.join()
     assert started == ["n"]
