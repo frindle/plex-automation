@@ -233,6 +233,9 @@ func (h *handle) readPlayerMid(ctx context.Context, p []byte, off int64) (bool, 
 					}
 					return true, err
 				}
+				if errors.Is(err, errFillFailed) && h.m.Pending {
+					return true, h.readMid(ctx, p, off, false) // given up: the remote is the only copy, as with no promote
+				}
 				if errors.Is(err, errRetryRemote) {
 					if h.readMid(h.sure(ctx), p, off, false) == nil {
 						return true, nil

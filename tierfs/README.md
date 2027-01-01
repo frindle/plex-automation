@@ -95,6 +95,7 @@ it never waits for a promote and never asks for one.
   `tierfs_pending_zero_runs_total` counts them. Beside a running promote a player
   does not get such a chunk, or one whose edge cuts a zero run, from the remote:
   the read waits for the promote, which tells a lost segment from real zeros.
+  Once that promote has failed (a `failed` line), the remote serves the row again.
 
 ## Settings (environment variables)
 
