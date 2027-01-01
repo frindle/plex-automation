@@ -56,6 +56,10 @@ type chunkCheck struct {
 // (AltMount zero-fills what it cannot fetch).
 const zeroRun = 128 << 10
 
+// edgeZeros is how many zero bytes at a chunk's edge are taken as a lost segment's when the bytes beyond
+// the edge are not in the stream.
+const edgeZeros = 16
+
 // hasZeroRun reports whether b holds zeroRun or more zero bytes in a row.
 func hasZeroRun(b []byte) bool {
 	run := 0
@@ -69,6 +73,17 @@ func hasZeroRun(b []byte) bool {
 		}
 	}
 	return false
+}
+
+// zeroEnds counts the zero bytes b starts and ends with.
+func zeroEnds(b []byte) (lead, trail int) {
+	for lead < len(b) && b[lead] == 0 {
+		lead++
+	}
+	for trail < len(b) && b[len(b)-1-trail] == 0 {
+		trail++
+	}
+	return lead, trail
 }
 
 // alignDown moves off to the start of the chunk that contains it.
@@ -217,9 +232,11 @@ func (r *Remote) Close() {
 }
 
 type chunk struct {
-	off int64
-	buf *[]byte
-	n   int
+	off  int64
+	buf  *[]byte
+	n    int
+	lost bool // pending manifest: a zero run touches it that may be a lost segment (readAt, noZerosKey)
+	open bool // pending manifest: it ends in zeros, and the chunk after it is not here yet
 }
 
 // stream is one sequential remote read: a single HTTP range request kept
@@ -477,6 +494,7 @@ func (s *stream) run() {
 		<-s.r.sem
 	}()
 
+	prevTrail := -1 // pending manifest: the zeros the chunk before ended in, -1 with none before
 	var body io.ReadCloser
 	var cancelReq context.CancelFunc
 	closeBody := func() {
@@ -589,6 +607,7 @@ func (s *stream) run() {
 			continue
 		}
 		zeroDead(s.dead, end, (*bp)[:n])
+		lost := false
 		if s.ck != nil && s.ck.pending {
 			if hasZeroRun((*bp)[:n]) {
 				// No hash to check against yet. A zero run may be a segment the provider
@@ -602,6 +621,7 @@ func (s *stream) run() {
 					continue
 				}
 				s.r.m.PendingZeroRuns.Add(1)
+				lost = true
 			}
 		} else if s.ck != nil {
 			k := (end - s.ck.base) / s.ck.size
@@ -620,7 +640,20 @@ func (s *stream) run() {
 		failStart, backoff = time.Time{}, 250*time.Millisecond
 		s.failing.Store(false)
 		s.mu.Lock()
-		s.chunks = append(s.chunks, chunk{off: end, buf: bp, n: n})
+		open := false
+		if s.ck != nil && s.ck.pending { // the edge of two chunks may cut a segment
+			lead, trail := zeroEnds((*bp)[:n])
+			cut := lead > 0 && prevTrail+lead >= zeroRun
+			if len(s.chunks) > 0 {
+				prev := &s.chunks[len(s.chunks)-1]
+				prev.lost, prev.open = prev.lost || cut, false
+			}
+			last := end+int64(n) >= s.limit
+			lost = lost || cut || prevTrail < 0 && lead >= edgeZeros || last && trail >= edgeZeros
+			open = trail > 0 && !last
+			prevTrail = trail
+		}
+		s.chunks = append(s.chunks, chunk{off: end, buf: bp, n: n, lost: lost, open: open})
 		s.end += int64(n)
 		s.mu.Unlock()
 		notify(s.dataSig)
@@ -632,11 +665,16 @@ func (s *stream) run() {
 // (int64) is where the remote must be verified up to before the read is served (handle.cueThrough).
 type remoteFirstKey struct{}
 
+// noZerosKey marks the context of a read that fails on a chunk of a pending manifest that may hold a lost
+// segment's zeros, as every remote-first read does: a promote tells it and brings the bytes (handle.sure).
+type noZerosKey struct{}
+
 // readAt fills p with the bytes at [off, off+len(p)), waiting for the
 // producer as needed. It never returns partial data: it is all of p or an
 // error. errOutOfWindow means off is behind the retained data.
 func (s *stream) readAt(ctx context.Context, p []byte, off int64) error {
 	through, quick := ctx.Value(remoteFirstKey{}).(int64)
+	sure := quick || ctx.Value(noZerosKey{}) != nil
 	s.touch()
 	if s.attached.CompareAndSwap(false, true) {
 		notify(s.attachSig)
@@ -646,6 +684,7 @@ func (s *stream) readAt(ctx context.Context, p []byte, off int64) error {
 	if through > upto {
 		upto = min(through, s.limit)
 	}
+	here := upto // in the stream before p is served
 	stall := s.r.cfg.Window + 2*time.Second
 	timer := time.NewTimer(stall)
 	defer timer.Stop()
@@ -660,10 +699,26 @@ func (s *stream) readAt(ctx context.Context, p []byte, off int64) error {
 		if need > s.maxPos {
 			s.maxPos = need
 		}
-		if upto > s.want {
-			s.want = upto
+		if here > s.want {
+			s.want = here
 		}
-		if s.end >= upto {
+		if s.end >= here {
+			more := false
+			for _, c := range s.chunks {
+				if !sure || c.off >= upto || c.off+int64(c.n) <= off {
+					continue
+				}
+				if c.lost {
+					s.mu.Unlock()
+					return &badChunkError{Offset: c.off}
+				}
+				more = more || c.open
+			}
+			if more { // only the next chunk tells whether its last zeros are a lost segment's
+				here = s.end + 1
+				s.mu.Unlock()
+				continue
+			}
 			s.copyOut(p, off)
 			s.trim()
 			s.mu.Unlock()

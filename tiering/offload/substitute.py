@@ -115,6 +115,7 @@ class Deps:
     mount_wait: float = 30.0
     head_frac: float | None = None
     head_min_s: float = 1200.0  # TIERING_HEAD_MIN_S: a swap keeps this much play time as its head
+    backup: tuple | None = None  # (NZB bytes, title) of another release: archived as the new row's backup (nzb_path2)
     clock: Callable = time.time
     spawn: Callable = None  # spawn(fn): run the hash build; default: a daemon thread
     cooldown_s: float = SEARCH_COOLDOWN_S
@@ -1077,6 +1078,7 @@ def _build(db, id, pick, d: Deps, born=None, nohash=False) -> ops.Result:
     title = pick["title"] or row.get("release_name") or "release"
     st.log_event(db, id, "substitute_start", {"source": pick["source"], "title": title})
     nzb_path = pick["path"] or d.archive(pick["nzb"], title)
+    keep2 = {"nzb_path2": d.archive(*d.backup)} if d.backup else {}
     try:
         remote = pick.get("remote")
         if not remote:
@@ -1089,6 +1091,8 @@ def _build(db, id, pick, d: Deps, born=None, nohash=False) -> ops.Result:
                               else ops.head_share(pms, d.head_min_s))
     except Exception as e:  # noqa: BLE001  # import, size, layout, remote faults
         return fail(f"the new release cannot be imported or read ({type(e).__name__}: {e})")
+    if d.backup and not pms:  # the day's booking counts a head of minutes, not a fifth of the file
+        return fail("the play time is unknown: a short start cannot be sized")
     ext = os.path.splitext(remote)[1]
     if (born or nohash) and ext.lower() != ".mkv":
         return fail(f"the imported file is {ext or 'unnamed'}, not .mkv")
@@ -1223,6 +1227,7 @@ def _build(db, id, pick, d: Deps, born=None, nohash=False) -> ops.Result:
     gap = _sx.cue_gap(stub, lay.head_len)
     if gap is not None:  # unknown: tierfs keeps its default lookahead
         manifest["cue_gap"] = gap
+    manifest.update(ops.short_mark(pms, size, lay.head_len))
     if born or nohash:
         manifest["born"] = True  # the runner leaves its hash build to TIERING_BORN_HASH
     ops.write_manifest(d.manifest_dir, manifest)
@@ -1234,7 +1239,7 @@ def _build(db, id, pick, d: Deps, born=None, nohash=False) -> ops.Result:
                    "tail_len": lay.tail_len, "head_b3": manifest["head_b3"],
                    "tail_b3": manifest["tail_b3"], "dev": sst.st_dev, "ino": sst.st_ino,
                    "nzb_path": nzb_path, "release_name": title, "state": "offloaded", "step": 0,
-                   **keep})
+                   **keep, **keep2})
     if d.tierfs_mount and not ops._wait_for(lambda: ops._mount_serves(target, size), d.mount_wait):
         _rollback_prepared(db, rec, d)
         return fail("tierfs did not serve the new entry in time")
@@ -1908,10 +1913,10 @@ def _undo_complete(db, rec, d: Deps) -> str | None:
     st.log_event(db, old_id, "substitute_undone", {"substitute": nid})
     st.log_event(db, nid, "substitute_undone", {"restored": old_id})
     # a file with a rebuilt stretch goes back on the follow-up the swap ended (exact repair, plex-sps.list)
-    was = next((e["detail"].get("was") for e in reversed(st.events(db, old_id)) if e["kind"] == "stitched"), None)
-    if was and (st.get(db, old_id) or {}).get("sha256") != was:
+    ev = next((e["detail"] for e in reversed(st.events(db, old_id)) if e["kind"] == "stitched"), None)
+    if ev and (st.get(db, old_id) or {}).get("sha256") != ev.get("was"):
         st.kv_update(db, "stitched_pending",
-                     lambda cur: {**(cur or {}), str(old_id): {"was": was, "since": time.time()}}, {})
+                     lambda cur: {**(cur or {}), str(old_id): {"was": ev.get("was"), "since": time.time()}}, {})
     _del(db, UNDO_KEY, nid)
     _del(db, PLEX_KEY, nid)
     if watch:  # settle_plex looks the restored name up and puts the state on the row that is back

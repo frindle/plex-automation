@@ -107,9 +107,15 @@ func (h *handle) sendWant(off int64, force bool) {
 }
 
 // maybeWant is the player pre-warm: once a read reaches the last quarter of
-// the head, ask for the start of the middle.
+// the head, ask for the start of the middle. A short head is 300 s: there the
+// first quarter is enough, so a rebuild has 225 s left to show its first
+// picture; a page that is only opened reads less than that.
 func (h *handle) maybeWant(readEnd int64) {
-	if readEnd < h.m.HeadLen*3/4 {
+	at := h.m.HeadLen * 3 / 4
+	if h.m.Short {
+		at = h.m.HeadLen / 4
+	}
+	if readEnd < at {
 		return
 	}
 	h.wantNow()
@@ -221,10 +227,14 @@ func (h *handle) readPlayerMid(ctx context.Context, p []byte, off int64) (bool, 
 				// errNoData: the manifest is gone, the range has a hole, nothing fills it and the file
 				// held is not L. The remote is checked chunk by chunk, so it serves the bytes or fails.
 				if errors.Is(err, errFillStalled) || errors.Is(err, errNoData) {
-					return true, h.readMid(ctx, p, off, false)
+					err := h.readMid(h.sure(ctx), p, off, false)
+					if bc := (*badChunkError)(nil); h.m.Pending && errors.As(err, &bc) {
+						continue // the promote has it to settle: waited for like any chunk the remote lost (patient)
+					}
+					return true, err
 				}
 				if errors.Is(err, errRetryRemote) {
-					if h.readMid(ctx, p, off, false) == nil {
+					if h.readMid(h.sure(ctx), p, off, false) == nil {
 						return true, nil
 					}
 					if lp := h.fill.lastProgress(); lp.After(began) {
@@ -267,6 +277,16 @@ func (h *handle) readPlayerMid(ctx context.Context, p []byte, off int64) (bool, 
 		h.srv.m.WaitFailed.Add(1)
 		return false, errNoData
 	}
+}
+
+// sure is the context of a remote read beside a promote. A pending manifest has no sums, so the zeros of a
+// lost segment look like the file's: such a chunk is left to the promote, which reads its articles. With no
+// promote, or a paused one, they are served, as the remote is the only copy.
+func (h *handle) sure(ctx context.Context) context.Context {
+	if !h.m.Pending || !h.fillFileExists() || h.srv.runnerPaused() {
+		return ctx
+	}
+	return context.WithValue(ctx, noZerosKey{}, true)
 }
 
 // testHookStubReplaced runs between finding the stub replaced and acting on it (tests only):

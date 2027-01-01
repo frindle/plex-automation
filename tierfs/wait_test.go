@@ -281,6 +281,25 @@ func TestWaitInterruptedRequestStopsWaiting(t *testing.T) {
 	}
 }
 
+// A short head is over in five minutes: a quarter of it is enough to ask for the middle.
+func TestShortHeadWantsAtAQuarter(t *testing.T) {
+	w := wSetup(t)
+	w.m.Short = true
+	writeManifest(t, w.mdir, w.m)
+	w.s.Reload()
+	h := w.open(t)
+	before := w.m.HeadLen/4 - 4096
+	if _, errno := w.readAs(ctxPid(playerPid), h, before-4096, 4096); errno != 0 || len(w.wants(t)) != 0 {
+		t.Fatalf("before a quarter of the head: errno %v, wants %v", errno, w.wants(t))
+	}
+	if _, errno := w.readAs(ctxPid(playerPid), h, before, 8192); errno != 0 {
+		t.Fatal(errno)
+	}
+	if got := w.wants(t); len(got) != 1 || got[0] != w.m.HeadLen {
+		t.Fatalf("wants = %v, want [%d]", got, w.m.HeadLen)
+	}
+}
+
 func TestWaitPrewarmWantAtHeadLen(t *testing.T) {
 	w := wSetup(t)
 	h := w.open(t)

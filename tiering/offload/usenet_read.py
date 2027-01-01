@@ -63,6 +63,10 @@ class ArticleMissing(CannotTell):
     """An article of the range is not on the provider; the posted file itself was found."""
 
 
+class Checked(bytes):
+    """Bytes with their own proof: every article of them passed its CRC32, its size and its place in the file."""
+
+
 def _kv(line: bytes) -> dict:
     """``=ybegin part=1 total=9 line=128 size=123 name=a b.mkv`` -> {"part": "1", ...}.
     ``name`` is last and may hold spaces, so it is cut off first."""
@@ -620,7 +624,7 @@ class UsenetFile:
                 out += data[lo:hi]
             if len(out) != n:
                 raise CannotTell("range")
-            return bytes(out)
+            return bytes(out) if lenient else Checked(out)
         except NntpUnavailable as e:
             # not remembered in `failed`: the hold in `down` keeps from knocking and ends by itself, so a
             # reader that lives as long as a promote answers again after a short outage

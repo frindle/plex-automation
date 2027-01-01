@@ -540,10 +540,101 @@ def covers_subs(stub, id, sha256, n: int) -> bool:
     except (OSError, TypeError, ValueError, AttributeError, struct.error):
         return False
 
+
+def _header(f):
+    """(magic, header, where the records begin) of a kept file."""
+    mg = f.read(len(MAGIC))
+    (n,) = struct.unpack(">I", f.read(4))
+    hd = json.loads(f.read(n))
+    if mg not in (MAGIC, KEEP_MAGIC, AHASH_MAGIC, HDRM_MAGIC) or not isinstance(hd, dict) or not {"lo", "hi"} <= hd.keys():
+        raise ValueError("not a kept file")
+    return mg, hd, f.tell()
+
+
+def low_taps(stub, id, lo: int, end: int) -> dict:
+    """{kept file: tap} for the files beside `stub` that were kept from `end` on and must begin at `lo`: a shorter
+    head (ops.shorten) has [lo, end) punched too. Fed with that range and committed, a tap leaves <file>.low for join."""
+    from . import mp4stitch
+    out = {}
+    try:
+        for p in (path_for(stub, id), ahash_path(stub, id), hdrm_path(stub, id)):
+            if not os.path.exists(p):  # nothing kept at the offload: a rebuild goes without it, as before
+                continue
+            with open(p, "rb") as f:
+                mg, hd, _ = _header(f)
+            if hd["lo"] <= lo:  # an earlier try got this far
+                continue
+            if hd["lo"] != end:
+                raise ValueError("a kept file begins at %d, not at the cut" % hd["lo"])
+            tracks = {int(k): v for k, v in (hd.get("tracks") or {}).items()}
+            if mg == KEEP_MAGIC:
+                out[p] = KeepTap(lo, end, mp4stitch.keep_spans(stub, lo, end), p + ".low",
+                                 mp4stitch.audio_spans(stub, lo, end))
+            elif mg == HDRM_MAGIC and mp4stitch.is_mp4(stub):
+                out[p] = Mp4HdrTap(lo, end, *mp4stitch.hdr_samples(stub, lo, end), p + ".low")
+            else:
+                out[p] = {MAGIC: Tap, AHASH_MAGIC: HashTap, HDRM_MAGIC: HdrTap}[mg](lo, end, tracks, p + ".low")
+    except BaseException:
+        for t in out.values():
+            t.close()
+        raise
+    return out
+
+
+def join(path: str, lo: int, sha256: str) -> None:
+    """Put the records of <path>.low (low_taps) in front of `path`'s own, in one rename. The file then covers more
+    than before, so it is right for the old cut and for the new one."""
+    with open(path, "rb") as f, open(path + ".tmp", "wb") as out:
+        mg, hd, at = _header(f)
+        f.seek(0)
+        was, h = blake3.blake3(f.read(at)), blake3.blake3()
+
+        def w(b):
+            out.write(b)
+            h.update(b)
+
+        def copy(src, until, seen=None):
+            while (n := min(1 << 20, until - src.tell())) > 0:
+                b = src.read(n)
+                if not b:
+                    raise ValueError("truncated")
+                w(b)
+                if seen is not None:
+                    seen.update(b)
+        hdr = json.dumps({**hd, "lo": lo}).encode()
+        w(mg + struct.pack(">I", len(hdr)) + hdr)
+        if os.path.exists(path + ".low"):  # none: no HDR10+ or Dolby Vision in the range
+            with open(path + ".low", "rb") as g:
+                _header(g)
+                copy(g, os.fstat(g.fileno()).st_size - 64)
+        copy(f, os.fstat(f.fileno()).st_size - 64, was)
+        sha = f.read(32)
+        was.update(sha)
+        if f.read() != was.digest() or sha.hex() != sha256:
+            raise ValueError("the kept file is damaged or another file's")
+        w(sha)
+        out.write(h.digest())
+        out.flush()
+        os.fsync(out.fileno())
+    os.replace(path + ".tmp", path)
+    fd = os.open(os.path.dirname(path) or ".", os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    _unlink(path + ".low")
+
+
+def _unlink(p) -> None:
+    try:
+        os.unlink(p)
+    except FileNotFoundError:
+        pass
+
+
 def remove(stub, id) -> None:
-    for p in (path_for(stub, id), path_for(stub, id) + ".tmp", ahash_path(stub, id), ahash_path(stub, id) + ".tmp",
-              hdrm_path(stub, id), hdrm_path(stub, id) + ".tmp", sx.cues_path(stub), sx.cues_path(stub) + ".tmp"):
-        try:
-            os.unlink(p)
-        except FileNotFoundError:
-            pass
+    for p in (path_for(stub, id), ahash_path(stub, id), hdrm_path(stub, id)):
+        for x in ("", ".tmp", ".low", ".low.tmp"):
+            _unlink(p + x)
+    for x in ("", ".tmp"):
+        _unlink(sx.cues_path(stub) + x)

@@ -60,6 +60,10 @@ services:
       # offloads at once, at most one per array disk; only one while the server's load is above its core count
       TIERING_DEMOTE_CONCURRENCY: "${TIERING_DEMOTE_CONCURRENCY:-1}"
       TIERING_DEMOTE_PER_DISK: "${TIERING_DEMOTE_PER_DISK:-1}"
+      # Seconds of play kept locally for a movie nobody watched for 182 days that has a backup release (300; 0 = off),
+      # and how many offloaded movies a night are cut down to it
+      TIERING_SHORT_START_S: "${TIERING_SHORT_START_S:-0}"
+      TIERING_SHORT_PER_NIGHT: "${TIERING_SHORT_PER_NIGHT:-10}"
       # 1: besides the TIERING_ONLY_PATHS list, files of a class whose tests all passed
       TIERING_CLASS_OFFLOAD: "${TIERING_CLASS_OFFLOAD:-0}"
       # Whole-file remote reads per rolling 20 h; background ones (qualify, monthly sample,

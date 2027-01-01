@@ -271,7 +271,8 @@ def _rebuild(usenet, raw, stub, size, holes, digests, start, chunk_size, read_l)
                     buf[x - o:y - o] = b[f_lo + x - l_lo - a:f_lo + y - l_lo - a]
     out = {}
     for o, buf in chunks.items():
-        if digests is not None and blake3.blake3(bytes(buf)).digest() != digests[(o - start) // chunk_size]:
+        want = digests and digests[(o - start) // chunk_size]  # None: no chunk list yet, the slices' MD5 above is the proof
+        if want and blake3.blake3(bytes(buf)).digest() != want:
             raise RepairFailed("chunk_b3", lost=len(lost))
         out[o] = bytes(buf)
     return out, {"lost": len(lost), "capacity": capacity, "blocks": len(blocks),

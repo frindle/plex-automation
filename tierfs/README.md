@@ -66,8 +66,9 @@ it never waits for a promote and never asks for one.
 - The first read of an unlisted offset writes a `want` event, and a far seek writes a new
   one. A Plex transcoder's first read of the file, wherever it is, writes one for the
   start of the middle, so the promote starts when play is pressed. A listed
-  player (`TIERFS_PLAYER_COMMS`) writes it only once a read is 75% of the way
-  through the head. The promote fetches from the newest want.
+  player (`TIERFS_PLAYER_COMMS`) and the Plex server itself write it only once a read
+  is 75% of the way through the head, or a quarter of the way through a head of about
+  five minutes (`short` in the manifest). The promote fetches from the newest want.
 - `failed <offset>` in the fill file gives EIO at once. `TIERFS_WAIT_S` is a
   no-progress timeout: the read gets EIO only when the fill file has not grown
   for that long. An interrupted request stops waiting.
@@ -89,9 +90,11 @@ it never waits for a promote and never asks for one.
   The same goes for a player that has waited `TIERFS_NOFILL_S` with no fill file
   at all (no promote started), and, at once, while `TIERFS_RUNNER_PAUSE_FILE` exists
   (checked at most once a second; the want still goes out for a runner that resumes).
-- A pending manifest has no chunk hashes, so a chunk that is all zeros is
-  fetched once more and then served (real media can hold a long zero run);
-  `tierfs_pending_zero_runs_total` counts them.
+- A pending manifest has no chunk hashes, so a chunk with a long zero run is
+  fetched once more and then served (real media can hold one);
+  `tierfs_pending_zero_runs_total` counts them. Beside a running promote a player
+  does not get such a chunk, or one whose edge cuts a zero run, from the remote:
+  the read waits for the promote, which tells a lost segment from real zeros.
 
 ## Settings (environment variables)
 
@@ -103,7 +106,7 @@ it never waits for a promote and never asks for one.
 | `TIERFS_REMOTE_BASE` | required | Base URL, for example `http://altmount:8080`. The manifest's `remote_path` is appended. |
 | `TIERFS_REMOTE_USER`, `TIERFS_REMOTE_PASS` | none | Basic auth. Never logged. |
 | `TIERFS_EVENTS` | off | JSONL events file. Rotates at 64 MiB, keeps 3 old files. |
-| `TIERFS_HTTP` | `127.0.0.1:9109` | `/healthz` and `/metrics`. Must be a localhost address. |
+| `TIERFS_HTTP` | `127.0.0.1:9109` | `/healthz`, `/metrics` and `/head?name=<id><ext>` (the `head_len` loaded for that entry). Must be a localhost address. |
 | `TIERFS_READAHEAD` | `32MiB` | Read-ahead per stream. Accepts `K`, `M`, `G`, `KiB`, `MiB`, `GiB`. |
 | `TIERFS_MAX_STREAMS` | `16` | Open remote streams, all handles together. Each stream buffers up to `TIERFS_READAHEAD` (32 MiB) plus 8 MiB kept behind the reader, so plan for about 40 MiB of RAM per stream, 640 MiB at the default 16. |
 | `TIERFS_SLOT_WAIT` | `20s` | How long a read waits for a free stream slot. After that it gets EIO and a `{"ev":"slot_timeout","id":...}` event. |
@@ -111,7 +114,7 @@ it never waits for a promote and never asks for one.
 | `TIERFS_POLL` | `5s` | How often manifests are rescanned. `SIGHUP` rescans at once. |
 | `TIERFS_BACKGROUND_COMMS` | `Plex Media Scan,watch-align` | Comma list of process names (`comm`, 15 characters) whose reads, and their children's, keep the remote stream. `watch-align` is the webhook's ffmpeg matching an old and a new copy's sound before an upgrade (see the main README, Watch hold). Every other reader is read from the remote too, unless it is a stream or a listed player. |
 | `TIERFS_STREAM_COMMS` | `Plex Media Server,Plex Transcoder,Plex DLNA Server` | Comma list of process names (`comm`, 15 characters) that are Plex streams: their first read of an offloaded file asks for the promote at once (the server itself: near the end of the head, because opening an item's page makes it read the header). A Plex Transcoder running an analysis job stays background. Unset or empty: the default. |
-| `TIERFS_PLAYER_COMMS` | none | Comma list of process names (`comm`, 15 characters) of other players that wait for the promote and ask for it once a read is 75% of the way through the head. Only the process that opens the file counts: a client that reads the library over SMB or NFS shows up as `smbd` or `nfsd`, and listing those would make every file copy over the share a promote, so list a name only when the player runs on this host. A reader that is not listed here, as a stream or as background reads the middle from the remote and never starts a promote. The trade-off: an unlisted reader gets the scanner's remote path. It has no twin fallback, it gets EIO when the first copy is gone or bad, and it takes remote stream slots (`TIERFS_MAX_STREAMS`) and bandwidth that Plex scans use. |
+| `TIERFS_PLAYER_COMMS` | none | Comma list of process names (`comm`, 15 characters) of other players that wait for the promote and ask for it once a read is 75% of the way through the head (a quarter of a short one). Only the process that opens the file counts: a client that reads the library over SMB or NFS shows up as `smbd` or `nfsd`, and listing those would make every file copy over the share a promote, so list a name only when the player runs on this host. A reader that is not listed here, as a stream or as background reads the middle from the remote and never starts a promote. The trade-off: an unlisted reader gets the scanner's remote path. It has no twin fallback, it gets EIO when the first copy is gone or bad, and it takes remote stream slots (`TIERFS_MAX_STREAMS`) and bandwidth that Plex scans use. |
 | `TIERFS_BG_BYTES_PER_DAY` | no cap | Remote bytes the background readers (the scanner and Plex's analysis jobs: preview thumbnails, intro and credit detection, loudness, deep analysis, chapter thumbnails, and Optimize, which writes under a `Plex Versions` folder) and the unlisted readers (subtitle sync, backup tools, an arr's ffprobe) may fetch from the provider per UTC day. It counts what the remote sent, pre-warm included, not what the reader got. When it is spent, a file one of them is already reading is read to its end; on every file opened after that, middle reads fail at once with EIO, open no remote stream and write no want, so a library-wide Analyze cannot move terabytes from the provider. Head and tail reads are local and keep working, except for Plex's deep check (`--analyze-deeply`): it is refused from the first byte, because it saves the place of a read error as the film's length. Plex streams (a download or sync conversion is a stream), listed players and `watch-align` are never refused. The overshoot is the rest of the files being read at that moment. `0`: no remote reads for them at all. The count is kept across restarts in `TIERFS_BG_BUDGET_FILE`. See `tierfs_bg_budget_left_bytes` and `tierfs_bg_budget_refused_total`. |
 | `TIERFS_BG_BUDGET_FILE` | `bg_budget.json` in `TIERFS_MANIFESTS` | Where the day's count is kept, as `{"day": "YYYY-MM-DD", "spent_bytes": n, "limit_bytes": n}` (UTC). A file of an earlier day counts as zero; one that cannot be read counts as spent. The runner's separate `bg_reads` counter (whole-file reads it starts) is a different budget and is not merged with this one. |
 | `TIERFS_FILL_STALL_S` | `10` | Seconds a player waits on a promote whose fill file makes no progress before the read comes from the remote instead (a runner that is down, or in a crash loop). The want stays out for a runner that comes back. Must be shorter than `TIERFS_WAIT_S` to apply. See `tierfs_fill_stalls_total`. |

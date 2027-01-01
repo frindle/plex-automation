@@ -143,11 +143,11 @@ func TestDownloadsAndStreamTogether(t *testing.T) {
 	}
 }
 
-// A live-switch row (m.Pending, substitutes in place) is read by every non-background
-// reader as a remote read: there is no promote to wait for, so a download of such a row
-// is served from the remote, with the same bytes. This pins that known behaviour.
+// A row that was never hashed (m.Pending) is served from the remote until its promote has the
+// bytes, and the read asks for that promote like one of a hashed row.
 func TestDownloadOfPendingRowReadsRemote(t *testing.T) {
 	w := dlEnv(t)
+	w.s.cfg.PlayerWaits = false
 	h := w.open(t)
 	h.m.Pending = true
 	off := w.m.HeadLen + 100
@@ -158,7 +158,7 @@ func TestDownloadOfPendingRowReadsRemote(t *testing.T) {
 	if w.rs.reqCount() == 0 {
 		t.Error("a pending row was not read from the remote")
 	}
-	if got := w.wants(t); len(got) != 0 {
-		t.Errorf("a pending row asked for a promote: %v", got)
+	if got := w.wants(t); len(got) != 1 || got[0] != w.m.HeadLen {
+		t.Errorf("wants = %v, want one at %d", got, w.m.HeadLen)
 	}
 }

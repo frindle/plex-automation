@@ -40,7 +40,7 @@ var DefaultPlayerComms []string
 type readerKind uint8
 
 const (
-	readerPlayer     readerKind = iota // a listed player: waits for the middle; asks for it at the last quarter of the head
+	readerPlayer     readerKind = iota // a listed player: waits for the middle; asks for it near the end of the head, a quarter into a short one
 	readerStream                       // a Plex stream: waits for the middle; asks for it on its first read
 	readerServer                       // the Plex server itself: a stream, but it also reads the header when someone only opens the item's page, so it asks like a player
 	readerBackground                   // the scanner and analysis jobs: reads the middle from the remote

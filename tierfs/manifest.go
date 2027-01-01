@@ -32,16 +32,17 @@ type Manifest struct {
 	TailB3     string `json:"tail_b3,omitempty"`
 	ChunkSize  int64  `json:"chunk_size"`
 	ChunksB3   string `json:"chunks_b3"`
-	// Pending marks a manifest whose chunk list is still being built (a live
-	// release switch): the middle is served from the remote, checked only for
-	// the zero runs a provider-less segment leaves, until the manifest is
-	// rewritten with chunks_b3 and without this flag.
+	// Pending marks a manifest without a chunk list (a swapped or born release
+	// that was never hashed): what the remote sends is checked only for the zero
+	// runs a provider-less segment leaves (handle.sure).
 	Pending bool `json:"pending,omitempty"`
 	// CueGap bounds, in bytes, how far the next video cue is from any byte of the middle (nil: not
 	// measured, see cueThrough). A live stitch rebuilds a lost stretch from the last video cue
 	// before it, so it rewrites chunks before the lost one: a remote-first read waits until the
 	// remote has verified that far ahead, as the fill does before it lists a chunk.
 	CueGap *int64 `json:"cue_gap,omitempty"`
+	// Short: the head is only about five minutes of play, so the middle is asked for sooner (maybeWant).
+	Short bool `json:"short,omitempty"`
 }
 
 var (
@@ -155,10 +156,12 @@ func loadChunks(dir string, m *Manifest) ([][32]byte, fileKey, error) {
 		return nil, fileKey{}, fmt.Errorf("chunk list: %w", err)
 	}
 	want := 32 * m.NumChunks()
-	if fi.Size() != want {
+	// A crash while the head is being shortened (ops.shorten) leaves the longer list beside the old manifest:
+	// it ends in the old one, which chunks_b3 proves.
+	if fi.Size() < want {
 		return nil, fileKey{}, fmt.Errorf("chunk list is %d bytes, want %d", fi.Size(), want)
 	}
-	b, err := io.ReadAll(io.LimitReader(f, want+1))
+	b, err := io.ReadAll(io.NewSectionReader(f, fi.Size()-want, want+1))
 	if err != nil || int64(len(b)) != want {
 		return nil, fileKey{}, errors.New("chunk list changed while reading")
 	}

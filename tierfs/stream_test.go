@@ -483,6 +483,47 @@ func TestStreamPendingServesZeroRunAfterOneRefetch(t *testing.T) {
 	}
 }
 
+// Beside a promote (noZerosKey) only the chunks a lost segment touches fail: the one it ends in, the one
+// after, also as the first of a stream, and not a neighbour that ends in a zero of its own.
+func TestStreamPendingNoZerosFailsOnlyWhatALostSegmentTouches(t *testing.T) {
+	const cs = 1 << 20
+	for name, c := range map[string]struct {
+		lo, hi, from, off int64
+		bad               int64 // -1: served
+	}{
+		"in the chunk":              {2*cs + 10, 2*cs + 300<<10, 0, 2 * cs, 2 * cs},
+		"cut, the chunk it ends in": {2*cs - 50<<10, 2*cs + 90<<10, 0, 2 * cs, 2 * cs},
+		"cut, the one before":       {2*cs - 50<<10, 2*cs + 90<<10, 0, cs, cs},
+		"first of the stream":       {2*cs - 300<<10, 2*cs + 50<<10, 2 * cs, 2 * cs, 2 * cs},
+		"a good neighbour":          {2 * cs, 2*cs + 300<<10, 0, cs, -1},
+		"a good one with a zero":    {2*cs + 10, 2*cs + 300<<10, 0, cs, -1},
+		"a short run":               {2*cs - 20<<10, 2*cs + 20<<10, 0, cs, -1},
+	} {
+		t.Run(name, func(t *testing.T) {
+			data := randomData(streamTestSize, 11)
+			data[2*cs-1], data[2*cs] = 1, 1
+			if name == "a good one with a zero" {
+				data[2*cs-1] = 0
+			}
+			rs := newRangeServer(t, data)
+			rs.zero(c.lo, c.hi, 1000)
+			s := newTestRemote(t, rs, nil).newVerifiedStream("x", testRemote, c.from, streamTestSize, &chunkCheck{base: 0, size: cs, pending: true})
+			defer s.Close()
+			ctx, cancel := context.WithTimeout(context.WithValue(context.Background(), noZerosKey{}, true), 10*time.Second)
+			defer cancel()
+			p := make([]byte, 1000)
+			err := s.readAt(ctx, p, c.off+2000)
+			var bc *badChunkError
+			if c.bad < 0 && (err != nil || !bytes.Equal(p, data[c.off+2000:c.off+3000])) {
+				t.Fatalf("a good chunk: %v", err)
+			}
+			if c.bad >= 0 && (!errors.As(err, &bc) || bc.Offset != c.bad) {
+				t.Fatalf("got %v, want a bad chunk at %d", err, c.bad)
+			}
+		})
+	}
+}
+
 // A zero run the provider only returned once (a transient hole) is replaced by the second fetch.
 func TestStreamPendingTransientZeroRunIsRefetched(t *testing.T) {
 	const cs = 1 << 20

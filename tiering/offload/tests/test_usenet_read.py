@@ -354,6 +354,7 @@ def test_a_busy_fetch_during_a_mid_stream_reorder_is_tried_again(srv):
         with pytest.raises(ur.NoConnection):
             u.read(1999, 100)
         assert u.read(1999, 100) == RAR_DATA[1999:2099]
+        assert isinstance(u.read(1999, 100), ur.Checked)
     finally:
         u.close()
 
@@ -365,7 +366,8 @@ def test_a_missing_article_after_a_mid_stream_reorder_is_still_missing(srv):
         assert u.read(0, 10) == RAR_DATA[:10]
         with pytest.raises(ur.ArticleMissing):
             u.read(1999, 1000)
-        assert u.read(1999, 1000, lenient=True)[:10] == RAR_DATA[1999:2009]
+        b = u.read(1999, 1000, lenient=True)
+        assert b[:10] == RAR_DATA[1999:2009] and not isinstance(b, ur.Checked)  # only a strict read vouches for its bytes
         assert u.read(0, 10) == RAR_DATA[:10]
     finally:
         u.close()

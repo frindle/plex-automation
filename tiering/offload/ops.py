@@ -28,6 +28,8 @@ import tempfile
 import threading
 import time
 from collections import ChainMap
+import urllib.parse
+import urllib.request
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor
 from concurrent.futures import wait as _wait_futures
 from dataclasses import dataclass
@@ -35,8 +37,9 @@ from typing import Callable, NamedTuple, Protocol
 
 import blake3
 
-from . import livestitch, paths, subkeep, torrent, windows
+from . import livestitch, paths, subkeep, supervise, torrent, windows
 from . import state as st
+from .usenet_read import Checked
 
 log = logging.getLogger("tiering.offload")
 
@@ -541,7 +544,8 @@ def _sha256_stitched(stub, row, mpath, cpath, spans, undo, edges, stop=None, pau
     except (OSError, ValueError) as e:
         return _sha256_file(stub, stop, pause), f"manifest or chunk list unreadable: {e}"
     cs = int(man.get("chunk_size") or 0)
-    if cs <= 0 or blake3.blake3(blob).hexdigest() != man.get("chunks_b3"):
+    if cs <= 0 or (len(blob) != 32 * -(-(row["size"] - row["tail_len"] - row["head_len"]) // cs) if man.get("pending")
+                   else blake3.blake3(blob).hexdigest() != man.get("chunks_b3")):
         return _sha256_file(stub, stop, pause), "chunk list does not match the manifest"
     want = []  # the ranges the check asks for: a first walk that takes every one as matching
     _stitch_problem(row, man, cs, blob, spans, edges, lambda lo, hi, *_: want.append((lo, hi)) or True)
@@ -1534,6 +1538,7 @@ def _offload(db, row, stub_root, manifest_dir, tierfs_mount, apply, open_check,
         gap = stitch.cue_gap(stub, head_len)
         if gap is not None:  # unknown: tierfs keeps its default lookahead
             man["cue_gap"] = gap
+        man.update(short_mark(row.get("play_ms"), size, head_len))
         write_manifest(manifest_dir, man)
         _point("offload.manifest_written")
         _record_off(db, id, 3, after_step)
@@ -1776,6 +1781,229 @@ def _punch_and_verify(db, id, cur, stub) -> str:
 
 
 # --------------------------------------------------------------------------
+# short start: an offloaded row gives up most of its local head
+
+SHORTEN_KEY = "shorten:"  # kv: what a shorten under way changed, so a crash is taken back or finished
+
+
+def tierfs_head(name) -> int | None:
+    """The head_len tierfs has loaded for the entry `name`; None when it cannot say."""
+    url = supervise.local_url(os.environ.get("TIERFS_HTTP"), "127.0.0.1:9109").removesuffix("healthz")
+    try:
+        with urllib.request.urlopen(f"{url}head?name={urllib.parse.quote(name)}", timeout=5) as r:
+            return int(r.read(32))
+    except (OSError, ValueError):
+        return None
+
+
+def short_mark(play_ms, size, head_len) -> dict:
+    """{"short": True} for the manifest of a head of about five minutes: tierfs then asks for the middle at a quarter
+    of it, not at three quarters. A chunk more than that is still one (shorten keeps the chunk grid); the normal head
+    of any file over half an hour is longer."""
+    return {"short": True} if play_ms and play_ms * (head_len - CHUNK_SIZE) <= 310_000 * size else {}
+
+
+def shorten(db, id, manifest_dir, *, play_ms, head_min_s, ok, apply=False, open_check=None, head_of=None,
+            wait_s=60.0, stop=None) -> Result:
+    """Cut an offloaded row's local head down to `head_min_s` of play and punch what it gives up. The remote is not
+    read: those bytes are hashed from the stub, whose head is checked first. `ok()` says why the row may not be
+    touched right now, or ""; it is asked before the read and again right before the punch. The row stays offloaded and
+    playable all along; until the punch everything is taken back (_unshorten), and a promote undoes the rest.
+
+    An open tierfs handle keeps the head_len it was opened with and reads below it from the stub unchecked, zeros
+    too. So the punch waits until tierfs has the new manifest (`head_of`) and then until no process, tierfs
+    included, holds the stub: a later handle takes the new head (tierfs openHandle)."""
+    with _id_lock(db, id) as held:
+        if not held:
+            return Result(False, None, 0, _BUSY)
+        try:
+            if apply:
+                settle_shorten(db, id, manifest_dir)
+            return _shorten(db, id, manifest_dir, play_ms, head_min_s, ok, apply,
+                            open_check or (lambda p: scan_open_holders(p, ignore_comm=())), head_of or tierfs_head, wait_s, stop)
+        except Stopping:
+            return Result(False, "offloaded", 7, STOPPED)
+        except (OpsError, _StateMoved, OSError, ValueError) as e:
+            cur = st.get(db, id) or {}
+            return Result(False, cur.get("state"), int(cur.get("step") or 0), str(e) or type(e).__name__)
+
+
+def _shorten(db, id, manifest_dir, play_ms, head_min_s, ok, apply, open_check, head_of, wait_s, stop) -> Result:
+    from . import avistitch, mp4stitch, stitch
+
+    def no(why):
+        return Result(False, row["state"] if row else None, int((row or {}).get("step") or 0), why, dry_run=not apply)
+    row = st.get(db, id)
+    if row is None or row["state"] != "offloaded":
+        return no("not an offloaded row")
+    if apply and not (os.environ.get("TIERING_APPLY") == "1" and os.environ.get("TIERING_PROC_CANARY")):
+        return no("TIERING_APPLY=1 or TIERING_PROC_CANARY is not set; refusing to apply")
+    stub, size, head, tail = row["stub_path"], row["size"], row["head_len"], row["tail_len"]
+    lo, hi = row.get("punch_lo"), row.get("punch_hi")
+    try:
+        with open(manifest_path(manifest_dir, id)) as f:
+            man = json.load(f)
+        with open(chunks_path(manifest_dir, id), "rb") as f:
+            blob = f.read()
+    except FileNotFoundError:
+        return no("no manifest or chunk list (a new release that was never hashed)")
+    cs = int(man.get("chunk_size") or 0)
+    if (any(man.get(k) != row[k] for k in ("size", "head_len", "tail_len", "head_b3", "tail_b3", "sha256", "stub_path"))
+            or blake3.blake3(blob).hexdigest() != man.get("chunks_b3") or not row["sha256"]
+            or cs <= 0 or cs % MIB or head % MIB or len(blob) != 32 * -(-(size - tail - head) // cs)):
+        return no("the row, its manifest and its chunk list differ")
+    if lo is None or hi is None:
+        return no("punched without a cue-aligned cut: a lost stretch could not be rebuilt live")
+    if os.path.exists(fill_path(manifest_dir, id)) or livestitch.load_state(stub, id):
+        return no("a promote or a live rebuild left its state")
+    if avistitch.is_avi(stub):  # its sound tables are made from the whole punched range
+        return no("AVI is not supported")
+    if not play_ms or play_ms <= 0:
+        return no("play time unknown")
+    k = (head - plan_layout(stub, size, head_share(play_ms, head_min_s)).head_len) // cs  # the chunk grid stays
+    cut = seam_cut(stub, size, head - k * cs, tail) if k > 0 else None
+    if k <= 0 or cut and cut[0] >= lo:
+        return no("the head is short already")
+    if not cut or cut[1] != hi:
+        return no("no cue-aligned cut at the shorter head")
+    short, lo2 = head - k * cs, cut[0]
+    if not mp4stitch.is_mp4(stub) and os.environ.get("TIERING_REBUILD_GATE", "1").strip() != "0" and (
+            why := stitch.lost_blocker(stub, *cut)):
+        return no(f"mkv: {why}")
+    s = os.lstat(stub)
+    if not stat_mod.S_ISREG(s.st_mode) or (s.st_nlink, s.st_size, s.st_mtime_ns) != (1, size, row["mtime_ns"]):
+        return no("the stub is not the file that was offloaded")
+    if why := ok():
+        return no(why)
+    gain = f"{(lo - lo2) / 1e9:.1f} GB"
+    if not apply:
+        return Result(True, "offloaded", 7, f"would free {gain}", dry_run=True)
+
+    # one read of the local start; nothing the row uses changes here, and a longer kept file is right for both cuts
+    taps = subkeep.low_taps(stub, id, lo2, lo)
+    try:
+        head_b3, digests = _short_facts(stub, row, short, cs, taps.values(), stop)
+        for p, t in taps.items():
+            if "error" in (got := t.commit(row["sha256"])):
+                return no(f"bytes beside the video not kept: {got['error']}")
+            subkeep.join(p, lo2, row["sha256"])
+    finally:
+        for t in taps.values():
+            t.close()
+    _point("shorten.kept")
+    new = b"".join(digests) + blob
+    facts = {"head_len": short, "head_b3": head_b3, "punch_lo": lo2, "dev": s.st_dev, "ino": s.st_ino,
+             "seams_b3": seams_b3(stub, size, short, tail, lo2, hi)}
+    mfacts = {"head_len": short, "head_b3": head_b3, "chunks_b3": blake3.blake3(new).hexdigest(),
+              "cue_gap": stitch.cue_gap(stub, short), **short_mark(play_ms, size, short)}
+    if mfacts["cue_gap"] is None:  # the middle is longer now, so the old gap says nothing; tierfs keeps its default lookahead
+        man.pop("cue_gap", None)
+        del mfacts["cue_gap"]
+    j = {"k": k, "row": {x: row[x] for x in facts}, "man": {x: man.get(x) for x in mfacts}}
+
+    def soon(done, poll=0.2):  # a play that starts now waits for this row's lock: nothing is waited for then
+        def look():
+            if stop is not None and stop():
+                raise Stopping()
+            return done()
+        return _wait_for(look, wait_s, poll)
+    st.kv_set(db, SHORTEN_KEY + id, j)
+    try:
+        _point("shorten.journal")
+        write_chunks(manifest_dir, id, new)
+        _point("shorten.chunks")
+        write_manifest(manifest_dir, {**man, **mfacts})
+        _point("shorten.manifest")
+        if not st.update_if(db, id, "offloaded", **facts):
+            raise _StateMoved("the row left state offloaded")
+        _point("shorten.facts")
+        why = "" if soon(lambda: head_of(os.path.basename(stub)) == short) else \
+            "tierfs did not take the shorter head over"
+        why = why or ok()
+        with open(manifest_path(manifest_dir, id)) as f:
+            if json.load(f) != {**man, **mfacts}:  # another writer (a new import path) took the old one back
+                why = why or "the manifest changed meanwhile"
+        if not why and not soon(lambda: not open_check(stub), poll=1.0):
+            why = "the stub is held open"
+        if why:
+            raise OpsError(why)
+    except (Stopping, OpsError, _StateMoved, OSError, ValueError):
+        settle_shorten(db, id, manifest_dir)
+        raise
+    st.kv_set(db, SHORTEN_KEY + id, {**j, "punch": True})  # from here on it is finished, never taken back
+    _point("shorten.punch")
+    if why := settle_shorten(db, id, manifest_dir):
+        return no(f"the head is short, its range was not freed: {why}")
+    st.log_event(db, id, "shortened", {"from": head, "to": short, "freed": lo - lo2})
+    return Result(True, "offloaded", 7, f"{gain} freed")
+
+
+def _short_facts(stub, row, short, cs, taps, stop):
+    """(blake3 of [0, short), the chunk digests of [short, head_len)) from one read of everything local before the
+    punch, which `taps` see too. Refused when the head or the seams are not what the offload recorded."""
+    head, lo = row["head_len"], row["punch_lo"]
+    h, c, head_b3, digests = blake3.blake3(), None, None, []
+    with open(stub, "rb") as f:
+        for off in range(0, lo, MIB):  # short, head and the chunks are whole MiB
+            if stop is not None and stop():
+                raise Stopping()
+            b = f.read(min(MIB, lo - off))
+            if len(b) != min(MIB, lo - off):
+                raise OpsError("short read of the stub")
+            if off == short:
+                head_b3 = h.hexdigest()
+            if off < head:
+                h.update(b)
+            if short <= off < head:
+                c = blake3.blake3() if (off - short) % cs == 0 else c
+                c.update(b)
+                if (off + MIB - short) % cs == 0:
+                    digests.append(c.digest())
+            for t in taps:
+                t.feed(off, b)
+    if h.hexdigest() != row["head_b3"]:
+        raise OpsError("the local head is not what the offload recorded")
+    if row.get("seams_b3") and seams_b3(stub, row["size"], head, row["tail_len"], lo, row["punch_hi"]) != row["seams_b3"]:
+        raise OpsError("the local seams are not what the offload recorded")
+    return head_b3, digests
+
+
+def settle_shorten(db, id, manifest_dir, punch=True) -> str:
+    """Under the row's lock: take back a shorten that stopped before its punch, or finish one that got to it
+    (no handle with the old head is left then, and every new one has the short head). Each step may run again.
+    `punch=False`: a promote fills the range anyway, and a viewer may be waiting for it. Returns why the range
+    was not freed, or ""."""
+    j, why = st.kv_get(db, SHORTEN_KEY + id), ""
+    if not j:
+        return ""
+    row = st.get(db, id)
+    if row is not None and os.path.exists(manifest_path(manifest_dir, id)):  # else the row moved on without it
+        if not j.get("punch"):
+            _unshorten(db, row, j, manifest_dir)
+        elif punch and row["state"] == "offloaded":
+            why = _punch_and_verify(db, id, row, row["stub_path"])
+    st.kv_del(db, SHORTEN_KEY + id)
+    return why
+
+
+def _unshorten(db, row, j, manifest_dir) -> None:
+    id = row["id"]
+    with open(chunks_path(manifest_dir, id), "rb") as f:
+        blob = f.read()
+    if blake3.blake3(blob).hexdigest() != j["man"]["chunks_b3"]:
+        blob = blob[32 * j["k"]:]
+        if blake3.blake3(blob).hexdigest() != j["man"]["chunks_b3"]:
+            raise OpsError("the chunk list is neither the old nor the short one")
+        write_chunks(manifest_dir, id, blob)
+    _point("shorten.back")
+    with open(manifest_path(manifest_dir, id)) as f:
+        man = json.load(f)
+    write_manifest(manifest_dir, {k: v for k, v in {**man, **j["man"]}.items() if v is not None})
+    if not st.update_if(db, id, row["state"], **j["row"]):
+        raise _StateMoved("the row moved on while its shorter head was taken back")
+
+
+# --------------------------------------------------------------------------
 # promote
 
 
@@ -1824,14 +2052,31 @@ def promote(
         if not held:
             return Result(False, None, 0, _BUSY)
         try:
-            return _promote(db, id, reader, apply, chunk, manifest_dir, after_step, path_map, want,
-                            urgent, pause, rescue, torrent, repair, stop=stop)
+            md = manifest_dir or os.environ.get("TIERFS_MANIFESTS")
+            if apply and md:
+                settle_shorten(db, id, md, punch=False)
+            # a hash build reads the same middle and writes the same records
+            with _id_lock(db, f"{id}.hash") if md and _unhashed(md, id) else contextlib.nullcontext(True) as free:
+                if not free:
+                    cur = st.get(db, id) or {}
+                    return Result(False, cur.get("state"), int(cur.get("step") or 0), _BUSY)
+                return _promote(db, id, reader, apply, chunk, manifest_dir, after_step, path_map, want,
+                                urgent, pause, rescue, torrent, repair, stop=stop)
         except _StateMoved as e:  # someone else failed the row mid-promote: leave their mark
             cur = st.get(db, id) or {}
             return Result(False, cur.get("state"), int(cur.get("step") or 0), str(e))
         except Stopping:  # between chunks or in the step-2 read: the fill file keeps what is done
             cur = st.get(db, id) or {}
             return Result(False, cur.get("state"), int(cur.get("step") or 0), STOPPED)
+
+
+def _unhashed(manifest_dir, id) -> bool:
+    """A swapped or born release whose middle was never read: no chunk list and no sha256 yet."""
+    try:
+        with open(manifest_path(manifest_dir, id)) as f:
+            return json.load(f).get("pending") is True
+    except (OSError, ValueError, AttributeError):
+        return False
 
 
 def _short_remote(db, id, offset, step):
@@ -1970,7 +2215,8 @@ def _promote(db, id, reader, apply, chunk, manifest_dir, after_step, path_map=No
         return Result(False, state, step, reason)
     size, head_len, tail_len = row["size"], row["head_len"], row["tail_len"]
     mtime_ns = row["mtime_ns"]
-    if not (lib and stub and row.get("sha256") and size and head_len and tail_len):
+    unhashed = _unhashed(manifest_dir, id)  # this promote makes the chunk list and the sha256 from what it fetches
+    if not (lib and stub and (row.get("sha256") or unhashed) and size and head_len and tail_len):
         return Result(False, state, step, "row is missing facts needed to promote")
     ext = os.path.splitext(lib)[1]
     tmp = lib + TMP_SUFFIX
@@ -2045,16 +2291,18 @@ def _promote(db, id, reader, apply, chunk, manifest_dir, after_step, path_map=No
         try:
             with open(mpath) as f:
                 man = json.load(f)
-            with open(cpath, "rb") as f:
-                blob = f.read()
+            blob = b""
+            if not unhashed:
+                with open(cpath, "rb") as f:
+                    blob = f.read()
         except (OSError, ValueError) as e:
             return Result(False, state, step, f"manifest or chunk list unreadable: {e}")
         chunk_size = int(man.get("chunk_size") or 0)
         mid = size - tail_len - head_len
-        if (chunk_size <= 0 or blake3.blake3(blob).hexdigest() != man.get("chunks_b3")
-                or len(blob) != 32 * -(-mid // chunk_size)):
+        if chunk_size <= 0 or not unhashed and (blake3.blake3(blob).hexdigest() != man.get("chunks_b3")
+                                                or len(blob) != 32 * -(-mid // chunk_size)):
             return Result(False, state, step, "chunk list is missing or does not match the manifest")
-        chunk_digests = [blob[i:i + 32] for i in range(0, len(blob), 32)]
+        chunk_digests = [blob[i:i + 32] for i in range(0, len(blob), 32)] or [None] * -(-mid // chunk_size)
 
     if not apply:
         log.info("dry run: would promote %s: fill [%d, %d) from remote, check chunks and sha256, "
@@ -2143,11 +2391,13 @@ def _promote(db, id, reader, apply, chunk, manifest_dir, after_step, path_map=No
         # a row with a twin: the chunk's bytes may come from either upload, so no PAR2 repair
         rp = repair if repair is not None and not row.get("twin_remote_path") else None
         try:
-            _fill_middle(reader, row, stub, lib, chunk_size, chunk_digests, fpath, want, _retry_budget(),
+            _fill_middle(_Unhashed(reader, row) if unhashed else reader, row, stub, lib, chunk_size, chunk_digests, fpath,
+                         want, _retry_budget(),
                          urgent, pause, rescue, gone_known=_articles_gone(db, id, row) or torrent_row(row), torrent=torrent,
-                         repair=rp, stop=stop)
+                         repair=rp, stop=stop, learn=cpath if unhashed else None)
             if rp is not None and rp.bad:
-                res = _repair_chunks(db, id, rp, row, stub, fpath, chunk_size, chunk_digests, step)
+                res = _repair_chunks(db, id, rp, row, stub, fpath, chunk_size, chunk_digests, step,
+                                     learn=cpath if unhashed else None)
                 if res is not None:
                     return res
         except Stopping:
@@ -2195,12 +2445,14 @@ def _promote(db, id, reader, apply, chunk, manifest_dir, after_step, path_map=No
                 fill_pause()
         if fill_pause is None:
             pause = None
+        first = not row["sha256"]  # no hash to compare with: the ends and every chunk must be what was written
         got, why = (_sha256_stitched(stub, row, mpath, cpath, spans, livestitch.undo(stub, id),
                                      livestitch.edges(stub, id), stop, pause)
-                    if spans else (_sha256_file(stub, stop, pause), ""))
+                    if spans or first else (_sha256_file(stub, stop, pause), ""))
         if got == row["sha256"]:
             spans, why = [], ""
-        if got != row["sha256"] and (not spans or why) and not ends_checked and not swapped:  # a stitch's own end edits are in undo
+        wrong = bool(why) if spans or first else got != row["sha256"]
+        if wrong and not ends_checked and not swapped:  # a stitch's own end edits are in undo
             # the up-front ends check was deferred (a player waited): damaged ends are repaired
             # and the middle filled again, once per call
             try:
@@ -2221,7 +2473,7 @@ def _promote(db, id, reader, apply, chunk, manifest_dir, after_step, path_map=No
                     repair.bad.clear()  # park() counts stale keys against its cap; the refill re-parks what it still lacks
                 return _promote(db, id, reader, apply, chunk, manifest_dir, after_step, path_map, want,
                                 urgent, pause, rescue, torrent, repair, ends_checked=True, stop=stop)
-        if got != row["sha256"] and (not spans or why):
+        if wrong:
             # The listed chunks cannot be trusted: a retry must refetch them, and
             # players waiting on this file must be told at once.
             # Revert first: a fill file reset while the record still says applied would have a
@@ -2249,6 +2501,11 @@ def _promote(db, id, reader, apply, chunk, manifest_dir, after_step, path_map=No
                 raise _StateMoved("row left state promoting before the stitched sha256 was kept")
             st.log_event(db, id, "stitched", {"ranges": spans, "patched": livestitch.patched(stub, id),
                                               "was": row["sha256"], "report": rep})
+            row["sha256"] = got
+        elif first:
+            if not st.update_if(db, id, "promoting", sha256=got):
+                raise _StateMoved("row left state promoting before its first sha256 was kept")
+            st.log_event(db, id, "substitute_hashed", {"by": "promote", "sha256": True})
             row["sha256"] = got
         _record(db, id, 2, "promoting", after_step)
         step = 2
@@ -2306,7 +2563,7 @@ def _promote(db, id, reader, apply, chunk, manifest_dir, after_step, path_map=No
     return Result(True, "whole", 5)
 
 
-def _repair_chunks(db, id, rp, row, stub, fpath, chunk_size, digests, step):
+def _repair_chunks(db, id, rp, row, stub, fpath, chunk_size, digests, step, learn=None):
     """The chunks the fill parked (repair.Hook.park), rebuilt from the release's PAR2 volumes, written
     and listed like fetched ones. None when done, else the Result that ends this call."""
     from . import repair as repair_mod  # lazy: it reaches the Usenet reader
@@ -2325,17 +2582,22 @@ def _repair_chunks(db, id, rp, row, stub, fpath, chunk_size, digests, step):
     try:
         fd = os.open(stub, os.O_WRONLY)
         ffd = os.open(fpath, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644)
+        cfd = os.open(learn or os.devnull, os.O_WRONLY)
         try:
             for off, data in sorted(fixed.items()):
                 view, w = memoryview(data), 0
                 while w < len(data):
                     w += os.pwrite(fd, view[w:], off + w)
                 os.fdatasync(fd)
+                if learn:
+                    _learn(cfd, digests, (off - row["head_len"]) // chunk_size, data)
+                    os.fdatasync(cfd)
                 os.write(ffd, f"{off}\n".encode())
             os.fsync(fd)
         finally:
             os.close(fd)
             os.close(ffd)
+            os.close(cfd)
     except OSError as e:
         return _stall_players(db, id, fpath, row["head_len"], "promote_write_error",
                               f"cannot write the repaired chunks, promote waits: {e}", step)
@@ -2592,6 +2854,42 @@ def _drop_failed_lines(path) -> None:
     _write_atomic(path, keep)
 
 
+class _Unhashed:
+    """The reader of a row with no chunk list yet. What stands in for a chunk's hash: no run of ZERO_RUN zeros
+    touches it, as AltMount answers an article it lacks, or had no time for, with zeros. A chunk with such a run goes
+    the way of a wrong hash: its articles are read (read_articles), and their CRC32 tells real zeros from a lost
+    article. Other wrong bytes from AltMount cannot be told from right ones here: the next offload's compare with
+    the upload finds them."""
+
+    def __init__(self, inner, row):
+        self.inner, self.remote, self.size = inner, row["remote_path"], row["size"]
+
+    def read_range(self, remote, off, n):
+        from .substitute import ZERO_RUN, has_zero_run  # lazy: substitute imports ops
+        b = self.inner.read_range(remote, off, n)
+        if remote != self.remote or len(b) != n:  # another copy's bytes were never compared with this release
+            return b
+        lo = max(0, off - ZERO_RUN + 1) if b[:1] == b"\0" else off  # the chunk's edge may cut an article
+        hi = min(self.size, off + n + ZERO_RUN - 1) if b[-1:] == b"\0" else off + n
+        ends = [self.inner.read_range(remote, x, y - x) if x < y else b"" for x, y in ((lo, off), (off + n, hi))]
+        return b if has_zero_run(ends[0] + b + ends[1]) else Checked(b)
+
+    def __getattr__(self, k):
+        return getattr(self.inner, k)
+
+
+def _right(data, digest) -> bool:
+    """Are these the chunk's bytes? `digest` None: the chunk list is being made, only the reader can tell (_Unhashed)."""
+    return isinstance(data, Checked) if digest is None else blake3.blake3(data).digest() == digest
+
+
+def _learn(cfd, digests, idx, data) -> None:
+    """A chunk's digest goes into the list that is being made, before the fill file lists the chunk. Only the release's
+    own bytes come here: a live rebuild writes its chunks itself, so theirs stay unknown or the release's."""
+    digests[idx] = blake3.blake3(data).digest()
+    os.pwrite(cfd, digests[idx], 32 * idx)
+
+
 class _Aborted(Exception):
     """A parallel fetch whose promote has already stopped (never seen by callers)."""
 
@@ -2827,7 +3125,7 @@ def _fetch_from(reader, remote_path, off, n, digest, retry_s, abort=None,
             _sleep(delay)
             delay = min(delay * 2, RETRY_MAX_DELAY)
             continue
-        if blake3.blake3(data).digest() == digest:
+        if _right(data, digest):
             getattr(quick, "srv", {}).clear()
             return data
         bad += 1
@@ -2870,7 +3168,7 @@ def _fetch_from(reader, remote_path, off, n, digest, retry_s, abort=None,
 
 def _from_its_articles(got, digest, off):
     """The chunk read straight from its articles: right bytes, or ChunkMismatch (no re-read changes that)."""
-    if blake3.blake3(got).digest() == digest:
+    if _right(got, digest):
         log.warning("chunk at %d: not right from the copy, right from its articles", off)
         return got
     log.warning("chunk at %d: its articles hold other bytes (or none) too; no re-reads", off)
@@ -2984,7 +3282,7 @@ def _probe_chunk_read(reader, paths, off, n, digest) -> str:
             continue
         if len(data) != n:
             continue
-        if blake3.blake3(data).digest() == digest:
+        if _right(data, digest):
             return "right"
         wrong = True
     return "wrong" if wrong else "unknown"
@@ -3196,10 +3494,10 @@ def recheck_chunk_verdict(row, reader, offset, manifest_dir, pauses=(0.0,)) -> s
     (an I/O error, a timeout, a short read)."""
     try:
         off = int(offset)
-        id, start = row["id"], row["head_len"]
-        end = row["size"] - row["tail_len"]
+        id, end = row["id"], row["size"] - row["tail_len"]
         with open(manifest_path(manifest_dir, id)) as f:
             man = json.load(f)
+        start = int(man["head_len"])  # the list's own start: `row` may have been read before a shorten
         with open(chunks_path(manifest_dir, id), "rb") as f:
             blob = f.read()
         chunk_size = int(man.get("chunk_size") or 0)
@@ -3278,8 +3576,10 @@ def _list_seams_early(stub, fpath, row, start, end, chunk_size, digests):
 
 def _fill_middle(reader, row, stub, lib, chunk_size, digests, fpath, want, retry_s,
                  urgent=None, pause=None, rescue=None, gone_known=False, torrent=None, repair=None,
-                 stop=None):
+                 stop=None, learn=None):
     """`stop()` true: the fill ends at the top of its loop (Stopping); what is written is listed.
+
+    `learn` (a path): the row has no chunk list; it is made there, a digest per chunk written (zeros: not known).
 
     `repair` (repair.Hook): a chunk no copy has, with no rebuild owning it, is parked in `repair.bad`
     and counts as done: the fill goes on, and the promote repairs the parked chunks after it.
@@ -3299,7 +3599,7 @@ def _fill_middle(reader, row, stub, lib, chunk_size, digests, fpath, want, retry
     n_chunks = len(digests)
     done = _read_fill(fpath, start, chunk_size, n_chunks)
     _drop_failed_lines(fpath)
-    fd = ffd = pool = resc = sx = syx = None
+    fd = ffd = cfd = pool = resc = sx = syx = None
     t0 = _mono()
     marks: dict = {}  # "submit", "wrong": when the first fetch went out and the first read came back wrong
     abort = threading.Event()
@@ -3316,6 +3616,14 @@ def _fill_middle(reader, row, stub, lib, chunk_size, digests, fpath, want, retry
             ls = None
         if ls is not None and _same_inode(fs, ls):
             raise OpsError("stub is the same inode as L; refusing to write into the library file")
+        if learn:
+            cfd = os.open(learn, os.O_RDWR | os.O_CREAT, 0o600)
+            os.ftruncate(cfd, 32 * n_chunks)
+            known = os.pread(cfd, 32 * n_chunks, 0)
+            # a listed chunk without a digest is a rebuilt one: the rescue names it again, and with its record
+            # gone the chunk is fetched like any other
+            done = {k for k in done if any(known[32 * k:32 * k + 32])}
+            digests[:] = [known[32 * k:32 * k + 32] if k in done else None for k in range(n_chunks)]
         _list_seam_chunks(stub, lambda b: os.write(ffd, b), row, start, end, chunk_size, digests, done)
         t_prog, n_prog = _mono(), len(done)  # after the listing: seam chunks are not throughput
         src = _Sources([row["remote_path"], row.get("twin_remote_path")])
@@ -3562,6 +3870,11 @@ def _fill_middle(reader, row, stub, lib, chunk_size, digests, fpath, want, retry
                 search.clear()
             return gone_, run_ | {other} if other != idx else run_
 
+        def sync():
+            os.fdatasync(fd)
+            if learn:  # a listed chunk has its digest: one lost in a power cut is fetched again, over a rebuild's patch
+                os.fdatasync(cfd)
+
         def sync_poll(wait=False):
             """Ends the sync that is done (or, with `wait`, the one under way) and starts one for `dirty`."""
             if flight and (wait or flight[0][0].done()):
@@ -3574,7 +3887,7 @@ def _fill_middle(reader, row, stub, lib, chunk_size, digests, fpath, want, retry
                 finally:
                     resc.sync_wait_s = getattr(resc, "sync_wait_s", 0.0) + _mono() - t_w  # the loop's seconds blocked on a sync (logged at "stretch ready")
             if not flight and dirty:
-                flight.append((syx.submit(os.fdatasync, fd), set(dirty)))
+                flight.append((syx.submit(sync), set(dirty)))
                 dirty.clear()
 
         def unsynced() -> set:
@@ -3842,8 +4155,10 @@ def _fill_middle(reader, row, stub, lib, chunk_size, digests, fpath, want, retry
                     w_ = 0
                     while w_ < n:
                         w_ += os.pwrite(fd, view[w_:], off + w_)
+                    if learn:
+                        _learn(cfd, digests, idx, data)
                     if resc is None:
-                        os.fdatasync(fd)
+                        sync()
                         os.write(ffd, f"{off}\n".encode())
                 except OSError as e:  # the local stub or fill file, not the reader
                     raise LocalWriteError(e) from e
@@ -3882,7 +4197,7 @@ def _fill_middle(reader, row, stub, lib, chunk_size, digests, fpath, want, retry
             resc.close()
         if syx is not None:
             syx.shutdown(wait=True)  # a sync under way ends before its fd closes
-        for x in (fd, ffd):
+        for x in (fd, ffd, cfd):
             if x is not None:
                 os.close(x)
 
