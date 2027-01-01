@@ -429,28 +429,45 @@ def scan_path(folder):
     return sec.get("title")
 
 
-def _call(path, params, method="GET"):
-    """A request whose answer has no body worth parsing (scrobble, progress, a detection run)."""
+def _call(path, params):
+    """A GET whose answer has no body worth parsing (scrobble, progress)."""
     base = os.environ.get("PLEX_URL", "").rstrip("/")
     token = os.environ.get("PLEX_TOKEN", "")
     if not base or not token:
         raise PlexError("PLEX_URL and PLEX_TOKEN must be set")
-    req = urllib.request.Request(f"{base}{path}?{urlencode(params)}", method=method,
+    req = urllib.request.Request(f"{base}{path}?{urlencode(params)}",
                                  headers={"Accept": "application/json", "X-Plex-Token": token})
     try:
         with urllib.request.urlopen(req, timeout=TIMEOUT) as r:
             r.read(1024)
     except urllib.error.HTTPError as e:
-        raise PlexError(f"{method} {path} failed: HTTP {e.code}") from None
+        raise PlexError(f"GET {path} failed: HTTP {e.code}") from None
     except (urllib.error.URLError, OSError, ValueError) as e:
-        raise PlexError(f"{method} {path} failed: {type(e).__name__}") from None
+        raise PlexError(f"GET {path} failed: {type(e).__name__}") from None
+
+
+DETECT_KINDS = ("credits", "voiceActivity", "intro")
 
 
 def detect(rk, kinds):
-    """Ask Plex to run the checks `kinds` ("credits", "voiceActivity", "intro") again for one item, forced and as
-    if by hand (PUT /library/metadata/<rk>/<kind>?force=1&manual=1)."""
+    """Ask Plex to run the checks `kinds` again for one item, forced and as if by hand: the only write this module
+    makes (PUT /library/metadata/<digits>/credits|voiceActivity|intro?force=1&manual=1); anything else is refused."""
+    base = os.environ.get("PLEX_URL", "").rstrip("/")
+    token = os.environ.get("PLEX_TOKEN", "")
+    if not base or not token:
+        raise PlexError("PLEX_URL and PLEX_TOKEN must be set")
+    if not re.fullmatch(r"[0-9]+", str(rk)) or any(k not in DETECT_KINDS for k in kinds):
+        raise PlexError("detect: not an item or a check")
     for k in kinds:
-        _call(f"/library/metadata/{quote(str(rk), safe='')}/{k}", {"force": 1, "manual": 1}, "PUT")
+        req = urllib.request.Request(f"{base}/library/metadata/{rk}/{k}?force=1&manual=1", method="PUT",
+                                     headers={"Accept": "application/json", "X-Plex-Token": token})
+        try:
+            with urllib.request.urlopen(req, timeout=TIMEOUT) as r:
+                r.read(1024)
+        except urllib.error.HTTPError as e:
+            raise PlexError(f"detect {k} failed: HTTP {e.code}") from None
+        except (urllib.error.URLError, OSError, ValueError) as e:
+            raise PlexError(f"detect {k} failed: {type(e).__name__}") from None
 
 
 def has_intro(rk):
