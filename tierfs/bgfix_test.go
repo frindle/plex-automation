@@ -15,6 +15,8 @@ import (
 
 const (
 	alignPid     = 7001
+	swapreadPid  = 7020
+	ffmpegPid    = 7021
 	mediainfoPid = 7003
 	optimizePid  = 7006
 	downloadPid  = 7007
@@ -33,6 +35,8 @@ func bgSetup(t *testing.T) *wEnv {
 		scanPid:      {"Plex Media Scan", "1"},
 		otherPid:     {"rsync", "1"},
 		alignPid:     {"watch-align", "1"},
+		swapreadPid:  {"swapproof-read", "1"},
+		ffmpegPid:    {"ffmpeg", "1"},
 		7002:         {"ffprobe", "1"},
 		mediainfoPid: {"mediainfo", "1"},
 		7004:         {"Sonarr", "1"},
@@ -229,6 +233,21 @@ func TestWatchAlignIsNotBudgeted(t *testing.T) {
 	w.readAs(ctxPid(alignPid), h, off+5*w.m.ChunkSize, 4096)
 	if w.s.bgBudget.Used() != used {
 		t.Error("watch-align was charged")
+	}
+}
+
+// The swap proof's ffmpeg (run as swapproof-read) is not refused with the budget spent; a plain ffmpeg is.
+func TestSwapproofReadIsNotBudgetedButFfmpegIs(t *testing.T) {
+	w := bgSetup(t)
+	w.s.bgBudget = newByteBudget(-1) // TIERFS_BG_BYTES_PER_DAY=0
+	w.spend()
+	off := w.m.HeadLen + 3*w.m.ChunkSize
+	b, errno := w.readAs(ctxPid(swapreadPid), w.open(t), off, 4096)
+	if errno != 0 || !bytes.Equal(b, w.data[off:off+4096]) {
+		t.Fatalf("swapproof-read with the budget spent: %v", errno)
+	}
+	if _, errno := w.readAs(ctxPid(ffmpegPid), w.open(t), w.m.HeadLen+30*w.m.ChunkSize, 4096); errno != syscall.EIO {
+		t.Fatalf("ffmpeg under its own name: %v, want EIO", errno)
 	}
 }
 

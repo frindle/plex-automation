@@ -82,8 +82,10 @@ def compare(mine: dict, new: dict, d) -> str | None:
 
 
 def spot_cmd(path, t) -> list:
+    """ffmpeg under the name `swapproof-read` (a link to it, tiering/Dockerfile): tierfs never refuses that name's reads
+    of the middle, whatever the day's background budget says."""
     from . import stitch
-    return ["ffmpeg", "-nostdin", "-v", "error", "-nostats", "-progress", "pipe:1", *stitch.hw_dec(), "-ss", f"{t:.1f}", "-i", path,
+    return ["swapproof-read", "-nostdin", "-v", "error", "-nostats", "-progress", "pipe:1", *stitch.hw_dec(), "-ss", f"{t:.1f}", "-i", path,
             "-t", str(SPOT_S), "-map", "0:v:0", "-an", "-f", "null", "-"]
 
 
