@@ -1151,7 +1151,6 @@ def _build(db, id, pick, d: Deps, born=None, nohash=False) -> ops.Result:
     title = pick["title"] or row.get("release_name") or "release"
     st.log_event(db, id, "substitute_start", {"source": pick["source"], "title": title})
     nzb_path = pick["path"] or d.archive(pick["nzb"], title)
-    small = ops.is_small(d.manifest_dir, id)  # a fully remote file stays one
     keep2 = {"nzb_path2": d.archive(*d.backup)} if d.backup else {}
     try:
         remote = pick.get("remote")
@@ -1162,7 +1161,7 @@ def _build(db, id, pick, d: Deps, born=None, nohash=False) -> ops.Result:
         size = int(d.reader.size(remote))
         pms = row.get("play_ms") or _probed_ms(d, remote, size)
         frac = d.head_frac if d.head_frac is not None else ops.head_share(pms, d.head_min_s)
-        lay = ops.plan_layout(share, size, min(frac, ops.small_start(size, pms) / size) if small else frac)
+        lay = ops.plan_layout(share, size, frac)  # also for a fully remote file: the nightly cut shortens it, after its gate
     except Exception as e:  # noqa: BLE001  # import, size, layout, remote faults
         return fail(f"the new release cannot be imported or read ({type(e).__name__}: {e})")
     if d.backup and not pms:  # the day's booking counts a head of minutes, not a fifth of the file
@@ -1305,8 +1304,6 @@ def _build(db, id, pick, d: Deps, born=None, nohash=False) -> ops.Result:
     if gap is not None:  # unknown: tierfs keeps its default lookahead
         manifest["cue_gap"] = gap
     manifest.update(ops.short_mark(pms, size, lay.head_len))
-    if small:
-        manifest["small"] = True
     if born or nohash:
         manifest["born"] = True  # the runner leaves its hash build to TIERING_BORN_HASH
     ops.write_manifest(d.manifest_dir, manifest)

@@ -223,8 +223,37 @@ def test_a_page_start_takes_the_twin_for_a_bad_piece_and_names_one_no_copy_has(p
     hurt[base + cs:base + cs + 4096] = bytes(4096)
     assert e.fetch(Remote(own=bytes(hurt), twin=e.data), twin_remote_path="twin") is None
     e.store._drop(ID)
-    assert e.fetch(Remote(own=bytes(hurt), twin=OSError("x")), twin_remote_path="twin") == base + cs
+    assert e.fetch(Remote(own=bytes(hurt), twin=bytes(hurt)), twin_remote_path="twin") == base + cs
     assert e.store.get(ID, base + cs, cs) is None
+
+
+@pytest.mark.parametrize("twin", [None, "twin"])
+def test_a_copy_that_cannot_be_read_is_no_wrong_piece_and_ends_the_page_start(page, twin):
+    e = page
+    rd = Remote(own=OSError("down"), twin=OSError("down"))
+    assert e.fetch(rd, twin_remote_path=twin) is None
+    workers = ops._stream_fetches()
+    assert len(rd.asked) <= 2 * workers * (2 if twin else 1)  # those under way try again once, the others do not start
+    assert e.fetch(Remote(own=e.data)) is None and e.store.get(ID, e.man["head_len"], 10)  # back: it is fetched
+
+
+def test_the_same_page_opened_twice_is_fetched_once(page):
+    import threading
+    e, rd = page, Remote(own=page.data)
+    two, real = threading.Event(), rd.read_range
+
+    def slow(*a):
+        two.wait(0.3)
+        return real(*a)
+    rd.read_range = slow
+    row = {**st.get(e.db, ID), "remote_path": "own"}
+    ts = [threading.Thread(target=e.store.fetch, args=(row, rd, str(e.root / "manifests"), SH.PLAY_MS, lambda: False))
+          for _ in range(2)]
+    for t in ts:
+        t.start()
+    for t in ts:
+        t.join()
+    assert len(rd.asked) == len({o for _, o in rd.asked}) > 1
 
 
 @pytest.mark.parametrize("case", ["stopped", "no room", "no chunk list", "local already", "not fully remote"])
@@ -329,12 +358,53 @@ def test_every_night_the_first_minutes_are_asked_for_and_a_file_that_lacks_one_i
         gone = [i for i in ids if i == "/n/2.nzb-3"]
         return {"all": {"status": "missing" if gone else "ok", "missing_ids": gone}}
     r.deps = dataclasses.replace(r.deps, stat_ids=stat_ids, weekly=lambda db, only, lost_hook: full.append(only))
-    r._first_minutes(None)
+    late = r.clock() + 3600
+    r._first_minutes(None, late)
     assert full == [{"m2"}] and asked == [94, 47, 47]  # 300 of 7,200 s are 42 of 1,000 articles, and 5 more
     live.small.remove("m2")  # today's head holds them
     full.clear()
-    r._first_minutes(None)
+    r._first_minutes(None, late)
     assert full == [] and asked[3:] == [47]
+    r._first_minutes(None, r.clock())
+    assert asked[4:] == []  # the night is over
+
+
+def _all_lacking(w, monkeypatch, n):
+    from offload import ops as oops
+    for k in range(3, n + 1):
+        w.state.rows[f"m{k}"] = {**w.state.rows["m2"], "id": f"m{k}", "rating_key": str(k), "nzb_path": f"/n/{k}.nzb"}
+        w.small.add(f"m{k}")
+    monkeypatch.setattr(oops, "_read_restore_nzb", lambda p: TU.nzb_of(("a.mkv", [f"{p}-{k}" for k in range(1000)], 10 ** 7)))
+    return lambda ids: {"all": {"status": "missing", "missing_ids": list(ids)}}
+
+
+def test_the_files_that_lack_a_first_minute_are_judged_together_as_the_nights_loss(live, monkeypatch):
+    r, got = live.r, []
+    stat = _all_lacking(live, monkeypatch, 5)
+
+    def weekly(db, only, lost_hook, budget_s):
+        assert 0 < budget_s <= 3600
+        for id in sorted(only):  # as run_weekly does with `only`: one call per file, and a last one
+            lost_hook([{"id": id}], {"provider_trouble": id == "m3", "finished": True})
+        lost_hook([], {"provider_trouble": False, "finished": True})
+    r.deps = dataclasses.replace(r.deps, stat_ids=stat, weekly=weekly)
+    monkeypatch.setattr(r, "_on_lost", lambda db, lost, info, page=False: got.append(([x["id"] for x in lost], info["provider_trouble"], page)))
+    r._first_minutes(None, r.clock() + 3600)
+    assert got == [(["m1", "m2", "m3", "m4", "m5"], True, False)]
+
+
+def test_a_failed_look_at_the_first_minutes_does_not_cost_the_night_its_check(live, monkeypatch):
+    r, ran = live.r, []
+
+    def first(db, until):
+        live.clock.t += 600
+        raise OSError("x")
+    monkeypatch.setattr(r, "_first_minutes", first)
+    r.deps = dataclasses.replace(r.deps, weekly=lambda db, budget_s, lost_hook: ran.append(budget_s))
+    t0 = live.clock.t
+    r._weekly_worker()
+    from offload import runner as rn
+    assert ran == [min(r.cfg.check_max_h * 3600.0, rn.until_movers(t0)) - 600] and r.weekly_last == t0
 
 
 def test_a_high_picture_rate_keeps_more_of_the_start():
@@ -359,7 +429,7 @@ def test_a_movie_without_a_backup_as_good_as_the_file_is_named_once(three, monke
     r.cfg, r.deps = dataclasses.replace(r.cfg, apply=True), dataclasses.replace(r.deps, prove_backup=lambda *a: {"ok": True})
     monkeypatch.setattr(backups, "prove_some", lambda *a, **k: 0)
     monkeypatch.setattr(r, "_someone_watching", lambda *a, **k: False)
-    monkeypatch.setattr(r, "_alert", lambda kind, id, **d: named.append((kind, id)))
+    monkeypatch.setattr(r, "_alert", lambda kind, id, **d: named.append((kind, d["rows"], d["reason"].split(": ")[1])))
     r._prove_backups(e.db)
     st.kv_set(e.db, backups.NEXT + ID, 5.0)
     r._prove_backups(e.db)  # two good ones
@@ -367,10 +437,13 @@ def test_a_movie_without_a_backup_as_good_as_the_file_is_named_once(three, monke
     r._prove_backups(e.db)  # one is not looked at yet
     assert named == []
     _list(e, {"ok": False, "why": "fewer channels"}, {"ok": False, "why": "a noticeably smaller picture"})
-    st.upsert(e.db, {"id": ID, "nzb_path2": "/n/b.nzb"})
+    st.upsert(e.db, {"id": ID, "nzb_path2": "/n/b.nzb", "title": "B"})
+    st.upsert(e.db, {**st.get(e.db, ID), "id": "other", "title": "A", "lib_path": "/o", "stub_path": "/os"})
+    for k in (backups.NEXT, "backups:"):
+        st.kv_set(e.db, k + "other", st.kv_get(e.db, k + ID))
     r._prove_backups(e.db)
     r._prove_backups(e.db)
-    assert named == [("no_full_backup", ID)]
+    assert named == [("no_full_backup", 2, "A, B")]  # one alert for both, once
 
 
 def test_which_articles_hold_the_first_bytes():

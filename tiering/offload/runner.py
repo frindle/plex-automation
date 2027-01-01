@@ -2235,7 +2235,13 @@ class Runner:
             if _accepts(fn, "stop"):
                 kw["stop"] = self.stop.is_set
             with self.check_mu, nntp_stat.later():  # serves later: a demote's STATs come first
-                self._first_minutes(db)
+                end = started + min(self.cfg.check_max_h * 3600.0, until_movers(started))
+                try:
+                    self._first_minutes(db, end)
+                except Exception as e:  # noqa: BLE001  # the night's check runs without it
+                    log.warning("the check of the first minutes failed: %s: %s", type(e).__name__, e)
+                if "budget_s" in kw:  # one budget for both
+                    kw["budget_s"] = max(0.0, end - self.clock())
                 fn(db, **kw)
             if self.stop.is_set() and summary.get("finished") is False:
                 # a stop is not a night's check: it re-runs at the next start (rows checked go last)
@@ -2629,12 +2635,12 @@ class Runner:
         except Exception as e:  # noqa: BLE001
             log.error("re-download pass failed: %s: %s", type(e).__name__, e)
 
-    def _first_minutes(self, db):
+    def _first_minutes(self, db, until):
         """Every night: are the articles of the first minutes of each fully remote file still there? A piece that is gone
-        there leaves a player no time. A file that lacks one gets its full check now, as an opened page does, and
-        with it a healthy copy before anybody plays it."""
+        there leaves a player no time. The files that lack one get their full check now and are handed on together, so
+        a night on which many lack one is judged as a mass loss and starts no swaps. Ends at `until`."""
         from . import shortstart
-        rows, n, skipped = [], 0, 0
+        rows, n, skipped, lacking = [], 0, 0, set()
         for r in self.state.list_files(db, "offloaded"):
             ms = self.durations.get(r["id"]) or r.get("play_ms")
             end = min(r["size"], int(r["size"] * pagestart.START_S * 1000 / ms)) if ms else 0
@@ -2651,8 +2657,8 @@ class Runner:
             per = list(self.deps.stat_ids(ids).values())
             return bool(per) and all(p["status"] == "missing" for p in per)
         for at in range(0, len(rows), 50):  # asked for together: most nights nothing is missing
-            if self.stop.is_set():
-                return
+            if self.stop.is_set() or self.clock() >= until:
+                break
             part = [(r, ids_of(r, end)) for r, end in rows[at:at + 50]]
             skipped += sum(not ids for _, ids in part)
             n += sum(len(ids) for _, ids in part)
@@ -2661,9 +2667,20 @@ class Runner:
             for r, ids in part:
                 if ids and gone(ids):
                     log.warning("%s: a piece of its first minutes is gone; full check now", r["id"])
-                    self.deps.weekly(db, only={r["id"]}, lost_hook=lambda lost, info: self._on_lost(
-                        db, lost, info, page=True))
+                    lacking.add(r["id"])
         log.info("first minutes: %d articles of %d files asked for, %d files left to the monthly check", n, len(rows), skipped)
+        if not lacking or self.stop.is_set() or self.clock() >= until:
+            return  # no time left: the next night finds them again
+        lost, trouble = [], False
+
+        def found(rows, info):  # told per file
+            nonlocal trouble
+            lost.extend(rows)
+            trouble = trouble or bool(info.get("provider_trouble"))
+        kw = {"budget_s": until - self.clock()} if _accepts(self.deps.weekly, "budget_s") else {}
+        self.deps.weekly(db, only=lacking, lost_hook=found, **kw)
+        if lost:
+            self._on_lost(db, lost, {"provider_trouble": trouble, "finished": True})
 
     def _prove_backups(self, db):
         """A few backups a night get the GPU-free proof (backups.prove_some); a failure only moves
@@ -2679,10 +2696,13 @@ class Runner:
                                    stop=lambda: self.stop.is_set() or self.clock() >= end, s=self.state, now=now,
                                    remote=self.cfg.fully_remote)
             from . import shortstart
-            for r in rows if self.cfg.fully_remote else ():
-                if r.get("kind") == "movie" and shortstart.no_spare(db, r):  # named once in the digest, not just missing
-                    self._once("no_full_backup", r["id"], reason=f"{r.get('title')}: no backup is as good as the file, "
-                               "so it does not go fully remote")
+            told = self.state.kv_get(db, "no_full_backup") or []
+            new = [r for r in (rows if self.cfg.fully_remote else ()) if r.get("kind") == "movie" and r["id"] not in told
+                   and shortstart.no_spare(db, r)]
+            if new:  # each movie is named once, a night's together
+                self._alert("no_full_backup", "-", rows=len(new), reason=f"{len(new)} movie(s) do not go fully remote, no backup "
+                            "is as good as the file: " + ", ".join(sorted(str(r.get("title")) for r in new)))
+                self.state.kv_set(db, "no_full_backup", told + [r["id"] for r in new])
         except Exception as e:  # noqa: BLE001  # a proof never fails the night
             log.warning("backup proofs failed: %s", type(e).__name__)
 

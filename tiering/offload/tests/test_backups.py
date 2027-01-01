@@ -531,7 +531,7 @@ def test_a_loss_with_a_proven_backup_swaps_the_same_night_and_keeps_the_old_stub
     assert OLD not in h.run.flagged and OLD not in h.run.night_swaps
 
 
-def test_a_fully_remote_file_does_not_wait_for_a_repair_stays_small_and_keeps_its_other_copies(tmp_path, monkeypatch):
+def test_a_fully_remote_file_does_not_wait_for_a_repair_and_its_new_copy_has_a_normal_head_and_keeps_the_others(tmp_path, monkeypatch):
     import json
     w, h, lost = _night(tmp_path, monkeypatch, ruled_out=False)
     from offload import backups as bk, ops as oops
@@ -545,8 +545,8 @@ def test_a_fully_remote_file_does_not_wait_for_a_repair_stays_small_and_keeps_it
     assert h.run._night_swaps(w.db, lost, {}) == []
     h.run.join()
     new = w.st.get(w.db, TR.owner_id(w))
-    assert new["id"] != OLD and new["head_len"] == oops.MIB
-    assert json.load(open(oops.manifest_path(w.deps.manifest_dir, new["id"])))["small"] is True
+    assert new["id"] != OLD and new["head_len"] > oops.MIB  # the night cuts it down later, after its own three-copy gate
+    assert not oops.is_small(w.deps.manifest_dir, new["id"])
     assert [(e["nzb"], e["proven"]) for e in bk.load(w.db, new)] == [("good.nzb", None)]
 
 

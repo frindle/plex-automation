@@ -32,8 +32,8 @@ class Store:
         shutil.rmtree(folder, ignore_errors=True)  # what a stopped process left: which chunks were whole is not known
 
     def fetch(self, row, reader, manifest_dir, play_ms, stop) -> int | None:
-        """Fetch the first START_S of play that is not local. The offset of a chunk no copy has right, or None: done,
-        stopped, or nothing to do."""
+        """Fetch the first START_S of play that is not local. The offset of a chunk every copy gives wrong bytes for,
+        or None: done, stopped, nothing to do, or a copy could not be read (that is no wrong chunk; the fetch ends)."""
         id = str(row["id"])
         try:
             with open(ops.manifest_path(manifest_dir, id)) as f:
@@ -51,6 +51,7 @@ class Store:
             return None
         copies = [p for p in (row.get("remote_path"), row.get("twin_remote_path")) if p]
         bad: list = []
+        unread: list = []
 
         def one(k):
             off, want = base + k * cs, blob[32 * k:32 * k + 32]
@@ -58,21 +59,25 @@ class Store:
             for pause in (0.0, *PAUSES):
                 if pause:
                     time.sleep(pause)
+                wrong = 0
                 for p in copies:
-                    if bad or stop():
+                    if bad or unread or stop():
                         return
                     pacing.ask(size, watched=True)
                     try:
                         data = reader.read_range(p, off, size)
-                    except Exception as x:  # noqa: BLE001  # as a wrong chunk: the next copy, or once more
+                    except Exception as x:  # noqa: BLE001  # the next copy, or once more
                         log.debug("page start of %s: %s", id[:8], type(x).__name__)
                         continue
+                    wrong += 1
                     if blake3.blake3(data).digest() == want:
                         self._put(e, k, data)
                         return
-            bad.append(off)
-        with ThreadPoolExecutor(ops._stream_fetches(), thread_name_prefix="page-start") as pool:
+            (bad if wrong == len(copies) else unread).append(off)
+        with e["one"], ThreadPoolExecutor(ops._stream_fetches(), thread_name_prefix="page-start") as pool:
             list(pool.map(one, [k for k in range(n) if k not in e["done"]]))
+        if unread and not bad:
+            log.warning("page start of %s: the provider side could not be read; ended", id[:8])
         return min(bad) if bad else None
 
     def _open(self, id, key, base, cs, size):
@@ -94,7 +99,8 @@ class Store:
                 return None
             path = os.path.join(self.folder, id)
             open(path, "wb").close()
-            e = self.files[id] = {"path": path, "key": key, "base": base, "cs": cs, "len": size, "done": set(), "ts": now}
+            e = self.files[id] = {"path": path, "key": key, "base": base, "cs": cs, "len": size, "done": set(), "ts": now,
+                                  "one": threading.Lock()}  # the same page opened twice: one fetch at a time, the second finds it done
             return e
 
     def _put(self, e, k, data):
