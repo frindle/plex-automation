@@ -136,11 +136,16 @@ class ClassGate:
         ok = bool(cl) and isinstance(cl, list) and a.get("gate") == self.gate
         full = {c for c in cl if isinstance(c, str)} | set(formats.PROVEN) if ok else set()
         so = a.get("sound_only") if ok else None
+        tw = a.get("twins") if ok else None
         # a class tested without a file of every sound: open for the tested sounds only. Kept out of "classes", so
         # a job that drops this key closes the class; a class in both is fully proven
         only = {k: v for k, v in so.items() if isinstance(v, list) and k not in full} if isinstance(so, dict) else {}
         self.allowed = {
             "classes": full | set(only),
+            # picture classes whose live rebuild misses the picture mark: open only for a file with two identical uploads
+            # besides its own (qualify need_twins), so a dead piece goes on in the same bytes. Not in "classes": a
+            # replacement or a backup in such a class is still one of a format that is not proven
+            "twins": {c for c in tw if isinstance(c, str)} - full - set(only) if ok and isinstance(tw, list) else set(),
             "sound_only": only,
             "audio_class": {k: v for k, v in ac.items() if isinstance(v, list)} if ok and isinstance(ac, dict) else {},
         }
@@ -194,7 +199,7 @@ class ClassGate:
         if not e or (row.get("size") and row["size"] != e[0]):
             return False
         cls = e[2]
-        if e[4] != self.gate or e[5] or cls not in self.allowed["classes"]:
+        if e[4] != self.gate or e[5] or not (cls in self.allowed["classes"] or self.by_twins(row)):
             return False
         if _sound_why(self.allowed, cls, e[3]):
             return False
@@ -209,18 +214,23 @@ class ClassGate:
             return False
         return e[0] == st.st_size and e[1] == st.st_mtime_ns and not self.is_test(row["id"])
 
+    def by_twins(self, row):
+        """True when this file's class is open only with two identical uploads besides the file's own."""
+        e = self.cache.get(self.disk.get(row.get("lib_path")))
+        return bool(e and self.allowed and e[2] in self.allowed.get("twins", ()))
+
     def closed(self, row):
         """True when this file's class was worked out and is not offloadable now (format or sound off, a rebuild refusal)."""
         e = self.cache.get(self.disk.get(row.get("lib_path")))
         if not e or len(e) < 7 or not self.allowed or not self.allowed["classes"] or e[4] != self.gate:
             return False
-        return bool(e[5] or e[2] not in self.allowed["classes"]
+        return bool(e[5] or not (e[2] in self.allowed["classes"] or self.by_twins(row))
                     or _sound_why(self.allowed, e[2], e[3]))
 
     def fill(self, rows, limit=2):
         """Work out the class (and the rebuild gate for an allowed class) of up to `limit` files. A file with no
         entry goes before the ones a deploy only has to gate again, and gets its class while the gate is closed too."""
-        ok = self.allowed["classes"] if self.allowed else set()
+        ok = self.allowed["classes"] | self.allowed.get("twins", set()) if self.allowed else set()
         done = 0
         rows = [(r, p) for r in rows if (p := self._path(r))]
         rows.sort(key=lambda x: (x[0].get("kind") != "movie", x[1] in self.cache))

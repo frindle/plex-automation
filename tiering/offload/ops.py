@@ -2714,8 +2714,7 @@ def _repair_stub_ends(db, reader, row, man, stub, fpath, bad, step):
     from . import restub
     id = row["id"]
     sources = [man["remote_path"]]
-    if row.get("twin_remote_path") and row["twin_remote_path"] not in sources:
-        sources.append(row["twin_remote_path"])
+    sources += [r for r, _ in st.twins(row) if r and r not in sources]
     st.log_event(db, id, "promote_stub_damaged", {"part": bad})
     try:
         kind, why = restub.rebuild_ends(reader, man, stub, sources, fill=fpath)
@@ -3736,7 +3735,7 @@ def _fill_middle(reader, row, stub, lib, chunk_size, digests, fpath, want, retry
         for k in done - filled if learn else ():
             os.pwrite(cfd, digests[k], 32 * k)
         t_prog, n_prog = _mono(), len(done)  # after the listing: seam chunks are not throughput
-        src = _Sources([row["remote_path"], row.get("twin_remote_path")])
+        src = _Sources([row["remote_path"], *(r for r, _ in st.twins(row))])
         hedge_s = _env_s("TIERING_PROMOTE_HEDGE_S", DEFAULT_HEDGE_S) if len(src) > 1 else 0.0
         wide = _stream_fetches()
         need_w = max(wide, _need_fetches()) if rescue is not None else wide  # a pool cannot grow later

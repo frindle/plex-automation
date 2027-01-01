@@ -162,7 +162,60 @@ def test_sources():
     assert not ops._Sources(["/a"]).demote("/a")
 
 
+def test_three_copies_and_the_last_one_serves_what_the_others_lack(tmp_path):
+    env, head = twin_env(tmp_path)
+    st.set_state(env.db, ID, "offloaded", twin2_remote_path="/r3/Movie.mkv")
+    reader = Copies(env.data, dead={PRIMARY}, corrupt={TWIN: head + CS + 9})
+    r = env.promote(reader)
+    assert r.ok and r.state == "whole" and env.read_lib() == env.data
+    assert reader.asked("/r3/Movie.mkv") == [head + CS]  # asked only for the piece neither other copy has
+
+
+def test_a_test_loss_of_its_own_upload_leaves_the_twins_alone():
+    from tiering.offload.runner import _ZeroRanges
+    rd = _ZeroRanges(Copies(b"abcdef"), [(1, 3)], "/own")
+    assert rd.read_range("/own", 0, 6) == b"a\0\0def" and rd.read_range("/twin", 0, 6) == b"abcdef"
+
+
 # ---- qualify
+
+def add_twin(w, tag, **lack):
+    """One more identical upload in the world; lack: an article one provider does not have."""
+    ids = [f"{tag}{i}@t" for i in range(8)]
+    nzb = make_nzb(ids, name=tag, seg_bytes=len(w.content) * 21 // 20 // len(ids) + 1)
+    w.nz.releases[tag] = {"title": REL, "nzb": nzb}
+    w.am.storage_by_nzb[nzb] = f"/mnt/am/movies/{REL}-{tag}"
+    w.dav.files[f"/movies/{REL}-{tag}/{REL}.mkv"] = w.content
+    w.prim.ids.update(ids)
+    w.sec.ids.update(ids[1:] if lack else ids)
+
+
+def test_a_file_that_needs_two_twins_gets_both(tw):
+    w = tw()
+    add_twin(w, "third")
+    r = w.run({**w.row, "need_twins": True})
+    assert r.ok
+    got = st.twins(r.fields)
+    assert {p for p, _ in got} == {f"/movies/{REL}-twin/{REL}.mkv", f"/movies/{REL}-third/{REL}.mkv"}
+    assert len({r.fields["nzb_path"], *(n for _, n in got)}) == 3 and all(os.path.exists(n) for _, n in got)
+    assert "twin2_remote_path" in w.run().fields and w.run().fields["twin2_remote_path"] is None  # any other file: one
+
+
+def test_a_file_that_needs_two_twins_stays_without_them_and_is_not_read(tw, monkeypatch):
+    w = tw()
+    add_twin(w, "third", lack=True)  # whole on one provider only
+    dropped = []
+    monkeypatch.setattr(q, "_drop_import", lambda imp, path, uses: dropped.append(path))
+    r = w.run({**w.row, "need_twins": True})
+    assert r.reasons == ["few_identical_copies"] and r.steps["copies"]["found"] == 1 and r.read_bytes == 0
+    assert f"/movies/{REL}-twin/{REL}.mkv" in dropped
+
+
+def test_a_provider_that_does_not_answer_is_not_too_few_twins(tw, monkeypatch):
+    w = tw()
+    monkeypatch.setattr(q, "_stat_ok", lambda raw, providers, *a: None if providers[0][0] == "each" else True)
+    assert w.run({**w.row, "need_twins": True}).reasons == ["copies_unsure"]
+
 
 def twin_world(tmp_path, content=None, live=True, same_ids=False):
     w = World(tmp_path)
@@ -333,6 +386,22 @@ def test_weekly_keeps_a_live_twin_and_drops_a_dead_one(tmp_path):
         e.close()
 
 
+def test_weekly_moves_the_second_twin_up_when_the_first_is_dead(tmp_path):
+    e = WeeklyEnv(tmp_path, ["Alpha"])
+    try:
+        live = [f"tw{i}@t" for i in range(4)]
+        e.prim.ids.update(live)
+        e.sec.ids.update(live)
+        row = e.state.rows[f"{0:016x}"]
+        nzb = nz.archive_nzb(make_nzb(live), str(tmp_path / "arch"), "Alpha twin")
+        row.update(twin_nzb_path=str(tmp_path / "nope.nzb.gz"), twin_remote_path="/a2.mkv",
+                   twin2_nzb_path=nzb, twin2_remote_path="/a3.mkv")
+        e.run()
+        assert st.twins(row) == [("/a3.mkv", nzb)] and row["twin2_nzb_path"] is None
+    finally:
+        e.close()
+
+
 def test_weekly_drops_a_twin_whose_nzb_file_is_gone(tmp_path):
     e = WeeklyEnv(tmp_path, ["Alpha"])
     try:
@@ -348,10 +417,11 @@ def test_weekly_drops_a_twin_whose_nzb_file_is_gone(tmp_path):
 
 def test_an_older_database_gets_the_twin_columns(tmp_path):
     p = tmp_path / "old.db"
-    old = st._SCHEMA.replace("    twin_nzb_path TEXT,\n", "").replace("    twin_remote_path TEXT,\n", "")
+    old = st._SCHEMA.replace("    twin_nzb_path TEXT,\n", "").replace("    twin_remote_path TEXT,\n", "") \
+        .replace("    twin2_nzb_path TEXT,\n", "").replace("    twin2_remote_path TEXT,\n", "")
     db = sqlite3.connect(p)
     db.executescript(old)
     db.close()
     db = st.open_db(p)
     cols = {r[1] for r in db.execute("PRAGMA table_info(files)")}
-    assert {"twin_nzb_path", "twin_remote_path"} <= cols
+    assert set(st.TWIN_COLUMNS) <= cols

@@ -224,8 +224,7 @@ def inspect(row, *, manifest_dir, tierfs_mount, stub_roots, path_map) -> dict:
         out["reason"] = "the only exact copy is a torrent; a promote restores it, no stub is rebuilt from it"
         return out
     sources = [man["remote_path"]]
-    if row.get("twin_remote_path") and row["twin_remote_path"] not in sources:
-        sources.append(row["twin_remote_path"])
+    sources += [r for r, _ in st.twins(row) if r and r not in sources]
     out.update(kind="rebuild" if (sp or lp) else "ok", stub_problem=sp, l_problem=lp,
                man=man, lib=lib, stub=stub, ext=ext, sources=sources,
                target=os.path.join(str(tierfs_mount), f"{id}{ext}"))

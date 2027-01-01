@@ -286,3 +286,24 @@ def test_a_sound_limit_never_admits_a_sound_that_is_not_proven():
     assert formats.audio_why([["ac3", None]], only=[["ac3", None]]) is None
     assert formats.audio_why([["ac3", None], ["eac3", None]], only=[["ac3", None]]) == "audio not proven: eac3/None"
     assert formats.audio_why([["truehd", "8ch"]], only=[["truehd", "8ch"], "x"]) == "audio not proven: truehd/8ch"
+
+
+SOFT = "mkv-hevc-8b-sdr-none-prog-nocc-v1-uhd"  # no proven format: its live rebuild misses the picture mark
+
+
+def test_a_class_open_by_twins_alone_is_still_no_proven_format(tmp_path, monkeypatch):
+    cg, row, _ = make(tmp_path, entry=lambda e: [*e[:2], SOFT, *e[3:]])
+    assert not cg.ok(row) and not cg.by_twins(row)
+    for allowed in ({"classes": ["other"], "twins": [SOFT]}, {"classes": ["other"], "twins": "broken"}, {"classes": ["other"]},
+                    {"classes": [SOFT], "twins": [SOFT]}):
+        (tmp_path / "allowed.json").write_text(json.dumps({**allowed, "gate": cg.gate}))
+        cg.refresh()
+        by = allowed["classes"] == ["other"] and allowed.get("twins") == [SOFT]
+        assert cg.by_twins(row) is by and cg.ok(row) is (by or SOFT in allowed["classes"]) and cg.closed(row) is not cg.ok(row)
+        assert SOFT not in cg.allowed["classes"] or not by  # not_proven (a replacement, a backup) asks these
+
+
+def test_a_class_open_by_twins_still_needs_a_rebuild_behind_it(tmp_path):
+    cg, row, _ = make(tmp_path, allowed={"classes": ["other"], "twins": [SOFT], "gate": classgate.gate_tag()},
+                      entry=lambda e: [*e[:2], SOFT, *e[3:5], "no GPU rebuild", 0.0])
+    assert cg.by_twins(row) and not cg.ok(row) and cg.closed(row)
