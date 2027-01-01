@@ -95,3 +95,26 @@ def test_skipped_items_and_gone_files(tmp_path):
     st.kv_set(w.db, plexscan.KEY, {"gone.mkv:9": {"ok": 1}})
     w.skip = lambda r, rk: False
     assert w.step() and list(st.kv_get(w.db, plexscan.KEY)) == ["a.mkv:5"]
+
+
+def test_a_clock_that_ran_ahead_does_not_block(tmp_path):
+    w = world(tmp_path, (True, False))
+    st.kv_set(w.db, plexscan.WAIT, w.now + 30 * DAY)
+    assert w.step() and w.calls
+
+
+def test_plex_that_lost_its_queue_is_asked_again_three_times_at_most(tmp_path):
+    w = world(tmp_path, (True, False))
+    w.done.errors, w.done.backup_ts = {("a.mkv", 5): (0, 1)}, 0
+    assert w.step() and not w.step(DAY)  # no newer backup yet
+    for n in (2, 3):
+        w.done.backup_ts = w.now + n * 2 * DAY
+        assert w.step(n * 2 * DAY + 1) and len(w.calls) == n
+    w.done.backup_ts = w.now + 9 * DAY
+    assert not w.step(9 * DAY + 1) and len(w.calls) == 3  # three in all
+    w.done.errors = {("a.mkv", 5): (0, 2)}  # counts moved: Plex did work on it
+    w2 = world(tmp_path / "c", (True, False))
+    w2.done.errors = {("a.mkv", 5): (0, 1)}
+    assert w2.step()
+    w2.done.errors, w2.done.backup_ts = {("a.mkv", 5): (0, 2)}, w2.now + 2 * DAY
+    assert not w2.step(2 * DAY + 1) and len(w2.calls) == 1
