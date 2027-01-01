@@ -105,6 +105,9 @@ REASON_STUB_DAMAGED = "stub damaged"
 # L holds another tracked row's tierfs link (an arr rename shuffle, a name swap): the promote
 # waits at the swap and the runner alerts once (runner.SHUFFLE_REASON is the same string)
 REASON_OTHER_ID_LINK = "L is another offloaded id's link; promote waits"
+# A chunk of a row that was never hashed holds a run of zeros, and no article could be read to tell whether the file
+# has them: not lost. The row stays offloaded with the fill kept (runner.UNDECIDED is the same string)
+REASON_UNDECIDED = "zeros nobody can settle; the row stays offloaded"
 LOST_RELINK_NOTES = ("lost: re-download pending", "lost: re-download requested")
 # a "lost: re-downloaded" row is left out: the arr has a file again, often a new release, so
 # relinking the old path would restore a second version next to it
@@ -2055,8 +2058,10 @@ def promote(
             md = manifest_dir or os.environ.get("TIERFS_MANIFESTS")
             if apply and md:
                 settle_shorten(db, id, md, punch=False)
+            pend = bool(md) and _unhashed(md, id)
             # a hash build reads the same middle and writes the same records
-            with _id_lock(db, f"{id}.hash") if md and _unhashed(md, id) else contextlib.nullcontext(True) as free:
+            with _alive(md, id) if pend else contextlib.nullcontext(), \
+                    _id_lock(db, f"{id}.hash") if pend else contextlib.nullcontext(True) as free:
                 if not free:
                     cur = st.get(db, id) or {}
                     return Result(False, cur.get("state"), int(cur.get("step") or 0), _BUSY)
@@ -2077,6 +2082,15 @@ def _unhashed(manifest_dir, id) -> bool:
             return json.load(f).get("pending") is True
     except (OSError, ValueError, AttributeError):
         return False
+
+
+@contextlib.contextmanager
+def _alive(manifest_dir, id):
+    """Held while the promote of a never hashed row runs: a killed one leaves its fill file behind, and tierfs
+    (handle.promoteAlive) must not make a player wait for it. The kernel frees it with the process."""
+    with open(manifest_path(manifest_dir, id)) as f:
+        fcntl.flock(f, fcntl.LOCK_EX)  # tierfs holds it for an instant when it looks
+        yield
 
 
 def _short_remote(db, id, offset, step):
@@ -2391,15 +2405,25 @@ def _promote(db, id, reader, apply, chunk, manifest_dir, after_step, path_map=No
         # a row with a twin: the chunk's bytes may come from either upload, so no PAR2 repair
         rp = repair if repair is not None and not row.get("twin_remote_path") else None
         try:
-            _fill_middle(_Unhashed(reader, row) if unhashed else reader, row, stub, lib, chunk_size, chunk_digests, fpath,
-                         want, _retry_budget(),
-                         urgent, pause, rescue, gone_known=_articles_gone(db, id, row) or torrent_row(row), torrent=torrent,
-                         repair=rp, stop=stop, learn=cpath if unhashed else None)
+            undecided = _fill_middle(
+                _Unhashed(reader, row) if unhashed else reader, row, stub, lib, chunk_size, chunk_digests, fpath,
+                want, _retry_budget(),
+                urgent, pause, rescue, gone_known=_articles_gone(db, id, row) or torrent_row(row), torrent=torrent,
+                repair=rp, stop=stop, learn=cpath if unhashed else None)
             if rp is not None and rp.bad:
                 res = _repair_chunks(db, id, rp, row, stub, fpath, chunk_size, chunk_digests, step,
                                      learn=cpath if unhashed else None)
                 if res is not None:
                     return res
+            if undecided:
+                # No verdict is no loss: nothing is failed, rebuilt or replaced. The fill stays, so the next play reads
+                # only these chunks again, and the promote ends once their articles can be read.
+                # shortcut: the stub keeps its middle on disk until then, punch it again when such rows add up
+                if not st.update_if(db, id, "promoting", state="offloaded", step=7):
+                    raise _StateMoved("row left state promoting before its undecided chunks were noted")
+                st.log_event(db, id, "promote_undecided", {"offsets": [head_len + k * chunk_size for k in sorted(undecided)]})
+                log.warning("%s: %d chunks hold zeros no article could settle; the row stays offloaded", id, len(undecided))
+                return Result(False, "offloaded", 7, REASON_UNDECIDED)
         except Stopping:
             raise
         except ChunkMismatch as e:
@@ -3166,6 +3190,9 @@ def _fetch_from(reader, remote_path, off, n, digest, retry_s, abort=None,
                 raise _Aborted()
             pause = max(0.0, pause - (_mono() - t0))
         if used_up:
+            if digest is None:  # zeros: only the articles can call them lost. With no answer they come back unproven
+                got = arts.result() if arts is not None else _from_articles(reader, remote_path, off, n)
+                return data if got is None else _from_its_articles(got, digest, off)
             raise ChunkMismatch(off)
         log.warning("chunk at %d: wrong bytes; reading it again in %.0fs", off, pause)
         if abort is not None:
@@ -3589,6 +3616,7 @@ def _fill_middle(reader, row, stub, lib, chunk_size, digests, fpath, want, retry
     """`stop()` true: the fill ends at the top of its loop (Stopping); what is written is listed.
 
     `learn` (a path): the row has no chunk list; it is made there, a digest per chunk written (zeros: not known).
+    Gives the chunks whose zeros nobody could settle: written and listed as the remote sent them, with no digest.
 
     `repair` (repair.Hook): a chunk no copy has, with no rebuild owning it, is parked in `repair.bad`
     and counts as done: the fill goes on, and the promote repairs the parked chunks after it.
@@ -3609,6 +3637,7 @@ def _fill_middle(reader, row, stub, lib, chunk_size, digests, fpath, want, retry
     done = _read_fill(fpath, start, chunk_size, n_chunks)
     _drop_failed_lines(fpath)
     fd = ffd = cfd = pool = resc = sx = syx = None
+    undecided: set = set()
     t0 = _mono()
     marks: dict = {}  # "submit", "wrong": when the first fetch went out and the first read came back wrong
     abort = threading.Event()
@@ -3629,8 +3658,8 @@ def _fill_middle(reader, row, stub, lib, chunk_size, digests, fpath, want, retry
             cfd = os.open(learn, os.O_RDWR | os.O_CREAT, 0o600)
             os.ftruncate(cfd, 32 * n_chunks)
             known = os.pread(cfd, 32 * n_chunks, 0)
-            # a listed chunk without a digest is a rebuilt one: the rescue names it again, and with its record
-            # gone the chunk is fetched like any other
+            # a listed chunk without a digest is a rebuilt one, which the rescue names again, or an undecided one:
+            # that, or a rebuilt one whose record is gone, is fetched like any other
             done = {k for k in done if any(known[32 * k:32 * k + 32])}
             digests[:] = [known[32 * k:32 * k + 32] if k in done else None for k in range(n_chunks)]
         _list_seam_chunks(stub, lambda b: os.write(ffd, b), row, start, end, chunk_size, digests, done)
@@ -4164,8 +4193,10 @@ def _fill_middle(reader, row, stub, lib, chunk_size, digests, fpath, want, retry
                     w_ = 0
                     while w_ < n:
                         w_ += os.pwrite(fd, view[w_:], off + w_)
-                    if learn:
+                    if learn and _right(data, None):
                         _learn(cfd, digests, idx, data)
+                    elif learn:
+                        undecided.add(idx)
                     if resc is None:
                         sync()
                         os.write(ffd, f"{off}\n".encode())
@@ -4209,6 +4240,7 @@ def _fill_middle(reader, row, stub, lib, chunk_size, digests, fpath, want, retry
         for x in (fd, ffd, cfd):
             if x is not None:
                 os.close(x)
+    return undecided
 
 
 # --------------------------------------------------------------------------

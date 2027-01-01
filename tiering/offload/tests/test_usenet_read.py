@@ -674,6 +674,22 @@ def test_each_article_of_a_chunk_comes_from_a_provider_that_holds_it_whole(srv, 
         two.close()
 
 
+@pytest.mark.parametrize("crc", [True, False])
+def test_a_wrong_crc_is_a_lost_article_and_a_part_without_one_cannot_tell(srv, monkeypatch, tmp_path, crc):
+    data = os.urandom(10_000)
+    ids = [f"m{i}@t" for i in range(4)]
+    post(srv, data, ids)
+    if crc:
+        _damage(srv, ids[1], data, 1)
+    else:
+        srv.bodies[ids[1]][-1] = srv.bodies[ids[1]][-1].split(b" pcrc32=")[0]
+    a = _articles(monkeypatch, tmp_path, [srv], nzb_of(("x.mkv", ids, 3000)), len(data))
+    try:
+        assert a.read_articles("/r", 2000, 6000) == (data[2000:2500] + bytes(2500) + data[5000:8000] if crc else None)
+    finally:
+        a.close()
+
+
 def test_articles_of_a_packed_upload_cannot_tell(srv, monkeypatch, tmp_path):
     ids = [f"r{i}@t" for i in range(3)]
     post(srv, os.urandom(9000), ids)

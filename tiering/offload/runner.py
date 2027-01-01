@@ -82,6 +82,7 @@ UNOBTAINABLE = {"chunk mismatch": "chunk mismatch on every copy",
 LOCAL_OPEN = "the local file is open; deferred"  # == substitute.LOCAL_OPEN (a test holds them equal)
 READS_SPENT = "the cap on whole-file background reads is spent; deferred"  # == substitute.READS_SPENT
 STOPPED = "the runner is stopping; deferred"  # == substitute.STOPPED
+UNDECIDED = "zeros nobody can settle; the row stays offloaded"  # == ops.REASON_UNDECIDED
 RESTORE_MISS_DAYS = 7.0  # a row qualify refused with no_restore_path (no second upload, no pack) is qualified again after this long: each try costs minutes of searches
 PAR2_MISS_DAYS = 7.0  # a row qualify refused with par2_unproven is qualified again after this long or when its file changed: the same PAR2 says the same of the same file every night
 PAR2_PROOF = 2  # raised when the proof learns to read more posts: rows an older one refused are asked again at once
@@ -98,7 +99,7 @@ AHEAD_FILES = 450  # files in line the look-ahead works on: a night's tries (abo
 AHEAD_TTL = 2 * DAY  # a verdict ahead is worked again after this (the search answers are kept 6 days, the NZBs 30)
 NZB_MISS_DAYS = 7.0  # a row the indexers have no exact NZB for (qualify: no_exact_nzb) is searched again after this long, not every night
 HASH_RETRY_MAX = 3  # a substitute's stopped hash build is tried again this many times per process (each reads the whole file)
-HASH_GAVE_UP_RETRY = 12 * 3600.0  # after HASH_RETRY_MAX stops a hash build is asked again this seldom (the whole-file read budget still bounds it)
+HASH_GAVE_UP_RETRY = 12 * 3600.0  # after HASH_RETRY_MAX stops a hash build is asked again this seldom (the whole-file read budget still bounds it); so is an UNDECIDED promote
 GONE_NOTE = "L gone: removed by the arr or the user"  # its stub goes after the orphan grace, once the arr is asked again
 ORPHAN_NOTES = ("L replaced", RESTORED_NOTE, GONE_NOTE)  # failed rows whose stub the orphan cleanup may remove
 # ops.REASON_OTHER_ID_LINK: a promote waits because L holds another tracked row's link
@@ -950,7 +951,7 @@ class _Articles:
         for f in self._files(remote):  # AltMount reads an article from whichever provider has it
             try:
                 return f.read(off, n)
-            except ur.ArticleMissing:  # on no provider: zeros for the articles really gone, not the range
+            except (ur.ArticleMissing, ur.Damaged):  # whole on no provider: zeros for the articles really gone, not the range
                 try:
                     return f.read(off, n, lenient=True)
                 except ur.CannotTell:
@@ -4950,6 +4951,8 @@ class Runner:
                 continue  # retired by a later substitute, or failed: its file is not fetched
             if not cur.get("lib_path"):
                 continue  # not linked yet: the local swap in progress owns its hash build
+            if os.path.exists(os.path.join(self.cfg.manifests, f"{id}.fill")):
+                continue  # a promote read its middle and could not settle it (UNDECIDED): the same read again tells no more
             self.hash_resumed.add(id)
 
             def run(id=id):
@@ -6268,6 +6271,11 @@ class Runner:
             return
         if res.reason == STOPPED:  # a deferral: no try, no backoff, no alert; the next start resumes it
             log.info("%s %s deferred: the runner is stopping (state=%s)", what, id, res.state)
+            return
+        if res.reason == UNDECIDED:  # no failure: what it read is kept, and this play's next wants would only ask the same again
+            log.info("%s %s not finished: %s", what, id, res.reason)
+            with self.mu:
+                self.want_last[id] = self.clock() + HASH_GAVE_UP_RETRY
             return
         log.warning("%s %s not done: %s (state=%s)", what, id, res.reason, res.state)
         self._backoff(id, what, res.reason)

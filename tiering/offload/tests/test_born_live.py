@@ -1,5 +1,6 @@
 """A swapped or born release was never hashed (manifest `pending`). Its promote makes the chunk list and the sha256
 from the bytes it fetches: no run of zeros, or right by its articles' CRC32, stands in for the chunk's hash."""
+import fcntl
 import hashlib
 import json
 import os
@@ -120,6 +121,72 @@ def test_real_zeros_count_when_their_articles_prove_them(env, reader, ok):  # no
     assert r.ok, r
     assert (fake.taken is None) is ok and bool(_events(env, "stitched")) is not ok
     assert (env.read_lib() == env.data) is ok
+
+
+@pytest.mark.parametrize("rescue", [None, FakeRescue])
+def test_zeros_nobody_can_settle_are_no_loss(big, rescue):
+    """No article can be read: the row is not failed, rebuilt or replaced, and each play after the first reads only
+    that chunk again."""
+    row = pend(big)
+    at = row["head_len"] + 2 * CS + 1000
+    big.data = big.data[:at] + bytes(RUN) + big.data[at + RUN:]
+    fill = big.chunks[:-len("chunks")] + "fill"
+
+    def play(rd):
+        fake = rescue and rescue()
+        r = big.promote(rd, **({"rescue": fake, "urgent": lambda: True} if fake else {}))
+        assert not fake or fake.taken is None
+        return r, {(off - row["head_len"]) // CS for off, n in rd.calls if n > RUN}
+    for want in (set(range(12)), {2}, {2}):
+        r, got = play(FakeReader(big.data))
+        assert (r.ok, r.state, r.reason) == (False, "offloaded", ops.REASON_UNDECIDED) and got == want
+        now = st.get(big.db, ID)
+        assert now["state"] == "offloaded" and now["sha256"] is None and json.load(open(big.manifest))["pending"]
+        assert [k for k, d in enumerate(listed(big)) if not any(d)] == [2]
+        assert ops._read_fill(fill, row["head_len"], CS, 12) == set(range(12))  # all of it plays from the stub
+    assert os.path.islink(big.lib) and not _events(big, "failed") and not _events(big, "stitched")
+    assert st.kv_get(big.db, "stitched_pending", {}) == {}
+    with open(big.stub, "rb") as f:
+        f.seek(row["head_len"])
+        assert f.read(12 * CS) == big.data[row["head_len"]:][:12 * CS]
+    r, got = play(Articles(big.data, []))  # they can be read again: settled, and nothing else is fetched
+    assert r.ok and got == {2} and big.read_lib() == big.data, r
+    assert st.get(big.db, ID)["sha256"] == hashlib.sha256(big.data).hexdigest()
+
+
+def test_the_last_word_is_the_articles_also_when_they_answer_late(big):
+    row = pend(big)
+    lo = row["head_len"] + 2 * CS + MIB
+
+    class Late(LossyReader):
+        asked = 0
+
+        def read_articles(self, path, off, n):
+            self.asked += 1
+            return super().read_articles(path, off, n) if self.asked > 1 else None  # a provider was down
+    fake = FakeRescue()
+    r = big.promote(Late(big.data, [(lo, lo + 700_000)]), urgent=lambda: True, rescue=fake)
+    assert r.ok and fake.taken == 2, r
+
+
+def test_tierfs_sees_by_the_manifest_s_lock_whether_a_promote_runs(big):
+    pend(big)
+
+    def alive():
+        with open(big.manifest) as f:
+            try:
+                fcntl.flock(f, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return True
+        return False
+    seen = []
+
+    class Looks(FakeReader):
+        def read_range(self, *a):
+            seen.append(alive())
+            return super().read_range(*a)
+    r = big.promote(Looks(big.data), stop=lambda: len(seen) >= 3)
+    assert not r.ok and seen and all(seen) and not alive()
 
 
 class LateOnce(Articles):

@@ -87,6 +87,17 @@ func (h *handle) fillFileExists() bool {
 	return err == nil
 }
 
+// promoteAlive tells whether a promote of a never hashed row runs: it holds a lock on the manifest (ops._alive),
+// which the kernel frees with the process. A killed one leaves only its fill file behind.
+func (h *handle) promoteAlive() bool {
+	f, err := os.Open(filepath.Join(h.srv.cfg.Manifests, h.m.ID+".json"))
+	if err != nil {
+		return false
+	}
+	defer f.Close() // frees a lock taken here
+	return syscall.Flock(int(f.Fd()), syscall.LOCK_SH|syscall.LOCK_NB) == syscall.EWOULDBLOCK
+}
+
 // noteWant writes a want event for the chunk at off, unless it falls in the
 // 64 MiB after this handle's last want.
 func (h *handle) noteWant(off int64) { h.sendWant(off, false) }
@@ -233,7 +244,7 @@ func (h *handle) readPlayerMid(ctx context.Context, p []byte, off int64) (bool, 
 					}
 					return true, err
 				}
-				if errors.Is(err, errFillFailed) && h.m.Pending {
+				if (errors.Is(err, errFillFailed) || errors.Is(err, errWaitTimeout)) && h.m.Pending {
 					return true, h.readMid(ctx, p, off, false) // given up: the remote is the only copy, as with no promote
 				}
 				if errors.Is(err, errRetryRemote) {
@@ -245,6 +256,9 @@ func (h *handle) readPlayerMid(ctx context.Context, p []byte, off int64) (bool, 
 					}
 					if time.Since(began) >= h.srv.cfg.WaitTimeout {
 						h.srv.m.WaitTimeouts.Add(1)
+						if h.m.Pending {
+							return true, h.readMid(ctx, p, off, false)
+						}
 						return false, errWaitTimeout
 					}
 					continue
@@ -286,7 +300,7 @@ func (h *handle) readPlayerMid(ctx context.Context, p []byte, off int64) (bool, 
 // lost segment look like the file's: such a chunk is left to the promote, which reads its articles. With no
 // promote, or a paused one, they are served, as the remote is the only copy.
 func (h *handle) sure(ctx context.Context) context.Context {
-	if !h.m.Pending || !h.fillFileExists() || h.srv.runnerPaused() {
+	if !h.m.Pending || !h.fillFileExists() || !h.promoteAlive() || h.srv.runnerPaused() {
 		return ctx
 	}
 	return context.WithValue(ctx, noZerosKey{}, true)
@@ -505,6 +519,9 @@ func (h *handle) waitChunks(ctx context.Context, f *os.File, first, last, off, n
 				srv.m.WaitFailed.Add(1)
 				return errNoData
 			}
+		case h.m.Pending && h.fillFileExists() && !h.promoteAlive():
+			h.noteWant(miss) // killed, its fill file left behind: the remote serves until the want brings a new one
+			return errFillStalled
 		}
 		h.noteWant(miss)
 		if time.Since(sent) >= wantResend {
