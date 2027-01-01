@@ -1819,7 +1819,8 @@ class Rescue:
         it returns."""
         spans = _merged(written)
         at = job.get("at")
-        passed = job.get("stand", ()) if at is not None and _covered(spans, at, job["B"]) else ()
+        passed = job.get("stand", ()) if at is not None and _covered(spans, at, job["B"]) and \
+            not _covered(spans, job["A"], job["B"]) else ()  # all built: the patches are next, and a download that read from A on may be at B
         lines, opened, fin = [], set(), set()
         with self._cv:
             others = {k for x in self._jobs if x is not job and x["state"] != "applied"
