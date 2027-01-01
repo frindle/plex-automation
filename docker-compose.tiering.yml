@@ -135,7 +135,7 @@ services:
       TIERFS_PLAYER_COMMS: "${TIERFS_PLAYER_COMMS:-}"
       TIERFS_STREAM_COMMS: "${TIERFS_STREAM_COMMS:-}"
       # Remote bytes per UTC day for the scanner, analysis jobs, Optimize and unlisted readers (0: none).
-      TIERFS_BG_BYTES_PER_DAY: "${TIERFS_BG_BYTES_PER_DAY:-}"
+      TIERFS_BG_BYTES_PER_DAY: "${TIERFS_BG_BYTES_PER_DAY:-0}"
       # Seconds a player waits on a promote that makes no progress before reading from the remote.
       TIERFS_FILL_STALL_S: "${TIERFS_FILL_STALL_S:-10}"
       # No fill file after this many seconds: no promote has started, so the read goes to the remote.

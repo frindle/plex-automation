@@ -81,3 +81,10 @@ def test_a_file_with_errors_is_not_passed_over(tmp_path):
     gate, now = plexdone.PlexDone(str(tmp_path)), time.time()
     e, clean, late = _row("e", came=now - 10 * 86400), _row("clean", came=now - 10 * 86400), _row("late", came=now - 86400)
     assert gate.ready([e, clean, late], now) == [clean, late]  # Plex still retries e: the 60 days apply
+
+
+def test_status_says_whether_a_check_ran_not_whether_it_gave_up(tmp_path):
+    _backup(tmp_path, [("/plex/x.mkv", 5, VOICES + ',"pv:creditsDetectionErrorCount":"4"')])
+    gate = plexdone.PlexDone(str(tmp_path))
+    assert gate.ready([], time.time()) == [] and gate.status == {("x.mkv", 5): (True, False)}
+    assert ("x.mkv", 5) in gate.done  # 4 errors: given up, so it may be offloaded, but the request still asks

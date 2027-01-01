@@ -414,21 +414,34 @@ def scan_path(folder):
     return sec.get("title")
 
 
-def _call(path, params):
-    """A GET whose answer has no body worth parsing (scrobble, progress)."""
+def _call(path, params, method="GET"):
+    """A request whose answer has no body worth parsing (scrobble, progress, a detection run)."""
     base = os.environ.get("PLEX_URL", "").rstrip("/")
     token = os.environ.get("PLEX_TOKEN", "")
     if not base or not token:
         raise PlexError("PLEX_URL and PLEX_TOKEN must be set")
-    req = urllib.request.Request(f"{base}{path}?{urlencode(params)}",
+    req = urllib.request.Request(f"{base}{path}?{urlencode(params)}", method=method,
                                  headers={"Accept": "application/json", "X-Plex-Token": token})
     try:
         with urllib.request.urlopen(req, timeout=TIMEOUT) as r:
             r.read(1024)
     except urllib.error.HTTPError as e:
-        raise PlexError(f"GET {path} failed: HTTP {e.code}") from None
+        raise PlexError(f"{method} {path} failed: HTTP {e.code}") from None
     except (urllib.error.URLError, OSError, ValueError) as e:
-        raise PlexError(f"GET {path} failed: {type(e).__name__}") from None
+        raise PlexError(f"{method} {path} failed: {type(e).__name__}") from None
+
+
+def detect(rk, kinds):
+    """Ask Plex to run the checks `kinds` ("credits", "voiceActivity", "intro") again for one item, forced and as
+    if by hand (PUT /library/metadata/<rk>/<kind>?force=1&manual=1)."""
+    for k in kinds:
+        _call(f"/library/metadata/{quote(str(rk), safe='')}/{k}", {"force": 1, "manual": 1}, "PUT")
+
+
+def has_intro(rk):
+    """(is an episode, has an intro marker)"""
+    md = (_get(f"/library/metadata/{quote(str(rk), safe='')}", {"includeMarkers": 1}).get("Metadata") or [{}])[0]
+    return md.get("type") == "episode", any(m.get("type") == "intro" for m in md.get("Marker") or [])
 
 
 class WatchState:
