@@ -10,7 +10,7 @@ import zlib
 
 import pytest
 
-from fakes_intake import FakeNntp, make_nzb
+from fakes_intake import FakeNntp, make_nzb, yenc
 from tiering.offload import altmount as am
 from tiering.offload import qualify as q
 from tiering.offload import state as st
@@ -19,26 +19,6 @@ from test_qualify import IDS, REL, World
 from test_runner_contract import Rig
 
 CH = 4096
-
-
-def yenc(data: bytes, part: int, total: int, begin: int, size: int, line=64) -> list[bytes]:
-    """One yEnc part as article body lines. '.' is not escaped, so lines that start
-    with one are dot-stuffed on the wire."""
-    out, cur = [], bytearray()
-    for b in data:
-        e = (b + 42) & 0xFF
-        if e in (0, 10, 13, 61) or (e in (9, 32) and not cur):
-            cur += bytes([61, (e + 64) & 0xFF])
-        else:
-            cur.append(e)
-        if len(cur) >= line:
-            out.append(bytes(cur))
-            cur = bytearray()
-    if cur:
-        out.append(bytes(cur))
-    return ([f"=ybegin part={part} total={total} line={line} size={size} name=a b.mkv".encode(),
-             f"=ypart begin={begin} end={begin + len(data) - 1}".encode()] + out +
-            [f"=yend size={len(data)} part={part} pcrc32={zlib.crc32(data):08x}".encode()])
 
 
 def post(srv: FakeNntp, data: bytes, ids: list[str]) -> int:

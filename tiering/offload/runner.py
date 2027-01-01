@@ -799,6 +799,10 @@ def _test_row(id) -> bool:
 TEST_PAR2_FILE = "/state/test-par2.json"
 
 
+# Test only: rows that are on the list and still go only with two twins. {"<row id>": true}
+TEST_TWINS_FILE = "/state/test-twins.json"
+
+
 def _test_par2(id, path=None, want=True) -> bool:
     path = path or os.environ.get("TIERING_TEST_PAR2_FILE") or TEST_PAR2_FILE
     try:
@@ -1700,6 +1704,8 @@ class Runner:
     def _needs_twins(self, row) -> bool:
         """May the row go only with two identical uploads besides its own: neither listed nor requested, and of a class
         that is open for those alone (classgate by_twins)?"""
+        if _test_par2(row["id"], TEST_TWINS_FILE):  # a setup's row: on the list, and through all of this all the same
+            return True
         return bool(self.classgate and self.cfg.only_paths and row["id"] not in self.req_active
                     and not self._listed(row) and self.classgate.by_twins(row))
 
@@ -7510,7 +7516,7 @@ class Runner:
             from . import substitute as sub
             # qualify's read of the file also makes the offload's scan, when nothing about the file or its plan changes
             q = self._qualify_named(row, {"lib_path": disk, "bad_sources": st.kv_get(db, f"{sub.BAD_KEY}:{id}"),
-                                          **({"need_twins": True} if (by_twins := self._needs_twins(row)) else {}),
+                                          **({"need_twins": lambda used=0: backups.grabs_left(db, used)} if (by_twins := self._needs_twins(row)) else {}),
                                           "season_wait": self.season_waiting[(str(row.get("tvdb_id")), row.get("season"))],
                                           "prescan": lambda: ops.prescan_open(id, disk, ls.st_size, head_frac)})
             read = int(getattr(q, "read_bytes", 0) or 0)
@@ -7601,7 +7607,7 @@ class Runner:
             if twin:  # a row with no NZB of its own: ops refuses to punch it without this twin
                 torrent.set_twin(db, id, twin)
             if by_twins:
-                st.kv_set(db, backups.BY_TWINS + str(id), 1)
+                st.kv_set(db, backups.BY_TWINS + str(id), fields.get("sha256"))
             hs = (getattr(q, "steps", None) or {}).get("hash") or {}
             if hs.get("path"):  # which proof ran (par2, par2-rar, full) and why a fallback: the morning report counts them
                 st.log_event(db, id, "qualify", {k: hs[k] for k in ("path", "why") if k in hs})
@@ -7693,6 +7699,11 @@ class Runner:
 
     def run_forever(self):
         self.serving = self.cfg.apply
+        if self.cfg.apply:
+            try:
+                backups.clear_stale_twins(self._open())
+            except Exception as e:  # noqa: BLE001  # the next start does it
+                log.warning("stale second twins not cleared: %s", type(e).__name__)
         if self.cfg.apply and self.cfg.events:
             threading.Thread(target=self.follow_forever, daemon=True).start()
         guard = threading.Thread(target=self._arr_guard_forever, daemon=True)

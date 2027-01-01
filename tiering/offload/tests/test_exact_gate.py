@@ -507,13 +507,13 @@ def test_a_file_that_goes_only_with_two_twins_says_so_and_stays_when_they_are_no
     asked, real = {}, w.runner.deps.qualify
 
     def qualify(row):
-        asked[row["id"]] = row.get("need_twins")
+        asked[row["id"]] = "need_twins" in row
         return real(row)
     w.runner.deps.qualify = qualify
     for _ in range(3):
         w.run()
         w.clock.t += 60
-    assert asked == {"a": True, "b": None, "c": None} and sorted(w.ops("demote")) == ["b", "c"]
+    assert asked == {"a": True, "b": False, "c": False} and sorted(w.ops("demote")) == ["b", "c"]
 
 
 def test_a_file_with_its_two_twins_goes_and_too_few_are_looked_for_again_in_a_week(tmp_path, monkeypatch):
@@ -526,6 +526,15 @@ def test_a_file_with_its_two_twins_goes_and_too_few_are_looked_for_again_in_a_we
           twin2_nzb_path="/n2", twin2_remote_path="/r2")
     w.cfg.only_paths = frozenset(["/nothing"])
     w.run()
-    assert w.ops("demote") == ["a"] and w.state.kv["by_twins:a"] == 1
+    assert w.ops("demote") == ["a"] and "by_twins:a" in w.state.kv
     q = type("Q", (), {"reasons": ["few_identical_copies"]})()
     assert w.runner._note_nzb_miss(None, "a", w.state.rows["a"], q, {}, w.clock.t) and "a" in w.state.kv["nzb_miss"]
+
+
+def test_a_setups_row_on_the_list_goes_through_the_twins_all_the_same(tmp_path, monkeypatch):
+    w = _w(tmp_path, monkeypatch)
+    w.row("a", 1, w.movie(1), "whole", kind="movie")
+    w.cfg.only_paths = frozenset([w.movie(1)])
+    (tmp_path / "twins.json").write_text('{"a": true}')
+    monkeypatch.setattr(sys.modules[type(w.runner).__module__], "TEST_TWINS_FILE", str(tmp_path / "twins.json"))
+    assert w.runner._needs_twins(w.state.rows["a"]) and not w.runner._needs_twins({**w.state.rows["a"], "id": "b"})

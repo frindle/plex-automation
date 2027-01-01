@@ -441,7 +441,7 @@ func TestStreamTestDeadStretchFailsItsChunk(t *testing.T) {
 		ck.sums = append(ck.sums, blake3.Sum256(data[off:min(off+cs, streamTestSize)]))
 	}
 	p := filepath.Join(t.TempDir(), "test-dead.json")
-	if err := os.WriteFile(p, []byte(`{"x": [[2097252, 2098252]], "other": [[0, 4096]]}`), 0o644); err != nil {
+	if err := os.WriteFile(p, []byte(`{"x": [[2097252, 2098252]], "x:own": [[3145728, 3145828]], "other": [[0, 4096]]}`), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("TIERING_TEST_DEAD_FILE", p)
@@ -456,6 +456,12 @@ func TestStreamTestDeadStretchFailsItsChunk(t *testing.T) {
 	var bc *badChunkError
 	if !errors.As(err, &bc) || bc.Offset != 2*cs {
 		t.Fatalf("got %v, want a bad chunk at %d", err, 2*cs)
+	}
+	own := r.newVerifiedStream("x", testRemote, 3*cs, streamTestSize, ck) // gone from its own upload alone: the same for tierfs
+	defer own.Close()
+	err = own.readAt(context.Background(), buf, 3*cs+5)
+	if !errors.As(err, &bc) || bc.Offset != 3*cs {
+		t.Fatalf("got %v, want a bad chunk at %d", err, 3*cs)
 	}
 }
 

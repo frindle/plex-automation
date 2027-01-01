@@ -9,7 +9,8 @@ import (
 // remote file a live test treats as gone from Usenet. The runner's promote reads them as zeros;
 // tierfs zero-fills them in what the remote sends too, as AltMount does for articles that are
 // gone, so a player that falls back to the remote meets the loss as well. No file or no entry:
-// nothing changes (the normal case).
+// nothing changes (the normal case). "<row id>:own" lists ranges gone from the row's own upload alone,
+// the one tierfs reads: only the promote has its twins.
 func testDeadPath() string {
 	if p := os.Getenv("TIERING_TEST_DEAD_FILE"); p != "" {
 		return p
@@ -28,7 +29,7 @@ func deadSpans(path, id string) [][2]int64 {
 		return nil
 	}
 	var out [][2]int64
-	for _, s := range all[id] {
+	for _, s := range append(all[id], all[id+":own"]...) {
 		if s[1] > s[0] && s[0] >= 0 {
 			out = append(out, s)
 		}
