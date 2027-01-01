@@ -59,6 +59,7 @@ log = logging.getLogger("tiering.stitch")
 NS = 1_000_000_000
 SOUND_MIN_FRAC = 0.5  # a first sound track shorter than this share of the picture is damaged: credits and trailing silence end within a few percent
 CUE_HOLE_MAX_S = 60      # widest stretch the video cues may skip before a file is held local
+END_KEEP_BYTES, END_KEEP_FRAC = 1 << 30, 0.05  # most a file may keep local behind its last cue, when the cues stop early
 MIN_CONF = 0.35          # alignment refused below this normalised correlation
 MAX_DRIFT_S = 0.040      # audio offset after the gap may differ this much from the one before it
 MAX_RETRY = 5            # per-interval lower-bitrate re-encodes
@@ -794,14 +795,31 @@ def _cues_sum(cues):
     return hashlib.sha256(json.dumps(cues).encode()).hexdigest()
 
 
-def cue_hole(m):
-    """(seconds, start, last cue's time, duration) of the widest stretch the video cues skip, up to the end of the film"""
+def cue_hole(m, end=True):
+    """(seconds, start, last cue's time, duration) of the widest stretch the video cues skip, up to the end of the film
+    (end=False: not the stretch after the last cue)"""
     ct = [t * m.scale / NS for t, _ in m.vcues()]
     dur = m.duration * m.scale / NS
     if dur > 0 and m.data_end is not None and m.whole:  # a header longer than the data (shortcut: up to 60 s of tail after the last key still passes)
         dur = max(ct[-1], min(dur, m.data_end * m.scale / NS))
-    holes = [(ct[0], 0.0)] + [(y - x, x) for x, y in zip(ct, ct[1:])] + ([(dur - ct[-1], ct[-1])] if dur > 0 else [])
+    holes = [(ct[0], 0.0)] + [(y - x, x) for x, y in zip(ct, ct[1:])] + ([(dur - ct[-1], ct[-1])] if dur > 0 and end else [])
     return (*max(holes), ct[-1], dur)
+
+
+def _tail_base():
+    from . import ops  # the tail every offload keeps anyway
+    return ops.TAIL_BASE
+
+
+def cue_hole_kept(m):
+    """cue_hole, but the stretch after the last cue does not count when the bytes behind that cue, less the tail kept anyway, are few (END_KEEP_*):
+    seam_cut ends the punch at the last cue, so what lies behind it stays on disk and no lost stretch can be there"""
+    h = cue_hole(m)
+    if h[0] <= CUE_HOLE_MAX_S or not m.vcues() or not m.whole or m.size < 2 * _tail_base():  # a cut-off copy or a file too small to cut keeps nothing
+        return h
+    if m.size - m.vcues()[-1][1] - _tail_base() <= min(END_KEEP_BYTES, END_KEEP_FRAC * m.size):
+        return cue_hole(m, end=False)
+    return h
 
 
 def keep_cues(stub, stop=None):
@@ -814,10 +832,10 @@ def keep_cues(stub, stop=None):
     except Exception:  # noqa: BLE001  # not Matroska: nothing to keep
         return None
     try:
-        if not isinstance(m, MkvLayout) or m.vtrack is None or not m.vcues() or cue_hole(m)[0] <= CUE_HOLE_MAX_S:
+        if not isinstance(m, MkvLayout) or m.vtrack is None or not m.vcues() or cue_hole_kept(m)[0] <= CUE_HOLE_MAX_S:
             return None
         m.walk_cues(stop)
-        if (gap := cue_hole(m)[0]) > CUE_HOLE_MAX_S:
+        if (gap := cue_hole_kept(m)[0]) > CUE_HOLE_MAX_S:
             return f"video cues still skip {gap:.0f} s after the walk"
         cues = [[t, p] for t, _tr, p in m.added]
         tmp = cues_path(stub) + ".tmp"
@@ -5960,14 +5978,14 @@ def rebuild_blockers(path, walk=True, middle=True):
             return "Dolby Vision profile 7 on a further video track"
         # the checks below sample the file by its cue list: walk an index that stops early first (keep_cues keeps it)
         walk_err = ""
-        gap, at, last, dur = cue_hole(m)
+        gap, at, last, dur = cue_hole_kept(m)
         if gap > CUE_HOLE_MAX_S and len(vt) == 1 and not isinstance(path, RangeFile):  # (fetches all of it) the walk finds the first video track's cues only; extra_video needs each track's
             if not walk:  # the format watch runs on the runner's main pass: a short index is no format, asked again later
                 return "unreadable (index stops early, not walked)"
             try:
                 from . import substitute
                 m.walk_cues(substitute.STOP.is_set)
-                gap, at, last, dur = cue_hole(m)  # also when nothing new: the walk may only have shortened the duration
+                gap, at, last, dur = cue_hole_kept(m)  # also when nothing new: the walk may only have shortened the duration
             except (Unsupported, OSError) as e:
                 if isinstance(e, OSError) or substitute.STOP.is_set():  # temporary, not a final refusal
                     return "unreadable (%s)" % type(e).__name__
