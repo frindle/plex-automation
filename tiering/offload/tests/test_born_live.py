@@ -99,7 +99,7 @@ def test_a_lost_article_is_rebuilt_and_its_chunk_never_gets_a_digest(big):
     (CS, 2 * CS, False),                          # the whole chunk
     (CS - RUN, CS + 50_000, False),               # only its first bytes are the lost article's
     (2 * CS - 50_000, 2 * CS + RUN, False),       # only its last ones
-    (CS - 20_000, CS + 50_000, True),             # a short run is the file's
+    (CS - 20_000, CS + 50_000, False),            # a short run, and its articles are gone
     (2 * CS, 3 * CS, True),                       # the next chunk's
 ])
 def test_an_article_cut_by_the_edge_of_a_chunk_is_seen(lo, hi, right):
@@ -120,6 +120,45 @@ def test_real_zeros_count_when_their_articles_prove_them(env, reader, ok):  # no
     assert r.ok, r
     assert (fake.taken is None) is ok and bool(_events(env, "stitched")) is not ok
     assert (env.read_lib() == env.data) is ok
+
+
+class LateOnce(Articles):
+    """AltMount answers an article it had no time for with zeros, once: the next read has it."""
+
+    def read_range(self, path, off, n):
+        b = super().read_range(path, off, n)
+        self.lost = [(lo, hi) for lo, hi in self.lost if not (lo < off + n and off < hi)]
+        return b
+
+
+@pytest.mark.parametrize("cut", [True, False])
+def test_zeros_too_short_for_an_article_are_settled_by_the_articles(big, cut):
+    """An article cut by the chunk's edge that is there again for the look past the edge, and the last, shorter
+    article of a RAR volume."""
+    row = pend(big)
+    at = row["head_len"] + 2 * CS
+    lo = at if cut else at + MIB
+    rd = LateOnce(big.data, [(lo, lo + 100_000)])
+    r = big.promote(rd)
+    assert r.ok, r
+    assert_whole(big)
+    assert st.get(big.db, ID)["sha256"] == big.sha
+
+
+def test_a_lost_short_article_is_rebuilt(big):
+    row = pend(big)
+    lo = row["head_len"] + 2 * CS + MIB
+    fake = FakeRescue()
+    r = big.promote(LossyReader(big.data, [(lo, lo + 100_000)]), urgent=lambda: True, rescue=fake)
+    assert r.ok and fake.taken == 2, r
+
+
+def test_short_zeros_nobody_can_tell_are_the_files(big):
+    row = pend(big)
+    lo = row["head_len"] + 2 * CS + MIB
+    big.data = big.data[:lo] + bytes(100_000) + big.data[lo + 100_000:]
+    r = big.promote(FakeReader(big.data))  # no direct reader
+    assert r.ok and big.read_lib() == big.data, r
 
 
 def _stopped(e, n=3):
