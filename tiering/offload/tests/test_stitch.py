@@ -4961,3 +4961,8 @@ def test_the_reset_is_decided_from_the_kept_frames_bytes_not_from_a_probe_profil
     calls = iter([[], [core + st.dts_reset_ext(2)]])
     monkeypatch.setattr(st, "window_packets", lambda *a, **k: {3: [(0, True, f, 0.1) for f in next(calls)]})
     assert st.dts_kept_stream_id(None, 3, 100.0, 200.0) == 2
+
+    def damaged(*a, **k):
+        raise IndexError("a damaged cluster")
+    monkeypatch.setattr(st, "window_packets", damaged)
+    assert st.dts_kept_stream_id(None, 3, 100.0, 200.0) is None  # no reset, never a rebuild that stops

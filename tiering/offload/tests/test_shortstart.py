@@ -292,6 +292,20 @@ def test_rows_without_cue_aligned_ends_get_them_first_and_once_a_night(tmp_path,
     assert w.cut == night * 2  # the fake state still has no ends for them
 
 
+def test_ends_that_were_not_fetched_give_their_room_back(tmp_path, monkeypatch):
+    from offload import substitute
+    w = _nights(tmp_path, monkeypatch, n=2)
+    for id in ("m1", "m2"):
+        w.state.rows[id]["punch_lo"] = None
+    monkeypatch.setattr(orunner, "waiting", lambda db: 0)
+    monkeypatch.setattr(substitute, "copy_room", lambda db, n, cap, now, take=False: True)
+    back = []
+    monkeypatch.setattr(substitute, "copy_unbook", lambda db, n, since: back.append((n, since <= w.clock.t)))
+    w.runner.deps = dataclasses.replace(w.runner.deps, seams=lambda db, id, room: Res(room(4 * GB_) and id == "m1", "offloaded"))
+    w.run()
+    assert back == [(4 * GB_, True)]  # m2's fetch failed, m1's did not
+
+
 @pytest.mark.parametrize("full", ["the night's limit", "the day's limit"])
 def test_the_ends_have_a_limit_a_night_and_stand_between_lost_files_and_swaps(tmp_path, monkeypatch, full):
     """A file that finds no room is asked again an hour later; the swap queue leaves the rest of the night's 10 GB free."""

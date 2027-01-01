@@ -856,9 +856,7 @@ class NzbStore:
         download calls ``sending()`` itself just before the request goes out."""
         if not self.dir:
             return download()
-        # a guid that is a URL names the NZB whatever proxy it is asked through; hashed: the link holds the API key
-        legacy = hashlib.sha256((guid if guid and "://" in guid else f"{urllib.parse.urlsplit(link).hostname}|{guid or link}").encode()).hexdigest()
-        name = hashlib.sha256(_canonical(link, guid).encode()).hexdigest()  # one identity: http/https, a changed key
+        legacy, name = self._names(link, guid)
         path = os.path.join(self.dir, name + ".gz")
         old = os.path.join(self.dir, legacy + ".gz")  # kept under the name of before
         raw = self._read(path) or self._read(old)  # without the lock: a viewer never waits behind another download for a kept one
@@ -880,6 +878,16 @@ class NzbStore:
                     self._outcome("ok")  # a complete answer, kept or not: one download
                     self._keep(path, raw)
         return raw
+
+    @staticmethod
+    def _names(link: str, guid: str | None) -> tuple[str, str]:
+        # a guid that is a URL names the NZB whatever proxy it is asked through; hashed: the link holds the API key
+        legacy = hashlib.sha256((guid if guid and "://" in guid else f"{urllib.parse.urlsplit(link).hostname}|{guid or link}").encode()).hexdigest()
+        return legacy, hashlib.sha256(_canonical(link, guid).encode()).hexdigest()  # one identity: http/https, a changed key
+
+    def has(self, link: str, guid: str | None) -> bool:
+        """Is the NZB behind ``link`` kept here?"""
+        return bool(self.dir) and any(os.path.exists(os.path.join(self.dir, n + ".gz")) for n in self._names(link, guid))
 
     def check(self) -> None:
         """Raises when the NZB of the running fetch must not be downloaded (nothing is written)."""
@@ -1946,7 +1954,7 @@ class NewznabClient:
     # -- fetch
     def _from_archive(self, rel: Release, urgent: bool) -> bytes | None:
         """The bytes of the archived NZB of this very upload (no request), None when the archive holds none. While the index is
-        being built a background fetch waits (unsure, tried again), a viewer's goes on to the site."""
+        being built, or an archived file can't be read, a background fetch waits (unsure, tried again), a viewer's goes on to the site."""
         idx = self.archive_index
         if idx is None:
             return None
@@ -1955,8 +1963,10 @@ class NewznabClient:
                 return None
             self._saw("budget")
             raise NzbWait("the archive index is being built")
-        what, path = idx.find(rel.title, rel.size, rel.usenetdate)
+        what, path = idx.find(rel.title, rel.size, rel.usenetdate, strict=urgent)
         if what == "unsure":
+            if urgent:
+                return None
             self._saw("budget")
             raise NzbWait("an archived NZB of this name cannot be read: not fetched again")
         if what == "miss":
@@ -1964,6 +1974,8 @@ class NewznabClient:
         try:
             return read_archived(path)
         except (OSError, NewznabError):
+            if urgent:
+                return None
             self._saw("budget")
             raise NzbWait("the archived NZB of this upload cannot be read: not fetched again") from None
 
@@ -1979,7 +1991,7 @@ class NewznabClient:
         if self.is_bad(rel):
             raise BadRelease("this release had no NZB before")
         urgent = not getattr(self._bg, "on", False)  # not background work: a play, a repair, a restore
-        got = self._from_archive(rel, urgent)
+        got = None if self._store.has(rel.link, rel.guid) else self._from_archive(rel, urgent)
         if got is not None:
             return got
         try:

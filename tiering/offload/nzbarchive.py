@@ -12,6 +12,7 @@ import logging
 import os
 import re
 import threading
+import time
 import zlib
 
 log = logging.getLogger(__name__)
@@ -54,12 +55,17 @@ class ArchiveIndex:
 
     def build(self) -> None:
         n = bad = 0
-        try:
-            with os.scandir(self.folder) as it:
-                names = [e.name for e in it if _NAME.match(e.name)]
-        except OSError as e:
-            log.warning("nzb archive: folder not read (%s)", type(e).__name__)
-            names = []
+        while True:
+            try:
+                with os.scandir(self.folder) as it:
+                    names = [e.name for e in it if _NAME.match(e.name)]
+                break
+            except FileNotFoundError:  # nothing archived yet
+                names = []
+                break
+            except OSError as e:  # not ready meanwhile: an empty index would have everything fetched again
+                log.error("nzb archive: folder not read (%s), tried again in a minute", type(e).__name__)
+                time.sleep(60)
         for name in names:
             try:
                 self._read(os.path.join(self.folder, name), name)
@@ -93,17 +99,19 @@ class ArchiveIndex:
                 if all(p != path for _, _, p in have):
                     have.append((got[0], got[1], path))
 
-    def find(self, title: str, size: int, usenetdate=None):
-        """("hit", path), ("unsure", None) or ("miss", None)."""
+    def find(self, title: str, size: int, usenetdate=None, strict=False):
+        """("hit", path), ("unsure", None) or ("miss", None). `strict` (somebody waits): 2 % and a day, so that fewer other uploads
+        are taken for ours."""
+        size_tol, date_tol = (0.02, 86400.0) if strict else (SIZE_TOL, DATE_TOL_S)
         key = norm(title)
         with self._mu:
             cands = list(self.by_name.get(key, ()))
             bad = key in self.unreadable
         best = None
         for sz, date, path in cands:
-            if not size or not sz or abs(sz - size) > SIZE_TOL * max(sz, size):
+            if not size or not sz or abs(sz - size) > size_tol * max(sz, size):
                 continue
-            if usenetdate is not None and date is not None and abs(date - usenetdate) > DATE_TOL_S:
+            if usenetdate is not None and date is not None and abs(date - usenetdate) > date_tol:
                 continue  # another posting date: another upload
             gap = abs(date - usenetdate) if usenetdate is not None and date is not None else 0.0
             if best is None or gap < best[0]:

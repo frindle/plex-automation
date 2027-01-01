@@ -5201,13 +5201,12 @@ def dts_kept_stream_id(orig, n, cA, cB):
     last before it); None when they carry none (core only, HRA, unreadable): the reset is for lossless sound that starts again"""
     for lo, hi in ((cB, cB + 3.0), (max(0.0, cA - 3.0), cA)):
         try:
-            blocks = window_packets(orig, lo, hi, want={n}).get(n, [])
-        except (ToolError, OSError, ValueError):
+            for _t, _k, data, _d in window_packets(orig, lo, hi, want={n}).get(n, []):
+                for fr in audunits.unlace(data, getattr(data, "lace", 0)):
+                    if (info := dts_kept_xll(fr)) is not None:
+                        return info[1] if info[0] else None
+        except Exception:  # noqa: BLE001  # damaged bytes there: no reset, never a rebuild that stops
             continue
-        for _t, _k, data, _d in blocks:
-            for fr in audunits.unlace(data, getattr(data, "lace", 0)):
-                if (info := dts_kept_xll(fr)) is not None:
-                    return info[1] if info[0] else None
     return None
 
 

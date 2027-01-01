@@ -90,9 +90,50 @@ def test_an_unreadable_archive_entry_refuses_as_unsure_and_sends_nothing(tmp_pat
         c = _client(tmp_path, s)
         c.attach_archive(str(tmp_path / "arch"))
         c.archive_index.ready.wait(10)
-        with pytest.raises(nz.NzbWait):
+        with c.background(), pytest.raises(nz.NzbWait):
             c.fetch_nzb(_rel(s, "Film.2020-GRP", 1_400_000, POSTED))
         assert not s.gets
+        assert c.fetch_nzb(_rel(s, "Film.2020-GRP", 1_400_000, POSTED)) and s.gets  # a viewer never waits for good
+
+
+def test_an_archived_file_that_is_gone_holds_a_background_fetch_not_a_viewer(tmp_path):
+    path = _put(tmp_path / "arch", "Film.2020-GRP", _nzb())
+    with contextlib.closing(FakeNewznab({"g1": {"title": "T", "nzb": make_nzb(["a@x"])}})) as s:
+        c = _client(tmp_path, s)
+        c.attach_archive(str(tmp_path / "arch"))
+        c.archive_index.ready.wait(10)
+        os.unlink(path)  # the clean-up took it, the index still names it
+        rel = _rel(s, "Film.2020-GRP", 1_400_000, POSTED)
+        with c.background(), pytest.raises(nz.NzbWait):
+            c.fetch_nzb(rel)
+        assert not s.gets
+        got = c.fetch_nzb(rel)
+        assert got and len(s.gets) == 1
+        with c.background():
+            assert c.fetch_nzb(rel) == got and len(s.gets) == 1  # kept in the store now: that one first
+
+
+def test_somebody_who_waits_gets_the_strict_rule(tmp_path):
+    _put(tmp_path, "Some.Movie", _nzb())
+    idx = _built(tmp_path)
+    assert idx.find("Some.Movie", 1_400_000, POSTED + 3 * 86400)[0] == "hit"
+    assert idx.find("Some.Movie", 1_400_000, POSTED + 3 * 86400, strict=True)[0] == "miss"
+    assert idx.find("Some.Movie", 1_400_000, POSTED + 3600, strict=True)[0] == "hit"
+
+
+def test_a_folder_that_cannot_be_read_is_tried_again_and_the_index_is_not_ready_meanwhile(tmp_path, monkeypatch):
+    _put(tmp_path, "Some.Movie", _nzb())
+    idx, real, tries = arc.ArchiveIndex(str(tmp_path), start=False), os.scandir, []
+
+    def scandir(p):
+        tries.append(idx.ready.is_set())
+        if len(tries) == 1:
+            raise PermissionError("no")
+        return real(p)
+    monkeypatch.setattr(arc.os, "scandir", scandir)
+    monkeypatch.setattr(arc.time, "sleep", lambda s: None)
+    idx.build()
+    assert tries == [False, False] and idx.find("Some.Movie", 1_400_000, POSTED)[0] == "hit"
 
 
 def test_while_the_index_is_built_a_background_fetch_waits_and_a_viewer_goes_on(tmp_path):

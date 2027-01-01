@@ -6382,8 +6382,12 @@ class Runner:
                     self._save_night()
                     self.demote_running.add(id)  # a want meanwhile starts no promote; it is asked again below
                 try:
-                    res = self.deps.seams(db, id, lambda n: self._ends_room(db, n)) if ends else self._shorten(
+                    t0, booked = self.clock(), []
+                    res = self.deps.seams(db, id, lambda n: self._ends_room(db, n) and not booked.append(n)) if ends else self._shorten(
                         db, id, True, 0.0 if remote else self.cfg.short_start_s)
+                    if booked and not res.ok:
+                        from .substitute import copy_unbook
+                        copy_unbook(db, booked[0], t0)
                 finally:
                     with self.mu:
                         self.demote_running.discard(id)
