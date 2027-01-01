@@ -280,9 +280,12 @@ def main(argv=None, env=None, radarrs=None, db=None, fetch=None, run_born=None, 
                         with open(side, "w") as fh:
                             json.dump({"quality": r["quality"], "releaseGroup": r.get("releaseGroup"),
                                        "sceneName": r["title"]}, fh)
-                    b = run_born(["--nzb", nzb, "--movie-id", str(m["id"]), "--radarr", str(i),
-                                  "--release-json", side] + ([] if args.apply else ["--dry-run"])
-                                 + (["--quality-only"] if owed else []))
+                    cmd = ["--nzb", nzb, "--movie-id", str(m["id"]), "--radarr", str(i),
+                           "--release-json", side] + ([] if args.apply else ["--dry-run"])
+                    small = args.apply and not owed and cfg.fully_remote
+                    b = run_born(cmd + (["--quality-only"] if owed else ["--small"] if small else []))
+                    if b == born.NOT_SMALL_RC:  # watched lately, or not three whole copies: today's start
+                        b = run_born(cmd)
                     if b == 0:
                         status, why = ("done", "imported") if args.apply else ("picked", "dry run pick")
                         break

@@ -466,6 +466,10 @@ class FakeState:
     def kv_set(self, db, key, value):
         self.kv[key] = value
 
+    def kv_update(self, db, key, fn, default=None):
+        self.kv_set(db, key, fn(self.kv_get(db, key) or default))
+        return self.kv_get(db, key)
+
     def kv_del(self, db, key):
         self.kv.pop(key, None)
 

@@ -859,3 +859,92 @@ def test_the_service_passes_its_reader_and_manifests(tmp_path, monkeypatch):
     monkeypatch.setattr(substitute, "add_seams", lambda *a: a)
     deps = runner.load_deps(runner.Config(db=str(tmp_path / "t.db"), manifests="man", gate_path_map=[("/a", "/b")]))
     assert deps.seams("db", "i", "room") == ("db", "i", "reader", "man", "room")
+
+
+# ---- a new release that comes in with only its smallest part (TIERING_FULLY_REMOTE)
+
+def _small(tmp_path, monkeypatch, others=3, **sc):
+    """A missing movie whose search finds `others` more uploads; each proof says right, the grabs are counted."""
+    import test_usenet_read as TU
+    from offload import substitute
+    w = born_world(tmp_path, monkeypatch)
+    w.cues = _cued(w, tmp_path)
+    w.raw = TU.nzb_of(("m.mkv", ["o1", "o2"], 10))
+    up = [TU.nzb_of(("m.mkv", [f"u{k}", f"v{k}"], 10)) for k in range(others)]
+    w.stat.update(dict.fromkeys([w.raw, *up], "ok"))
+    w.store, w.proved, w.indexers = {}, [], type("Ix", (), {"grabs": 7})()
+    w.deps.archive = lambda raw, title: w.store.setdefault(f"/arch/{len(w.store)}", raw) and list(w.store)[-1]
+    w.deps.read_nzb = lambda p: w.store[p]
+    w.deps.indexers, w.deps.small, w.deps.probe = w.indexers, True, lambda head: {"duration_s": 7200.0}
+
+    def score(row, ix, own, stop_at=None, verify=None, fit=None):
+        from offload import backups
+        from offload.qualify import source_resolution
+        backups.grabbed(w.db, w.deps.clock(), 5)  # the nightly top-up runs beside it
+        assert own == w.deps.ids_of(w.raw) and os.path.getsize(row["stub_path"]) == row["size"]
+        assert source_resolution(row) == 2160  # what is asked for is as good as the new release, by its own name
+        ix.grabs += others
+        return {"candidates": [{"nzb": u, "title": f"T{k}", "resolution": 2160} for k, u in enumerate(up) if verify(u)], **sc}
+    w.deps.score = score
+    real = substitute.prove_backup
+    monkeypatch.setattr(substitute, "prove_backup", lambda db, row, d, path: w.proved.append(path) or (
+        real(db, row, d, path) if w.really else {"ok": True, "crc": True}))
+    w.really = False
+    return w
+
+
+@pytest.mark.parametrize("really", [False, True])
+def test_an_import_with_three_whole_copies_downloads_only_its_smallest_part(tmp_path, monkeypatch, really):
+    """`really`: the copies are opened by the real proof, against the start just written."""
+    from offload import backups, ops
+    w = _small(tmp_path, monkeypatch)
+    w.really, w.deps.spot_check = really, lambda raw: ""
+    r = run(w)
+    assert r.ok, r.reason
+    row = _new(w)
+    _ends_right(w, row, w.cues)
+    assert row["head_len"] <= w.cues[0] + ops.SMALL_START + 2 * ops.MIB and ops.is_small(w.deps.manifest_dir, row["id"])
+    es = backups.load(w.db, row)
+    assert len(es) == 3 and w.proved == [e["nzb"] for e in es][:2] and row["nzb_path2"] == es[0]["nzb"]
+    assert w.st.kv_get(w.db, backups.GRABBED)[1] == 3 + 5
+    got = sum(n for remote, _off, n in w.reader.reads if remote == REMOTE)
+    assert got < row["head_len"] + row["tail_len"] + (48 if really else 16) * ops.MIB
+
+
+@pytest.mark.parametrize("case", ["two copies", "one is not whole", "no search", "no grabs left", "no index", "a hole"])
+def test_without_three_whole_copies_an_import_does_not_start_small(tmp_path, monkeypatch, case):
+    """`NOT_SMALL`: born's caller takes today's head. A site that gave no answer is asked again later instead."""
+    from offload import backups, substitute
+    w = _small(tmp_path, monkeypatch, others=1 if case != "one is not whole" else 2, **({"unsure": True} if case == "no search" else {}))
+    if case == "one is not whole":
+        w.stat[list(w.stat)[-1]] = "missing"
+    if case == "no grabs left":
+        w.st.kv_set(w.db, backups.GRABBED, [w.deps.clock(), backups.NIGHT_GRABS])
+    if case == "no index":
+        w.reader.files[REMOTE] = b"\1" * len(w.reader.files[REMOTE])
+    if case == "a hole":
+        w.reader.files[REMOTE] = bytes(len(w.reader.files[REMOTE]))
+    r = run(w)
+    assert not r.ok and (substitute.NOT_SMALL in r.reason) is (case not in ("no search", "no grabs left", "a hole"))
+    nothing_left(w)
+    assert w.db.execute("SELECT count(*) FROM files").fetchone()[0] == 1
+    assert not w.db.execute("SELECT count(*) FROM kv WHERE key LIKE 'backups:%' AND key!='backups:aaaaaaaaaaaaaaaa'").fetchone()[0]
+
+
+@pytest.mark.parametrize("case", ["watched", "off", "not small"])
+def test_the_command_says_when_a_movie_cannot_start_small(tmp_path, monkeypatch, case):
+    import types
+    from offload import born, shortstart, substitute
+    w = born_world(tmp_path, monkeypatch)
+    h = RP.hand(tmp_path, monkeypatch, w)
+    h.env.update(TIERING_ARR_PATH_MAP=f"/movies={tmp_path / 'lib'}", TIERING_FULLY_REMOTE="" if case == "off" else "1")
+    monkeypatch.setattr(shortstart, "unquiet", lambda *a: "watched" if case == "watched" else "")
+    asked = []
+    monkeypatch.setattr(born, "born_import", lambda db, raw, title, movie, pairs, d, apply: asked.append(d.small)
+                        or substitute.ops.Result(False, None, 0, f"{substitute.NOT_SMALL}: 2 of 3 copies are whole"))
+    (tmp_path / "Movie.nzb").write_bytes(GOOD)
+    movie = {**MOVIE, "path": "/movies", "hasFile": True}
+    r = types.SimpleNamespace(get=lambda path, **kw: movie)
+    assert born.main(["--nzb", str(tmp_path / "Movie.nzb"), "--movie-id", "7", "--small"], env=h.env, deps=w.deps,
+                     radarrs=[r]) == born.NOT_SMALL_RC
+    assert asked == ([True] if case == "not small" else [])

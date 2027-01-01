@@ -54,6 +54,14 @@ PROVE_REMOTE = (500, 3 * 3600.0)  # ... with TIERING_FULLY_REMOTE: what fits in 
 SPOT_LEN = 1 << 20
 
 
+def grabbed(db, now, n=0, s=st) -> int:
+    """The top-ups' NZB downloads in the 24 h that run, with `n` more: the nightly's and a swap's own add up, side by side."""
+    def add(cur):
+        since, had = cur or (0, 0)
+        return [now, n] if now - since >= 86400 else [since, had + n]
+    return s.kv_update(db, GRABBED, add)[1]
+
+
 def day_budget(indexers) -> tuple[int, int]:
     """(grabs, searches) the configured indexers allow in a day, all of them together."""
     try:
@@ -68,6 +76,8 @@ def fill_caps(day) -> tuple[int, int, int]:
     """(files, grabs, searches) one night's top-up may use, from a day's (grabs, searches). The grabs are counted as they
     are made: an NZB stored before (a season pack, taken for another episode) costs none."""
     grabs, searches = min(NIGHT_GRABS, int(day[0] * FILL_SHARE)), int(day[1] * FILL_SHARE)
+    if os.environ.get("TIERING_FULLY_REMOTE", "").strip() == "1":
+        grabs -= grabs // 5  # left for the copies of releases about to be swapped in (shortstart.gather)
     return max(1, searches // SEARCHES_PER_FILE), grabs, searches
 
 
@@ -409,15 +419,12 @@ def fill(db, rows, *, search, archive, stop=None, spent=None, now=None, day=DEFA
     todo.sort(key=lambda t: t[:7])
     g0, s0 = spent()
     done = unsure = 0
-    since, had = s.kv_get(db, GRABBED) or (0, 0)
-    if now - since >= 86400:
-        since, had = now, 0
     for *_, rid, row in todo:
         if done >= max_files or (stop is not None and stop()):
             break
         g, q = spent()
-        s.kv_set(db, GRABBED, [since, had + g - g0])
-        if had + g - g0 >= max_grabs or done and q - s0 >= max_searches:
+        had, g0 = grabbed(db, now, g - g0, s), g
+        if had >= max_grabs or done and q - s0 >= max_searches:
             break
         s.kv_set(db, NEXT + rid, now + FILL_RETRY_S)  # before the search, as substitute does
         done += 1
@@ -448,5 +455,5 @@ def fill(db, rows, *, search, archive, stop=None, spent=None, now=None, day=DEFA
             s.kv_set(db, NEXT + rid, now)  # as above: one row that is unsure every time must not stop the rest for ever
         if unsure >= UNSURE_MAX:  # a provider or indexer does not answer: more rows would not fare better
             break
-    s.kv_set(db, GRABBED, [since, had + spent()[0] - g0])
+    grabbed(db, now, spent()[0] - g0, s)
     return done
