@@ -3124,19 +3124,41 @@ def qsv_on() -> bool:
 DRM_SYSFS = "/sys/class/drm"
 
 
+BUILTIN_PCI = "0000:00:02.0"  # the Intel chip built into the processor; a card (an Arc too) is never the one to use
+
+
+class NoIntelChip(OSError):
+    """the built-in chip has no render node here, or the node that was named is another device's"""
+
+
+_CHIP_SAID: list = []
+
+
+def chip_alert(e) -> None:
+    """says once per process that the built-in chip is missing (the same fault asked again says nothing more)"""
+    if not _CHIP_SAID:
+        _CHIP_SAID.append(1)
+        log.error("no video rebuild is possible: %s", e)
+
+
+def _pci_of(node: str) -> str:
+    return os.path.basename(os.path.realpath("%s/%s/device" % (DRM_SYSFS, node)))
+
+
 def intel_node() -> str:
-    dev = os.environ.get("TIERING_QSV_DEVICE") or "/dev/dri/renderD128"
-    if not os.environ.get("TIERING_QSV_DEVICE"):  # with another vendor's card present the Intel node is not always renderD128
-        seen = glob.glob(DRM_SYSFS + "/renderD*/device/vendor")
-        for v in sorted(seen):
-            try:
-                if open(v).read().strip() == "0x8086":
-                    return "/dev/dri/" + v.split("/")[-3]
-            except OSError:
-                pass
-        if seen:
-            return "/dev/dri/no-intel-node"  # a card is there and none is Intel's: never fall back to renderD128, which may be the card
-    return dev
+    """the render node of the built-in chip, found by its PCI address; TIERING_QSV_DEVICE may name it but is checked"""
+    nodes = sorted(os.path.basename(p) for p in glob.glob(DRM_SYSFS + "/renderD*"))
+    named = os.environ.get("TIERING_QSV_DEVICE")
+    if named:
+        if nodes and _pci_of(os.path.basename(named)) != BUILTIN_PCI:
+            raise NoIntelChip("TIERING_QSV_DEVICE %s is not the built-in chip (PCI %s)" % (named, BUILTIN_PCI))
+        return named
+    for n in nodes:
+        if _pci_of(n) == BUILTIN_PCI:
+            return "/dev/dri/" + n
+    if nodes:
+        raise NoIntelChip("the built-in chip (PCI %s) has no render node here; the others belong to other work" % BUILTIN_PCI)
+    return "/dev/dri/renderD128"  # shortcut: no drm entries in sysfs to check (a test box), the default node
 
 
 def qsv_device_args(frames=False) -> list:
@@ -5865,10 +5887,23 @@ def gpu_opens(enc, pix_fmt, run=None, now=time.monotonic) -> bool:
             ok = (run or subprocess.run)(["ffmpeg", "-nostdin", "-v", "error"] + qsv_device_args(True) + [
                 "-f", "lavfi", "-i", "color=s=256x144:d=0.2", *fmt, "-c:v", enc, "-f", "null", "-"],
                 capture_output=True, timeout=30).returncode == 0
-        except (OSError, subprocess.SubprocessError):
+        except (OSError, subprocess.SubprocessError) as e:
+            if isinstance(e, NoIntelChip):
+                chip_alert(e)
             ok = False
         hit = _GPU_OPEN[k] = (now(), ok)
     return hit[1]
+
+
+def _off_why() -> str:
+    """what the closed GPU door is said to be: the missing built-in chip when that is it, else the CPU rule"""
+    if qsv_on():
+        try:
+            intel_node()
+        except NoIntelChip as e:
+            chip_alert(e)
+            return str(e)
+    return CPU_OFF
 
 
 def _mkv_gpu_blocker(vt):
@@ -5886,10 +5921,10 @@ def _mkv_gpu_blocker(vt):
             return None
         pf = av1_pix_fmt(f)
         if not av1_gpu_encs(pf):
-            return "no GPU encoder opens av1 %s (%s)" % (pf, CPU_OFF)
+            return "no GPU encoder opens av1 %s (%s)" % (pf, _off_why())
         return None
     if vt["codec"] == "V_MPEG2":  # Quick Sync's mpeg2_qsv only (4:2:0, which mpeg2.blockers has checked)
-        return None if qsv_on() and gpu_opens("mpeg2_qsv", "yuv420p") else "no GPU encoder opens mpeg2 yuv420p (%s)" % CPU_OFF
+        return None if qsv_on() and gpu_opens("mpeg2_qsv", "yuv420p") else "no GPU encoder opens mpeg2 yuv420p (%s)" % _off_why()
     if vt["codec"] == "V_VP9":
         return None  # vp9_blockers reads the key frame's depth and chroma
     avc = vt["codec"] == "V_MPEG4/ISO/AVC"
@@ -5908,7 +5943,7 @@ def _mkv_gpu_blocker(vt):
     encs = [fam + "_qsv"] if qsv_on() else []
     if any(gpu_opens(e, pf) for e in encs):
         return None
-    return "no GPU encoder opens %s %s (%s)" % (fam, pf, CPU_OFF)
+    return "no GPU encoder opens %s %s (%s)" % (fam, pf, _off_why())
 
 
 VC1_WHY = "VC-1 has no encoder (no GPU one, none in ffmpeg): a lost stretch cannot be rebuilt, it needs a replacement release"

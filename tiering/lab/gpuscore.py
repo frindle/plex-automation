@@ -111,7 +111,10 @@ def cpu():
 
 
 def render_node():
-    return next(("/dev/dri/" + v.split("/")[-3] for v in sorted(glob.glob("/sys/class/drm/renderD*/device/vendor")) if open(v).read().strip() == "0x8086"), "/dev/dri/renderD128")
+    for d in sorted(glob.glob("/sys/class/drm/renderD*")):  # the chip built into the processor, by its PCI address; never a card
+        if os.path.basename(os.path.realpath(d + "/device")) == "0000:00:02.0":
+            return "/dev/dri/" + os.path.basename(d)
+    raise SystemExit("no render node of the built-in chip (PCI 0000:00:02.0)")
 
 
 def probe(f):

@@ -2804,25 +2804,48 @@ def test_no_encoder_but_quick_sync_opens_and_a_card_has_no_command(monkeypatch):
         st.video_cmd(v, "in.mkv", 0, 1.0, 1e6, 2e6, 2e6, [], "out.mkv")
 
 
-def test_the_intel_node_is_never_replaced_by_another_vendors_card(monkeypatch, tmp_path):
-    monkeypatch.setattr(st, "DRM_SYSFS", str(tmp_path))
-    monkeypatch.delenv("TIERING_QSV_DEVICE", raising=False)
-    (tmp_path / "renderD128" / "device").mkdir(parents=True)
-    (tmp_path / "renderD128" / "device" / "vendor").write_text("0x10de\n")  # only a card, no Intel chip
-    assert st.intel_node() == "/dev/dri/no-intel-node"
+def _drm(tmp_path, **nodes):
+    """render nodes by name with the PCI address each sits at"""
+    for n, addr in nodes.items():
+        (tmp_path / "pci" / addr).mkdir(parents=True, exist_ok=True)
+        (tmp_path / "sys" / n).mkdir(parents=True, exist_ok=True)
+        (tmp_path / "sys" / n / "device").symlink_to(tmp_path / "pci" / addr)
+    return str(tmp_path / "sys")
 
 
-def test_qsv_device_is_the_env_then_the_intel_render_node_then_renderD128(monkeypatch, tmp_path):
-    monkeypatch.setattr(st, "DRM_SYSFS", str(tmp_path))
+def test_qsv_device_is_the_built_in_chip_by_its_pci_address_and_a_named_node_is_checked(monkeypatch, tmp_path):
     monkeypatch.delenv("TIERING_QSV_DEVICE", raising=False)
+    monkeypatch.setattr(st, "DRM_SYSFS", str(tmp_path / "none"))
     dev = lambda: st.qsv_device_args()[1].split("child_device=")[1]  # noqa: E731
-    assert dev() == "/dev/dri/renderD128"
-    for n, vendor in (("renderD128", "0x10de"), ("renderD129", "0x8086")):
-        (tmp_path / n / "device").mkdir(parents=True)
-        (tmp_path / n / "device" / "vendor").write_text(vendor + "\n")
+    assert dev() == "/dev/dri/renderD128"  # no drm entries to check (a test box)
+    # a card renumbered to renderD129 and an Arc (also Intel) at another address: only 0000:00:02.0 is the chip
+    monkeypatch.setattr(st, "DRM_SYSFS", _drm(tmp_path, renderD128="0000:03:00.0", renderD129="0000:00:02.0", renderD130="0000:04:00.0"))
     assert dev() == "/dev/dri/renderD129"
-    monkeypatch.setenv("TIERING_QSV_DEVICE", "/dev/dri/renderD130")
-    assert dev() == "/dev/dri/renderD130"
+    monkeypatch.setenv("TIERING_QSV_DEVICE", "/dev/dri/renderD129")
+    assert dev() == "/dev/dri/renderD129"
+    monkeypatch.setenv("TIERING_QSV_DEVICE", "/dev/dri/renderD130")  # an Intel Arc, named by hand
+    with pytest.raises(st.NoIntelChip, match="not the built-in chip"):
+        st.intel_node()
+    monkeypatch.delenv("TIERING_QSV_DEVICE")
+    monkeypatch.setattr(st, "DRM_SYSFS", _drm(tmp_path / "b", renderD128="0000:03:00.0"))
+    with pytest.raises(st.NoIntelChip, match="built-in chip"):
+        st.intel_node()
+
+
+def test_without_the_built_in_chip_the_gate_names_it_and_says_so_once(monkeypatch, tmp_path, caplog):
+    monkeypatch.setenv("TIERING_QSV", "1")
+    monkeypatch.setenv("TIERING_CPU_ENCODE", "0")
+    monkeypatch.delenv("TIERING_QSV_DEVICE", raising=False)
+    monkeypatch.setattr(st, "DRM_SYSFS", _drm(tmp_path, renderD128="0000:03:00.0"))
+    monkeypatch.setattr(st, "_GPU_OPEN", {})
+    vt = {"codec": "V_MPEGH/ISO/HEVC", "private": b""}
+    monkeypatch.setattr(st, "parse_cp", lambda c, p: {"nals": [bytes([33 << 1, 1])]})
+    monkeypatch.setattr(st, "hevc_sps_fields", lambda n: {"chroma_format_idc": 1, "bit_depth_luma": 10})
+    with caplog.at_level("ERROR", logger="tiering.stitch"):
+        why = st._mkv_gpu_blocker(vt)
+        st._mkv_gpu_blocker(vt)
+    assert why.startswith("no GPU encoder opens hevc") and "built-in chip (PCI 0000:00:02.0)" in why
+    assert len([r for r in caplog.records if "no video rebuild is possible" in r.message]) == 1
 
 
 def test_with_qsv_on_rebuild_decodes_run_on_the_gpu_but_the_error_check_stays_on_the_cpu(monkeypatch):

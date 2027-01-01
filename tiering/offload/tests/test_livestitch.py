@@ -1264,6 +1264,38 @@ def test_hevc_qsv_is_the_only_encoder_probed_and_only_when_switched_on(monkeypat
     assert pick(True, ())[0] == ("libx265", ls.X265_LIVE_PRESET)
 
 
+def _card_only(monkeypatch, tmp_path):
+    (tmp_path / "pci" / "0000:03:00.0").mkdir(parents=True)
+    (tmp_path / "sys" / "renderD128").mkdir(parents=True)
+    (tmp_path / "sys" / "renderD128" / "device").symlink_to(tmp_path / "pci" / "0000:03:00.0")
+    monkeypatch.setattr(sx, "DRM_SYSFS", str(tmp_path / "sys"))
+    monkeypatch.delenv("TIERING_QSV_DEVICE", raising=False)
+    monkeypatch.setenv("TIERING_QSV", "1")
+    monkeypatch.setenv("TIERING_CPU_ENCODE", "0")
+    monkeypatch.setattr(ls, "_ENC_CACHE", {})
+
+
+def test_without_the_built_in_chip_no_encoder_is_asked_and_the_error_names_the_chip(monkeypatch, tmp_path):
+    _card_only(monkeypatch, tmp_path)
+    asked = []
+    with pytest.raises(ls._NoChip, match=r"no video rebuild is possible: .*built-in chip \(PCI 0000:00:02.0\)"):
+        ls.pick_encoder("V_MPEGH/ISO/HEVC", run=lambda cmd, **kw: asked.append(cmd), now=lambda: 0.0)
+    assert asked == []  # not even a probe reached the card
+
+
+def test_a_rebuild_without_the_built_in_chip_ends_at_once_and_does_not_hold_the_viewer(stub, monkeypatch, tmp_path):
+    _card_only(monkeypatch, tmp_path)
+    monkeypatch.setattr(ls, "HOLD_PAUSES", (30.0,))  # a hold would last 30 s: the test waits 5
+    monkeypatch.setattr(ls, "GIVE_UP_S", 3600.0)
+    _hevc_layout(monkeypatch)
+    looks, errs = [], []
+    real = ls.pick_encoder
+    monkeypatch.setattr(ls, "pick_encoder", lambda c: looks.append(c) or real(c))
+    r = ls.Rescue(stub.row, stub.path, stub.fpath, KIB, 14, _picker([]), plan=_plan, build=_build, on_error=errs.append)
+    _run(r, 5.0)
+    assert len(looks) == 1 and isinstance(r.error(), ls._NoChip) and len(errs) == 1
+
+
 def test_a_live_avc_rebuild_asks_h264_qsv_only(monkeypatch):
     monkeypatch.setattr(ls, "_ENC_CACHE", {})
     monkeypatch.setenv("TIERING_QSV", "1")

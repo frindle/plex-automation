@@ -128,6 +128,11 @@ class _NoGpu(RescueError):
     looks again (_machine)"""
 
 
+class _NoChip(RescueError):
+    """the built-in video chip is not there (or the named node is another device's): no release changes that and
+    waiting an hour does not either, so the rebuild ends at once and the next way is tried"""
+
+
 class _NoRelease(Exception):
     """the pick found no release to rebuild from at this ask: it is asked again (_first_source, _again)"""
 
@@ -265,7 +270,11 @@ def _pick_locked(codec, fam, hevc, run, now):
     hit = _ENC_CACHE.get(codec)
     # "none opens" is not kept as long: one probe that failed on the busy GPU would refuse every rebuild for a minute
     if hit is None or now() - hit[0] >= (ENC_RECHECK_S if hit[1][0] else GPU_WAIT_S):
-        gpus = [(fam + "_qsv", sx.qsv_device_args(), ["-pix_fmt", "nv12"])] if sx.qsv_on() else []  # the only encoder there is
+        try:
+            gpus = [(fam + "_qsv", sx.qsv_device_args(), ["-pix_fmt", "nv12"])] if sx.qsv_on() else []  # the only encoder there is
+        except sx.NoIntelChip as e:
+            sx.chip_alert(e)
+            raise _NoChip("no video rebuild is possible: " + str(e)) from None
         found, opened = None, []
         # the fastest first; the one that keeps the original's SPS is found in share_sps (AV1: stitch.av1_fit,
         # which also picks libsvtav1's preset)
@@ -1302,8 +1311,8 @@ class Rescue:
                 except _Stopped:
                     raise
                 except RescueError as e:
-                    if self._src is not None:
-                        raise  # a fault of the stretch's layout no release changes
+                    if self._src is not None or isinstance(e, _NoChip):
+                        raise  # a fault of the stretch's layout, or of the host, which no release changes
                     # the pick after a release was given up on found none: the ones tried are asked again
                     self._again(job, e)
                 except sx.JoinRefuse as e:

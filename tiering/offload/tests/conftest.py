@@ -22,6 +22,13 @@ def _ours(name):
 
 
 @pytest.fixture(autouse=True)
+def _no_real_render_nodes(tmp_path_factory, monkeypatch):
+    """the box's own /sys/class/drm (a card, the built-in chip) never decides a test: tests that need nodes build them"""
+    monkeypatch.setattr(stitch, "DRM_SYSFS", str(tmp_path_factory.mktemp("drm")))
+    monkeypatch.setattr(stitch, "_CHIP_SAID", [])
+
+
+@pytest.fixture(autouse=True)
 def _holds_proven(request, monkeypatch):
     """prune_holds deletes only a proven swap's original; the tests of the hold's own rules do not set the proof up.
     test_swapproof does."""

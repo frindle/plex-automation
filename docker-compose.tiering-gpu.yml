@@ -1,0 +1,2 @@
+# Kept empty for one version: a COMPOSE_FILE that still names this file must not break docker compose (no NVIDIA card is used any more).
+services: {}
