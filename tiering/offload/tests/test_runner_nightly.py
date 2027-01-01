@@ -249,6 +249,36 @@ def test_restore_path_is_used_with_the_default_config_too(tmp_path, monkeypatch)
     _restore_path_scenario(tmp_path, monkeypatch)
 
 
+@pytest.mark.parametrize("who", ["nobody", "a page open"])
+def test_the_arrs_replacement_waits_for_room_in_the_days_copies_unless_somebody_opened_it(tmp_path, monkeypatch, who):
+    r, rid, _lib, arr = _lost_rig(tmp_path, monkeypatch)
+    try:
+        monkeypatch.setenv("TIERING_SWAP_GB_PER_DAY", "100")
+        monkeypatch.setattr(weekly, "score_with_packs", lambda *a, **k: {
+            "count": 0, "unsure": False, "partial": False, "note": "no restore path"})
+        arr.releases = [{"guid": "g1", "title": "release", "rejected": False, "size": 9_000_000_000}]
+        st.kv_set(r.db, "swap_bytes", [[r.clock.t + 3600, 92_000_000_000]])
+        _lose(r)
+        _check_first(r)
+        r.run()
+        r.clock.t += 7200
+        r.run()
+        assert arr.deleted == [] and arr.commands == []
+        if who != "nobody":
+            monkeypatch.setattr(r.runner, "_head_start", lambda id: False)  # the rebuild finds nothing either
+            r.runner._hand_lost(r.db, [{"id": rid, "title": "Alpha", "articles": 1}], {}, page=True)
+            r.runner.join()
+            r.clock.t += 600
+        else:
+            r.clock.t += 86400
+        r.run()
+        assert arr.deleted == ["/api/v3/moviefile/10"]
+        assert [n for t, n in st.kv_get(r.db, "swap_bytes")] == ([9_000_000_000] if who == "nobody" else [92_000_000_000])
+    finally:
+        arr.close()
+        r.close()
+
+
 def _restore_path_scenario(tmp_path, monkeypatch, **cfg):
     restored = []
 

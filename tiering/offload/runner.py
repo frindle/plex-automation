@@ -2579,7 +2579,7 @@ class Runner:
         except Exception as e:  # noqa: BLE001
             log.error("re-download: arr clients not usable: %s", type(e).__name__)
             return None
-        from . import redownload
+        from . import redownload, substitute as sub
         ok = self.deps.altmount_ok or (lambda: True)
         self._redl = redownload.Redownload(
             state=self.state, arrs=arrs, l_ok=self._l_is_symlink_ours,
@@ -2593,7 +2593,8 @@ class Runner:
             restore_start=self._restore_start, has_restore=self._has_restore,
             watching=lambda id: self._is_watched(id) or id in self.want_off,
             l_missing=self._l_missing, relink_l=self._relink_l, reattach=self._reattach,
-            l_link=self._l_link, l_foreign=self._l_foreign)
+            l_link=self._l_link, l_foreign=self._l_foreign,
+            room=lambda db, n, take: sub.copy_room(db, n, sub.day_bytes(os.environ), self.clock(), take))
         return self._redl
 
     def _on_lost(self, db, lost, info, page=False):
@@ -2637,6 +2638,8 @@ class Runner:
             return
         try:
             rd.process(db, lost, info, now=self.clock())
+            for lr in lost if page else ():
+                rd.asked(db, lr["id"])
         except Exception as e:  # noqa: BLE001
             log.error("re-download pass failed: %s: %s", type(e).__name__, e)
 
@@ -6647,6 +6650,7 @@ class Runner:
                 if self._auto_switch(id, "promote " + res.reason, from_promote=True) == "switched":
                     self.restore_tried.add(id)  # the row is retired: nothing left to restore
                     return
+                asked = id in self.watched or id in self.page_fix  # gone when this promote has ended
                 if self._replace_on() and self._replace_due(db, id):
                     # nobody is watching (or nothing was found for them): a verified release is
                     # swapped in, in its own thread; when none qualifies the lost flow runs
@@ -6655,15 +6659,15 @@ class Runner:
                             if route:
                                 log.warning("promote %s: TEST route row: no replacement taken; no lost flow", id)
                                 return
-                            self._lost(self._open(), id, res, why)
+                            self._lost(self._open(), id, res, why, asked)
                     self._spawn(replace_or_lost)
                     return
                 if route:
                     log.warning("promote %s: TEST route row: no replacement taken; no lost flow", id)
                     return
-                self._lost(db, id, res, why)
+                self._lost(db, id, res, why, asked)
 
-    def _lost(self, db, id, res, why):
+    def _lost(self, db, id, res, why, asked=False):
         """The exact copy cannot be had and no replacement was taken: the lost-file flow."""
         rd = self.redownloader()
         has_path = self._has_restore_path(db, id)
@@ -6676,6 +6680,8 @@ class Runner:
             # the lost flow confirms the copy, restores from the restore path when there is
             # one, and deletes the arr's file only for a replacement the arr offers
             rd.mark_lost(db, id, "a", why)
+            if asked:
+                rd.asked(db, id)
         elif (self.cfg.auto_restore and self.deps.restore is not None
                 and id not in self.restore_tried and has_path):
             self._auto_restore(id, "promote " + res.reason)

@@ -619,6 +619,25 @@ def test_restore_path_is_the_way_back_and_nothing_is_deleted(radarr):
     assert "a" not in w.rd.pending(None) and radarr.deleted == []
 
 
+@pytest.mark.parametrize("size", [7_000_000_000, 0])
+def test_a_request_books_its_size_first_and_waits_for_room_without_a_failed_try(radarr, size):
+    radarr.releases = [{"guid": "no", "rejected": True, "size": 1}, {"guid": "g", "rejected": False, "size": size},
+                       {"guid": "later", "rejected": False, "size": 2}]
+    looks, asked, free = [], [], [False]
+    w = W(arrs_for(radarr), room=lambda db, n, take: asked.append((n, take)) or free[0])
+    w.state.rows["a"]["size"] = 5_000_000_000
+    w.rd.confirm = lambda db, row: looks.append(1) or "gone"
+    n = size or 5_000_000_000  # a release with no size: our file's
+    w.process(LOST_A)
+    assert radarr.deleted == [] and asked == [(n, True)] and len(looks) == 1
+    w.process([], now=NOW + 3601)
+    assert radarr.deleted == [] and asked[1:] == [(n, False)] and len(looks) == 1  # no provider and no arr asked meanwhile
+    assert "redownload_failed" not in [k for k, _ in w.alerts] and "a" in w.rd.pending(None)
+    free[0] = True
+    w.process([], now=NOW + 2 * 3601)
+    assert radarr.deleted == ["/api/v3/moviefile/10"] and asked[-1] == (n, True)
+
+
 @pytest.mark.parametrize("earlier", [0, 2])
 def test_more_lost_files_than_a_nights_limit_start_nothing_also_with_a_backup(earlier):
     """Counted is what is open now: a night that finds one more on top of those not mended yet is over the limit too."""

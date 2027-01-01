@@ -30,7 +30,7 @@ def runner_for(tmp_path, monkeypatch, w, **env):
     h.run = h.runner.Runner(h.runner.Config.from_env(h.env), h.deps)
     h.run.clock = lambda: w.t[0]
     h.lost = []
-    h.run._lost = lambda db, id, res, why: h.lost.append((id, why))
+    h.run._lost = lambda db, id, res, why, asked=False: h.lost.append((id, why, asked))
     return h
 
 
@@ -150,7 +150,13 @@ def test_an_unobtainable_promote_tries_replace_then_the_lost_file_flow(tmp_path,
     h2.run._auto_switch = lambda *a, **k: "no_session"
     h2.run._after(w2.db, OLD, "promote", res)
     h2.run.join()
-    assert h2.lost and h2.lost[0][0] == OLD  # nothing qualified: the old flow
+    assert h2.lost and h2.lost[0][0] == OLD and not h2.lost[0][2]  # nothing qualified: the old flow
+    w2.st.kv_set(w2.db, "replace_next", {})
+    h2.run.watched[OLD] = w2.t[0]
+    h2.run._after(w2.db, OLD, "promote", res)
+    h2.run.watched.clear()  # the promote's end takes it away while the replace is still looking
+    h2.run.join()
+    assert h2.lost[-1][2]  # somebody had pressed play
 
 
 
