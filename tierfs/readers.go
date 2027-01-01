@@ -58,7 +58,7 @@ func (k readerKind) background() bool {
 // switch. They read the middle from the remote and never promote, but the daily byte
 // budget does not apply to them: a budget spent by a backup must not break a switch
 // someone is watching.
-var alignComms = []string{"watch-align"}
+var alignComms = []string{"watch-align", "swapproof-read"} // the second is the swap proof's ffmpeg (tiering/Dockerfile links it)
 
 type classEntry struct {
 	kind readerKind

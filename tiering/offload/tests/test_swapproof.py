@@ -437,11 +437,14 @@ def test_a_hold_with_one_name_has_no_torrent_and_deluge_is_asked_once_for_all(w)
     assert len(calls) == 2  # once per sweep, an hour apart
 
 
-def test_decode_spot_on_a_real_clip(tmp_path):
+def test_decode_spot_on_a_real_clip(tmp_path, monkeypatch):
     import shutil
     from offload import swapproof as sp
     if not shutil.which("ffmpeg"):
         pytest.skip("no ffmpeg")
+    (tmp_path / "bin").mkdir()
+    os.symlink(shutil.which("ffmpeg"), tmp_path / "bin" / "swapproof-read")  # what tiering/Dockerfile does
+    monkeypatch.setenv("PATH", f"{tmp_path / 'bin'}:{os.environ['PATH']}")
     clip = tmp_path / "clip.y4m"  # raw pictures written by hand: nothing is encoded
     clip.write_bytes(b"YUV4MPEG2 W16 H16 F30:1 Ip A1:1 C420jpeg\n" + (b"FRAME\n" + bytes(16 * 16 * 3 // 2)) * 150)
     assert sp.decode_spot(str(clip), 2.0) == "ok"
@@ -501,3 +504,10 @@ def test_a_refused_read_is_no_broken_file(w):
     assert w.sp.spot_verdict(0, b"frame=0\n", eio, p) == "later"
     assert w.sp.spot_verdict(0, b"frame=1\n", b"", p) == "bad"  # a zero-filled stretch
     assert w.sp.spot_verdict(0, b"frame=48\n", eio, p) == "ok"  # the pictures were there
+
+
+def test_the_spot_is_decoded_under_the_name_tierfs_never_refuses(w):
+    assert w.sp.spot_cmd("/mnt/t/x.mkv", 5.0)[0] == "swapproof-read"
+    eio = b"Error reading: Input/output error"
+    assert w.sp.spot_verdict(0, b"frame=10\n", eio, str(w.stub)) == "later"  # a short read is never a bad spot, whatever the exit code
+    assert w.sp.spot_verdict(1, b"", eio, str(w.stub)) == "later"
