@@ -5018,6 +5018,66 @@ def aux_map(t, idx, af, thd):
 AUX_SHORT_S = 1.0  # sound that ends this long before the end asked for: no encoder's last frame is that long (0.4 s at most)
 
 
+DTS_CORE_SYNC = bytes.fromhex("7ffe8001")
+DTS_HD_RESET_ID = 5  # the extension substream's hd_stream_id of the reset frame: the films' own (0 as DTS-HD MA is muxed) differs
+
+
+def _crc16(b):  # CRC-16/CCITT, init 0xFFFF: ffmpeg's AV_CRC_16_CCITT, the extension substream header's check
+    r = 0xFFFF
+    for x in b:
+        r ^= x << 8
+        for _ in range(8):
+            r = ((r << 1) ^ 0x1021) & 0xFFFF if r & 0x8000 else (r << 1) & 0xFFFF
+    return r
+
+
+def dts_reset_ext(hd_id=DTS_HD_RESET_ID, payload=8):
+    """An extension substream (sync 64582025) of one XLL-only audio asset of `payload` zero bytes with stream id hd_id and no
+    XLL sync word. Laid behind the last core frame of a rebuilt stretch, it makes ffmpeg's XLL decoder drop its peak-rate
+    smoothing state (dca_xll.c ff_dca_xll_parse: another hd_stream_id -> clear_pbr) and, with no sync word, answer EAGAIN
+    (logged at VERBOSE) and go on with the core. The lossless sound that follows then starts clean: without it the first XLL frame
+    after the stretch is parsed behind the last pre-stretch bytes: "Read past end of XLL band data" (lab 5101).
+    Bit order as dca_exss.c reads it: user bits, index, wide flag, header size, exss size, static fields (1 presentation,
+    1 asset), asset size, the asset descriptor (lossless only, 6 channels 48 kHz 16 bit), CRC16."""
+    def bits(fields):
+        v = n = 0
+        for val, nb in fields:
+            v, n = (v << nb) | (val & ((1 << nb) - 1)), n + nb
+        return v, n
+    dv, dn = bits([(0, 3), (0, 3), (15, 5), (12, 4), (5, 8), (0, 1), (0, 3), (0, 1), (0, 1), (1, 2), (payload - 1, 16), (0, 1), (hd_id, 3)])
+    dbytes = (9 + dn + 7) // 8  # the descriptor: 9 bits of size, then the fields above
+    dv, dn = (dbytes - 1 << dn) | dv, 9 + dn
+    dsc = dv << (dbytes * 8 - dn)
+    nbits = 74 + dbytes * 8  # the header's fixed fields, then the descriptor bit for bit
+    hsize = 4 + (nbits + 7) // 8 + 2
+    hv, hn = bits([(0, 8), (0, 2), (0, 1), (hsize - 1, 8), (hsize + payload - 1, 16), (1, 1), (0, 2), (0, 3), (0, 1), (0, 3), (0, 3),
+                   (1, 1), (1, 8), (0, 1), (payload - 1, 16)])
+    assert hn == 74
+    body = ((hv << dbytes * 8 | dsc) << ((nbits + 7) // 8 * 8 - nbits)).to_bytes(hsize - 6, "big")
+    return bytes.fromhex("64582025") + body + _crc16(body[1:]).to_bytes(2, "big") + bytes(payload)
+
+
+def dts_with_reset(data):
+    """the core frame of packet `data` padded to 4 bytes (the extension must start on one) and dts_reset_ext behind it; the
+    packet unchanged when it is no single core frame"""
+    data = bytes(data)
+    if data[:4] != DTS_CORE_SYNC or len(data) < 8:
+        return data
+    fs = ((int.from_bytes(data[4:8], "big") >> 4) & 0x3FFF) + 1
+    end = (fs + 3) & ~3
+    return data[:fs].ljust(end, b"\0") + dts_reset_ext() if len(data) >= fs else data
+
+
+def add_dts_reset(rows, tracks):
+    """rows: the rebuilt sound packets (track, tick, data, dur) placed per interval (lists), tracks: DTS-HD MA tracks whose
+    lossless sound starts again behind the stretch. The last rebuilt packet of each gets the reset extension, in place"""
+    for n in tracks:
+        at = max(((i, k) for i, r in enumerate(rows) for k, x in enumerate(r) if x[0] == n), key=lambda ik: rows[ik[0]][ik[1]][1], default=None)
+        if at is not None:
+            x = rows[at[0]][at[1]]
+            rows[at[0]][at[1]] = (x[0], x[1], dts_with_reset(x[2]), *x[3:])
+
+
 def aux_whole(t, pk, dur, after):
     """pk, the packets (seconds, data, seconds long or None) an encode of `dur` seconds gave for track t; a ToolError when
     a sound track's end more than AUX_SHORT_S before the end. ffmpeg takes an input that ends early as over and
@@ -7033,6 +7093,8 @@ def aux_block(S, i0, i1):
         i = place(x[0], x[1], lay, ivt, end_t, tol, x[2], S.edge)
         if i is not None and i0 <= i < i1:
             by[i - i0].append(x)
+    if i1 == len(ivt):  # the block that ends the gap: its last packet of a DTS-HD MA track carries the reset
+        add_dts_reset(by, getattr(S, "dts_reset", ()))
     for i in range(i0, i1):
         by[i - i0] += S.kept_by[i]
     return by
@@ -8156,12 +8218,16 @@ def _plan(a, rep, work, beside, due):
     edge = seam_edges(orig, vcues, A, nxt, lay, {t["number"] for t in otr if t["type"] == 2}, strat, tol, rm, rmap,
                       toffs, tk, secs)
     rep["seam_edges"] = {tr: None if e is None else len(e) for tr, e in edge.items()}
+    # a DTS-HD MA track's lossless sound starts again behind the stretch: see dts_reset_ext
+    dts_reset = {t["number"] for t in otr if t["type"] == 2 and t["codec"] == "A_DTS" and t["number"] not in ended
+                 and any(k in str((oprof.get(t["number"]) or {}).get("profile") or "") for k in ("MA", "DTS:X"))}
     aux_by = [[] for _ in ivs]
     for x in aux:
         i = place(x[0], x[1], lay, ivt, end_t, tol, x[2], edge)
         if i is not None:
             aux_by[i].append(x)
     if not long_gap:  # a long gap's blocks bring them
+        add_dts_reset(aux_by, dts_reset)
         for i, x in enumerate(kept_by):
             aux_by[i] += x
 
@@ -8390,7 +8456,7 @@ def _plan(a, rep, work, beside, due):
         sps_shared=sps_shared, tvoids=tvoids, meta=meta, fb=fb, rpus=rpus, cc=cc, xpatch=xpatch, xkey=xkey,
         copy_video=strat[vtn]["strategy"] == "copy",
         # a long gap, or a short one with a live ramp: what aux_block and build_chunk make the other tracks' packets and the rates from
-        live=getattr(a, "at", None) is not None, aux_blocks=aux_blocks, aux_of=aux_of, aux_have=[], aux_done=set(), aux_made=set(), aux_enc=aux_enc, thd_edges={},
+        dts_reset=dts_reset, live=getattr(a, "at", None) is not None, aux_blocks=aux_blocks, aux_of=aux_of, aux_have=[], aux_done=set(), aux_made=set(), aux_enc=aux_enc, thd_edges={},
         ahash=getattr(a, "ahash", None), otracks=orig.tracks, aux_cmd=aux_cmd, aux_make=aux_make, lay=lay, tol=tol, edge=edge, rm=rm, rmap=rmap, toffs=toffs, off=off, kept_by=kept_by, ps_est=ps_est)
 
 

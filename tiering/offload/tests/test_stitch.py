@@ -4809,3 +4809,70 @@ def test_a_live_rebuilds_sound_blocks_stay_short_and_run_at_the_higher_priority(
     assert st.audio_nice() == 19
     with st.live_audio(False):
         assert st.audio_nice() == 19
+
+
+def _exss_fields(b):
+    """an independent reading of an extension substream as ffmpeg's dca_exss.c does (one asset, static fields on)"""
+    v, pos = int.from_bytes(b, "big"), [0]
+    tot = len(b) * 8
+
+    def get(n):
+        pos[0] += n
+        return v >> (tot - pos[0]) & ((1 << n) - 1)
+    out = {"sync": get(32)}
+    get(8)
+    out["index"], out["wide"] = get(2), get(1)
+    out["hsize"] = get(8) + 1
+    out["size"] = get(16) + 1
+    assert get(1) == 1  # static fields
+    get(2); get(3); assert get(1) == 0  # clock, duration, no timecode
+    out["npres"], out["nassets"] = get(3) + 1, get(3) + 1
+    get(1); get(8)  # active masks
+    assert get(1) == 0  # no mixing metadata
+    out["asset"] = get(16) + 1
+    d0 = pos[0]
+    out["dsize"] = get(9) + 1
+    get(3)
+    assert (get(1), get(1), get(1)) == (0, 0, 0)
+    get(5); get(4); out["nch"] = get(8) + 1
+    assert get(1) == 0
+    get(3); assert (get(1), get(1)) == (0, 0)
+    out["mode"] = get(2)
+    out["xll"] = get(16) + 1
+    out["xll_sync"] = get(1)
+    out["hd_id"] = get(3)
+    out["d_end"] = d0 + out["dsize"] * 8
+    out["d_used"] = pos[0]
+    return out
+
+
+def test_the_dts_reset_extension_reads_as_an_xll_only_substream_of_another_stream_id():
+    e = st.dts_reset_ext()
+    f = _exss_fields(e)
+    assert f["sync"] == 0x64582025 and (f["index"], f["wide"], f["npres"], f["nassets"], f["mode"]) == (0, 0, 1, 1, 1)
+    assert f["hsize"] + f["asset"] == f["size"] == len(e) and f["asset"] == f["xll"] == 8 and f["xll_sync"] == 0
+    assert f["hd_id"] == st.DTS_HD_RESET_ID != 0 and f["nch"] == 6 and f["d_used"] <= f["d_end"]
+    assert f["hsize"] * 8 >= f["d_end"] + 16 and st._crc16(e[5:f["hsize"]]) == 0  # the header check runs out to zero
+    assert e[f["hsize"]:] == bytes(8) and not e[f["hsize"]:].startswith(bytes.fromhex("41a29547"))
+
+
+def test_a_rebuilt_core_frame_gets_the_reset_behind_its_four_byte_aligned_end():
+    fs = 2013
+    core = bytearray(fs)
+    core[:4] = st.DTS_CORE_SYNC
+    core[4:8] = ((fs - 1) << 4).to_bytes(4, "big")
+    out = st.dts_with_reset(bytes(core) + b"\0" * 3)
+    assert out[:fs] == bytes(core) and out[fs:2016] == b"\0\0\0" and out[2016:] == st.dts_reset_ext()
+    assert st.dts_with_reset(b"\x01" * 40) == b"\x01" * 40 and st.dts_with_reset(bytes(core)[:100]) == bytes(core)[:100]
+
+
+def test_only_the_last_rebuilt_packet_of_a_dts_hd_track_gets_the_reset():
+    core = bytearray(64)
+    core[:4] = st.DTS_CORE_SYNC
+    core[4:8] = (63 << 4).to_bytes(4, "big")
+    c = bytes(core)
+    rows = [[(1, 10, c, 5), (2, 90, c, 5)], [(1, 30, c, 5), (1, 20, c, 5)], [(2, 95, c, 5)]]
+    st.add_dts_reset(rows, {1})
+    assert rows[1][0][2] == c + st.dts_reset_ext() and rows[0][0][2] == c and rows[1][1][2] == c
+    assert rows[0][1][2] == c and rows[2][0][2] == c
+    st.add_dts_reset(rows, {7})  # a track with no rebuilt packet: nothing happens
