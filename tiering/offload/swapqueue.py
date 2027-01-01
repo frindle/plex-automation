@@ -5,7 +5,8 @@
 Only a listed movie is touched. Each movie gets a record in kv (`swap_queue`, also in status.json): `ready`,
 `waits` (asked again soon, no try), `no`, `done`, `check` (imported, not as expected).
 `TvQueue` does the same for the episodes of the shows with the tag `2160p` in Sonarr (tv-status.json): it makes its own plan.
-And for the .avi episodes (no GPU rebuild) of the shows named in plan.json: "avi_shows": ["<Sonarr index>-<series id>", ...].
+And for the .avi episodes (no GPU rebuild) of the shows named in plan.json: "avi_shows": ["<Sonarr index>-<series id>", ...];
+of a show in "avi_episodes": {"<Sonarr index>-<series id>": ["S01E02", ...]} only the episodes listed there.
 A CHECK reads no movie data (the guards of the one-shot jobs this replaces, up to `born.main --dry-run`); a
 SWAP is the same check again, then the booking of the day's bytes (`swap_bytes`) and the import.
 """
@@ -695,14 +696,17 @@ class TvQueue(Queue):
     def plan(self):
         return self.eps, self.cap, self.shows
 
-    def avi_shows(self) -> set | None:
-        """The shows whose .avi episodes the owner approved for replacement; None: the file cannot be read."""
+    def avi_shows(self) -> dict | None:
+        """{show: the .avi episodes of it the owner approved for replacement, None for all}; None: the file cannot be read."""
         try:
             with open(os.path.join(self.base, "plan.json")) as f:
-                return set(json.load(f).get("avi_shows") or [])
+                p = json.load(f)
+            only = {k: {x.upper() for x in v} for k, v in p.get("avi_episodes", {}).items()}
+            return {k: only.get(k) for k in p.get("avi_shows") or []}
         except FileNotFoundError:
-            return set()
-        except (OSError, ValueError, TypeError, AttributeError):
+            return {}
+        except (OSError, ValueError, TypeError, AttributeError) as x:
+            log.warning("swapqueue: avi_shows or avi_episodes in plan.json cannot be read (%s): no episode is planned", type(x).__name__)
             return None  # `Queue.plan` alerts about a malformed file
 
     def search(self, force) -> bool:
@@ -712,8 +716,10 @@ class TvQueue(Queue):
         dead = (self.recs.get(key) or {}).get("refused") or []
         if sum(norm(t) not in dead for t, _ in e["releases"]) < 2:
             return "no", "one suitable release left only, nothing to go back to", None, GOOD_S
-        if not e["tag"] and e["show"] not in (self.avi_shows() or ()):  # asked again, as the tag is: taking the show out stops the swap
-            return "waits", "its show is not named in plan.json now", None, WAITS_S
+        if not e["tag"]:  # asked again, as the tag is: taking the show or the episode out stops the swap
+            named = self.avi_shows() or {}
+            if e["show"] not in named or named[e["show"]] is not None and e["ep"] not in named[e["show"]]:
+                return "waits", "its show or the episode is not named in plan.json now", None, WAITS_S
         return super().check(key, e, force)
 
     def import_(self, key, e, cap, pick, mt):
@@ -790,6 +796,7 @@ class TvQueue(Queue):
                     if r.get("state") == "done" and r.get("release"):
                         groups[e["seasonNumber"]][qualify._group(r["release"])] += 1
                 all_ = [e for e in all_ if e["episodeFile"]["path"].lower().endswith(".avi")]
+            only = None if tagged else named[f"{i}-{s['id']}"]
             for e in sorted(all_, key=lambda e: (e["seasonNumber"], e["episodeNumber"])):
                 key, name, f = f"{i}-{e['id']}", f"{s['title']} S{e['seasonNumber']:02}E{e['episodeNumber']:02}", e["episodeFile"]
                 row, rec = L.row_of(f), self.recs.get(key) or {}
@@ -799,6 +806,8 @@ class TvQueue(Queue):
                     if not undone and not L.old_quality(i, e["id"], s["id"], rec["before"]):
                         self.put(key, state="waits", before=None, refused=[*rec.get("refused", []), norm(rec["release"])])
                     undone = True
+                elif only is not None and name.rsplit(" ", 1)[1] not in only:
+                    self.want(key, name, "no", "not approved yet")
                 elif row and uhd(f, row):
                     groups[e["seasonNumber"]][qualify._group(row["release_name"] or "")] += 1
                     self.want(key, name, "done", "2160p")
@@ -834,7 +843,7 @@ class TvQueue(Queue):
                     self.want(key, name, "waits" if rel or not tagged else "no", why, row["id"], f["size"], *(t for t, _ in rel))
                     if rel:
                         eps[key] = {"radarr": i, "movie": eid, "row": row["id"], "size": f["size"], "kept": pickrules.kept(rel[0][1]),
-                                    "tag": self.TAG if tagged else None, "show": f"{i}-{s['id']}", "releases": [list(x) for x in rel]}
+                                    "tag": self.TAG if tagged else None, "show": f"{i}-{s['id']}", "ep": name.rsplit(" ", 1)[1], "releases": [list(x) for x in rel]}
                         found[i, eid] = [{"title": r.title, "size": r.size, "downloadUrl": r.link, "guid": r.guid, "rel": r, "sonarr": i} for r in hits[n]]
         gone = [k for k, r in self.recs.items() if k not in seen and r["state"] != "done"  # the tag, or the file
                 and not (r.get("q") or r.get("before") or r.get("refused"))]
