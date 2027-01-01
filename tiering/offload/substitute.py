@@ -65,6 +65,7 @@ from .newznab import nzb_named_resolution, parse_resolution
 from . import qualify
 from . import state as st
 from . import subkeep
+from . import usenet_read
 
 log = logging.getLogger(__name__)
 
@@ -126,6 +127,7 @@ class Deps:
     runtime_tol_s: float = RUNTIME_TOL_S
     runtime_tol_frac: float = RUNTIME_TOL_FRAC
     reads: object = None  # bgreads.ReadCounter: the hash build's whole-file read takes one first
+    spot_check: Callable | None = None  # usenet_read.spot_check(raw) on every provider: "" or what is wrong
     swap_day_bytes: int | None = None  # new copies for local files, per rolling 24 h (None: no cap)
     plex: object = None  # snapshot(rk), rating_key_of(path), rating_keys(paths), apply(rk, state): the watch state
     arr: object = None  # check(row, share, size) -> "synced"|"pending"|"unknown": the arr's file record
@@ -849,10 +851,18 @@ def _mark_bad(db, id, path) -> None:
 def prove_backup(db, row, d: Deps, path) -> dict:
     """The proof of one backup that needs no GPU: the same checks a swap makes (the NZB's articles
     on every provider, an import, the first bytes probed beside our own, same_cut), then a small read
-    at the middle and at the end. Result {"ok", "why", "durable", "facts" (durations, tracks, picture
-    and size of both: what a rebuild starts from), "spots": [offsets read]}. It does not show that the
-    audio, the encode or the bytes a rebuild writes are right. The import is removed again; the row
+    at the middle and at the end, and with `d.spot_check` a few articles from each provider by their checksum
+    ("crc": true, without which shortstart.copies does not count it). Result {"ok", "why", "durable",
+    "facts" (durations, tracks, picture and size of both: what a rebuild starts from), "spots": [offsets
+    read]}. It does not show that the audio, the encode or the bytes a rebuild writes are right. The import is removed again; the row
     and its files are not touched, and a failure only moves the entry down (backups.set_proof)."""
+    raw = b""
+    try:
+        gap = usenet_read.nzb_gap(raw := d.read_nzb(path)) if d.spot_check else ""
+    except (OSError, EOFError):
+        gap = ""  # choose says what is wrong with it
+    if gap:
+        return {"ok": False, "why": gap, "durable": True}
     res = choose(db, row, d, apply=True, only=path)
     if res.get("unchecked"):
         raise OSError(res["reason"])  # a provider that did not answer is no verdict on the backup
@@ -867,7 +877,11 @@ def prove_backup(db, row, d: Deps, path) -> dict:
         for at in (size // 2, max(0, size - bk.SPOT_LEN)):
             _read_region(d.reader, res["remote"], at, min(bk.SPOT_LEN, size - at), "backup proof")
             spots.append(at)
-        return {"ok": True, "facts": res.get("facts"), "spots": spots, "framing": os.path.splitext(res["remote"])[1]}
+        if d.spot_check and (bad := d.spot_check(raw)):
+            return {"ok": False, "why": bad, "durable": False}
+        return {"ok": True, "crc": bool(d.spot_check), "facts": res.get("facts"), "spots": spots, "framing": os.path.splitext(res["remote"])[1]}
+    except usenet_read.CannotTell as e:  # a provider did not answer the spot check
+        raise OSError(str(e)) from None
     except Exception as e:  # noqa: BLE001  # an unreadable stretch is no durable verdict
         return {"ok": False, "why": f"a stretch cannot be read ({type(e).__name__})", "durable": False}
     finally:

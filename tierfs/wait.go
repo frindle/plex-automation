@@ -122,6 +122,9 @@ func (h *handle) sendWant(off int64, force bool) {
 // first quarter is enough, so a rebuild has 225 s left to show its first
 // picture; a page that is only opened reads less than that.
 func (h *handle) maybeWant(readEnd int64) {
+	if h.m.Small {
+		return // opening a page reads past it: the press of play, a Plex stream or the middle's reads ask
+	}
 	at := h.m.HeadLen * 3 / 4
 	if h.m.Short {
 		at = h.m.HeadLen / 4
@@ -229,7 +232,7 @@ func (h *handle) readPlayerMid(ctx context.Context, p []byte, off int64) (bool, 
 		// so the rest of the film would be read from the remote although the file is whole.
 		if !h.manifestGone() || h.holeIn(f, off, n) {
 			h.manifestBack()
-			if through, ok := h.cueThrough(first, off+n); ok && h.remoteNow(first, last) &&
+			if through, ok := h.cueThrough(first, off+n); ok && h.remoteNow(first, last, ctx.Value(pageOnlyKey{}) != nil) &&
 				h.readMid(context.WithValue(ctx, remoteFirstKey{}, through), p, off, false) == nil {
 				return true, nil
 			}
@@ -389,7 +392,8 @@ func (h *handle) switchStub(from *os.File) bool {
 // remoteNow: a chunk of [first, last] is not listed yet and none is held for a rebuild, so the
 // verified remote serves the read now rather than the player waiting for the promote. The want
 // still goes out, so the promote fills the stub for the reads after this one.
-func (h *handle) remoteNow(first, last int64) bool {
+// With quiet the read asks for nothing.
+func (h *handle) remoteNow(first, last int64, quiet bool) bool {
 	if h.srv.cfg.PlayerWaits || h.allDone.Load() {
 		return false
 	}
@@ -402,9 +406,27 @@ func (h *handle) remoteNow(first, last int64) bool {
 	if !missing || h.anyHeld(first, last) {
 		return false
 	}
-	h.noteWant(miss)
+	if !quiet {
+		h.noteWant(miss)
+	}
 	h.srv.m.RemoteFirst.Add(1)
 	return true
+}
+
+// pageMax is how far into a file the Plex server may read because someone only opened the item's page (its
+// probe stops at 20 MB).
+const pageMax = 32 << 20
+
+type pageOnlyKey struct{}
+
+// pageOnly marks a read that may be no more than an opened page: the Plex server's, in the first pageMax bytes of a
+// file with a small head. It is served from the remote without a want, or browsing would fetch whole files. A play
+// is told by the runner (Plex's log), and by the server's first read past pageMax.
+func (h *handle) pageOnly(ctx context.Context, kind readerKind, end int64) context.Context {
+	if h.m.Small && kind == readerServer && end <= pageMax {
+		return context.WithValue(ctx, pageOnlyKey{}, true)
+	}
+	return ctx
 }
 
 // cueAheadMax is the furthest a remote-first read looks ahead, held in memory by its stream. A file

@@ -87,6 +87,24 @@ def assert_short(e, head):
     assert st.kv_get(e.db, ops.SHORTEN_KEY + ID) is None
 
 
+def _raise(e):
+    raise e
+
+
+def stitch_index_is_local(e, row):
+    """the stub, holes and all, still opens with the same pictures to jump to as the whole file"""
+    from tiering.offload import stitch
+    got = []
+    for p in (e.stub, str(e.root / "whole.bin")):
+        if p != e.stub:
+            with open(p, "wb") as f:
+                f.write(e.data)
+        lay = stitch.open_layout(p)
+        got.append(lay.vcues())
+        lay.f.close()
+    return got[0] == got[1] and max(p for _t, p in got[0]) >= len(e.data) - row["tail_len"]
+
+
 @pytest.mark.parametrize("build", [mkv, mp4])
 def test_a_shortened_row_equals_one_offloaded_with_the_short_head(tmp_path, build):
     a = offloaded(tmp_path / "a", build)
@@ -325,6 +343,45 @@ def test_check_changes_nothing_and_a_short_row_is_done(env):
     assert shorten(env).ok
     r = shorten(env)
     assert not r.ok and "short already" in r.reason
+
+
+@pytest.mark.parametrize("build", [mkv, mp4])
+def test_a_fully_remote_row_keeps_its_header_and_a_few_mb(tmp_path, build, monkeypatch):
+    from tiering.offload import stitch
+    e = offloaded(tmp_path, build)
+    head = st.get(e.db, ID)["head_len"]
+    if build is mkv:  # cut to minutes before; the small MP4 has no room for both
+        assert shorten(e).ok and facts(e)[1]["short"] is True
+    short, n = facts(e), []
+    with monkeypatch.context() as m:  # stopped with the new manifest in place: all of the old one comes back
+        m.setattr(ops, "_point", lambda name: n.append(1) or _raise(Crash()) if name == "shorten.manifest" else None)
+        with pytest.raises(Crash):
+            shorten(e, head_min_s=0)
+    assert n and facts(e) != short
+    assert ops.settle_shorten(e.db, ID, str(e.root / "manifests")) == "" and facts(e) == short
+    assert shorten(e, head_min_s=0).ok
+    assert_short(e, head)
+    lay = stitch.open_layout(e.stub)
+    first = min(p for _t, p in lay.vcues())
+    lay.f.close()
+    got = st.get(e.db, ID)["head_len"]
+    assert first + ops.SMALL_START <= got < first + ops.SMALL_START + ops.CHUNK_SIZE
+    assert facts(e)[1]["small"] is True and facts(e)[1]["short"] is False
+    assert "short already" in shorten(e, head_min_s=0).reason
+    e.db.close()
+
+
+@pytest.mark.parametrize("build", [mkv, mp4])
+def test_a_new_offload_keeps_only_the_end_its_index_needs(tmp_path, build, monkeypatch):
+    a = offloaded(tmp_path / "a", build)
+    monkeypatch.setenv("TIERING_FULLY_REMOTE", "1")
+    b = offloaded(tmp_path / "b", build)
+    old, new = (st.get(e.db, ID) for e in (a, b))
+    assert old["tail_len"] >= ops.TAIL_BASE and new["tail_len"] < 8 * MIB
+    assert (len(b.data) - new["tail_len"]) % MIB == 0 and new["punch_hi"] > old["punch_hi"]
+    assert stitch_index_is_local(b, new)
+    a.db.close()
+    b.db.close()
 
 
 def test_a_stop_of_the_runner_ends_the_read(env):

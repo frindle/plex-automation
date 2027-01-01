@@ -22,6 +22,7 @@ import contextlib
 import io
 import os
 import re
+import secrets
 import struct
 import threading
 import time
@@ -160,6 +161,49 @@ def nzb_entries(nzb_bytes: bytes) -> list[tuple[str, list[str]]]:
         return []
     files.sort(key=lambda f: -f[0])
     return [(subj, ids) for _, subj, ids in files]
+
+
+_PAR2 = re.compile(r"\.par2|\.vol\d+[+-]\d+", re.I)
+_PARTS = re.compile(r"\(\d+/(\d+)\)")
+
+
+def nzb_gap(nzb_bytes: bytes) -> str:
+    """Why the NZB does not name every part of every file it posts (its numbers are not 1..n, or its subject counts
+    more parts), or "". Par2 files do not count: the media reads without them."""
+    try:
+        files = [el for _, el in iterparse(io.BytesIO(nzb_bytes)) if el.tag.rsplit("}", 1)[-1] == "file"]
+    except ParseError:
+        return "the NZB cannot be read"
+    media = sum(1 for f in files if not _PAR2.search(f.get("subject") or ""))
+    entries = [(s, ids) for s, ids in nzb_entries(nzb_bytes) if not _PAR2.search(s)]
+    if not media or len(entries) != media:
+        return "the NZB leaves out parts of a file"
+    for subject, ids in entries:
+        said = _PARTS.findall(subject)
+        if said and int(said[-1]) not in (0, len(ids)):
+            return f"the NZB names {len(ids)} of a file's {said[-1]} parts"
+    return ""
+
+
+def spot_check(nzb_bytes: bytes, cfgs, conn_factory=_Conn) -> str:
+    """Why this upload is no good, from a few articles each provider is made to send (start, middle, end and three
+    random places of the media), or "": each one's yEnc checksum was right. CannotTell: a provider did not answer."""
+    ids = [i for s, part in sorted(nzb_entries(nzb_bytes), key=lambda e: e[0]) if not _PAR2.search(s) for i in part]
+    if not ids:
+        return "the NZB leaves out parts of a file"
+    at = sorted({0, len(ids) // 2, len(ids) - 1, *(secrets.randbelow(len(ids)) for _ in range(3))})
+    for cfg in cfgs:
+        f = UsenetFile(nzb_bytes, cfg, 0, conn_factory)
+        try:
+            for i in at:
+                f.fetch_parts([ids[i]])
+        except ArticleMissing:
+            return "a provider lacks an article it says it has"
+        except Permanent as e:
+            return f"an article is damaged ({e})"
+        finally:
+            f.close()
+    return ""
 
 
 def rar5_head(data: bytes, size: int | None = None) -> dict:

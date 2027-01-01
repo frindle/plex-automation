@@ -89,6 +89,7 @@ RB_AGAIN_KEY = "readback_again:"  # kv prefix: the offset of a row's chunk that 
 GONE_ASK_MAX = 100  # missing articles of a file asked for once more before it counts as lost
 UNANSWERED_KEY = "check_unanswered:"  # kv prefix: nights in a row a provider answered for others, not for this file
 UNANSWERED_NIGHTS = 3  # after so many the row waits for its next turn like the others
+BACKUP_DAYS = 45  # a backup seen whole since then is not asked for again: every second turn of its row, so every 60 days
 STALE_DAYS = 45  # no complete STAT check this long (the rotation plus slack) raises an alert
 
 
@@ -382,7 +383,13 @@ def run_weekly(db, *, stat_primary, stat_secondary, indexers, report_path: str,
                 exclude = own  # a dead one is excluded only from tonight's search: an upload that came back may be taken again
                 keep, gone, ok_n, unch = [], [], 0, False
                 was_dead = backups.dead(db, row, state)
+                fresh = now - BACKUP_DAYS * 86400 if only is None and not tor and not any(
+                    lr["id"] == rid for lr in lost_rows) else now  # a file that lost a piece needs to know tonight
                 for e in backups.load(db, row, state):
+                    if float(e.get("seen") or 0) > fresh and e.get("hash") and os.path.exists(e["nzb"]):
+                        ok_n += 1
+                        keep.append(e)
+                        continue
                     status, ids2 = check_backup(rid, nzb, own, e["nzb"])
                     if status == "ok":
                         e["seen"] = now
@@ -564,18 +571,28 @@ def run_weekly(db, *, stat_primary, stat_secondary, indexers, report_path: str,
     # short backup lists are topped up last, a few rows a night: the files' own check is done and the
     # lost rows are handed on, so no search can hold either up
     if only is None and not stopped and not (stop is not None and stop()):
+        asked: dict = {}  # upload -> whole or not: a season pack is asked for once, not for each of its episodes
+
         def search_more(row, exclude, need, over):
             def verify(raw: bytes):
                 if over():
                     return None
-                v = stat_nzb_bytes(raw, providers, _archive_dir(row, archive_dir), dead)
-                return True if v == "ok" else (False if v == "missing" else None)
+                k = content_key(raw)
+                if k not in asked:
+                    v = stat_nzb_bytes(raw, providers, _archive_dir(row, archive_dir), dead)
+                    if v not in ("ok", "missing"):
+                        return None
+                    asked[k] = v == "ok"
+                return asked[k]
             return score_with_packs(row, indexers, exclude, stop_at=need, verify=verify)
 
         try:
-            backups.fill(db, [r["row"] for r in res.values() if not r["moved"]], search=search_more,
+            # every offloaded row, not tonight's thirtieth: the budgets and the hours are the limit
+            backups.fill(db, rows, search=search_more,
                          archive=lambda row, raw, title: archive_nzb(raw, _archive_dir(row, archive_dir), title),
-                         stop=stop, now=now, s=state, day=backups.day_budget(indexers),
+                         stop=lambda: (stop is not None and stop()) or (
+                             budget_s is not None and clock() - t0 >= budget_s),
+                         now=now, s=state, day=backups.day_budget(indexers),
                          spent=lambda: (getattr(indexers, "grabs", 0), getattr(indexers, "searches", 0)))
         except Exception as e:  # noqa: BLE001  # a top-up never fails the night
             log.warning("backup top-up failed: %s", type(e).__name__)

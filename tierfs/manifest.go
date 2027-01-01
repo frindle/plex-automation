@@ -43,6 +43,8 @@ type Manifest struct {
 	CueGap *int64 `json:"cue_gap,omitempty"`
 	// Short: the head is only about five minutes of play, so the middle is asked for sooner (maybeWant).
 	Short bool `json:"short,omitempty"`
+	// Small: the head is the container's header and a few MB (a fully remote file), see pageOnly.
+	Small bool `json:"small,omitempty"`
 }
 
 var (

@@ -1,10 +1,12 @@
-"""Who gets by with a short local start (TIERING_SHORT_START_S of play instead of TIERING_HEAD_MIN_S): a movie nobody
-watched for QUIET_S, with another release that could fill a lost stretch. Anything that cannot be told is a no."""
+"""Who gets by with less on local disk. A short start (TIERING_SHORT_START_S of play instead of TIERING_HEAD_MIN_S): a
+movie nobody watched for QUIET_S, with another release that could fill a lost stretch. Almost nothing
+(TIERING_FULLY_REMOTE, ops.small_head): a file with COPIES whole uploads on record. Anything that cannot be told is a no."""
 from __future__ import annotations
 
 from . import backups, plex_watch, state as st
 
 QUIET_S = 182 * 86400
+COPIES = 3  # the file's own upload and two others
 
 
 def unquiet(db, rk, now) -> str:
@@ -36,3 +38,42 @@ def spares(db, row) -> list[str]:
     """The NZBs that could fill a lost stretch of the row: its twin, and the backups that did not fail their proof."""
     return ([row["twin_nzb_path"]] if row.get("twin_nzb_path") else []) + [
         e["nzb"] for e in backups.load(db, row) if backups._tier(e) < 2]
+
+
+def others(db, row) -> list[str]:
+    """The uploads beside the row's own that were opened and found right: its byte-identical twin first, then the backups
+    whose proof read articles by their checksum (substitute.prove_backup)."""
+    return ([row["twin_nzb_path"]] if row.get("twin_nzb_path") else []) + [
+        e["nzb"] for e in backups.load(db, row) if (p := e.get("proven") or {}).get("ok") and p.get("crc")]
+
+
+def copies(db, row, read_nzb, whole) -> str:
+    """Why the row does not have COPIES whole uploads, or "". Each names every part of its files, has every article on every
+    provider (`whole(path)`, asked now) and shares no article with the others; the others were opened before (`others`).
+    It does not show that every article's body is good: a bad one shows when it arrives."""
+    from .newznab import nzb_segment_ids
+    from .usenet_read import nzb_gap
+    have: list = []
+    for p in [row.get("nzb_path"), *others(db, row)]:
+        try:
+            raw = read_nzb(p) if p else b""
+            ids = nzb_segment_ids(raw) if p else frozenset()
+        except Exception as e:  # noqa: BLE001  # an archive that cannot be read is no copy
+            raw, ids = b"", frozenset()
+            why = f"its NZB cannot be read ({type(e).__name__})"
+        else:
+            why = nzb_gap(raw) if p else "no NZB"
+        if not why and not ids:
+            why = "its NZB names no article"
+        if not why and any(ids & x for x in have):
+            continue  # the same upload again
+        if not why and not whole(p):
+            why = "not every article was found on every provider"
+        if why:
+            if not have:
+                return f"its own upload: {why}"
+            continue
+        have.append(ids)
+        if len(have) == COPIES:
+            return ""
+    return f"{len(have)} of {COPIES} copies are whole"

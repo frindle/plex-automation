@@ -30,7 +30,12 @@ type wEnv struct {
 
 func wSetup(t *testing.T) *wEnv {
 	t.Helper()
-	data := randomData(200<<20+777, 41)
+	return wSetupSize(t, 200<<20+777)
+}
+
+func wSetupSize(t *testing.T, size int) *wEnv {
+	t.Helper()
+	data := randomData(size, 41)
 	rs := newRangeServer(t, data)
 	e := rvSetup(t, data, rs.URL, nil, nil)
 	e.s.class = newClassifier(fakeProc(t, map[uint32][2]string{
@@ -297,6 +302,35 @@ func TestShortHeadWantsAtAQuarter(t *testing.T) {
 	}
 	if got := w.wants(t); len(got) != 1 || got[0] != w.m.HeadLen {
 		t.Fatalf("wants = %v, want [%d]", got, w.m.HeadLen)
+	}
+}
+
+// A fully remote file: an opened page makes the Plex server read past the few local MB, which asks for nothing. A
+// Plex stream asks at its first read, the server once it reads on.
+func TestSmallHeadOpenedPageWantsNothing(t *testing.T) {
+	w := wSetupSize(t, 100<<20+777) // its head is 20 MiB
+	w.s.class = newClassifier(fakeProc(t, map[uint32][2]string{serverPid: {"Plex Media Serv", "1"},
+		streamPid: {"Plex Transcoder", "1"}}), DefaultBackgroundComms)
+	w.m.Small = true
+	writeManifest(t, w.mdir, w.m)
+	w.s.Reload()
+	w.s.cfg.PlayerWaits = false
+	h := w.open(t)
+	server, stream := ctxPid(serverPid), ctxPid(streamPid)
+	for _, off := range []int64{w.m.HeadLen - 4096, w.m.HeadLen} {
+		got, errno := w.readAs(server, h, off, 4096)
+		if errno != 0 || !bytes.Equal(got, w.data[off:off+4096]) {
+			t.Fatalf("read at %d: errno %v", off, errno)
+		}
+	}
+	if got := w.wants(t); len(got) != 0 {
+		t.Fatalf("an opened page asked for the file: %v", got)
+	}
+	if ctx := h.pageOnly(server, readerServer, pageMax+1); ctx.Value(pageOnlyKey{}) != nil {
+		t.Fatal("a read past pageMax is a play")
+	}
+	if _, errno := w.readAs(stream, w.open(t), 0, 4096); errno != 0 || len(w.wants(t)) != 1 {
+		t.Fatalf("a stream's first read: errno %v, wants %v", errno, w.wants(t))
 	}
 }
 
