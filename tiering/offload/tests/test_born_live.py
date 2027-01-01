@@ -320,3 +320,22 @@ def test_a_hashed_row_is_judged_by_its_list_as_before(env):  # noqa: F811
     r = env.promote(FakeReader(env.data, corrupt_at=row["head_len"] + 10), urgent=lambda: True, rescue=fake)
     assert r.ok and fake.taken == 0  # one wrong byte, no zeros: a list tells it, a row without one could not
     assert not os.path.exists(ls.work_dir(env.stub, ID))
+
+
+@pytest.mark.parametrize("spoilt", [False, True])
+def test_a_chunk_beside_the_head_that_is_on_disk_needs_no_article(big, spoilt):
+    """The stretch up to the first video cue: no rebuild can make it, so the stub's own bytes count, also without a digest."""
+    row = pend(big)
+    lo, hi = row["head_len"] + CS + 1000, row["size"] - row["tail_len"]
+    with open(row["stub_path"], "r+b") as f:
+        f.seek(row["head_len"])
+        f.write(big.data[row["head_len"]:lo])
+    b3 = ops.seams_b3(row["stub_path"], row["size"], row["head_len"], row["tail_len"], lo, hi)
+    st.update_if(big.db, ID, "offloaded", punch_lo=lo, punch_hi=hi, seams_b3="0" * 64 if spoilt else b3)
+    reader = LossyReader(big.data, [(row["head_len"] + MIB, row["head_len"] + 2 * MIB)])
+    seen, hook = [], big.hook()
+    r = big.promote(reader, after_step=lambda n: (n == 1 and seen.extend(listed(big)), hook(n)))
+    assert r.ok is not spoilt, r
+    if not spoilt:
+        assert_whole(big)
+        assert seen == digests(big, row) and st.get(big.db, ID)["sha256"] == big.sha

@@ -574,6 +574,8 @@ class Deps:
     rebuild_blockers: Callable | None = None
     # stat_each(path) -> {provider: {"status", "missing_ids", ...}} (qualify.stat_detail). None: no short start.
     stat_each: Callable | None = None
+    # seams(db, id) -> ops Result: the cue-aligned ends of a swapped-in or imported row that lacks them (substitute.add_seams)
+    seams: Callable | None = None
     # repair_exact(db, row, lib, tmp, want) -> (repair.Hook, stats) or None: writes the row's file with its lost
     # pieces rebuilt from the upload's PAR2 to tmp (sha256 `want`); None: no repair is allowed. Raises RepairFailed.
     repair_exact: Callable | None = None
@@ -1242,6 +1244,10 @@ def load_deps(cfg: Config, short_lived: bool = False) -> Deps:
         qmod, provs = _providers()
         return qmod.stat_detail(path, provs)
 
+    def seams(db, id):
+        from . import substitute
+        return substitute.add_seams(db, id, reader, cfg.manifests)
+
     def stat_ids(ids):
         qmod, provs = _providers()
         return qmod.stat_ids(ids, provs)
@@ -1366,7 +1372,7 @@ def load_deps(cfg: Config, short_lived: bool = False) -> Deps:
                 stat_ids=stat_ids if confirm_exact is not None else None,
                 page_opens=plex_watch.page_opens if weekly is not None else None,
                 rebuild_blockers=stitch.rebuild_blockers if cfg.rebuild_gate else None,
-                repair_exact=repair_exact, stat_each=stat_each)
+                repair_exact=repair_exact, stat_each=stat_each, seams=seams)
 
 
 # --------------------------------------------------------------------------
@@ -5887,7 +5893,7 @@ class Runner:
             with self.demote_cv:
                 self.demote_cv.notify_all()  # a waiting worker sees the new queue now
             self._spawn_demote_worker()
-            if cfg.short_start_s and not block:
+            if not block:
                 self._spawn_short(rows)
 
         self.counts = {"promotes_planned": len(pjobs), "promotes_running": len(self.promote_running),
@@ -5983,11 +5989,15 @@ class Runner:
         return int(row["head_len"] - row["size"] * ops.head_share(ms, self.cfg.short_start_s))
 
     def _spawn_short(self, rows):
+        """The night's small work on offloaded rows: first the cue-aligned ends of those that came in without them, movies
+        before TV (a few MB each; a row is asked once a night), then the short starts."""
         done = self._tonight(self.clock()).get("short") or {}
-        if sum(done.values()) >= self.cfg.short_per_night:
-            return
-        todo = sorted((r for r in rows if r["id"] not in done and self._short_gain(r) > ops.CHUNK_SIZE),
-                      key=self._short_gain, reverse=True)
+        todo = [] if self.deps.seams is None else sorted(
+            (r for r in rows if r["id"] not in done and r["state"] == "offloaded" and r.get("punch_lo") is None),
+            key=lambda r: r.get("kind") != "movie")
+        if self.cfg.short_start_s and sum(done.values()) < self.cfg.short_per_night:
+            todo += sorted((r for r in rows if r["id"] not in done and self._short_gain(r) > ops.CHUNK_SIZE),
+                           key=self._short_gain, reverse=True)
         with self.mu:
             if self.short_running or not todo:
                 return
@@ -5999,7 +6009,7 @@ class Runner:
             raise
 
     def _short_night(self, todo):
-        """The night's short starts, one at a time, the biggest saving first. What stops a demote stops this."""
+        """One row at a time, the short starts by their saving. What stops a demote stops this."""
         try:
             db = self._open()
             for r in todo:
@@ -6010,22 +6020,22 @@ class Runner:
                 if why:
                     log.info("short starts stopped: %s", why)
                     return
-                done = self._tonight(now).setdefault("short", {})
+                done, ends = self._tonight(now).setdefault("short", {}), r.get("punch_lo") is None
                 with self.mu:
-                    if sum(done.values()) >= self.cfg.short_per_night:
+                    if not ends and sum(done.values()) >= self.cfg.short_per_night:
                         return
-                    if id in self.demote_running or id in self.promote_running:
+                    if id in self.demote_running or id in self.promote_running or ends and _test_row(id):
                         continue
                     done[id] = False  # before the try: a crash in it is not repeated all night
                     self._save_night()
                     self.demote_running.add(id)  # a want meanwhile starts no promote; it is asked again below
                 try:
-                    res = self._shorten(db, id, True, self.cfg.short_start_s)
+                    res = self.deps.seams(db, id) if ends else self._shorten(db, id, True, self.cfg.short_start_s)
                 finally:
                     with self.mu:
                         self.demote_running.discard(id)
-                log.info("shorten %s: %s", id, res.reason)
-                if res.ok:
+                log.info("%s %s: %s", "cue-aligned ends" if ends else "shorten", id, res.reason)
+                if res.ok and not ends:
                     with self.mu:
                         done[id] = True
                         self._save_night()
