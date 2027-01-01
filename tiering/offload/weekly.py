@@ -76,7 +76,7 @@ from .newznab import NewznabError, archive_nzb, nzb_segment_ids, read_archived
 from .nntp_stat import NntpUnavailable
 from . import backups, lostlog, ops
 from .qualify import (_SOFT, HASH_FAULT_PAUSES, Fit, _enough_for, _search, content_key, find_twin, identity, present,
-                      release_name_of, score_with_packs, stat_nzb_bytes, stat_status)
+                      release_name_of, score_with_packs, spot_ok, stat_nzb_bytes, stat_status, whole_copy)
 from .state import twin_fields, twins as twins_of
 from .substitute import BAD_KEY
 
@@ -351,6 +351,7 @@ def run_weekly(db, *, stat_primary, stat_secondary, indexers, report_path: str,
             if not write(r, **twin_fields(live)):  # the second one moves up
                 continue
             state.log_event(db, rid, "twin_lost", {})
+            state.kv_del(db, backups.NEXT + str(rid))  # another is searched tonight, not a month after the last search
             r["twin_lost"] = True
         last_ok = row.get("last_stat_ok_ts")
         if not all_found and not tor and (last_ok is None or now - float(last_ok) > STALE_DAYS * 86400):
@@ -594,8 +595,13 @@ def run_weekly(db, *, stat_primary, stat_secondary, indexers, report_path: str,
             found = _search(indexers, ident, _enough_for(row, ident))
             if importer is not None and manifest_dir and row.get("nzb_path") and backups.wants_twin(db, row, state):
                 # first of all the very same file once more: it mends a play piece by piece, without any encoding
+                stats, where = [p for _, p in providers], _archive_dir(row, archive_dir)
+                by, cfgs = backups.by_twins(db, row, state), [x for p in stats for x in getattr(p, "cfgs", ())]
+
+                def same_file(raw):
+                    return None if over() else whole_copy(raw, stats, where) if by else verify(raw) and spot_ok(raw, cfgs)
                 twin = find_twin(found, release_name_of(row), exclude, row["stub_path"], indexers=indexers, importer=importer,
-                                 reader=reader, verify=verify, uses_path=uses_path,
+                                 reader=reader, verify=same_file, uses_path=uses_path,
                                  same=lambda path: ops.same_chunks(reader, path, manifest_dir, row["id"]))
             sc = {} if not need or over() else score_with_packs(
                 row, indexers, exclude | (nzb_segment_ids(twin["nzb"]) if twin else frozenset()), stop_at=need,
