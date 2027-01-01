@@ -40,7 +40,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Callable
 
 from . import alerting, backups, bgreads, classgate, escalate, fmtwatch, hotset, needs, newznab, ops, paths, plex_watch, plexdone, stitch, subkeep, torrent, windows
-from . import nntp_stat
+from . import nntp_stat, pacing
 
 log = logging.getLogger("tiering.runner")
 
@@ -299,6 +299,7 @@ class Config:
     stub_roots: str = ""
     apply: bool = False
     promote_concurrency: int = 2
+    ahead_keep_free_gb: float = 200.0  # a promote nobody waits for leaves this much of the disk free (at most 5% of it)
     demote_concurrency: int = 1  # demotes at once
     demote_per_disk: int = 1  # of those, at most this many on one array disk
     window: tuple = (120, 360)
@@ -408,6 +409,7 @@ class Config:
             stub_roots=stub_roots,
             apply=apply,
             promote_concurrency=max(1, int(e.get("TIERING_PROMOTE_CONCURRENCY") or 2)),
+            ahead_keep_free_gb=float(e.get("TIERING_AHEAD_KEEP_FREE_GB") or 200),
             demote_concurrency=max(1, int(e.get("TIERING_DEMOTE_CONCURRENCY") or 1)),
             demote_per_disk=max(1, int(e.get("TIERING_DEMOTE_PER_DISK") or 1)),
             window=parse_window(e.get("TIERING_DEMOTE_WINDOW") or "02:00-06:00"),
@@ -917,6 +919,30 @@ class _ZeroRanges:
         return getattr(self.inner, k)
 
 
+class _Paced:
+    """A promote's reader, asking `pacing` for every read from the providers (AltMount's and the direct one):
+    the speed of a file somebody watches is limited to the viewers' line, everything else shares the lower one and
+    gives way. Without `urgent` (a by-hand command) nothing is limited."""
+
+    def __init__(self, inner, urgent=None):
+        self.inner, self.urgent = inner, urgent
+
+    def _ask(self, n):
+        if self.urgent is not None:
+            pacing.ask(n, ops._hot(self.urgent))
+
+    def read_range(self, remote, off, n):
+        self._ask(n)
+        return self.inner.read_range(remote, off, n)
+
+    def read_articles(self, remote, off, n):
+        self._ask(n)
+        return self.inner.read_articles(remote, off, n)
+
+    def __getattr__(self, k):
+        return getattr(self.inner, k)
+
+
 class _Articles:
     """The reader, plus read_articles(remote, off, n): the posted file's bytes read straight from the
     providers (usenet_read, CRC-checked), with zeros where no provider has an article (as AltMount
@@ -1147,6 +1173,7 @@ def load_deps(cfg: Config, short_lived: bool = False) -> Deps:
         arts = _Articles(reader, {row.get("remote_path"): row.get("nzb_path"),
                                   row.get("twin_remote_path"): row.get("twin_nzb_path")},
                          int(row.get("size") or 0), ops._read_restore_nzb)
+        arts = _Paced(arts, urgent)
         rd = _HeldCopy(arts, row, urgent) if _test_holdcopy(row["id"]) else arts
         rd = _ZeroRanges(rd, dead) if dead else rd  # `dead` stays for this promote, also when the entry goes meanwhile
         if (rh := _repair_hook(db, row, arts, dead, apply)) is not None:
@@ -1523,6 +1550,7 @@ class Runner:
         self.played_devs: tuple = (0.0, frozenset())  # (time, disks) a live Plex session plays from, set each pass
         self.promote_dev: dict = {}  # id -> disk of a running promote
         self.promote_key: dict = {}  # id -> the demote key of the disk a planned promote writes to
+        self.ahead_slot = threading.Lock()  # one promote nobody watches at a time (the speed limit is shared anyway)
         self.paced: dict = {}  # id -> when a promote last read from a disk someone plays from
         self.watched: dict = {}  # id -> last want or live-session sighting: its promote goes first, wide
         self.page_fix: set = set()  # lost files whose play screen was opened: their promote rebuilds with no viewer yet
@@ -6084,7 +6112,7 @@ class Runner:
             else:
                 ahead = [e for e in eps if e.get("index") is not None and e["index"] >= cur]
                 behind = [e for e in eps if e not in ahead]
-            first = [str(e["ratingKey"]) for e in ahead]  # what auto-play opens next
+            first = hotset.next_episodes(list(by_rk.values()), rk) + [str(e["ratingKey"]) for e in ahead]  # what auto-play opens next: the next five first, across the season's end
             if cur is not None and isinstance(sn, int) and sn > 0:  # the finale plays into it
                 first.extend(str(e["ratingKey"]) for e in season(show, sn + 1))
             heads.append(first)
@@ -6178,6 +6206,7 @@ class Runner:
         """Promote one row (already in promote_running). A wanted promote only runs for
         a row that is still offloaded or promoting; for a failed row the want writes the
         marker that ends the player's wait instead."""
+        slot = False
         try:
             cur = self.state.get(db, id) or row
             if wanted and self._unservable(cur):
@@ -6195,6 +6224,17 @@ class Runner:
                     self.hash_waiting.add(id)
                     log.info("promote %s waits for a viewer: the release was never hashed", id)
                 return
+            if not wanted and not self._urgent(id):
+                if id not in self.flagged and self._ahead_no_room(cur):
+                    log.info("promote %s waits: the disk would be left with less than %d GB free", id,
+                             self.cfg.ahead_keep_free_gb)
+                    return
+                while not self.stop.is_set() and not self._urgent(id):  # first come, first served; a viewer does not wait
+                    if self.ahead_slot.acquire(timeout=1):
+                        slot = True
+                        break
+                with self.mu:
+                    self.promote_started[id] = self.clock()  # the wait for the slot is not "stuck"
             log.info("promote start %s%s", id, " (wanted)" if wanted else "")
             self.reader_stub[id] = cur.get("stub_path")
             self.promote_dev[id] = self._dev(cur)
@@ -6212,6 +6252,8 @@ class Runner:
             self._alert("promote_failed", id, reason=f"{type(e).__name__}: {e}")
             self._backoff(id, "promote", f"{type(e).__name__}")
         finally:
+            if slot:
+                self.ahead_slot.release()
             with self.mu:
                 self.promote_running.discard(id)
                 self.promote_started.pop(id, None)
@@ -6223,6 +6265,19 @@ class Runner:
                 self.paced.pop(id, None)
                 self.reader_seen.pop(id, None)
                 self.test_marked.pop(id, None)
+
+    def _ahead_no_room(self, cur) -> bool:
+        """True when fetching the middle of this row would leave its disk with less than ahead_keep_free_gb free
+        (at most 5% of the disk). Nothing is failed: the row stays offloaded and is asked again next pass."""
+        try:
+            found = self._find_disk(cur)
+            if len(found) != 1:
+                return False
+            du = shutil.disk_usage(os.path.dirname(found[0]))
+        except OSError:
+            return False
+        need = max(0, int(cur.get("size") or 0) - int(cur.get("head_len") or 0) - int(cur.get("tail_len") or 0))
+        return du.free < need + min(self.cfg.ahead_keep_free_gb * 1e9, du.total // 20)
 
     def _strike_repaired(self, db, id):
         """A promote that rebuilt lost articles from the upload's PAR2 leaves it damaged: it is struck

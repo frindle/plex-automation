@@ -49,6 +49,9 @@ def run_once(runner, db, now) -> None:
     swaps, swapped = db.execute(
         "SELECT COALESCE(SUM(e.ts>=? AND e.ts<?), 0), COUNT(*) FROM events e JOIN files f ON f.id=e.id WHERE e.kind='substituted' "
         "AND f.kind='movie' AND e.id NOT IN (SELECT id FROM events WHERE kind='substitute_undone')", span).fetchone()
+    back_files, back_bytes = db.execute(  # files put back on disk for watching: not part of new_gb (the 100 GB a day of new copies)
+        "SELECT COUNT(*), COALESCE(SUM(f.size), 0) FROM events e JOIN files f ON f.id=e.id WHERE e.kind='promoted' "
+        "AND e.ts>=? AND e.ts<?", span).fetchone()
     new = sum(e[1] for e in st.kv_get(db, LEDGER) or [] if e[0] > now - 86400 and e[1] != V99_PROOF)
     back = _backfills(runner)
     text = (f"movies={movies} episodes={episodes} gb={gone / 1e9:.0f} failed={_failed(runner.cfg.alerts, *span)} files={files} "
@@ -56,6 +59,7 @@ def run_once(runner, db, now) -> None:
     for label, have, want in back:  # no earlier report: how many are new is not known
         more = max(0, have - last["back"][label]) if label in last["back"] else ""
         text += f" {label.replace(' ', '_')}={more}/{have}/{want}"
+    text += f" back_files={back_files} back_gb={back_bytes / 1e9:.0f}"
     runner._alert("digest_status", day, reason=text)
     st.kv_set(db, KEY, {"day": day, "back": {label: have for label, have, _ in back}})
 

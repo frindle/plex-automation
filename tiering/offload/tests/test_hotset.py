@@ -27,7 +27,7 @@ def play(rk, ts):
     return {"ratingKey": str(rk), "viewedAt": ts}
 
 
-def want(items, plays=(), sessions=(), deck=(), synced=(), cfg=Cfg(), now=NOW):
+def want(items, plays=(), sessions=(), deck=(), synced=(), cfg=Cfg(idle_days=60), now=NOW):  # the rules, at 60 days
     return desired_whole(items, list(plays), list(sessions), list(deck), synced, now, cfg)
 
 
@@ -82,10 +82,11 @@ def test_last_three_of_ten_pull_next_season():
 
 def test_missing_episode_index_uses_highest():
     # season has indexes 1..8 and 10 (9 missing): highest is 10, so 8 is near end.
-    items = [ep(100 + i, 10, 1, i) for i in (1, 2, 3, 4, 5, 6, 7, 8, 10)] + season(10, 2, 3, 200)
-    assert "200" in want(items, plays=[play(108, NOW)])
-    assert "200" not in want(items, plays=[play(107, NOW)])
-    assert "200" in want(items, plays=[play(110, NOW)])
+    items = [ep(100 + i, 10, 1, i) for i in (1, 2, 3, 4, 5, 6, 7, 8, 10)] + season(10, 2, 6, 200)
+    assert "205" in want(items, plays=[play(108, NOW)])  # near the end: the whole next season
+    d = want(items, plays=[play(107, NOW)])
+    assert "200" in d and "202" in d and "205" not in d  # only the next five (108, 110, 200-202) reach across
+    assert "205" in want(items, plays=[play(110, NOW)])
 
 
 def test_specials_never_pull_next_season():
@@ -155,8 +156,8 @@ def test_plan_actions_promote_demote_order():
     acts = plan_actions(desired, offloaded_rks=["5", "3", "4", "7"], whole_rks=["9", "1", "2"], now=NOW)
     assert acts == [
         Action("promote", "3", "session", 0),
-        Action("promote", "5", "played", 1),
-        Action("promote", "7", "season", 1),
+        Action("promote", "5", "played", 2),
+        Action("promote", "7", "season", 3),
         Action("demote", "1", "idle", 5),
         Action("demote", "2", "idle", 5),
     ]
@@ -191,7 +192,7 @@ def test_backtest_synthetic_history():
     plays += [play(2, 195 * day), play(2, 196 * day)]
     assert 55 <= len(plays) <= 65
 
-    d = desired_whole(items, plays, [], [], set(), now, Cfg())
+    d = desired_whole(items, plays, [], [], set(), now, Cfg(idle_days=60))
 
     # Independent computation: per (show, season) / movie last play, plus the
     # explicit near-end carry-over, by plain loops over the play list.

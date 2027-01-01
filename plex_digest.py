@@ -166,7 +166,7 @@ _KIND_RE = re.compile(r'[a-z0-9_]{1,64}\Z')
 # exactly what daystatus.py writes, about the day in its id (it is sent just after that day's midnight)
 _STATUS_RE = re.compile(
     r'digest_status id=(\d{4}-\d\d-\d\d) \(movies=(\d{1,9}) episodes=(\d{1,9}) gb=(\d{1,9}) failed=(\d{1,9}) files=(\d{1,9}) '
-    r'freed_gb=(\d{1,9}) swaps=(\d{1,9}) swaps_total=(\d{1,9}) new_gb=(\d{1,9})((?: [A-Za-z_]{1,20}=\d{0,9}/\d{1,9}/\d{1,9}){0,2})\)\Z',
+    r'freed_gb=(\d{1,9}) swaps=(\d{1,9}) swaps_total=(\d{1,9}) new_gb=(\d{1,9})((?: [A-Za-z_]{1,20}=\d{0,9}/\d{1,9}/\d{1,9}){0,2})(?: back_files=(\d{1,9}) back_gb=(\d{1,9}))?\)\Z',
     re.ASCII)
 _MONEY_RE = re.compile(r'\b(?:usd|eur|gbp|dollars?)\b', re.I)  # the queue refuses the whole day for one such word
 
@@ -223,7 +223,9 @@ def status_lines(entries, day):
         more, back, want = (x and min(int(x), MAX_COUNT) for x in counts.split('/'))
         if not _MONEY_RE.search(label):
             out.append(f'{label}: ' + (f'{more} came back yesterday, ' if more != '' else '') + f'{back} of {want} are back')
-    return out + [f'Movie upgrades: {swaps} yesterday, {swapped} in all, {_size(new)} of new copies']
+    back = min(int(m[12] or 0), MAX_COUNT)  # put back on disk for watching: not new copies, so not under the 100 GB a day
+    return out + [f'Movie upgrades: {swaps} yesterday, {swapped} in all, {_size(new)} of new copies'
+                  + (f'; {back} files ({_size(min(int(m[13]), MAX_COUNT))}) put back for watching' if back else '')]
 
 
 def lines_for_day(entries, day, tz=None, naive_tz=None, room=MAX_LINES):
