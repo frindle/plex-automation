@@ -234,9 +234,9 @@ def test_gate_with_cpu_encodes_off_tries_the_gpus_av1_encoders_at_the_files_dept
         make_mkv(p, tracks_body=_track(1, 1, "V_AV1", w=640, h=360, cp=_av1c(seq)) + _track(2, 2, "A_OPUS", ch=2), vdata=seq + KEY)
         return st.rebuild_blockers(p)
     assert why(10) is None and tried == [[("av1_qsv", None)]]  # only the encoder that opens 10-bit
-    assert why(8) is None and tried[1] == [("av1_nvenc", None)]
+    assert why(8) == "no GPU encoder opens av1 yuv420p (%s)" % st.CPU_OFF and len(tried) == 1  # a card that opens 8-bit is never asked
     opened.clear()
-    assert why(10) == "no GPU encoder opens av1 yuv420p10le (%s)" % st.CPU_OFF and len(tried) == 2
+    assert why(10) == "no GPU encoder opens av1 yuv420p10le (%s)" % st.CPU_OFF and len(tried) == 1
     opened.add(("av1_qsv", "yuv420p10le"))
     monkeypatch.setattr(st, "av1_fit", lambda *a: "av1_qsv: enable_cdef, film_grain_params_present")
     assert why(10) == "no AV1 encoder here writes its sequence header (av1_qsv: enable_cdef, film_grain_params_present)"
@@ -249,7 +249,7 @@ def test_av1_fit_takes_the_first_encoder_that_writes_the_header(tmp_path, monkey
 
     def run(cmd):
         cmds.append(cmd)
-        if "av1_nvenc" in cmd:
+        if "av1_qsv" in cmd:
             raise st.ToolError("ffmpeg failed: no capable devices found")
 
     def read_stream(path):
@@ -257,11 +257,11 @@ def test_av1_fit_takes_the_first_encoder_that_writes_the_header(tmp_path, monkey
         m = SimpleNamespace(f=SimpleNamespace(close=lambda: None), vtrack=1, tracks={1: {"private": b""}})
         return m, [(1, 0.0, True, _obu(1, ours) + KEY, None)]
     monkeypatch.setattr(st, "read_stream", read_stream)
-    tries = [("av1_nvenc", None), ("libsvtav1", "10"), ("libaom-av1", None), ("libsvtav1", "8")]
+    tries = [("av1_qsv", None), ("libsvtav1", "10"), ("libaom-av1", None), ("libsvtav1", "8")]
     v = dict(enc="libsvtav1", preset=None, w=1920, h=1080, fps=24, pix_fmt="yuv420p10le", hdr={}, av1=st.av1_seq_fields(seq[2:]))
     tmp = lambda n: str(tmp_path / n)  # noqa: E731
     assert st.av1_fit(v, seq, tries, tmp, run=run) is None and (v["enc"], v["preset"]) == ("libaom-av1", None)
-    assert [c[c.index("-c:v") + 1] for c in cmds] == ["av1_nvenc", "libsvtav1", "libaom-av1"]
+    assert [c[c.index("-c:v") + 1] for c in cmds] == ["av1_qsv", "libsvtav1", "libaom-av1"]
     assert all(c[c.index("-i") + 1] == "color=s=1920x1080:r=24" and c[c.index("-frames:v") + 1] == "3" for c in cmds)
     svt, aom = cmds[1], cmds[2]
     assert svt[svt.index("-preset") + 1] == "10" and "-b:v" not in svt and svt[svt.index("-crf") + 2] == "-maxrate"
@@ -271,7 +271,7 @@ def test_av1_fit_takes_the_first_encoder_that_writes_the_header(tmp_path, monkey
     p = aom[aom.index("-aom-params") + 1].split(":")
     assert p[0] == "sb-size=64" and "enable-warped-motion=1" in p and "enable-restoration=0" in p and "enable-dual-filter=0" in p
     assert p[-1] == "film-grain-table=" + tmp("av1_nograin.tbl") and open(tmp("av1_nograin.tbl")).read() == st.AV1_NO_GRAIN
-    assert "-forced-idr" in cmds[0]
+    assert "-forced_idr" in cmds[0]
     del cmds[:]
     assert st.av1_fit(v, seq, tries, tmp, run=run) is None and len(cmds) == 1  # only the GPU is asked again
     # neither writes the header: libsvtav1's own, which has the original's picture format, makes the stretch
@@ -283,14 +283,14 @@ def test_av1_fit_takes_the_first_encoder_that_writes_the_header(tmp_path, monkey
 
 def test_av1_fit_refuses_an_encoder_that_writes_another_picture_format(tmp_path, monkeypatch):
     monkeypatch.setattr(st, "_AV1_FIT", {})
-    seq, writes = _obu(1, _seq(enable_filter_intra=1)), {"av1_nvenc": _seq(depth=8), "libaom-av1": _seq(color=(9, 16, 9), enable_cdef=0)}
+    seq, writes = _obu(1, _seq(enable_filter_intra=1)), {"av1_qsv": _seq(depth=8), "libaom-av1": _seq(color=(9, 16, 9), enable_cdef=0)}
     cmds = []
     monkeypatch.setattr(st, "read_stream", lambda path: (
         SimpleNamespace(f=SimpleNamespace(close=lambda: None), vtrack=1, tracks={1: {"private": b""}}),
         [(1, 0.0, True, _obu(1, writes[cmds[-1][cmds[-1].index("-c:v") + 1]]) + KEY, None)]))
     v = dict(enc="libsvtav1", preset=None, w=1920, h=1080, fps=24, pix_fmt="yuv420p10le", hdr={}, av1=st.av1_seq_fields(seq[2:]))
-    assert st.av1_fit(v, seq, [("av1_nvenc", None), ("libaom-av1", None)], lambda n: str(tmp_path / n), run=cmds.append) == (
-        "av1_nvenc: enable_filter_intra, bit_depth, nor one of its own: bit_depth; "
+    assert st.av1_fit(v, seq, [("av1_qsv", None), ("libaom-av1", None)], lambda n: str(tmp_path / n), run=cmds.append) == (
+        "av1_qsv: enable_filter_intra, bit_depth, nor one of its own: bit_depth; "
         "libaom-av1: enable_filter_intra, enable_cdef, nor one of its own: color")
     assert "av1_own" not in v and v["enc"] == "libsvtav1"
 

@@ -96,13 +96,13 @@ ENC_TIMEOUT_S = (300, 10)  # a video encode still running after 300 s + 10 s per
 
 def cpu_encode() -> bool:
     """TIERING_CPU_ENCODE=1 lets tiering encode video on the CPU. Off by default: parallel libx265 live
-    rebuilds took every core and the host reached 105 C, so only a GPU encoder (nvenc, qsv, vaapi) may
-    encode video. Read at call time so a test can switch it."""
+    rebuilds took every core and the host reached 105 C, so only Quick Sync (the Intel chip's own video unit)
+    may encode video. A separate graphics card is never used: it belongs to other work. Read at call time so a test can switch it."""
     return os.environ.get("TIERING_CPU_ENCODE", "0") == "1"
 
 
 def is_cpu_enc(enc) -> bool:
-    return not str(enc or "").endswith(("_nvenc", "_qsv", "_vaapi"))
+    return not str(enc or "").endswith("_qsv")
 
 
 CPU_OFF = "CPU video encodes are off (TIERING_CPU_ENCODE)"
@@ -3103,30 +3103,8 @@ def x265_match(of: dict):
     return p, None
 
 
-# hevc_nvenc settings tried, best first, for an original the GPU's encoder may have written. A 12-13 survey of
-# 384 library HEVC files found 57 whose SPS one of these writes exactly; the others came from libx265 with
-# 64-pixel trees (the GPU's encoder writes 32-pixel ones only) or from encoders with another transform depth,
-# one reference set or a smaller picture buffer, which no NVENC preset, tune, B-frame or reference count
-# reproduces. (preset, tune, B-frames, B-frame reference mode, references or 0 for the default)
-NVENC_SHARE = (("p5", "hq", 0, "disabled", 0), ("p6", "hq", 3, "middle", 0), ("p6", "hq", 0, "disabled", 3),
-               ("p3", "hq", 0, "disabled", 0), ("p1", "hq", 0, "disabled", 0))
-_NV_SHARED: dict = {}  # (original SPS, w, h, pix_fmt) -> the NVENC_SHARE entry that keeps it, or None: none does
-
-
-def nvenc_args(s) -> list:
-    pr, tu, bf, brm, refs = s
-    return ["-preset", pr, "-tune", tu, "-bf", str(bf), "-b_ref_mode", brm] + (["-refs", str(refs)] if refs else [])
-
-
-def nvenc_may_share(of: dict) -> bool:
-    """whether hevc_nvenc may write the original's SPS: it codes 32-pixel trees and puts 4 or 5 short-term
-    reference sets in every SPS it writes"""
-    return (not of.get("stop") and of["log2_min_cb"] + of["log2_diff_max_min_cb"] == 5
-            and of.get("num_st_rps", 0) >= 4)
-
-
 # hevc_qsv settings tried, best first, for an original Intel's encoder may have written (TIERING_QSV on). Its
-# trees are 64 pixels like libx265's, so it may match what NVENC cannot; which of its other SPS fields (reference
+# trees are 64 pixels like libx265's; which of its other SPS fields (reference
 # sets, transform depth, AMP, picture buffer, VUI) follow these options is not known: offload.qsv_survey on a
 # box with the iGPU answers it. (low_power: 1 is VDENC, 0 the full encoder; B-frames; references or 0 for the
 # default; B-frame reference strategy or 0 for the default)
@@ -3149,13 +3127,15 @@ DRM_SYSFS = "/sys/class/drm"
 def intel_node() -> str:
     dev = os.environ.get("TIERING_QSV_DEVICE") or "/dev/dri/renderD128"
     if not os.environ.get("TIERING_QSV_DEVICE"):  # with another vendor's card present the Intel node is not always renderD128
-        for v in sorted(glob.glob(DRM_SYSFS + "/renderD*/device/vendor")):
+        seen = glob.glob(DRM_SYSFS + "/renderD*/device/vendor")
+        for v in sorted(seen):
             try:
                 if open(v).read().strip() == "0x8086":
-                    dev = "/dev/dri/" + v.split("/")[-3]
-                    break
+                    return "/dev/dri/" + v.split("/")[-3]
             except OSError:
                 pass
+        if seen:
+            return "/dev/dri/no-intel-node"  # a card is there and none is Intel's: never fall back to renderD128, which may be the card
     return dev
 
 
@@ -3480,7 +3460,7 @@ AV1_NO_GRAIN = ("filmgrn1\nE 0 9223372036854775807 0 0 1\n\tp 0 6 0 8 0 0 128 19
 # one, so no interval of it fits the cues; an original with them and a tool libsvtav1 lacks is refused. Add
 # that usage when a libaom keeps to the forced key frames.
 AV1_CPU = (("libsvtav1", "10"), ("libaom-av1", None), ("libsvtav1", "8"), ("libsvtav1", "6"), ("libsvtav1", "2"))
-AV1_ENCS = ("libsvtav1", "libaom-av1", "av1_nvenc", "av1_qsv")
+AV1_ENCS = ("libsvtav1", "libaom-av1", "av1_qsv")
 # (original sequence header, w, h, pix_fmt, encoder, preset) -> av1_seq_why, av1_seq_edits and av1_own_why of what
 # it writes, and that header's (OBU, fields)
 _AV1_FIT: dict = {}
@@ -3681,8 +3661,8 @@ def av1_pix_fmt(f: dict) -> str:
 
 
 def av1_gpu_encs(pf: str) -> list:
-    """the GPU AV1 encoders that open pix_fmt pf now (NVENC first, as livestitch.pick_encoder orders them)"""
-    return [e for e in ("av1_nvenc",) + ("av1_qsv",) * qsv_on() if gpu_opens(e, pf)]
+    """the GPU AV1 encoders that open pix_fmt pf now (Quick Sync only)"""
+    return [e for e in ("av1_qsv",) * qsv_on() if gpu_opens(e, pf)]
 
 
 def av1_blockers(m, vt):
@@ -5873,16 +5853,16 @@ GPU_OPEN_RECHECK_S = 60.0  # the GPU is shared (Plex transcodes on it too): look
 def gpu_opens(enc, pix_fmt, run=None, now=time.monotonic) -> bool:
     """Whether ffmpeg opens GPU encoder enc on a tiny picture of pix_fmt (livestitch.pick_encoder's test,
     at the file's own picture format), remembered GPU_OPEN_RECHECK_S."""
+    if not enc.endswith("_qsv"):
+        return False  # no other encoder is ever opened: a graphics card in the host belongs to other work
     k = (enc, pix_fmt)
     hit = _GPU_OPEN.get(k)
     if hit is None or now() - hit[0] >= GPU_OPEN_RECHECK_S:
         # QSV: frames uploaded in that format, as the GPU-frames rebuild feeds them; with system-memory frames
         # ffmpeg converts an unsupported format to nv12 and the open passes (lab 2320: h264_qsv "took" p010le)
-        fmt = ["-vf", "format=%s,hwupload,hwmap=derive_device=qsv,format=qsv" % qsv_pix_fmt(pix_fmt)] \
-            if enc.endswith("_qsv") else ["-pix_fmt", nvenc_pix_fmt(pix_fmt)]
+        fmt = ["-vf", "format=%s,hwupload,hwmap=derive_device=qsv,format=qsv" % qsv_pix_fmt(pix_fmt)]
         try:
-            ok = (run or subprocess.run)(["ffmpeg", "-nostdin", "-v", "error"] + (
-                qsv_device_args(True) if enc.endswith("_qsv") else []) + [
+            ok = (run or subprocess.run)(["ffmpeg", "-nostdin", "-v", "error"] + qsv_device_args(True) + [
                 "-f", "lavfi", "-i", "color=s=256x144:d=0.2", *fmt, "-c:v", enc, "-f", "null", "-"],
                 capture_output=True, timeout=30).returncode == 0
         except (OSError, subprocess.SubprocessError):
@@ -5891,11 +5871,10 @@ def gpu_opens(enc, pix_fmt, run=None, now=time.monotonic) -> bool:
     return hit[1]
 
 
-def _mkv_gpu_blocker(vt, only_qsv=False):
+def _mkv_gpu_blocker(vt):
     """With CPU encodes off: why no GPU encoder opens with this MKV (or MP4) video track's bit depth and chroma
-    (Hi10P has none: h264_nvenc and h264_qsv are 8-bit), or None. AV1 reads them from the av1C's sequence
-    header; one that is not there is read off the key frame by av1_blockers. only_qsv: the MP4 rebuild
-    drives Quick Sync alone."""
+    (Hi10P has none: h264_qsv is 8-bit), or None. AV1 reads them from the av1C's sequence
+    header; one that is not there is read off the key frame by av1_blockers."""
     if vt["codec"] == "V_AV1":
         try:
             cp = vt["private"] or b""
@@ -5926,7 +5905,7 @@ def _mkv_gpu_blocker(vt, only_qsv=False):
         chroma, depth = f["chroma_format_idc"], f["bit_depth_luma"]
     pf = "yuv4%sp%s" % ({1: "20", 2: "22", 3: "44"}.get(chroma, "20"), "" if depth == 8 else "%dle" % depth)
     fam = "h264" if avc else "hevc"
-    encs = ([] if only_qsv else [fam + "_nvenc"]) + ([fam + "_qsv"] if qsv_on() else [])
+    encs = [fam + "_qsv"] if qsv_on() else []
     if any(gpu_opens(e, pf) for e in encs):
         return None
     return "no GPU encoder opens %s %s (%s)" % (fam, pf, CPU_OFF)
@@ -6099,11 +6078,6 @@ def x264_params(pv, sps_id):
     return p, sp
 
 
-def nvenc_pix_fmt(pf):
-    """NVENC's name for the same layout: 10-bit 4:2:0 is p010le there"""
-    return {"yuv420p10le": "p010le", "yuv444p10le": "yuv444p16le"}.get(pf, pf)
-
-
 def qsv_pix_fmt(pf):
     """QSV takes system-memory frames as nv12 or p010le"""
     return {"yuv420p": "nv12", "yuv420p10le": "p010le"}.get(pf, pf)
@@ -6250,7 +6224,7 @@ def video_cmd(v, src, ss, dur, bps, maxrate, bufsize, keys, out, frames=None):
         # quantizer already spends more than QSV_MIN_BPS, so the floor costs no bytes
         bps, maxrate = max(bps, QSV_MIN_BPS), max(maxrate, QSV_MIN_BPS)
     svt = v["enc"] == "libsvtav1"
-    pf = nvenc_pix_fmt(v["pix_fmt"]) if v["enc"].endswith("_nvenc") else qsv_pix_fmt(v["pix_fmt"]) if qsv else v["pix_fmt"]
+    pf = qsv_pix_fmt(v["pix_fmt"]) if qsv else v["pix_fmt"]
     gf = gpu_frames(v)
     dec = ["-hwaccel", "vaapi", "-hwaccel_device", "va", "-hwaccel_output_format", "vaapi"] if gf else hw_dec()
     a = ["ffmpeg", "-nostdin", "-v", "error", "-y"] + (qsv_device_args(gf) if qsv else []) + dec + [
@@ -6306,7 +6280,7 @@ def video_cmd(v, src, ss, dur, bps, maxrate, bufsize, keys, out, frames=None):
             ["-level", str(lv)] + (["-tier", "high"] if lv >= 40 else []) if lv else [])
         a += (qsv_args(v["nvenc"]) if v.get("nvenc") else own) + ["-adaptive_i", "0", "-adaptive_b", "0"]
     else:
-        a += (nvenc_args(v["nvenc"]) if v.get("nvenc") else ["-preset", "p5"]) + ["-no-scenecut", "1"]
+        raise ToolError("no encoder settings for %s" % v["enc"])
     if frames:
         a += ["-frames:v", str(frames)]
     return a + ["-f", "matroska", out]
@@ -7136,7 +7110,7 @@ def share_sps(v, vt, pv, pid, repl, r_start, tmp, notes, run=None, gpu=None):
     """(ids, shared, bytes our sets take at a keyframe) of an HEVC stretch: when a 3-frame probe writes slices
     the original's SPS decodes, the stretch keeps that encode and sends no VPS or SPS (ids["share"]); else it
     is encoded as before, with its own sets under other ids. `gpu`, the GPU's encoder when one may be used,
-    is tried first with the NVENC_SHARE settings for an original it may have written (it is fast, and
+    is tried first with the QSV_SHARE settings for an original it may have written (it is fast, and
     libx265 never puts reference sets in an SPS); then libx265, when v["enc"] is it, with what x265_match
     reads off the original's SPS. v's enc, preset, x265 and nvenc are left as the encode that keeps the SPS,
     or as they came with no parameter lists."""
@@ -7152,8 +7126,8 @@ def share_sps(v, vt, pv, pid, repl, r_start, tmp, notes, run=None, gpu=None):
     v.pop("qsv_level", None)
     tries, whys, key = [], [], None
     gpus = (gpu,) if isinstance(gpu, str) else tuple(gpu or ())  # every GPU that opens, fastest first
-    kit = {g: ((QSV_SHARE, _QSV_SHARED, qsv_may_share) if g == "hevc_qsv" else (NVENC_SHARE, _NV_SHARED, nvenc_may_share))
-           for g in gpus}
+    gpus = tuple(g for g in gpus if g == "hevc_qsv")  # the only GPU encoder there is
+    kit = {g: (QSV_SHARE, _QSV_SHARED, qsv_may_share) for g in gpus}
     for g in gpus:
         sets, cache, may = kit[g]
         if may(of):
@@ -7589,7 +7563,7 @@ def _plan(a, rep, work, beside, due):
         enc = "libsvtav1" if av1 else "libx264" if vt["codec"] == "V_MPEG4/ISO/AVC" else "libx265"
     if mp2 != (enc == "mpeg2_qsv"):  # shortcut: no software MPEG-2 encode (CPU video rule), no mpeg2_vaapi path
         raise Refuse("encoder %s does not match %s" % (enc, vt["codec"]))
-    if (vt["codec"] == "V_MPEG4/ISO/AVC") != (enc in ("libx264", "h264_nvenc", "h264_qsv")) and not mp2 or av1 != (enc in AV1_ENCS) or vp9 != (enc in VP9_ENCS):
+    if (vt["codec"] == "V_MPEG4/ISO/AVC") != (enc in ("libx264", "h264_qsv")) and not mp2 or av1 != (enc in AV1_ENCS) or vp9 != (enc in VP9_ENCS):
         raise Refuse("encoder %s does not match %s" % (enc, vt["codec"]))
     if enc == "h264_qsv" and fake_il_order(h264_sps_info(next((n for n in pv["nals"] if n and n[0] & 0x1F == 7), b"\0\0\0\0")),
                                            ovs.get("field_order")) is not None:
@@ -8196,7 +8170,7 @@ def _plan(a, rep, work, beside, due):
                 seq, meta, v["av1"] = av1_orig(vt["private"], after_v[0][1] if after_v else b"")
             except Unsupported as e:
                 raise OrigRefuse(str(e)) from None
-            gpus = [g for g in [enc] + list(getattr(a, "video_gpus", None) or ()) if g.endswith(("_nvenc", "_qsv"))]
+            gpus = [g for g in [enc] + list(getattr(a, "video_gpus", None) or ()) if g.endswith("_qsv")]
             why = av1_fit(v, seq, list(dict.fromkeys([(g, None) for g in gpus] + [(enc, None)] * (enc == "libaom-av1")
                                                      + list(AV1_CPU))), tmp)
             if why:  # a failed encode (a busy GPU) may pass; a header no encoder here writes does not
@@ -8232,11 +8206,11 @@ def _plan(a, rep, work, beside, due):
             keep_ps, ps_est = b"", 0
         elif enc != "libx264" and not mp2:  # MPEG-2 has no parameter sets: every key frame brings its own sequence header
             pid = pick_ps_ids(vt["codec"], pv["nals"])
-        if enc in ("libx265", "hevc_nvenc", "hevc_qsv"):
+        if enc in ("libx265", "hevc_qsv"):
             unshared = getattr(a, "video_unshared", None)
-            gpu = enc if enc in ("hevc_nvenc", "hevc_qsv") else unshared
+            gpu = enc if enc == "hevc_qsv" else unshared
             if getattr(a, "video_gpus", None):
-                gpu = tuple(dict.fromkeys(([enc] if enc in ("hevc_nvenc", "hevc_qsv") else []) + list(a.video_gpus)))
+                gpu = tuple(dict.fromkeys(([enc] if enc == "hevc_qsv" else []) + list(a.video_gpus)))
             pid, sps_shared, ps_est = share_sps(v, vt, pv, pid, repl, r_start, tmp, strat[vtn]["notes"], gpu=gpu)
             if not sps_shared and v["enc"] == "libx265" and unshared:
                 # libx265 was chosen to keep the original's SPS; with its own sets anyway, the faster
@@ -9562,7 +9536,7 @@ def main(argv=None):
     ap.add_argument("--lost", action="store_true", help="the original's bytes inside the gap cannot be read")
     ap.add_argument("--synth-lost", action="store_true",
                     help="proof of --lost: build from a copy with the gap zeroed, check against the real original")
-    ap.add_argument("--video-encoder", default="auto", choices=["auto", "libx264", "libx265", "hevc_nvenc", "h264_nvenc", "hevc_qsv", "h264_qsv", "mpeg2_qsv", *AV1_ENCS, *VP9_ENCS])
+    ap.add_argument("--video-encoder", default="auto", choices=["auto", "libx264", "libx265", "hevc_qsv", "h264_qsv", "mpeg2_qsv", *AV1_ENCS, *VP9_ENCS])
     a = ap.parse_args(argv)
     if a.synth_copy and a.synth_shift is None:
         ap.error("--synth-copy needs --synth-shift")

@@ -634,7 +634,7 @@ def blockers(path, lo=None, hi=None, gpu=False):
         if gpu:
             if not sx.hw_dec():
                 return "no GPU decode (TIERING_QSV, TIERING_HWDEC)"
-            why = sx._mkv_gpu_blocker(vt, only_qsv=True)
+            why = sx._mkv_gpu_blocker(vt)
             if why:
                 return why
         n = len(m.offs)
@@ -1841,7 +1841,7 @@ def _plan(orig, a, rep, work):
     if getattr(a, "at", None) is None:
         raise sx.Unsupported("an mp4 is rebuilt only by byte range")
     gpu = not sx.cpu_encode()  # then Quick Sync takes the x264/x265 programs' place
-    if gpu and (why := (None if sx.hw_dec() else "no GPU decode (TIERING_QSV, TIERING_HWDEC)") or sx._mkv_gpu_blocker(vt, only_qsv=True)):
+    if gpu and (why := (None if sx.hw_dec() else "no GPU decode (TIERING_QSV, TIERING_HWDEC)") or sx._mkv_gpu_blocker(vt)):
         raise sx.OrigRefuse(why)  # the gate asked this already; the GPU may have gone since
     kept = getattr(a, "subs", None)
     if not isinstance(kept, subkeep.Kept) or not kept.lo <= a.at < a.to <= kept.hi:
