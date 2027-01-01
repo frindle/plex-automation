@@ -155,12 +155,35 @@ def test_a_chunk_waiting_behind_a_viewer_goes_at_once_when_its_file_is_played():
     assert c.t - t0 < pacing.GIVE_WAY_S
 
 
+def _me(**kw):
+    base = dict(mu=threading.Lock(), promote_todo=deque(), promote_running=set(), cfg=SimpleNamespace(qualify_full_read=False, promote_concurrency=2),
+                test_marked={}, ahead_holding=set(), ahead_idle=set(), promote_key={}, _urgent=lambda i: False)
+    base.update(kw)
+    return SimpleNamespace(**base)
+
+
 def test_only_the_promote_that_runs_or_is_watched_holds_a_disk():
-    me = SimpleNamespace(mu=threading.Lock(), promote_todo=deque(), promote_running={"run", "refused"},
-                         cfg=SimpleNamespace(qualify_full_read=False), test_marked={}, ahead_holding={"run"}, ahead_idle={"refused", "wait"},
-                         promote_key={"run": "d1", "refused": "d2", "wait": "d3", "viewer": "d4"},
-                         _urgent=lambda i: i == "viewer")
+    me = _me(promote_running={"run", "refused"}, ahead_holding={"run"}, ahead_idle={"refused", "wait"},
+             promote_key={"run": "d1", "refused": "d2", "wait": "d3", "viewer": "d4", "q1": "d5", "q2": "d6"},
+             _urgent=lambda i: i == "viewer")
     assert runner.Runner._promote_disks(me, ["run", "refused", "wait", "viewer"]) == {"d1", "?"}
+
+
+def test_a_queued_promote_holds_its_disk_only_while_a_worker_is_free_to_take_it():
+    me = _me(promote_running={"run"}, ahead_holding={"run"}, promote_key={"run": "d1", "q1": "d2", "q2": "d3", "q3": "d4"})
+    assert runner.Runner._promote_disks(me, ["q1", "q2", "q3"]) == {"d1", "d2"}  # one free worker: the first queued row only
+
+
+def test_a_row_that_is_not_a_next_episode_does_not_sit_on_a_worker_waiting_for_the_slot():
+    class Db:
+        pass
+    me = _me(state=SimpleNamespace(get=lambda db, id: {"state": "offloaded", "stub_path": "x"}), _unservable=lambda r: False,
+             _hash_pending=lambda i: False, hash_waiting=set(), flagged=set(), _ahead_no_room=lambda r: False, ahead_first=set(),
+             ahead_first_n=0, ahead_slot=threading.Lock(), want_off={}, watched={}, page_fix=set(), reader_stub={}, promote_dev={},
+             paced={}, reader_seen={}, promote_started={}, deps=SimpleNamespace(promote=lambda *a, **k: pytest.fail("ran")))
+    me.ahead_slot.acquire()  # a film holds the slot
+    runner.Runner._promote_one(me, Db(), "ep", {"state": "offloaded"})
+    assert "ep" in me.ahead_idle and "ep" not in me.ahead_holding and me.ahead_slot.locked()
 
 
 def test_the_on_deck_episode_goes_before_its_followers_and_a_film_stays_behind():

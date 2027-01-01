@@ -77,6 +77,8 @@ class Clients:
         report = {} if reporter is None else {"on_unreadable": lambda signal, raw: reporter.note("schema", signal, raw)}
         self.indexers = newznab.NewznabClient(
             newznab.load_indexers(e.get("NEWZNAB_INDEXERS", "")), state_path=state_path, **report)
+        if (store := getattr(self.indexers, "_store", None)) is not None:
+            store.arr_taken = lambda: _mod("arrgrabs").taken(e)  # what the arrs took counts as downloaded
         self.reader = altmount.WebDavReader()
         # a RAR set AltMount fails on ("bad volume number") is retried once in its headers' order
         self.importer = altmount.ImportClient(

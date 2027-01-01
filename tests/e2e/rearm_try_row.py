@@ -385,6 +385,7 @@ def main():
     except OSError:
         pass
     client = N.NewznabClient(N.load_indexers(e.get("NEWZNAB_INDEXERS", "")), state_path=tmp_state)
+    client._store = N.NzbStore(src)  # the real list of downloaded NZBs and the real store: a copy would hide a repeat
     pool = S.NntpPool(prov)
     searches = grabs = 0
     new = None

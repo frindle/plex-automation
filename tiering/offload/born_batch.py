@@ -31,7 +31,7 @@ import time
 import urllib.request
 from datetime import datetime, timedelta, timezone
 
-from . import born, newznab, paths, pickrules, register as reg, wiring
+from . import arrgrabs, born, newznab, paths, pickrules, register as reg, wiring
 
 log = logging.getLogger(__name__)
 RETRY_AFTER = timedelta(days=14)
@@ -57,7 +57,11 @@ def _fetch(url, guid=None):
     e = os.environ
     state = e.get("TIERING_NEWZNAB_STATE") or (
         e.get("TIERING_DB") and wiring._beside_db(e, "newznab_state.json"))
-    return newznab.NzbStore(state).fetch(url, guid, lambda: _download(url))
+    if not state:
+        raise newznab.NzbRefused("no state file, so no list of downloaded NZBs: nothing is downloaded")
+    store = newznab.NzbStore(state)
+    store.arr_taken = lambda: arrgrabs.taken(e)
+    return store.fetch(url, guid, lambda: _download(url))
 
 
 def _download(url):

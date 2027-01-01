@@ -124,7 +124,7 @@ ALERT_EVENTS = ("promote_short_remote", "takeover_orphan", "substitute_hash_fail
                 "parity_repaired", "parity_repair_failed")
 ONCE_KINDS = ALERT_EVENTS + ("l_missing", "l_gone", "promote_stuck", "lost_file",
                              "substitute_hash_gave_up", "orphan_l_incomplete", "lost_l_missing",
-                             "l_shuffle")  # alerted once per id, ever
+                             "l_shuffle", "nzb_repeat_stopped")  # alerted once per id, ever
 REPLACE_COOLDOWN_S = 6 * 3600.0  # a row a background replace was tried for waits this long for the next try
 BACKOFF_MAX = 6 * 3600.0  # promote retry delay: RETRY_DELAY doubling, capped here
 FAIL_ALERT_AFTER = 3  # failures in a row per id before an alert
@@ -2000,13 +2000,23 @@ class Runner:
         """The demote keys a promote (planned, queued or running) holds: the disk it writes to. "?" = every disk: that
         disk is unknown, the promote is urgent (a viewer keeps all of Usenet), or a qualify may read whole uploads back."""
         with self.mu:
-            ids = {*planned, *self.promote_todo, *self.promote_running}
+            running, queued = set(self.promote_running), [*planned, *self.promote_todo]
+        # an unwatched promote that was refused for room or waits for the slot holds nothing (it would lock out the demotes
+        # that free the disk); a queued one holds only while a worker is free to take it
+        free = max(0, self.cfg.promote_concurrency - len(running))
+        ids = set(running)
+        for i in queued:
+            if i in ids:
+                continue
+            if self._urgent(i) or i in self.ahead_holding:
+                ids.add(i)
+            elif i not in self.ahead_idle and free > 0:
+                ids.add(i)
+                free -= 1
+        ids = {i for i in ids if self._urgent(i) or i in self.ahead_holding or i not in self.ahead_idle}
         # a test row's promote (its test plays and watches it) never holds the night's demotes
-        # an unwatched promote that only waits for the slot (or was refused for room) holds nothing: that would lock
-        # out the demotes that free the disk; only the one that runs holds its disk
         return {"?" if self.cfg.qualify_full_read or self._urgent(i) else self.promote_key.get(i, "?")
-                for i in ids if not (self.test_marked.get(i, {}).get("row") or _test_row(i))
-                and (self._urgent(i) or i not in self.ahead_idle or i in self.ahead_holding)}
+                for i in ids if not (self.test_marked.get(i, {}).get("row") or _test_row(i))}
 
     @staticmethod
     def _disk_held(held, key) -> bool:
@@ -5759,10 +5769,25 @@ class Runner:
         if done or skipped:
             log.info("cue_gap backfill: %d written, %d unknown", done, skipped)
 
+    def _nzb_brake(self):
+        """A repeat of one NZB stopped a site's downloads (nzb-brake beside the indexer state): one alert per site until a person
+        deletes that file."""
+        try:
+            e = os.environ
+            state = e.get("TIERING_NEWZNAB_STATE") or os.path.join(os.path.dirname(os.path.abspath(self.cfg.db)), "newznab_state.json")
+            with open(os.path.join(os.path.dirname(os.path.abspath(state)), "nzb-brake")) as f:
+                sites = {ln.split("\t")[0] for ln in f if ln.strip()}
+        except OSError:
+            return
+        for site in sorted(sites):
+            self._once("nzb_repeat_stopped", site, reason="one NZB was downloaded twice from a search site: downloads from it are off "
+                       "until the file nzb-brake beside newznab_state.json is deleted")
+
     def _pass(self, now, wait):
         db = self.db()
         cfg, st = self.cfg, self.state
         self._arr_guard(db)
+        self._nzb_brake()
         self._retry_scans(db)
         self._torrent_janitor(db, now)
         self.refresh_only_paths()
@@ -6397,23 +6422,25 @@ class Runner:
                              self.cfg.ahead_keep_free_gb)
                     return
                 first = id in self.ahead_first
-                if first:
+                if not first:  # a row that is not a next episode never sits on a worker waiting: the next episode needs it
+                    if self.ahead_first_n or not self.ahead_slot.acquire(blocking=False):
+                        if id not in self.ahead_idle:
+                            log.info("promote %s stays queued: the slot is taken", id)
+                        self.ahead_idle.add(id)
+                        return
+                    self.ahead_holding.add(id)
+                    self.ahead_idle.discard(id)
+                else:
                     with self.mu:
                         self.ahead_first_n += 1
-                try:  # first come, first served; a viewer does not wait; a next episode goes before the others
-                    while not self.stop.is_set() and not self._urgent(id):
-                        if not first and self.ahead_first_n:
+                    try:  # first come, first served among the next episodes; a viewer does not wait
+                        while not self.stop.is_set() and not self._urgent(id):
+                            if self.ahead_slot.acquire(timeout=1):
+                                self.ahead_holding.add(id)
+                                self.ahead_idle.discard(id)
+                                break
                             self.ahead_idle.add(id)
-                            self.stop.wait(1)
-                        elif self.ahead_slot.acquire(blocking=False):
-                            self.ahead_holding.add(id)
-                            self.ahead_idle.discard(id)
-                            break
-                        else:
-                            self.ahead_idle.add(id)  # waits: holds no disk until it runs
-                            self.stop.wait(1)
-                finally:
-                    if first:
+                    finally:
                         with self.mu:
                             self.ahead_first_n -= 1
                 with self.mu:
