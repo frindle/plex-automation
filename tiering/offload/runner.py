@@ -6010,7 +6010,7 @@ class Runner:
                 with self.mu:
                     if sum(done.values()) >= self.cfg.short_per_night:
                         return
-                    if id in done or id in self.demote_running or id in self.promote_running:
+                    if id in self.demote_running or id in self.promote_running:
                         continue
                     done[id] = False  # before the try: a crash in it is not repeated all night
                     self._save_night()

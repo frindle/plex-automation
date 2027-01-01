@@ -1,5 +1,6 @@
 """The short start (TIERING_SHORT_START_S): who gets it, the runner's questions before a cut, the night's own step, the
 by-hand command, a fresh offload, a born import and the swap queue."""
+import contextlib
 import dataclasses
 import json
 import os
@@ -250,7 +251,9 @@ def test_the_night_step_is_off_by_default_and_outside_the_window(tmp_path, monke
     w.run()
     assert w.cut == []
     w.runner.cfg = w.cfg
+    w.fate["m4"] = False
     w.run()
+    w.run()  # under the limit still: a refused movie waits for the next night
     assert w.cut == ["m4", "m3", "m2", "m1"]
 
 
@@ -266,6 +269,17 @@ def test_what_stops_the_demotes_stops_the_night_step(tmp_path, monkeypatch, how)
     w.fate["m4"] = then
     w.run()
     assert w.cut == ["m4"]
+
+
+@pytest.mark.parametrize("apply", [True, False])
+def test_every_pass_settles_a_stopped_cut_first(tmp_path, monkeypatch, apply):
+    w = _nights(tmp_path, monkeypatch, n=1, clock_t=NOON, apply=apply)
+    w.state.kv[oops.SHORTEN_KEY + "m1"] = {"k": 1}
+    got = []
+    monkeypatch.setattr(oops, "_id_lock", lambda db, id: contextlib.nullcontext(True))
+    monkeypatch.setattr(oops, "settle_shorten", lambda db, id, manifests: got.append((id, manifests)) or "")
+    w.run()
+    assert got == ([("m1", w.cfg.manifests)] if apply else [])
 
 
 def test_the_night_step_waits_for_a_watched_fetch(tmp_path, monkeypatch):
