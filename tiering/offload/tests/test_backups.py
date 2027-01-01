@@ -377,6 +377,27 @@ def test_the_very_same_file_is_looked_for_first_and_becomes_the_twin(tmp_path, m
         e.close()
 
 
+def test_a_row_that_went_by_its_twins_gets_a_lost_one_back(tmp_path, monkeypatch):
+    e = Env(tmp_path, ["Alpha"])
+    try:
+        rid = f"{0:016x}"
+        _set(e, rid, [[f"b{k}-Alpha@t"] for k in range(3)], tmp_path)
+        for srv in (e.prim, e.sec):
+            srv.ids |= {f"b{k}-Alpha@t" for k in range(3)} | {"one-Alpha@t"}
+        n1 = nz.archive_nzb(make_nzb(["one-Alpha@t"]), str(tmp_path / "arch"), "one")
+        e.state.rows[rid].update(stub_path="/stub", twin_nzb_path=n1, twin_remote_path="/one")
+        seen = []
+        monkeypatch.setattr(weekly, "find_twin", lambda found, name, own, stub, **kw: seen.append("one-Alpha@t" in own) or {
+            "title": name, "nzb": make_nzb(["two-Alpha@t"]), "remote_path": "/two"})
+        e.run(importer=object(), manifest_dir="/man")
+        assert seen == []  # one is enough for any other row
+        e.state.kv_set(None, wbk.BY_TWINS + rid, 1)
+        e.run(importer=object(), manifest_dir="/man", now=DAY15 + 31 * 86400)
+        assert seen == [True] and [r for r, _ in wbk.st.twins(e.state.rows[rid])] == ["/one", "/two"]
+    finally:
+        e.close()
+
+
 def test_the_top_up_takes_nothing_worse_than_the_file(tmp_path, monkeypatch):
     e, fits = Env(tmp_path, ["Alpha"]), []
     try:

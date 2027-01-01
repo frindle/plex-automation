@@ -72,7 +72,8 @@ from .newznab import (BadRelease, GrabBudgetSpent, NzbWait, IndexerDropped, Inde
 from .newznab import (_after_title, _clean as _nz_clean, _DATE, fold, base_title, episode_nzb, episode_span,
                       pack_matches)
 from .nntp_stat import ROUND_LIMIT, SOFT as _SOFT, NntpUnavailable, ProviderCfg, iter_nzb_ids, round_limit
-from .usenet_read import CannotTell, UsenetFile
+from .state import twin_fields, twins
+from .usenet_read import CannotTell, UsenetFile, nzb_gap
 from . import par2 as par2_mod
 from . import paths
 from . import probe as probe_mod
@@ -909,9 +910,14 @@ def score_restore(row: dict, indexers, own_ids: frozenset | None,
             "candidates": verified, "rejected": rejected, "why": why}
 
 
-def find_twin(found, name: str, own_ids: frozenset, lib_path: str, *, indexers, importer,
-              reader, verify, grabs: int = TWIN_GRABS, own_link: str | None = None,
-              uses_path=None, same=None):
+def find_twin(*a, **kw):
+    """The first of ``find_twins``, or None."""
+    return next(iter(find_twins(*a, **kw)), None)
+
+
+def find_twins(found, name: str, own_ids: frozenset, lib_path: str, *, indexers, importer,
+               reader, verify, grabs: int = TWIN_GRABS, own_link: str | None = None,
+               uses_path=None, same=None, want: int = 1) -> list:
     """A second upload of the very same file, for a promote to read from when the first
     one fails. It has the same release name, no message-id in common with ``own_ids``,
     ``verify(raw)`` says every article is there, and once imported it has the local
@@ -919,14 +925,15 @@ def find_twin(found, name: str, own_ids: frozenset, lib_path: str, *, indexers, 
     every chunk it reads from it against the chunk list. `same(path)` takes the place of the
     bytes' comparison for a file that is offloaded (`lib_path` is then its stub, for the size).
 
-    Best effort: returns {title, nzb, remote_path} or None, and raises nothing of its
+    Best effort: returns up to ``want`` of {title, nzb, remote_path}, and raises nothing of its
     own. At most ``grabs`` NZBs are grabbed (cached per client); the listing ``own_link``
     names (the one our upload came from) is never grabbed again."""
     try:
         size = os.path.getsize(lib_path)
     except OSError:
-        return None
+        return []
     seen: list[frozenset] = []
+    got: list[dict] = []
     for rel in _find_exact(found, name, size):
         if own_link and rel.link == own_link:
             continue
@@ -963,8 +970,10 @@ def find_twin(found, name: str, own_ids: frozenset, lib_path: str, *, indexers, 
         except _ERRORS:
             _drop_import(importer, path, uses_path)
             continue
-        return {"title": rel.title, "nzb": raw, "remote_path": path}
-    return None
+        got.append({"title": rel.title, "nzb": raw, "remote_path": path})
+        if len(got) >= want:
+            break
+    return got
 
 
 def _same_samples(reader, remote_path: str, lib_path: str, size: int) -> bool:
@@ -1814,7 +1823,7 @@ def _qualify_row(row: dict, *, reader, importer, indexers, stat_primary, stat_se
                        stat_primary=stat_primary, stat_secondary=stat_secondary,
                        archive_dir=archive_dir, clock=clock, reads=reads, uses_path=uses_path,
                        par2=par2, full_read=full_read, stop=stop, fields=fields, bg=bg)
-        if res.reasons == ["no_exact_nzb"] and not row.get("ahead"):  # the look-ahead reads nothing of the file
+        if res.reasons == ["no_exact_nzb"] and not row.get("ahead") and not row.get("need_twins"):  # the look-ahead reads nothing of the file
             hush()
             guess = res.fields.get("remote_path")  # an import the refuted guess left behind
             res = _torrent_only(row, res, indexers=indexers, stat_primary=stat_primary,
@@ -1822,7 +1831,8 @@ def _qualify_row(row: dict, *, reader, importer, indexers, stat_primary, stat_se
             if res.ok:
                 _drop_import(importer, guess, uses_path)
         if not res.ok:  # fields["remote_path"] is only set once our own import succeeded
-            _drop_import(importer, res.fields.get("remote_path"), uses_path)
+            for path in (res.fields.get("remote_path"), *(r for r, _ in twins(res.fields))):
+                _drop_import(importer, path, uses_path)
         if not row.get("ahead"):  # the look-ahead logs a count per batch, not a line per file
             _log_timings(row, res, laps, subs)
         return res
@@ -1878,7 +1888,7 @@ def _torrent_only(row: dict, res: QualifyResult, *, indexers, stat_primary, stat
     return QualifyResult(True, [], {
         "sha256": twin["sha256"], "nzb_path": None, "remote_path": f"/torrent/{twin['info_hash']}", "nzb_path2": path2,
         "restore_score": sc["count"], "restore_note": sc["note"], "last_check_ts": now, "last_stat_ok_ts": now,
-        "twin_nzb_path": None, "twin_remote_path": None,
+        **twin_fields([]),
     }, {"torrent": {"ok": True, "twin": twin}}, int(row.get("size") or 0))
 
 
@@ -2453,6 +2463,29 @@ def _qualify(row: dict, noted: list, *, laps: list, reader, importer, indexers, 
         if not has_pack:
             return fail("restore", "no_restore_path", count=0, why="found by a title search only")
 
+    # 2c. a picture class that is open only as three copies of the same bytes (classgate "twins"): ours and two more,
+    # each whole on every provider. Before the read, which is for nothing without them
+    if row.get("need_twins"):
+        unsure = []
+
+        def on_each(raw: bytes):
+            stats = [s for s in (stat_primary, stat_secondary) if s is not None]
+            each = lambda p: {"total": 1, "missing": 0 if all(s.whole_on_each(p) for s in stats) else 1}  # noqa: E731
+            v = not nzb_gap(raw) and _stat_ok(raw, [("each", each)], archive_dir, {})
+            unsure.extend([v] if v is None else [])
+            return v
+        try:
+            more = on_each(nzb_bytes) and find_twins(
+                found, name, nzb_segment_ids(nzb_bytes), str(lib_path), indexers=indexers, importer=importer, reader=reader,
+                verify=on_each, grabs=2 * TWIN_GRABS, own_link=own_link, uses_path=uses_path, want=2) or []
+            fields.update(twin_fields([(t["remote_path"], None) for t in more]))  # named first: a fail drops the imports
+            fields.update(twin_fields([(t["remote_path"], archive_nzb(t["nzb"], archive_dir, t["title"])) for t in more]))
+        except (IndexersUnavailable, *_ERRORS) as e:
+            return fail("copies", "copies_unsure", error=type(e).__name__)
+        lap("copies")
+        if len(more) < 2:
+            return fail("copies", "copies_unsure" if unsure else "few_identical_copies", found=len(more))
+
     # 3. the local file read in full, the remote copy proven by its PAR2 or read in full
     if not lib_path:
         return fail("hash", "no_lib_path")
@@ -2673,7 +2706,7 @@ def _qualify(row: dict, noted: list, *, laps: list, reader, importer, indexers, 
     fields["last_stat_ok_ts"] = now
     lap("stat")
 
-    fields["twin_nzb_path"] = fields["twin_remote_path"] = None  # set again in step 6
+    fields.update({**twin_fields([]), **fields})  # set in step 6, or already in 2c
 
     # 5. restore path: a different upload, checked on every provider like nzb_path
     fields["nzb_path2"] = None  # a stored one belongs to the release that was; set again below
@@ -2740,7 +2773,7 @@ def _qualify(row: dict, noted: list, *, laps: list, reader, importer, indexers, 
     # first fails mid-stream. Best effort, and last, so it only spends the grabs the
     # required steps left: a file without one still qualifies.
     try:
-        twin = find_twin(searched(), name, nzb_segment_ids(nzb_bytes), str(lib_path),
+        twin = None if fields["twin_remote_path"] else find_twin(searched(), name, nzb_segment_ids(nzb_bytes), str(lib_path),
                          indexers=indexers, importer=importer, reader=reader,
                          verify=lambda raw: _stat_ok(raw, providers, archive_dir, {}),
                          own_link=own_link, uses_path=uses_path)

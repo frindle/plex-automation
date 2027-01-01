@@ -492,7 +492,7 @@ class Puller:
                 os.close(fd)
             fields = {"size": n.st_size, "mtime_ns": n.st_mtime_ns, "dev": n.st_dev, "ino": n.st_ino,
                       "sha256": rec["sha256"], "nzb_path": rec["nzb_path"], "remote_path": rec["remote"],
-                      "nzb_path2": None, "twin_nzb_path": None, "twin_remote_path": None,
+                      "nzb_path2": None, **st.twin_fields([]),
                       "restore_score": None, "restore_note": None, "head_b3": None, "tail_b3": None,
                       "head_len": None, "tail_len": None, "step": 0,
                       "release_name": meta.get("sceneName") or row.get("release_name"),

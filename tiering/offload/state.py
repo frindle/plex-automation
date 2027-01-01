@@ -12,7 +12,7 @@ STATES = ("whole", "offloading", "offloaded", "promoting", "failed", "never")
 COLUMNS = (
     "id", "lib_path", "stub_path", "remote_path",
     "size", "mtime_ns", "sha256", "head_len", "tail_len", "head_b3", "tail_b3",
-    "nzb_path", "nzb_path2", "twin_nzb_path", "twin_remote_path", "play_ms",
+    "nzb_path", "nzb_path2", "twin_nzb_path", "twin_remote_path", "twin2_nzb_path", "twin2_remote_path", "play_ms",
     "title", "year", "imdb_id", "tvdb_id", "season", "episode", "release_name",
     "dev", "ino", "arr_file_id", "alt_titles", "series_type", "air_date", "absolute",
     "rating_key", "kind", "is4k",
@@ -38,6 +38,8 @@ CREATE TABLE IF NOT EXISTS files (
     nzb_path2 TEXT,
     twin_nzb_path TEXT,
     twin_remote_path TEXT,
+    twin2_nzb_path TEXT,
+    twin2_remote_path TEXT,
     play_ms INTEGER,
     title TEXT,
     year INTEGER,
@@ -123,9 +125,22 @@ def open_db(path, create: bool = True) -> sqlite3.Connection:
 # columns of `files` that databases created before them get added
 _ADDED = ("title", "year", "imdb_id", "tvdb_id", "season", "episode",
           "release_name", "dev", "ino", "last_stat_ok_ts",
-          "twin_nzb_path", "twin_remote_path", "play_ms", "arr_file_id", "alt_titles",
+          "twin_nzb_path", "twin_remote_path", "twin2_nzb_path", "twin2_remote_path", "play_ms", "arr_file_id", "alt_titles",
           "series_type", "air_date", "absolute", "imported_ts",
           "punch_lo", "punch_hi", "seams_b3")
+
+
+TWIN_COLUMNS = ("twin_nzb_path", "twin_remote_path", "twin2_nzb_path", "twin2_remote_path")
+
+
+def twins(row) -> list[tuple]:
+    """The row's byte-identical second uploads, [(remote path, NZB)]. The second is only set beside the first."""
+    return [(row.get(r), row.get(n)) for n, r in zip(TWIN_COLUMNS[::2], TWIN_COLUMNS[1::2]) if row.get(n) or row.get(r)]
+
+
+def twin_fields(twins) -> dict:
+    """The columns that hold `twins` ([(remote path, NZB)], at most two); the unused ones None."""
+    return dict(zip(TWIN_COLUMNS, [x for r, n in twins for x in (n, r)] + [None] * 4))
 
 
 def _migrate(db) -> None:

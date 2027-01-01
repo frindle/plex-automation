@@ -36,7 +36,7 @@ def found(detail) -> bool:
 
 def spares(db, row) -> list[str]:
     """The NZBs that could fill a lost stretch of the row: its twin, and the backups that did not fail their proof."""
-    return ([row["twin_nzb_path"]] if row.get("twin_nzb_path") else []) + [
+    return [n for _, n in st.twins(row) if n] + [
         e["nzb"] for e in backups.load(db, row) if backups._tier(e) < 2]
 
 
@@ -56,7 +56,7 @@ def first_ids(raw, size, end) -> list[str]:
 def others(db, row) -> list[str]:
     """The uploads beside the row's own that were opened and found right: its byte-identical twin first, then the backups
     whose proof read articles by their checksum (substitute.prove_backup)."""
-    return ([row["twin_nzb_path"]] if row.get("twin_nzb_path") else []) + [
+    return [n for _, n in st.twins(row) if n] + [
         e["nzb"] for e in backups.load(db, row) if (p := e.get("proven") or {}).get("ok") and p.get("crc")]
 
 

@@ -15,7 +15,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 import blake3
 
-from . import livestitch, ops, pacing
+from . import livestitch, ops, pacing, state
 
 log = logging.getLogger("tiering.pagestart")
 START_S = 300.0  # seconds of play a page open fetches (the owner's number, not a setting)
@@ -49,7 +49,7 @@ class Store:
         e = self._open(id, man["chunks_b3"], base, cs, n * cs)
         if e is None:
             return None
-        copies = [p for p in (row.get("remote_path"), row.get("twin_remote_path")) if p]
+        copies = [p for p in (row.get("remote_path"), *(r for r, _ in state.twins(row))) if p]
         bad: list = []
         unread: list = []
 

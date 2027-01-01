@@ -29,6 +29,8 @@ import json
 import logging
 import os
 
+from .state import twins
+
 log = logging.getLogger("tiering.lostcheck")
 
 
@@ -142,11 +144,12 @@ def _stat_each(stat_nzb, path):
 def _twin_live(row, stat_nzb) -> bool:
     """The same bytes on a second upload (read by a promote when the first copy fails) that is not
     provably dead: its file is there and some provider still has it, or the providers cannot say."""
-    tw = row.get("twin_nzb_path")
-    if not tw or not os.path.exists(tw):
-        return False
-    got = _stat_each(stat_nzb, tw)
-    return not (got and all(v["status"] == "missing" for v in got.values()))
+    for _, tw in twins(row):
+        if tw and os.path.exists(tw):
+            got = _stat_each(stat_nzb, tw)
+            if not (got and all(v["status"] == "missing" for v in got.values())):
+                return True
+    return False
 
 
 _UNSURE = object()

@@ -33,6 +33,7 @@ from . import state as st
 log = logging.getLogger(__name__)
 
 KEY = "backups:"
+BY_TWINS = "by_twins:"  # per row: offloaded only because two identical uploads stand behind its own (classgate "twins")
 NEXT = "backups_next:"  # per row: no top-up search before this time
 TRIED = "backups_tried:"  # per row: when its proof last could not be answered
 MAX_BACKUPS = 3
@@ -382,6 +383,11 @@ def prove_some(db, rows, prove, stop=None, s=st, now=None, remote=False, clock=t
     return n
 
 
+def wants_twin(db, row, s=st) -> bool:
+    """Is a second identical upload still to be found for the row: one, or two when it went by them (BY_TWINS)?"""
+    return len(st.twins(row)) < (2 if s.kv_get(db, BY_TWINS + str(row["id"])) else 1)
+
+
 def fill(db, rows, *, search, archive, stop=None, spent=None, now=None, day=DEFAULT_DAY, s=st) -> int:
     """Top short lists up, a few rows a night: files with fewer than three copies first, of them those never searched
     (movies before TV), then the one searched longest ago, then the fewest backups, so a row that cannot be filled does not keep its turn ahead of the others.
@@ -403,8 +409,9 @@ def fill(db, rows, *, search, archive, stop=None, spent=None, now=None, day=DEFA
             continue
         n = len(load(db, row, s))
         nxt = float(s.kv_get(db, NEXT + str(row["id"])) or 0)  # when it is due again; 0: never searched
-        if n and nxt <= now and (n < MAX_BACKUPS or row.get("nzb_path") and not row.get("twin_nzb_path")):
-            todo.append((n + bool(row.get("twin_nzb_path")) >= 2, nxt > 0, row.get("kind") != "movie", nxt,
+        want = row.get("nzb_path") and wants_twin(db, row, s)
+        if n and nxt <= now and (n < MAX_BACKUPS or want):
+            todo.append((n + len(st.twins(row)) >= 2 and not (want and s.kv_get(db, BY_TWINS + str(row["id"]))), nxt > 0, row.get("kind") != "movie", nxt,
                          os.path.dirname(row.get("lib_path") or ""), n, str(row["id"]), row))  # a season together: one pack can serve it
     todo.sort(key=lambda t: t[:7])
     g0, s0 = spent()
@@ -423,7 +430,7 @@ def fill(db, rows, *, search, archive, stop=None, spent=None, now=None, day=DEFA
         done += 1
         es = load(db, row, s)
         try:
-            exclude = _ids([row["nzb_path"], *(e["nzb"] for e in es), *dead(db, row, s)])
+            exclude = _ids([row["nzb_path"], *(t[1] for t in st.twins(row)), *(e["nzb"] for e in es), *dead(db, row, s)])
             sc = search(row, exclude, MAX_BACKUPS - len(es), lambda: had + spent()[0] - g0 >= max_grabs)
         except NewznabError:  # every indexer failed or its budget is spent: tomorrow, not in 3 days
             s.kv_set(db, NEXT + rid, now)  # not deleted: it was tried, so it goes behind the rows never searched
@@ -439,8 +446,8 @@ def fill(db, rows, *, search, archive, stop=None, spent=None, now=None, day=DEFA
         if fresh:
             sync(db, row, add(db, row, fresh, s), s)
             s.log_event(db, rid, "backup_added", {"count": len(fresh), "list": len(es) + len(fresh)})
-        if (t := sc.get("twin")) and s.update_if(db, rid, "offloaded", twin_nzb_path=archive(row, t["nzb"], t["title"]),
-                                                 twin_remote_path=t["remote_path"]):
+        if (t := sc.get("twin")) and s.update_if(db, rid, "offloaded", **st.twin_fields(
+                [*st.twins(row)[:1], (t["remote_path"], archive(row, t["nzb"], t["title"]))])):
             s.log_event(db, rid, "twin_found", {})
         # one site's budget is spent and the other still finds, or one NZB has to wait a day: the next file is not held up
         unsure = unsure + 1 if sc.get("unsure") and not fresh and NZB_WAITS not in (sc.get("why") or ()) else 0

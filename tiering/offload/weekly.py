@@ -77,6 +77,7 @@ from .nntp_stat import NntpUnavailable
 from . import backups, lostlog, ops
 from .qualify import (_SOFT, HASH_FAULT_PAUSES, Fit, _enough_for, _search, content_key, find_twin, identity, present,
                       release_name_of, score_with_packs, stat_nzb_bytes, stat_status)
+from .state import twin_fields, twins as twins_of
 from .substitute import BAD_KEY
 
 log = logging.getLogger(__name__)
@@ -338,15 +339,16 @@ def run_weekly(db, *, stat_primary, stat_secondary, indexers, report_path: str,
 
         # the twin (the same bytes on a second upload, read by a promote when the first
         # copy fails): STATed like the restore NZB, dropped once an article is gone
-        tw = row.get("twin_nzb_path")
-        twin_status = "none"
-        if tw:
-            twin_status = stat_restore(tw) if os.path.exists(tw) else "missing"
-            if twin_status == "unchecked":
+        tws = [(t, stat_restore(t[1]) if t[1] and os.path.exists(t[1]) else "missing") for t in twins_of(row)]
+        live = [t for t, v in tws if v != "missing"]
+        twin_status = "missing" if tws else "none"
+        if live:
+            twin_status = "ok" if any(v == "ok" for _, v in tws) else "unchecked"
+            if any(v == "unchecked" for _, v in tws):
                 trouble = True
                 found("a provider could not be asked")
-        if tw and twin_status == "missing":
-            if not write(r, twin_nzb_path=None, twin_remote_path=None):
+        if len(live) < len(tws):
+            if not write(r, **twin_fields(live)):  # the second one moves up
                 continue
             state.log_event(db, rid, "twin_lost", {})
             r["twin_lost"] = True
@@ -590,7 +592,7 @@ def run_weekly(db, *, stat_primary, stat_secondary, indexers, report_path: str,
                 return {"unsure": True}
             ident, twin = identity(row), None
             found = _search(indexers, ident, _enough_for(row, ident))
-            if importer is not None and manifest_dir and row.get("nzb_path") and not row.get("twin_nzb_path"):
+            if importer is not None and manifest_dir and row.get("nzb_path") and backups.wants_twin(db, row, state):
                 # first of all the very same file once more: it mends a play piece by piece, without any encoding
                 twin = find_twin(found, release_name_of(row), exclude, row["stub_path"], indexers=indexers, importer=importer,
                                  reader=reader, verify=verify, uses_path=uses_path,
