@@ -477,6 +477,8 @@ def _same_sound(row, old, stub, own: dict, new: dict, d: Deps) -> str | None:
     file beside the episode is timed to our file: then both must start at the same second."""
     from . import switch_live
     m = switch_live.default_map(300.0, old, stub, own["duration_s"], new["duration_s"])
+    if m["why"] in ("read_failed", "short_read", "no_numpy"):  # no answer: this release is not struck for it
+        raise OSError(f"sound not compared: {m['why']}")
     if not m["ok"]:
         return f"its sound is not our episode's ({m['why']})"
     folder, name = os.path.split(os.path.splitext(row["lib_path"])[0])
@@ -1571,11 +1573,50 @@ def _sweep_tmp(rec) -> bool:
     return False
 
 
-def _arr_track(db, d: Deps, row_id, share, size, kind) -> None:
-    """Keep asking the arr until its file record is this file (`settle_arr`)."""
+def _arr_track(db, d: Deps, row_id, share, size, kind, was=None) -> None:
+    """Keep asking the arr until its file record is this file (`settle_arr`). was: the share path of the file it replaces."""
     if d.arr is None:
         return
-    _put(db, ARR_KEY, row_id, {"share": share, "size": int(size), "ts": d.clock(), "kind": kind})
+    beside = {**((_one(db, ARR_KEY, row_id) or {}).get("beside") or {}), **_keep_beside(d, row_id, was, share)}
+    _put(db, ARR_KEY, row_id, {"share": share, "size": int(size), "ts": d.clock(), "kind": kind, **({"beside": beside} if beside else {})})
+
+
+def _keep_beside(d: Deps, row_id, was, share) -> dict:
+    """{path: its second name in the stub folder} of the files beside L that carry its name (subtitles, .nfo), when the swap changes
+    the extension. Sonarr and Radarr take that as a deleted file and move what lies beside it to their recycle bin; `_arr_done` puts it back."""
+    out = {}
+    if not was or was == share:
+        return out
+    stem = os.path.splitext(os.path.basename(was))[0]
+    folder = os.path.dirname(was)
+    for p in paths.disk_paths(folder, ops._path_pairs(d.path_map)) or [folder]:
+        try:
+            root, why = ops._pick_stub_root(os.path.join(p, stem), None)
+            for n in [] if why else os.listdir(p):
+                path, end = os.path.join(p, n), n[len(stem):]
+                if n.startswith(stem) and end[:1] in (".", "-") and n not in (os.path.basename(was), os.path.basename(share)) \
+                        and stat.S_ISREG(os.lstat(path).st_mode):
+                    keep = os.path.join(root, f"{row_id}.beside{end}")
+                    if not os.path.lexists(keep):
+                        os.link(path, keep)
+                    out[path] = keep
+        except OSError as e:  # the swap is made: a subtitle file never undoes it
+            log.warning("%s: files beside L not kept (%s)", row_id, type(e).__name__)
+    return out
+
+
+def _arr_done(db, d: Deps, row_id) -> None:
+    """The arr's record is settled or given up: what it threw out beside L goes back, and the record ends."""
+    rec = _one(db, ARR_KEY, row_id) or {}
+    for path, keep in (rec.get("beside") or {}).items():
+        try:
+            share = os.path.join(os.path.dirname(rec["share"]), os.path.basename(path))  # a mover may have taken it to another disk
+            if not os.path.lexists(path) and not paths.disk_paths(share, ops._path_pairs(d.path_map)):
+                os.link(keep, path)
+            os.unlink(keep)
+        except OSError as e:
+            log.warning("%s: a file beside L not put back, it is %s (%s)", row_id, keep, type(e).__name__)
+    _del(db, ARR_KEY, row_id)
 
 
 def _complete(db, rec, d: Deps) -> str | None:
@@ -1653,7 +1694,7 @@ def _complete(db, rec, d: Deps) -> str | None:
             "swapped")})
     if rec.get("watch"):
         _put(db, PLEX_KEY, nid, {"path": rec["new_share"], "ts": d.clock(), **rec["watch"]})
-    _arr_track(db, d, nid, rec["new_share"], rec["size"], (st.get(db, nid) or {}).get("kind"))
+    _arr_track(db, d, nid, rec["new_share"], rec["size"], (st.get(db, nid) or {}).get("kind"), rec["share"])
     journal_drop(db, nid)
     log.info("%s: substitute %s is the row's file (%s); hashing in the background", id, nid,
              rec["source"])
@@ -1875,9 +1916,9 @@ def _undo_complete(db, rec, d: Deps) -> str | None:
     _del(db, PLEX_KEY, nid)
     if watch:  # settle_plex looks the restored name up and puts the state on the row that is back
         _put(db, PLEX_KEY, old_id, {"path": rec["new_share"], "ts": d.clock(), **watch})
-    _del(db, ARR_KEY, nid)
+    _arr_done(db, d, nid)
     old = st.get(db, old_id) or {}
-    _arr_track(db, d, old_id, rec["new_share"], old.get("size") or 0, old.get("kind"))
+    _arr_track(db, d, old_id, rec["new_share"], old.get("size") or 0, old.get("kind"), rec["share"])
     journal_drop(db, nid)
     _notify(db, d, old_id, rec["new_share"])
     return None
@@ -2127,7 +2168,7 @@ def settle_arr(db, d: Deps) -> int:
     for rid, rec in arr_all(db).items():
         row = st.get(db, rid)
         if row is None:
-            _del(db, ARR_KEY, rid)
+            _arr_done(db, d, rid)
             continue
         try:
             res = d.arr.check(row, rec["share"], int(rec["size"]))
@@ -2136,17 +2177,17 @@ def settle_arr(db, d: Deps) -> int:
             continue
         if res == "synced":
             st.log_event(db, rid, "substitute_arr_synced", {})
-            _del(db, ARR_KEY, rid)
+            _arr_done(db, d, rid)
             done += 1
         elif res == "no_arr":
             # no arr is configured or none owns this path: nothing will ever sync it, and
             # nothing is held for it. One event, no rescans
             st.log_event(db, rid, "substitute_arr_none", {"why": "no arr item owns this path"})
-            _del(db, ARR_KEY, rid)
+            _arr_done(db, d, rid)
             done += 1
         elif d.clock() - float(rec.get("ts") or 0) > ARR_GIVE_UP_S:
             st.log_event(db, rid, "substitute_arr_unsettled", {"answer": str(res)})
-            _del(db, ARR_KEY, rid)
+            _arr_done(db, d, rid)
             done += 1
         elif d.clock() - float(rec.get("rescan") or rec.get("ts") or 0) >= ARR_RESCAN_EVERY_S:
             _notify(db, d, rid, rec["share"])  # the rescan again, hourly

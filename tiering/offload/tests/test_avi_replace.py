@@ -179,7 +179,7 @@ class Sonarr(TB.Sonarr):
 
 def episode(tmp_path, monkeypatch, **kw):
     monkeypatch.setattr(TB, "OURS", OURS)
-    return TB.episode(tmp_path, monkeypatch, Sonarr(tags=[]), new={**NEW, **kw.pop("new", {})}, base=avi_world, **{"name": "Show.S02E07.1080p-GRP", **kw})
+    return TB.episode(tmp_path, monkeypatch, Sonarr(tags=[]), new={**NEW, **kw.pop("new", {})}, base=kw.pop("base", avi_world), **{"name": "Show.S02E07.1080p-GRP", **kw})
 
 
 def test_an_avi_episode_becomes_an_mkv_passes_the_proofs_comparison_and_can_be_undone(tmp_path, monkeypatch):
@@ -222,3 +222,76 @@ def test_an_avi_film_is_held_to_the_same_bar(tmp_path, monkeypatch, proven):
     monkeypatch.setattr(switch_live, "default_map", lambda *a: {"ok": True, "new_s": 300.0, "why": "ok"})
     r = TB.run(w, title="Movie.2000.1080p.WEB-GRP")
     assert r.ok is (proven is None) and os.listdir(tmp_path / "lib") == ["Movie.avi" if proven else "Movie.mkv"], r.reason
+
+
+# ---- only the approved episodes
+
+def test_only_the_episodes_named_in_the_plan_file_are_swapped(tmp_path, monkeypatch):
+    w, asked = shows(tmp_path, monkeypatch, {"avi_shows": ["0-3"], "avi_episodes": {"0-3": ["s01e02"], "0-9": ["S01E01"]}})
+    got = w.rounds()
+    assert [r[-1] for r in w.live.runs] == [P1080.format(n=2)]
+    assert got["E01"] == ("no", "not approved yet") and got["E02"][0] == "done" and len(asked) == 2
+
+
+@pytest.mark.parametrize("listed", [{"0-3": []}, {"0-3": None}, {"0-3": "S01E01"}, ["0-3"], None])
+def test_an_empty_or_malformed_episode_list_approves_nothing(tmp_path, monkeypatch, listed):
+    w, asked = shows(tmp_path, monkeypatch, {"avi_shows": ["0-3"], "avi_episodes": listed})
+    for _ in range(4):
+        w.q.round()
+    assert not w.live.runs and not asked and not w.q.eps
+
+
+def test_an_episode_taken_off_the_list_between_two_looks_is_not_swapped(tmp_path, monkeypatch):
+    plan = {"avi_shows": ["0-3"], "avi_episodes": {"0-3": ["S01E01", "S01E02"]}}
+    w, _ = shows(tmp_path, monkeypatch, plan)
+    w.rounds(3, movies_ready=True)
+    assert [r["state"] for r in w.q.recs.values()] == ["ready", "ready"]
+    plan["avi_episodes"]["0-3"] = ["S01E02"]
+    (tmp_path / "plan.json").write_text(json.dumps({"gb_per_day": 100, "movies": [], **plan}))
+    w.rounds(4)
+    assert [r[-1] for r in w.live.runs] == [P1080.format(n=2)]
+
+
+# ---- what lies beside the .avi, and a sound that was not read
+
+class Arr:
+    answer = "pending"
+
+    def check(self, row, share, size):
+        return self.answer
+
+
+def test_subtitles_the_arr_throws_out_with_the_old_name_come_back(tmp_path, monkeypatch):
+    """Sonarr and Radarr see the .avi gone and move the files they tracked for it to their recycle bin."""
+    lib, arr = tmp_path / "lib", Arr()
+    beside = {"Movie.en.srt": b"words", "Movie.nfo": b"facts", "Movie 2.srt": b"another film's"}
+
+    def world(*a, **kw):
+        w = avi_world(*a, **kw)
+        for n, b in beside.items():
+            (lib / n).write_bytes(b)
+        w.deps.arr = arr
+        return w
+
+    def scan():  # the arr's rescan, then our next pass
+        for n in ("Movie.en.srt", "Movie.nfo"):
+            (lib / n).unlink()
+        assert w.sub.settle_arr(w.db, w.deps) == 0 and not (lib / "Movie.nfo").exists()
+        arr.answer = "synced"
+        assert w.sub.settle_arr(w.db, w.deps) == 1
+        arr.answer = "pending"
+        assert {n: (lib / n).read_bytes() for n in beside} == beside and not [n for n in os.listdir(tmp_path / "stubs") if ".beside" in n]
+    rc, w = episode(tmp_path, monkeypatch, base=world, sound={"ok": True, "new_s": 300.0, "why": "ok"})
+    new = dict(w.db.execute("SELECT * FROM files WHERE id!=?", (TB.OLD,)).fetchone())
+    assert rc == 0 and sorted(os.listdir(lib)) == sorted([*beside, "Movie.mkv"])
+    scan()
+    assert w.sub.undo_substitute(w.db, new["id"], w.deps).ok
+    scan()
+    assert sorted(os.listdir(lib)) == sorted([*beside, "Movie.avi"])
+
+
+def test_a_sound_that_could_not_be_read_does_not_strike_the_release(tmp_path, monkeypatch):
+    rc, w = episode(tmp_path, monkeypatch, sound={"ok": False, "why": "read_failed"})
+    said = [e["detail"]["reason"] for e in w.st.events(w.db, TB.OLD) if e["kind"] == "substitute_failed"]
+    assert rc == 1 and len(said) == 1 and "cannot be imported or read" in said[0] and w.sub.UNFIT not in said[0]
+    assert os.listdir(tmp_path / "lib") == ["Movie.avi"]
