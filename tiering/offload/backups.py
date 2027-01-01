@@ -392,7 +392,7 @@ def fill(db, rows, *, search, archive, stop=None, spent=None, now=None, day=DEFA
     left to the nightly's own search. `day`: (grabs, searches) the indexers allow in a day (day_budget).
     Returns how many rows were searched."""
     from .newznab import NewznabError
-    from .qualify import content_key, source_resolution
+    from .qualify import NZB_WAITS, content_key, source_resolution
     max_files, max_grabs, max_searches = fill_caps(day)
     now = time.time() if now is None else now
     spent = spent or (lambda: (0, 0))
@@ -442,7 +442,8 @@ def fill(db, rows, *, search, archive, stop=None, spent=None, now=None, day=DEFA
         if (t := sc.get("twin")) and s.update_if(db, rid, "offloaded", twin_nzb_path=archive(row, t["nzb"], t["title"]),
                                                  twin_remote_path=t["remote_path"]):
             s.log_event(db, rid, "twin_found", {})
-        unsure = unsure + 1 if sc.get("unsure") and not fresh else 0  # one site's budget is spent, the other still finds: go on
+        # one site's budget is spent and the other still finds, or one NZB has to wait a day: the next file is not held up
+        unsure = unsure + 1 if sc.get("unsure") and not fresh and NZB_WAITS not in (sc.get("why") or ()) else 0
         if sc.get("unsure"):
             s.kv_set(db, NEXT + rid, now)  # as above: one row that is unsure every time must not stop the rest for ever
         if unsure >= UNSURE_MAX:  # a provider or indexer does not answer: more rows would not fare better

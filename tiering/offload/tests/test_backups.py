@@ -305,6 +305,29 @@ def test_the_top_up_takes_files_below_three_copies_first_movies_before_tv_and_a_
     bk.fill(w.db, rows, search=lambda row, *a: seen.append(row["id"]) or {"unsure": True, "candidates": [
         {"nzb": make_nzb([row["id"] + "@t"]), "title": "x", "resolution": 1080}]}, **{**kw, "archive": lambda r, n, t: r["id"]})
     assert len(seen) == 7
+    seen.clear()  # an NZB that has to wait a day says nothing about the next file
+    kw["now"] += bk.FILL_RETRY_S
+    from offload.qualify import NZB_WAITS
+    bk.fill(w.db, rows, search=lambda row, *a: seen.append(row["id"]) or {"unsure": True, "why": {NZB_WAITS: 1}}, **kw)
+    assert len(seen) == 7
+
+
+def test_an_nzb_that_has_to_wait_a_day_is_named_so_and_the_other_listings_are_still_tried(tmp_path, monkeypatch):
+    from tiering.offload import qualify as q
+    e = Env(tmp_path, ["Alpha"], alts=[])
+    try:
+        row, real = e.state.rows[f"{0:016x}"], e.indexers.fetch_nzb_ids
+        e.nz.releases.update({k: {"title": f"Alpha.2020.1080p.WEB-DL-{k}", "nzb": make_nzb([f"{k}@t"])} for k in ("A1", "B2")})
+
+        def fetch(rel):
+            if rel.title.endswith("A1"):
+                raise nz.NzbWait("x")
+            return real(rel)
+        monkeypatch.setattr(e.indexers, "fetch_nzb_ids", fetch)
+        sc = q.score_restore(row, e.indexers, frozenset({"own"}), verify=lambda raw: True)
+        assert sc["why"] == {q.NZB_WAITS: 1} and sc["count"] == 1 and sc["unsure"]
+    finally:
+        e.close()
 
 
 def test_the_top_ups_of_a_day_download_500_nzbs_at_most(tmp_path, monkeypatch):
