@@ -524,6 +524,25 @@ def test_the_service_idles_without_a_plan_and_builds_no_clients(tmp_path, monkey
     assert s.waits == [slowpull.IDLE_S]
 
 
+def test_a_busy_database_at_the_start_does_not_end_the_thread(tmp_path, monkeypatch):
+    import sqlite3
+    import types
+    from offload import slowpull, state as st
+    monkeypatch.setenv("SLOWPULL_DIR", str(tmp_path))
+    real, tries = st.open_db, []
+
+    def busy(path):
+        tries.append(path)
+        if len(tries) == 1:
+            raise sqlite3.OperationalError("database is locked")
+        return real(path)
+    monkeypatch.setattr(st, "open_db", busy)
+    waits = []
+    stop = types.SimpleNamespace(is_set=lambda: len(waits) >= 2, wait=waits.append)
+    slowpull.forever(types.SimpleNamespace(db=str(tmp_path / "t.db")), stop)
+    assert len(tries) == 2 and len(waits) == 2  # asked again a pass later, then open
+
+
 def test_a_size_call_that_fails_for_another_reason_than_404_is_not_a_vanished_import(tmp_path, monkeypatch):
     w = world(tmp_path, monkeypatch)
     w.on_read = lambda n: (_ for _ in ()).throw(RuntimeError("read failed: TimeoutError")) if n == 6 else None

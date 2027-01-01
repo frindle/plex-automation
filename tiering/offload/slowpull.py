@@ -581,9 +581,10 @@ def undo(db, d, rid, idle=_plex_idle) -> str | None:
 def forever(cfg, stop) -> None:
     """The service thread (`Runner.run_forever`): no plan, no work, no clients."""
     from . import runner, wiring
-    db, p, d = st.open_db(cfg.db), None, None
+    db = p = d = None
     while not stop.is_set():
         try:
+            db = db or st.open_db(cfg.db)
             if p is None:
                 p = Puller(db, None, stop, lambda kind, id, **kw: runner.raise_alert(cfg, time.time(), kind, id, **kw),
                            base=os.environ.get("SLOWPULL_DIR", BASE))
