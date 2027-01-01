@@ -848,7 +848,7 @@ class NzbStore:
         self._off = 0
         self._mu = threading.Lock()
 
-    def fetch(self, link: str, guid: str | None, download, gated: bool = False) -> bytes:
+    def fetch(self, link: str, guid: str | None, download, gated: bool = False, urgent: bool = False) -> bytes:
         """The NZB behind ``link``: the kept bytes, else those of ``download()``. A ``gated``
         download calls ``sending()`` itself just before the request goes out."""
         if not self.dir:
@@ -866,7 +866,7 @@ class NzbStore:
                     key = name
                     name = legacy
                     site = hashlib.sha256((urllib.parse.urlsplit(link).hostname or "").lower().encode()).hexdigest()[:8]
-                    self._tl.pend, self._tl.sent = (key, site, name, guid), False
+                    self._tl.pend, self._tl.sent, self._tl.urgent = (key, site, name, guid), False, urgent
                     if not gated:
                         self.sending()
                     try:
@@ -917,7 +917,7 @@ class NzbStore:
                     self._append(fd, f"{key}\t{site}\t{int(now)}\ttaken\n")
                 log.warning("nzb %s: taken by Radarr/Sonarr from the site already: not downloaded again", key[:10])
                 raise NzbTaken("Radarr or Sonarr took this NZB from the site already")
-            if arr is None:
+            if arr is None and not getattr(self._tl, "urgent", False):  # somebody waiting for a picture goes on with the saved lines
                 raise NzbWait("the arrs' grabs are not read yet")
             if ent[1]:
                 log.warning("nzb %s: downloaded before, no longer kept: release unusable", key[:10])
@@ -1944,7 +1944,8 @@ class NewznabClient:
         if self.is_bad(rel):
             raise BadRelease("this release had no NZB before")
         try:
-            return self._store.fetch(rel.link, rel.guid, lambda: self._download_nzb(rel), gated=True)
+            return self._store.fetch(rel.link, rel.guid, lambda: self._download_nzb(rel), gated=True,
+                                     urgent=not getattr(self._bg, "on", False))  # not background work: a play, a repair, a restore
         except NzbWait:
             self._saw("budget")  # this NZB only: the look-ahead goes on with the other files
             raise
@@ -1969,7 +1970,10 @@ class NewznabClient:
             if raw[:2] == b"\x1f\x8b":
                 raw = _gunzip_capped(raw, NZB_MAX)
             if b"<nzb" not in raw[:2048]:
-                raise _not_nzb(raw)
+                err = _not_nzb(raw)
+                if b"<nzb" in raw or raw[:2] == b"PK":
+                    err.final = True  # an NZB that arrived behind a long comment, or zipped: the site counted it
+                raise err
         except NewznabError as e:
             self._note(rel.indexer, e)
             if isinstance(e, NotNzb):
@@ -2065,7 +2069,9 @@ def _gunzip_capped(raw: bytes, limit: int) -> bytes:
     except zlib.error:
         bad = True
     if bad:
-        raise NewznabError("bad gzip")
+        err = NewznabError("bad gzip")
+        err.final = True  # it arrived whole enough to be gzip: no second download
+        raise err
     return b"".join(out)
 
 
