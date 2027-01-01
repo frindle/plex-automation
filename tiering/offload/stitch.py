@@ -3990,8 +3990,16 @@ def audio_wait_s():
     return getattr(_audio_tl, "wait", 0.0)
 
 
+LIVE_AUDIO_NICE = 10  # while a live rebuild plans (a viewer waits): 42 of its first plan's 49 s were a sound encode at nice 19 on a busy box (5695g-88f1); work at nice 0 loses under 10 % of a core to it
+_live_plans, _live_lock = [0], threading.Lock()
+
+
+def audio_nice():
+    return LIVE_AUDIO_NICE if _live_plans[0] > 0 else 19
+
+
 def _audio_limits(pin=True):
-    os.nice(19)
+    os.nice(audio_nice())
     if pin and hasattr(os, "sched_setaffinity"):  # -threads 1 still leaves ffmpeg's demux, filter and encode threads (lab: 1.5 to 2 cores): one core
         os.sched_setaffinity(0, {max(os.sched_getaffinity(0))})
     resource.setrlimit(resource.RLIMIT_AS, (AUDIO_MEM_B, AUDIO_MEM_B))
@@ -6161,6 +6169,12 @@ def ramp_start(ivs, at):
     return next((n for n, iv in enumerate(ivs) if at is not None and iv["end_pos"] > at), 0)
 
 
+def sound_by_blocks(a, ramp) -> bool:
+    """a live rebuild's sound is made block by block with short first blocks, at any width and whether or not the viewer
+    has reached the stretch yet (a page open starts the plan first: 42 s of whole-gap sound made a viewer wait, 5695g-88f1)"""
+    return bool(ramp) or getattr(a, "at", None) is not None
+
+
 def live_ramp(a, vt):
     # a viewer waiting inside the stretch gets the short first piece at any width
     return LIVE_RAMP_S if getattr(a, "at", None) is not None and (
@@ -7310,6 +7324,10 @@ def plan(a, rep, work):
     if avistitch.is_avi(a.orig):
         return avistitch.plan(a, rep, work)
     due = []  # the steps started early whose own turn has come: their failure goes before that of any later step
+    live = getattr(a, "at", None) is not None
+    if live:
+        with _live_lock:
+            _live_plans[0] += 1
     try:
         with ThreadPoolExecutor(2) as ex:
             return _plan(a, rep, work, ex.submit, due)
@@ -7317,6 +7335,10 @@ def plan(a, rep, work):
         for f in due:
             f.result()
         raise
+    finally:
+        if live:
+            with _live_lock:
+                _live_plans[0] -= 1
 
 
 def _plan(a, rep, work, beside, due):
@@ -8055,7 +8077,7 @@ def _plan(a, rep, work, beside, due):
     # a short gap with a viewer waiting on a ramp: its plain sound and text are made as blocks too, as a long gap's are
     # (copies, frames, HE-AAC, MP3 and text of another format stay whole: bit depth, edges and reservoir differ between blocks;
     # TrueHD goes to blocks as a long gap's does, but a gap of under three probes is encoded whole)
-    fast = bool(ramp) and not long_gap and strat[vtn]["strategy"] != "copy" and sum(x["type"] == 1 for x in otr) == 1
+    fast = sound_by_blocks(a, ramp) and not long_gap and strat[vtn]["strategy"] != "copy" and sum(x["type"] == 1 for x in otr) == 1
     est_bps = 0  # bytes per second the 1 s trials of the block tracks made
     for t in otr:
         n, s = t["number"], strat[t["number"]]
@@ -8342,7 +8364,7 @@ def _plan(a, rep, work, beside, due):
     if blocks:
         cd = [secs(ivs[ch["i1"] - 1]["end_t"] - ivs[ch["i0"]]["t"]) for ch in chunks]
         aux_blocks = [(chunks[c0]["i0"], chunks[c1 - 1]["i1"], c0, c1)
-                      for c0, c1 in aux_ranges(chunks, cd, ramp_start(ivs, getattr(a, "ramp_at", None)) if ramp else None)]
+                      for c0, c1 in aux_ranges(chunks, cd, ramp_start(ivs, getattr(a, "ramp_at", None)) if sound_by_blocks(a, ramp) else None)]
         aux_of = [b for b, x in enumerate(aux_blocks) for _c in range(x[2], x[3])]
     lap("rest")
     rep["video_target"]["chunks"] = len(chunks)

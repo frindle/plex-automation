@@ -4777,3 +4777,20 @@ def test_a_stretch_that_ends_at_a_non_idr_i_gets_the_original_s_sps_and_its_forc
     assert ask(100, 100 - n)[2] is None  # the last cue's own IDR is the one
     with pytest.raises(st.JoinRefuse, match="frame_num 5"):
         ask(100, 101 - n)
+
+
+def test_a_live_rebuilds_sound_encodes_run_at_a_higher_priority_only_while_its_plan_runs(monkeypatch, tmp_path):
+    seen = []
+    monkeypatch.setattr(st, "_plan", lambda a, rep, work, beside, due: seen.append(st.audio_nice()))
+    mk = tmp_path / "o.mkv"
+    mk.write_bytes(b"")
+    A = lambda at: type("A", (), {"at": at, "orig": str(mk)})()  # noqa: E731
+    st.plan(A(5), {}, "")
+    st.plan(A(None), {}, "")
+    assert seen == [st.LIVE_AUDIO_NICE, 19] and st.audio_nice() == 19
+
+
+def test_a_live_rebuilds_sound_is_made_in_blocks_at_any_width():
+    live, whole = type("A", (), {"at": 5})(), type("A", (), {"at": None})()
+    assert st.sound_by_blocks(live, ()) and st.sound_by_blocks(live, st.LIVE_RAMP_S)
+    assert st.sound_by_blocks(whole, st.LIVE_RAMP_S) and not st.sound_by_blocks(whole, ())
