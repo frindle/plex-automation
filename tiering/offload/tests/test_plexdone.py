@@ -74,3 +74,10 @@ def test_a_file_goes_once_plex_has_checked_files_that_came_later(tmp_path):
     skipped, recent = _row("skipped", came=now - 10 * 86400), _row("recent", came=now - 2 * 86400)
     late = _row("late", came=now - 1 * 86400)
     assert gate.ready([skipped, recent, late], now) == [skipped, late]  # Plex passed the first; the second is within the margin
+
+
+def test_a_file_with_errors_is_not_passed_over(tmp_path):
+    _backup(tmp_path, [("/plex/late.mkv", 5, VOICES + "," + CREDITS), ("/plex/e.mkv", 5, '"pv:vadErrorCount":"2"')])
+    gate, now = plexdone.PlexDone(str(tmp_path)), time.time()
+    e, clean, late = _row("e", came=now - 10 * 86400), _row("clean", came=now - 10 * 86400), _row("late", came=now - 86400)
+    assert gate.ready([e, clean, late], now) == [clean, late]  # Plex still retries e: the 60 days apply

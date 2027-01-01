@@ -16,6 +16,7 @@ GIVE_UP = 4  # errors per check after which Plex stops trying ("has failed too m
 STALE = 10 * DAY  # Plex writes a backup every 3 days; an older one says nothing about new files
 _VOICES = re.compile(r"voiceActivityDetectionVersion|vadErrorCount\W+([0-9]+)")  # a check is finished when it ran
 _CREDITS = re.compile(r"pv:credits\b|creditsDetectionErrorCount\W+([0-9]+)")  # or failed GIVE_UP times
+_ERRORS = re.compile(r"(vad|creditsDetection)ErrorCount\W+[1-9]")  # Plex may still retry these
 _SQL = "SELECT file, size, extra_data FROM media_parts WHERE deleted_at IS NULL AND extra_data IS NOT NULL"
 
 
@@ -25,7 +26,7 @@ def _finished(rx, x) -> bool:
 
 class PlexDone:
     def __init__(self, folder):
-        self.folder, self.key, self.done, self.said = folder, None, frozenset(), ""
+        self.folder, self.key, self.done, self.tried, self.said = folder, None, frozenset(), frozenset(), ""
 
     def _load(self, now) -> bool:
         path = max(glob.glob(os.path.join(glob.escape(self.folder), "com.plexapp.plugins.library.db-20??-??-??")), default=None)
@@ -35,7 +36,9 @@ class PlexDone:
         if key != self.key:
             db = sqlite3.connect(f"file:{quote(path)}?mode=ro&immutable=1", uri=True)
             try:
-                self.done = frozenset((os.path.basename(f), n) for f, n, x in db.execute(_SQL)
+                rows = [(os.path.basename(f), n, x) for f, n, x in db.execute(_SQL)]
+                self.tried = frozenset((f, n) for f, n, x in rows if _ERRORS.search(x))
+                self.done = frozenset((f, n) for f, n, x in rows
                                       if _finished(_VOICES, x) and _finished(_CREDITS, x))
             finally:
                 db.close()
@@ -54,7 +57,7 @@ class PlexDone:
         came = lambda r: float(r.get("imported_ts") or r.get("created_ts") or 0)  # noqa: E731
         latest = max((came(r) for r in rows if r["state"] == "whole" and key(r) in self.done), default=0.0)
         out = [r for r in rows if not usable or r["state"] != "whole" or key(r) in self.done
-               or now - came(r) >= WAIT or came(r) <= latest - SKIPPED]  # Plex got to newer files and left this one
+               or now - came(r) >= WAIT or (came(r) <= latest - SKIPPED and key(r) not in self.tried)]  # Plex got to newer files and left this one
         said = f"files held until Plex has checked them or given up ({GIVE_UP} errors): {len(rows) - len(out)}" if usable else \
             f"no usable Plex database backup ({why}): files are offloaded without asking whether Plex has checked them"
         if said != self.said:
