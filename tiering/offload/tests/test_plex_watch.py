@@ -159,7 +159,13 @@ def test_read_tierfs_events(tmp_path):
 
 
 def test_get_only():
+    """Reads only, except detect(): exactly one PUT, and only for /library/metadata/<digits>/<a check>."""
+    import inspect
     src = open(plex_watch.__file__).read()
+    own = inspect.getsource(plex_watch.detect)
+    assert src.count(own) == 1 and own.count("PUT") == 2 and own.count("method=") == 1 and own.count('method="PUT"') == 1
+    assert not re.search(r"\b(POST|DELETE|PATCH)\b", own)
+    src = src.replace(own, "")
     assert not re.search(r"method\s*=", src)
     assert not re.search(r"\bdata\s*=", src)
     for verb in ("POST", "PUT", "DELETE", "PATCH"):
@@ -183,3 +189,18 @@ def test_page_key_counts_client_play_screens_only():
     assert plex_watch.page_key(req.replace("45733?", "45733/children?")) is None
     assert plex_watch.page_key("Completed: [10.0.0.5:51000] 200 GET /library/metadata/45733?x=1 (11 live) 14ms") is None
     assert plex_watch.page_key(None) is None
+
+
+def test_detect_refuses_everything_but_a_check_of_a_numbered_item(monkeypatch):
+    monkeypatch.setenv("PLEX_URL", "http://plex.invalid")
+    monkeypatch.setenv("PLEX_TOKEN", "t")
+    seen = []
+    monkeypatch.setattr(plex_watch.urllib.request, "urlopen",
+                        lambda req, timeout=None: seen.append((req.get_method(), req.full_url.split("invalid")[1])) or __import__("io").BytesIO(b""))
+    plex_watch.detect("123", ["credits", "voiceActivity"])
+    assert seen == [("PUT", "/library/metadata/123/credits?force=1&manual=1"),
+                    ("PUT", "/library/metadata/123/voiceActivity?force=1&manual=1")]
+    for rk, kinds in (("12/../x", ["credits"]), ("12a", ["credits"]), ("1", ["refresh"]), ("1", ["../credits"])):
+        with pytest.raises(plex_watch.PlexError):
+            plex_watch.detect(rk, kinds)
+    assert len(seen) == 2

@@ -4506,14 +4506,25 @@ class Runner:
         except Exception as e:  # noqa: BLE001  # a watcher must never stop the pass
             log.warning("format watch failed: %s", type(e).__name__)
 
-    def _plex_scan(self, db, rows, now):
-        """plexscan.step: one forced credits/voice request per pass for a whole file whose Plex checks are open."""
+    def _plex_scan(self, db, rows, now, path_rks, by_rk_item):
+        """plexscan.step: one forced credits/voice request at a time for a whole file whose Plex checks are open. Not
+        while anybody watches, a mover runs or an offload is running; not for the never sections or an item with a
+        second copy that is offloaded (it would collect the errors)."""
         if not self.plexdone or not self.cfg.apply:
             return
+        state = {r["lib_path"]: r["state"] for r in rows}
+        never = {s.lower() for s in self.cfg.hot.never_sections}
+
+        def skip(r, rk):
+            it = by_rk_item.get(rk) or {}
+            return str(it.get("section") or "").strip().lower() in never or any(
+                state.get(f, "whole") != "whole" for f in it.get("files") or [] if f != r["lib_path"])
         try:
             from . import plexscan
-            plexscan.step(db, rows, self.plexdone, now, lambda: not plex_watch.sessions(), plex_watch.WatchState.rating_key_of,
-                          plex_watch.detect, plex_watch.has_intro)
+            plexscan.step(db, rows, self.plexdone, now,
+                          lambda: not (plex_watch.sessions() or ops.mover_running() or self.demote_running),
+                          lambda p: (sorted(path_rks.get(p) or [], key=lambda k: (len(k), k)) or [None])[0],
+                          plex_watch.detect, plex_watch.has_intro, skip)
         except Exception as e:  # noqa: BLE001
             log.warning("plex scan step failed (%s)", type(e).__name__)
 
@@ -5716,7 +5727,6 @@ class Runner:
         rows = st.list_files(db)
         self._sync_markers(db, rows)
         self._cue_gap_backfill(rows)
-        self._plex_scan(db, rows, now)
 
         path_rks = {}
         by_rk_item = {}
@@ -5728,6 +5738,7 @@ class Runner:
                 if str(it["ratingKey"]) not in lst:
                     lst.append(str(it["ratingKey"]))
             path_ms.update(it.get("durations") or {})
+        self._plex_scan(db, rows, now, path_rks, by_rk_item)
         self.durations = {r["id"]: path_ms[r["lib_path"]] for r in rows
                           if path_ms.get(r.get("lib_path"))}
         rows_by_rk: dict = {}
