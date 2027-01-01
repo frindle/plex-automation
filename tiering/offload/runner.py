@@ -5739,7 +5739,17 @@ class Runner:
                 sec = str((it or {}).get("section") or "").strip().lower()
                 if it is not None and sec not in never:
                     whole_rks.add(rk)
-        acts = hotset.plan_actions(desired, offloaded_rks, whole_rks, now)
+        # half a year of keeping is for what is whole; an offloaded file is fetched back only for a play (or a session,
+        # or a next episode of one) from this version on: the plays before it were judged at 60 days
+        since = self._kv_get(db, "watch_ahead_since", None)
+        if since is None:
+            since = now
+            self._kv_set(db, "watch_ahead_since", now)
+        idle = cfg.hot.idle_days * DAY
+        old = {rk for rk in offloaded_rks if rk in desired
+               and desired[rk][0].split(":")[0] in ("played", "season", "next-eps", "next-season")
+               and desired[rk][1] - idle < since}
+        acts = hotset.plan_actions(desired, set(offloaded_rks) - old, whole_rks, now)
 
         # ---- promotes
         order = self._order_promotes([a for a in acts if a.kind == "promote"],

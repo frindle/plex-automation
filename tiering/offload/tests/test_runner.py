@@ -2320,3 +2320,14 @@ def test_request_keeps_the_read_cap(tmp_path, monkeypatch):
     _request(w, tmp_path, monkeypatch, ["a"])
     w.run()
     assert w.ops("demote") == []
+
+
+def test_a_play_from_before_this_version_does_not_fetch_an_offloaded_file_back(tmp_path, monkeypatch):
+    w = World(tmp_path, monkeypatch)
+    w.row("m1", 1, w.movie(1), "offloaded")
+    w.plays = [{"ratingKey": "1", "viewedAt": NIGHT - 100 * 86400}]  # inside 182 days, outside the old 60
+    w.run()
+    assert w.ops("promote") == []  # the first pass sets the start; an old play keeps only what is whole
+    w.plays = [{"ratingKey": "1", "viewedAt": NIGHT + 60}]
+    w.run()
+    assert w.ops("promote") == ["m1"]
