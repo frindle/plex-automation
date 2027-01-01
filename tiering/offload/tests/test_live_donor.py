@@ -250,8 +250,11 @@ def test_a_4k_scope_donor_is_fitted_and_its_framing_proved(tools):
     tools["grey"].update(o=frames(1, t0=596.5), r=frames(1, t0=598.0, gain=0.8, lift=12))
     rep = {}
     f = st.donor_fit("o", "r", 600.0, 1.5, (1920, 1080), OURS, {"width": 3840, "height": 2160}, rep)
-    assert f == {"pre_vf": "crop=3840:1600:0:280", "fit": (1920, 800), "post_vf": "pad=1920:1080:0:140:black"}
+    assert f == {}  # the same bars in the same frame: the whole frame, so a scene behind the gap without bars keeps its edges
     assert rep["donor"]["framing"] < 0.05 and tools["filters"] == [("cropdetect",)]
+    tools["areas"].update(r=(3840, 1600, 0, 0))
+    f = st.donor_fit("o", "r", 600.0, 1.5, (1920, 1080), OURS, {"width": 3840, "height": 1600}, {})
+    assert f == {"fit": (1920, 800), "post_vf": "pad=1920:1080:0:140:black"}
 
 
 def test_a_donor_of_our_size_is_fitted_when_only_ours_is_cropped_by_its_container(tools):
@@ -606,3 +609,26 @@ def test_a_donor_needs_only_our_english_sound(tmp_path, monkeypatch):
     assert w.sub.same_cut(own, eng, w.deps, donor=True) is None
     pt = facts(audio=["por"], audio_tracks=[tr("por")])
     assert "another language" in w.sub.same_cut(own, pt, w.deps, donor=True)
+
+
+DARK = (3200, 1606, 320, 234)  # all a dark or narrow scene before the gap showed of our 3840x2074 picture
+
+
+@pytest.mark.parametrize("donor, seen, pre, post", (
+    ((1920, 1036), (1600, 802, 160, 118), None, None),                                     # the same frame, smaller: all of it
+    ((1920, 1080), (1600, 802, 160, 140), None, "pad"),                                    # bars of its own above and below
+    ((1600, 802), (1600, 802, 0, 0), None, "pad=3840:2074:320:234:black"),                 # nothing outside to show: as before
+))
+def test_a_dark_or_narrow_scene_before_the_gap_does_not_black_out_the_edges_behind_it(tools, donor, seen, pre, post):
+    tools["areas"].update(o=DARK, r=seen)
+    tools["grey"].update(o=frames(1, t0=596.5), r=frames(1, t0=598.0))
+    rep = {}
+    vf = st.donor_fit("o", "r", 600.0, 1.5, (3840, 2074), OURS, {"width": donor[0], "height": donor[1]}, rep)
+    (bw, bh, bx, by), (aw, ah, ax, ay) = rep["donor"]["area"]
+    if donor == (1600, 802):
+        assert post in vf["post_vf"]
+        return
+    assert (aw, ax) == (3840, 0) and ah >= 2068 and (bw, bx) == (1920, 0) and bh >= 1030
+    assert abs((by + bh / 2) / 1.0 - donor[1] / 2) <= 4 and abs(bh / bw - ah / aw) < 0.003
+    if donor == (1920, 1036):
+        assert not vf.get("pre_vf") and not vf.get("post_vf")

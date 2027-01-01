@@ -1759,6 +1759,26 @@ def cut_to(oa, o_sar, ra, r_sar):
     return (bw, nh, bx, (by + (bh - nh) // 2) // 2 * 2)
 
 
+def open_out(osz, oa, rsz, ra, o_sar=1.0, r_sar=1.0):
+    """(oa, ra) grown alike as far as both frames reach. They were measured in the seconds before the gap: padded to what
+    a dark or a 4:3 scene showed there, every wider scene behind it had black sides (f4 on 100: 0.80 against the
+    original, its middle 0.99). Real bars lie at the same place in both frames and stay black."""
+    (ow, oh), (rw, rh), (aw, ah, ax, ay), (bw, bh, bx, by) = osz, rsz, oa, ra
+    if (abs((rw * r_sar / rh) / (ow * o_sar / oh) - 1) <= 0.003 and abs(bw * ow / (aw * rw) - 1) <= DONOR_ASPECT_TOL
+            and abs(bx / rw - ax / ow) <= DONOR_ASPECT_TOL and abs(by / rh - ay / oh) <= DONOR_ASPECT_TOL):
+        return (ow, oh, 0, 0), (rw, rh, 0, 0)
+
+    def axis(o, a, x, r, b, y):
+        k = b / a  # donor pixels to one of ours
+        lo, hi = min(x * k, y), min((o - x - a) * k, r - y - b)
+        if lo + hi < 8:
+            return a, x, b, y
+        even = lambda lo_, hi_: (math.floor((hi_ - math.ceil(lo_ / 2) * 2) / 2) * 2, math.ceil(lo_ / 2) * 2)  # noqa: E731
+        return *even(x - lo / k, x + a + hi / k), *even(y - lo, y + b + hi)
+    (aw, ax, bw, bx), (ah, ay, bh, by) = axis(ow, aw, ax, rw, bw, bx), axis(oh, ah, ay, rh, bh, by)
+    return (aw, ah, ax, ay), (bw, bh, bx, by)
+
+
 def tonemap_vf(rv, pix_fmt):
     """HDR (PQ or HLG) to SDR BT.709 limited range in `pix_fmt`, hable, from the replacement's own tags"""
     rng = {"pc": "full", "jpeg": "full"}.get(rv.get("color_range"), "limited")
@@ -1923,6 +1943,8 @@ def donor_fit(src, repl, cA, voff, osz, ovs, rv, rep, vo=0, vr=0):
         if bcost is not None and bcost <= DONOR_FRAME_MAX:
             oa, ra, cost, boxed = ob, ra0, bcost, True
     laps["fit_proof"] = round(time.monotonic() - began - laps["fit_area"], 1)
+    if ra == ra0 and not boxed:  # framed alike
+        oa, ra = open_out(osz, oa, rsz, ra, _sar(ovs), _sar(rv))
     out = donor_vf(osz, oa, rsz, ra, _sar(ovs), _sar(rv), tone)
     rep["donor"] = {"size": list(rsz), "ours": list(osz), "area": [list(ra), list(oa)], "tonemap": r_trc if tone else None,
                     "framing": None if cost is None else round(cost, 3), "boxed": boxed, "filters": out}
