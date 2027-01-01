@@ -93,6 +93,20 @@ def test_want_inside_the_next_64mib_keeps_the_cursor(big):
     assert offs[:4] == [HEAD + i * CS for i in (10, 11, 12, 13)]  # sequential, never skipped ahead
 
 
+def test_the_guess_at_the_start_of_the_middle_does_not_pin_the_cursor(big):
+    # tierfs asks for the start of the middle as a file is opened; the first read's own want counts, however near
+    spy = Spy(big)
+    seq = iter([HEAD, HEAD + 7 * CS])
+    last = [None]
+
+    def want():
+        last[0] = next(seq, last[0])
+        return last[0]
+
+    big.promote(spy, want=want)
+    assert [o for o, _ in spy.calls][:4] == [HEAD + i * CS for i in (0, 7, 8, 9)]
+
+
 def _by_count(spy, steps):
     """want() that answers by how many chunks the spy has fetched: steps is
     [(fetched_below, want), ...] and the last want holds after that."""

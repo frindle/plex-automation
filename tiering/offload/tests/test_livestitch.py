@@ -1515,12 +1515,14 @@ def test_the_chunk_of_the_late_patches_is_released_after_the_patches(stub, monke
     assert _avail(stub.fpath, late) and open(stub.path, "rb").read()[late + 5] == 0x77
 
 
-def test_a_cue_patch_in_the_local_tail_holds_the_stretch_end_until_it_is_written(stub, monkeypatch):
+@pytest.mark.parametrize("waits", [None, 4])  # 4: the download waited for the first piece of the stretch, as it does
+def test_a_cue_patch_in_the_local_tail_holds_the_stretch_end_until_it_is_written(stub, monkeypatch, waits):
     # 2178: a download right behind the rebuild read the tail's cues before their patch (the tail is
     # never held), so its copy differed from the file. The stretch's last chunk now waits for the patch.
     at = SIZE - 100  # in the local tail
     ref = {"pos": 5 * KIB, "pos_at": at, "pos_len": 1, "rel_at": None, "rel_len": 0}
     monkeypatch.setattr(sx, "end_patches", lambda S, index: ([], [(at, 0x77)], {"ok": 1}))
+    monkeypatch.setattr(sx, "chunk_span", lambda S, c: S.chunks[c])
 
     def plan(a, rep, work):
         S = _plan(a, rep, work)
@@ -1535,7 +1537,7 @@ def test_a_cue_patch_in_the_local_tail_holds_the_stretch_end_until_it_is_written
     monkeypatch.setattr(sx, "write_patches", spy)
     r = ls.Rescue(stub.row, stub.path, stub.fpath, KIB, 14,
                   lambda remote=None, skip=(): (BytesReader(os.urandom(SIZE)), remote or "/r/other.mkv"),
-                  encoder=("libx264", "veryfast"), plan=plan, build=_build)
+                  encoder=("libx264", "veryfast"), plan=plan, build=_build, want=waits and (lambda: _off(waits)))
     try:
         assert r.take(4)  # the stretch [5, 7) x 4 KiB: chunks 4 and 5
         r.seen(set(range(14)) - {4})
@@ -1544,6 +1546,99 @@ def test_a_cue_patch_in_the_local_tail_holds_the_stretch_end_until_it_is_written
         r.close()
     assert seen == [False]
     assert _avail(stub.fpath, _off(5)) and open(stub.path, "rb").read()[at] == 0x77
+
+
+def test_a_viewer_who_came_in_behind_the_start_passes_the_end_before_the_pieces_behind_them_are_built(stub, monkeypatch):
+    # 12-31 f3e: the picture stopped 31 s at B, for eight pieces the viewer had never been near
+    at, B = SIZE - 100, 7 * KIB  # a cue in the local tail; the picture at B lies in chunk 6
+    ref = {"pos": 5 * KIB, "pos_at": at, "pos_len": 1, "rel_at": None, "rel_len": 0}
+    monkeypatch.setattr(sx, "end_patches", lambda S, index: (sx.b_patches(S), [(at, stub.data[at] ^ 1)], {"ok": 1}))
+    built, go = [], threading.Event()
+
+    def plan(a, rep, work):
+        S = _plan(a, rep, work)
+        S.copy_video, S.bpatch, S.nxt, S.after_v = False, [(3, 0x55)], (B, B + 64), [(0, stub.data[B:B + 16])]
+        S.orig = SimpleNamespace(cues_crc=None, cue_refs=[ref], seg=0, _read=lambda pos, n: stub.data[pos:pos + n])
+        return S
+
+    def build(S, c):
+        built.append(c)
+        if c == 0:
+            go.wait(10)
+        return _build(S, c)
+    monkeypatch.setattr(sx, "chunk_span", lambda S, c: S.chunks[c])
+    r = ls.Rescue(stub.row, stub.path, stub.fpath, KIB, 14,
+                  lambda remote=None, skip=(): (BytesReader(os.urandom(SIZE)), remote or "/r/other.mkv"),
+                  encoder=("libx264", "veryfast"), plan=plan, build=build, want=lambda: _off(5))
+    with open(stub.fpath, "w") as f:
+        f.write(f"{_off(6)}\n")  # the fill listed the chunk after the stretch
+    try:
+        assert r.take(4)  # [5, 7) x 4 KiB: chunks 4 and 5; the viewer waits in chunk 5, the second piece
+        r.seen(set(range(14)) - {4})
+        t = time.monotonic() + 10
+        while built != [1, 0] and time.monotonic() < t:
+            time.sleep(0.01)
+        assert built == [1, 0]
+        assert _avail(stub.fpath, _off(5)) and _avail(stub.fpath, _off(6))  # through B and on, while piece 0 is built
+        data = open(stub.path, "rb").read()
+        assert data[B + 3] == 0x55 and data[at] == stub.data[at] and not _avail(stub.fpath, _off(4))
+        go.set()
+        _wait(r)
+    finally:
+        go.set()
+        r.close()
+    assert open(stub.path, "rb").read()[at] == stub.data[at] ^ 1 and _avail(stub.fpath, _off(4))
+
+
+def test_a_retry_holds_the_picture_at_the_end_again_before_its_original_bytes_go_back(stub, monkeypatch):
+    # the piece before B is built and read, the one behind the viewer fails: B's chunk was let go with its patch
+    monkeypatch.setattr(ls, "RETRY_PAUSES", (0.01, 0.01))
+    B, orig = 7 * KIB, open(stub.path, "rb").read()[7 * KIB + 3]
+    built, go, back, late = [], threading.Event(), [], []
+    write = sx.write_patches
+
+    def write_patches(path, patches):
+        if (B + 3, orig) in [tuple(x) for x in patches]:
+            back.append(_avail(stub.fpath, _off(6)))
+        return write(path, patches)
+    monkeypatch.setattr(sx, "write_patches", write_patches)
+    monkeypatch.setattr(sx, "end_patches", lambda S, index: (sx.b_patches(S), [], {"ok": 1}))
+    monkeypatch.setattr(sx, "chunk_span", lambda S, c: S.chunks[c])
+
+    def plan(a, rep, work):
+        S = _plan(a, rep, work)
+        S.copy_video, S.bpatch, S.nxt, S.after_v = False, [(3, orig ^ 1)], (B, B + 64), [(0, stub.data[B:B + 16])]
+        S.orig = SimpleNamespace(cues_crc=None, cue_refs=[], seg=0, _read=lambda pos, n: stub.data[pos:pos + n])
+        return S
+
+    def build(S, c):
+        built.append(c)
+        if built == [1, 0]:
+            late.append(json.load(open(os.path.join(ls.work_dir(stub.path, ID), ls.STATE)))["jobs"][0]["late"])
+            raise OSError("a read of the release failed")  # no encode fault, which would be tried again in place
+        if c == 0:
+            go.wait(10)
+        return _build(S, c)
+    r = ls.Rescue(stub.row, stub.path, stub.fpath, KIB, 14,
+                  lambda remote=None, skip=(): (BytesReader(os.urandom(SIZE)), remote or "/r/other.mkv"),
+                  encoder=("libx264", "veryfast"), plan=plan, build=build, want=lambda: _off(5))
+    with open(stub.fpath, "w") as f:
+        f.write(f"{_off(6)}\n")
+    try:
+        assert r.take(4)
+        r.seen(set(range(14)) - {4})
+        t = time.monotonic() + 10
+        while built != [1, 0, 0] and time.monotonic() < t:
+            time.sleep(0.01)
+        assert built == [1, 0, 0] and back == [False]  # held when the bytes went back
+        assert late == [[6]]  # and a restart in the middle finds it in the record, to hold it before its own undo
+        assert open(stub.path, "rb").read()[B + 3] == orig ^ 1 and _avail(stub.fpath, _off(6))  # patched, so open again
+        go.set()
+        _wait(r)
+    finally:
+        go.set()
+        r.close()
+    assert open(stub.path, "rb").read()[B + 3] == orig ^ 1 and _avail(stub.fpath, _off(6)) and _avail(stub.fpath, _off(4))
 
 
 def test_a_restart_holds_the_chunks_of_a_stretch_still_to_rebuild_and_opens_stale_holds(stub):
@@ -2378,6 +2473,36 @@ def test_a_gone_release_does_not_wait_for_its_run_search(monkeypatch):
         t0 = time.monotonic()
         out = ops._search(rd, ["/r/a"], 10, rd.n, set(), 0, rd.n * KIB, KIB, rd.digests, {})
         assert out == (True, set()) and time.monotonic() - t0 < 2
+    finally:
+        rd.go.set()
+
+
+def test_what_the_fill_and_the_probe_read_wrong_meanwhile_is_taken_with_the_run(monkeypatch):
+    # 12-31 f3e: all eight lost chunks were known, two were taken, and a second search read the other six again
+    monkeypatch.setattr(ops, "RUN_S", 0.3)
+    rd, seen = RunReader(40, range(10, 18), hang=set(range(12, 40))), {}
+
+    def probe(reader, paths, picks, start, end, chunk_size, digests, tick, told):
+        time.sleep(0.6)  # the run's time is up, its reads from 12 on are still out
+        seen.update({12: "wrong", 13: "wrong", 19: "wrong"})  # the fill's
+        told.update({14: "wrong", 15: "wrong", 16: "wrong", 17: "wrong", 18: "right"})
+        return False
+    monkeypatch.setattr(ops, "_probe_gone", probe)
+    try:
+        assert ops._search(rd, ["/r/a"], 10, rd.n, set(range(10)), 0, rd.n * KIB, KIB, rd.digests, seen) == (False, set(range(11, 18)))
+    finally:
+        rd.go.set()
+
+
+def test_the_run_search_does_not_wait_for_a_read_the_fill_has_answered(monkeypatch):
+    monkeypatch.setattr(ops, "RUN_S", 4.0)
+    rd, seen = RunReader(14, range(10, 13), hang={11, 12}), {}
+    monkeypatch.setattr(ops, "_probe_gone", lambda *a, **kw: False)
+    threading.Timer(0.2, lambda: seen.update({11: "wrong", 12: "wrong"})).start()
+    try:
+        t0 = time.monotonic()
+        assert ops._search(rd, ["/r/a"], 10, rd.n, set(range(10)), 0, rd.n * KIB, KIB, rd.digests, seen) == (False, {11, 12})
+        assert time.monotonic() - t0 < 3
     finally:
         rd.go.set()
 

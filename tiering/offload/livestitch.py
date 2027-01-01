@@ -1718,21 +1718,26 @@ class Rescue:
         return out
 
     def _void_after(self, S, job, remote) -> None:
-        """The original's sound frames after B that the encoded sound replaces become Voids before the first
-        piece, not with the last patches: those chunks would be held from a viewer there for the whole build."""
-        voids = sx.drop_voids(S, head=False)
+        """The patches after B that need no built piece (the sound frames the encoded sound replaces become Voids, the
+        picture at B) are written before the first piece, not with the last patches: those chunks would be held from
+        a viewer there for the whole build."""
+        voids = sx.drop_voids(S, head=False) + (sx.b_patches(S) if hasattr(S, "bpatch") else [])
         if not voids:
             return
         self._own(job, voids)
         self._wait_local(job, {k for p, _b in voids for k in self._middle_chunks(p, p + 1)})
         undo = self._bytes_at(sorted(p for p, _b in voids))
         with self._writing():
+            S.aud_drop, S.bpatch, S.drop_lead, S.xpatch = {}, [], [], ()  # end_patches and _late leave them alone
             with self._cv:
                 job["undo"], job["seq"] = undo, 1 + max(x["seq"] for x in self._jobs)
+                job["early"] = job["late"] - self._late(S, job)  # their patches stand until _again_state
+                free = job["early"] - job["chunks"] - {k for x in self._jobs if x is not job and x["state"] != "applied"
+                                                       for k in x["chunks"] | x["late"]}
             self._save(remote)
             sx.write_patches(self.stub, voids)
             _fsync_path(self.stub)
-        S.aud_drop = {}  # end_patches leaves them alone
+            self._open(free)
 
     def _late(self, S, job) -> set:
         """the chunks the patches after the last piece land in: the picture at B and the cues (and
@@ -1761,7 +1766,8 @@ class Rescue:
             # chunk instead, so a reader going forward (a download) passes B only once the tail's
             # patches (the cues of most files) are written
             b = min(job["B"], self.local_tail)  # a B widened into the tail: the last chunk before it
-            out |= self._middle_chunks(b - 1, b)
+            job["stand"] = self._middle_chunks(b - 1, b) - out  # held for that alone (_list)
+            out |= job["stand"]
         return out
 
     def _edges(self, job, undo) -> list:
@@ -1807,8 +1813,15 @@ class Rescue:
     def _list(self, job, written, final=False):
         """list the chunks of the stretch whose bytes in it are all written (the rest of a chunk at the
         edge is original or a local seam), and let readers have them: a chunk of the late patches only
-        once they are written (`final`). Caller holds _wlock; the lines are on disk when it returns."""
+        once they are written (`final`). The one held in place of the tail's patches goes to a viewer who came in
+        behind A as soon as all from there to B is built: nobody who read from A on is there yet, and the pieces
+        behind the viewer are built last (12-31: 31 s at B for them). Caller holds _wlock; the lines are on disk when
+        it returns."""
         spans = _merged(written)
+        at = job.get("at")
+        passed = job.get("early", set())
+        if at is not None and _covered(spans, at, job["B"]) and not _covered(spans, job["A"], job["B"]):
+            passed = passed | job.get("stand", set())  # all built: the patches are next, and a download that read from A on may be at B
         lines, opened, fin = [], set(), set()
         with self._cv:
             others = {k for x in self._jobs if x is not job and x["state"] != "applied"
@@ -1822,7 +1835,7 @@ class Rescue:
                 lo = self.start + k * self.cs
                 hi = min(lo + self.cs, self.end)
                 lo, hi = max(lo, job["A"]), min(hi, job["B"])
-                if not final and (k in job["late"] or not _covered(spans, lo, hi)):
+                if not final and (k in job["late"] and k not in passed or not _covered(spans, lo, hi)):
                     continue
                 if new:
                     lines.append(str(self._foff(k)))
@@ -1990,8 +2003,10 @@ class Rescue:
                 job["state"] = "wait"
             job.pop("fit_pre", None)  # a retry fits afresh: a torn read must not be thrown again
             undo, job["undo"], job["seq"] = job["undo"], [], 0
+            job.pop("early", None)
         if undo:
             with self._writing():
+                self._hold(job["late"])  # first: a viewer in the pieces that stay must not pass B on these bytes
                 sx.write_patches(self.stub, [(p, b) for p, b in undo])
                 _fsync_path(self.stub)
                 self._save(self._src[1] if self._src else self._src_remote)
