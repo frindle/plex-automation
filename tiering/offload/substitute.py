@@ -72,6 +72,7 @@ log = logging.getLogger(__name__)
 # of tens of KB (digital silence in LPCM audio), so the threshold is well above that and below
 # half of the smallest article: an article cut by a chunk boundary leaves one side of >= 192 KB.
 ZERO_RUN = 128 * 1024
+SEAMS_MAX = 512 * ops.MIB  # most to fetch for cue-aligned ends: seconds of film, not the minutes behind an index that stops early
 SEARCH_COOLDOWN_S = 6 * 3600.0  # a row whose live search found nothing is not searched again sooner
 # replacements whose articles are gone that are tried for a file that is still whole; each costs one of the day's NZB
 # grabs. 7 days on the server: 947 grabs less for 8 of 291 replacements (homelab-dr 5469zzzn)
@@ -981,6 +982,58 @@ def _hash_region(path, off, n):
     return h.hexdigest()
 
 
+def fetch_seams(reader, remote, stub, size, head_len, tail_len) -> dict:
+    """The bytes from the local head to the next video cue and from the last cue to the local tail, fetched into a stub
+    that has only head and tail: an offload leaves them on disk (ops.seam_cut), because a lost stretch is rebuilt from
+    one cue to another. {}: the file has no such cut, and its whole middle stays as it is."""
+    cut = ops.seam_cut(stub, size, head_len, tail_len)
+    parts = [(head_len, cut[0] - head_len), (cut[1], size - tail_len - cut[1])] if cut else []
+    if not cut or sum(n for _off, n in parts) > SEAMS_MAX:
+        return {}
+    fd = os.open(stub, os.O_WRONLY)
+    try:
+        sums = [_write_region(reader, remote, fd, off, n, "bytes beside a video cue") for off, n in parts]
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    if [_hash_region(stub, off, n) for off, n in parts] != sums:
+        raise ops.OpsError("the stub on disk does not match what was written")
+    return {"punch_lo": cut[0], "punch_hi": cut[1], "seams_b3": ops.seams_b3(stub, size, head_len, tail_len, *cut)}
+
+
+def add_seams(db, id, reader, manifest_dir) -> ops.Result:
+    """fetch_seams for an offloaded row that came in without them. The stub has a hole there, tierfs reads the middle of
+    a row at rest from the remote, and the row changes last: a crash or a reader on the way finds the row as it was."""
+    from . import livestitch
+
+    def no(why):
+        return ops.Result(False, row and row["state"], 7, why)
+    with ops._id_lock(db, id) as mine:
+        row = st.get(db, id)
+        if not mine or row is None or row["state"] != "offloaded" or row.get("punch_lo") is not None:
+            return no("the row is busy, or needs none")
+        stub, size, ends = row["stub_path"], row["size"], (row["head_len"], row["tail_len"])
+        if os.path.exists(ops.fill_path(manifest_dir, id)) or livestitch.load_state(stub, id):
+            return no("a promote or a live rebuild left its state")  # its middle is partly on disk, maybe rebuilt
+        try:
+            s = os.lstat(stub)
+            if not stat.S_ISREG(s.st_mode) or (s.st_nlink, s.st_size) != (1, size):
+                return no("the stub is not the one that was made")
+            try:
+                facts = fetch_seams(reader, row["remote_path"], stub, size, *ends)
+            finally:
+                os.utime(stub, ns=(s.st_atime_ns, row["mtime_ns"] or s.st_mtime_ns))
+        except Exception as e:  # noqa: BLE001  # remote faults, missing segments, disk faults: the row plays as before
+            return no(f"not fetched ({type(e).__name__}: {e})")
+        if not facts:
+            return no("no cue-aligned cut")
+        if not st.update_if(db, id, "offloaded", **facts):
+            return no("the row moved on")
+        n = size - sum(ends) - (facts["punch_hi"] - facts["punch_lo"])
+        st.log_event(db, id, "seams_added", {"bytes": n})
+        return ops.Result(True, "offloaded", 7, f"{n / 1e6:.0f} MB beside the video cues are on disk now")
+
+
 def build(db, row, pick, d: Deps, *, apply=True) -> ops.Result:
     """Import the chosen release and make it the row's file. Holds the old id's lock."""
     id = row["id"]
@@ -1181,7 +1234,6 @@ def _build(db, id, pick, d: Deps, born=None, nohash=False) -> ops.Result:
             head_b3 = _write_region(d.reader, remote, fd, 0, lay.head_len, "head")
             tail_b3 = _write_region(d.reader, remote, fd, size - lay.tail_len, lay.tail_len, "tail")
             os.fsync(fd)
-            sst = os.fstat(fd)
         finally:
             os.close(fd)
         # the stub on disk, not the buffers, is what viewers are served: read it back
@@ -1208,6 +1260,8 @@ def _build(db, id, pick, d: Deps, born=None, nohash=False) -> ops.Result:
         if episode:
             from . import classgate
             why = classgate.file_why(stub) or _same_sound(row, lib if local else old_stub, stub, mine, new, d)
+        seams = {} if why else fetch_seams(d.reader, remote, stub, size, lay.head_len, lay.tail_len)
+        sst = os.stat(stub)
     except Exception as e:  # noqa: BLE001  # remote faults, missing segments, disk faults
         _rollback_prepared(db, rec, d)
         if isinstance(e, _Stopping):
@@ -1241,7 +1295,7 @@ def _build(db, id, pick, d: Deps, born=None, nohash=False) -> ops.Result:
                    "tail_len": lay.tail_len, "head_b3": manifest["head_b3"],
                    "tail_b3": manifest["tail_b3"], "dev": sst.st_dev, "ino": sst.st_ino,
                    "nzb_path": nzb_path, "release_name": title, "state": "offloaded", "step": 0,
-                   **keep, **keep2})
+                   **keep, **keep2, **seams})
     if d.tierfs_mount and not ops._wait_for(lambda: ops._mount_serves(target, size), d.mount_wait):
         _rollback_prepared(db, rec, d)
         return fail("tierfs did not serve the new entry in time")

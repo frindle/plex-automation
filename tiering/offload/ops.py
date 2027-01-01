@@ -3571,8 +3571,10 @@ def _list_seam_chunks(stub, write, row, start, end, chunk_size, digests, done) -
     """Chunks wholly inside a local seam (outside punch_range) were never punched: the stub's bytes
     are the chunk. Listed from the stub, not fetched, so a copy that lost them cannot fail the file
     (no rebuild can take a chunk with no punched bytes). Bytes that differ (a stretch's patch) are
-    fetched as before."""
+    fetched as before. A chunk without a digest (a row that was never hashed) gets the stub's, while
+    both seams are what was written there."""
     lo, hi = punch_range(row)
+    whole = None
     with open(stub, "rb") as f:
         for k in range(len(digests)):
             off = start + k * chunk_size
@@ -3580,9 +3582,13 @@ def _list_seam_chunks(stub, write, row, start, end, chunk_size, digests, done) -
             if k in done or lo < off + n and off < hi:
                 continue
             f.seek(off)
-            if blake3.blake3(f.read(n)).digest() == digests[k]:
+            got = blake3.blake3(f.read(n)).digest()
+            if digests[k] is None and whole is None:
+                whole = row.get("seams_b3") == seams_b3(stub, row["size"], start, row["tail_len"], lo, hi)
+            if got == digests[k] or digests[k] is None and whole:
                 write(f"{off}\n".encode())
                 done.add(k)
+                digests[k] = got
 
 
 def _list_seams_early(stub, fpath, row, start, end, chunk_size, digests):
@@ -3662,7 +3668,10 @@ def _fill_middle(reader, row, stub, lib, chunk_size, digests, fpath, want, retry
             # that, or a rebuilt one whose record is gone, is fetched like any other
             done = {k for k in done if any(known[32 * k:32 * k + 32])}
             digests[:] = [known[32 * k:32 * k + 32] if k in done else None for k in range(n_chunks)]
+        filled = set(done)
         _list_seam_chunks(stub, lambda b: os.write(ffd, b), row, start, end, chunk_size, digests, done)
+        for k in done - filled if learn else ():
+            os.pwrite(cfd, digests[k], 32 * k)
         t_prog, n_prog = _mono(), len(done)  # after the listing: seam chunks are not throughput
         src = _Sources([row["remote_path"], row.get("twin_remote_path")])
         hedge_s = _env_s("TIERING_PROMOTE_HEDGE_S", DEFAULT_HEDGE_S) if len(src) > 1 else 0.0

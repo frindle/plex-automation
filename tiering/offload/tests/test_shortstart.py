@@ -269,6 +269,29 @@ def test_the_night_step_is_off_by_default_and_outside_the_window(tmp_path, monke
     assert w.cut == ["m4", "m3", "m2", "m1"]
 
 
+@pytest.mark.parametrize("short", [300.0, 0.0])
+def test_rows_without_cue_aligned_ends_get_them_first_and_once_a_night(tmp_path, monkeypatch, short):
+    w = _nights(tmp_path, monkeypatch, n=3, short_per_night=1)
+    w.runner.cfg = dataclasses.replace(w.cfg, short_start_s=short)
+    for id, kind in (("m1", "episode"), ("m2", "movie"), ("m3", "movie")):
+        w.state.rows[id].update(kind=kind, punch_lo=None if id != "m3" else GB)
+    w.row("t1", 9, w.movie(9), "offloaded", size=GB, kind="movie", punch_lo=None, head_len=GB, stub_path=str(tmp_path / "m1.stub"))
+    monkeypatch.setattr(orunner, "_test_row", lambda id: id == "t1")
+
+    def seams(db, id):
+        assert id in w.runner.demote_running
+        w.cut.append(id + " ends")
+        return Res(id == "m2", "offloaded")
+    w.runner.deps = dataclasses.replace(w.runner.deps, seams=seams)
+    w.run()
+    w.run()
+    night = ["m2 ends", "m1 ends"] + (["m3"] if short else [])
+    assert w.cut == night and not w.runner.demote_running
+    w.clock.t += 86400
+    w.run()
+    assert w.cut == night * 2  # the fake state still has no ends for them
+
+
 @pytest.mark.parametrize("how", ["mover", "stop", "window"])
 def test_what_stops_the_demotes_stops_the_night_step(tmp_path, monkeypatch, how):
     w = _nights(tmp_path, monkeypatch)

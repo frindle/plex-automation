@@ -725,3 +725,127 @@ def test_the_swap_proof_covers_an_episode(tmp_path, monkeypatch, spot, state):
         assert swapproof.get(w.db, nid)["b"]
     else:
         assert alerts == ["swap_proof_failed"] and open(w.lib, "rb").read() == b"the local original"
+
+
+# ---- the ends of the local head and tail at a video cue, as an offload leaves them
+
+def _cued(w, tmp_path, n=40, size=2_000_000):
+    """The release as a Matroska file with a cue for each cluster; its cue positions."""
+    from test_seams import make_mkv
+    cues = make_mkv(str(tmp_path / "release.mkv"), [size] * n)
+    w.reader.files[REMOTE] = (tmp_path / "release.mkv").read_bytes()
+    return cues
+
+
+def _new(w):
+    return w.st.get(w.db, w.db.execute("SELECT id FROM files WHERE id!='aaaaaaaaaaaaaaaa'").fetchone()[0])
+
+
+def _ends_right(w, row, cues):
+    from offload import ops
+    data, stub = w.reader.files[REMOTE], open(row["stub_path"], "rb").read()
+    head, end, lo, hi = row["head_len"], row["size"] - row["tail_len"], row["punch_lo"], row["punch_hi"]
+    assert (lo, hi) == (min(c for c in cues if c >= head), max(c for c in cues if c <= end)) and head < lo < hi < end
+    assert stub[:lo] == data[:lo] and stub[hi:] == data[hi:] and not any(stub[lo:hi])
+    assert row["seams_b3"] == ops.seams_b3(row["stub_path"], row["size"], head, row["tail_len"], lo, hi)
+    assert os.stat(row["stub_path"]).st_mtime_ns == row["mtime_ns"]
+
+
+def test_an_import_keeps_its_ends_up_to_a_video_cue(tmp_path, monkeypatch):
+    w = born_world(tmp_path, monkeypatch)
+    cues = _cued(w, tmp_path)
+    r = run(w)
+    assert r.ok, r.reason
+    row = _new(w)
+    _ends_right(w, row, cues)
+    asked = [(off, off + n) for remote, off, n in w.reader.reads if remote == REMOTE]
+    assert not any(a < row["punch_hi"] and row["punch_lo"] < b for a, b in asked)  # nothing of the middle was fetched
+
+
+def test_an_import_whose_ends_lack_an_article_is_rolled_back(tmp_path, monkeypatch):
+    w = born_world(tmp_path, monkeypatch)
+    cues = _cued(w, tmp_path)
+    real = w.reader.read_range
+    head = -(-len(w.reader.files[REMOTE]) // 5 // TS.MIB) * TS.MIB
+
+    def read(remote, off, n):
+        raw = real(remote, off, n)
+        return bytes(n) if off == head else raw
+    w.reader.read_range = read
+    assert head not in cues
+    r = run(w)
+    assert not r.ok and "missing segments" in r.reason
+    assert w.db.execute("SELECT count(*) FROM files").fetchone()[0] == 1
+
+
+@pytest.fixture
+def old(tmp_path, monkeypatch):
+    """A movie imported before imports got those ends."""
+    from offload import substitute
+    w = born_world(tmp_path, monkeypatch)
+    w.cues = _cued(w, tmp_path)
+    with monkeypatch.context() as m:
+        m.setattr(substitute, "fetch_seams", lambda *a: {})
+        assert run(w).ok
+    w.new = _new(w)
+    assert w.new["punch_lo"] is None
+    w.reader.reads.clear()
+    w.add = lambda: substitute.add_seams(w.db, w.new["id"], w.reader, str(tmp_path / "man"))
+    return w
+
+
+def test_a_row_without_them_gets_them_without_its_middle(old):
+    man = TS.man(old, old.new["id"])
+    r = old.add()
+    assert r.ok, r.reason
+    _ends_right(old, _new(old), old.cues)
+    assert sum(n for _r, _o, n in old.reader.reads) < 2 * 2_100_000
+    assert TS.man(old, old.new["id"]) == man and "needs none" in old.add().reason
+    assert [e["kind"] for e in old.st.events(old.db, old.new["id"])].count("seams_added") == 1
+
+
+@pytest.mark.parametrize("how", ["state", "fill", "stub", "fault", "no cues", "too much"])
+def test_a_row_that_cannot_have_them_stays_as_it_was(old, tmp_path, monkeypatch, how):
+    from offload import ops, substitute
+    row, stub = old.new, old.new["stub_path"]
+    if how == "state":
+        old.st.update_if(old.db, row["id"], "offloaded", state="promoting")
+    elif how == "fill":
+        open(ops.fill_path(str(tmp_path / "man"), row["id"]), "w").close()
+    elif how == "stub":
+        os.link(stub, stub + ".other")
+    elif how == "fault":
+        old.reader.read_range = lambda remote, off, n: bytes(n)
+    elif how == "no cues":
+        monkeypatch.setattr(ops, "seam_cut", lambda *a: None)
+    else:
+        monkeypatch.setattr(substitute, "SEAMS_MAX", 1000)
+    before = {k: v for k, v in _new(old).items() if k != "updated_ts"}
+    r = old.add()
+    assert not r.ok and r.reason
+    assert {k: v for k, v in _new(old).items() if k != "updated_ts"} == before
+    assert os.stat(stub).st_mtime_ns == row["mtime_ns"]
+    assert how not in ("state", "fill", "stub", "no cues", "too much") or not old.reader.reads
+
+
+def test_a_crash_before_the_row_changes_is_made_good_by_the_next_try(old, monkeypatch):
+    from offload import state
+    with monkeypatch.context() as m:
+        m.setattr(state, "update_if", lambda *a, **k: (_ for _ in ()).throw(KeyboardInterrupt()))
+        m.setattr(os, "utime", lambda *a, **k: None)
+        with pytest.raises(KeyboardInterrupt):
+            old.add()
+    assert _new(old)["punch_lo"] is None
+    assert old.add().ok
+    _ends_right(old, _new(old), old.cues)
+
+
+def test_the_service_passes_its_reader_and_manifests(tmp_path, monkeypatch):
+    from offload import altmount, runner, substitute, wiring
+    monkeypatch.delenv("TIERING_QUALIFY_FACTORY", raising=False)
+    for f in ("qualify_from_env", "weekly_from_env", "check"):
+        monkeypatch.setattr(wiring, f, lambda env=None: None)
+    monkeypatch.setattr(altmount, "WebDavReader", lambda: "reader")
+    monkeypatch.setattr(substitute, "add_seams", lambda *a: a)
+    deps = runner.load_deps(runner.Config(db=str(tmp_path / "t.db"), manifests="man", gate_path_map=[("/a", "/b")]))
+    assert deps.seams("db", "i") == ("db", "i", "reader", "man")
