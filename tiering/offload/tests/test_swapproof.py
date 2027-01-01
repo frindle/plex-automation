@@ -112,6 +112,20 @@ def test_an_original_whose_head_gives_no_run_time_is_held_to_the_arrs(w, play_ms
     assert w.undone == ([] if res == "done" else ["new1"]) and w.alerts == ([] if res == "done" else ["swap_proof_failed"])
 
 
+@pytest.mark.parametrize("kind,said", [("episode", "episode failed"), ("movie", "failed")])
+def test_a_failed_proof_says_whether_it_was_an_episodes(w, kind, said):
+    with w.db:
+        w.db.execute("UPDATE files SET kind=? WHERE id='new1'", (kind,))
+    w.facts.pop(b"NEWW")
+    w.d.idle_of = lambda new: False  # somebody plays it: the halt comes now, the undo later
+    assert w.sweep() == said and not w.undone
+    w.d.idle_of = lambda new: True
+    assert w.sweep(3601) == said and w.undone == ["new1"] and w.alerts == ["swap_proof_failed"]
+    w.sp.put(w.db, "new1", {"undoing": "x"})  # the service was killed after the undo
+    w.sub._del(w.db, w.sub.UNDO_KEY, "new1")
+    assert w.sweep() == said and w.alerts == ["swap_proof_failed"] * 2
+
+
 def test_a_new_file_whose_head_cannot_be_probed_is_still_undone(w):
     w.facts.pop(b"NEWW")
     w.facts.pop(b"HELD")  # the new file's fault comes first

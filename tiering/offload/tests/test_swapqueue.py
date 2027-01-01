@@ -703,6 +703,20 @@ def test_a_failed_proof_halts_the_queue_once(w, monkeypatch):
     assert q.recs["0-1"]["state"] == "ready"
 
 
+def test_an_episodes_failed_proof_halts_the_episodes_not_the_movies(w, monkeypatch):
+    from offload import substitute as sub
+    from offload import swapproof, swapqueue
+    sub._put(w.db, sub.UNDO_KEY, "n1", {"old": "o1"})
+    monkeypatch.setattr(swapproof, "sweep", lambda *a, **kw: "episode failed")
+    q = w.queue()
+    tv = swapqueue.TvQueue(*(getattr(q, k) for k in ("cfg", "db", "stop", "alert", "base")))
+    q.others = [tv]
+    assert q.round() is False and tv.halt["halted"] and not q.halt["halted"]
+    monkeypatch.setattr(swapproof, "sweep", lambda *a, **kw: None)
+    w.drain(q)
+    assert w.live.runs
+
+
 def test_a_proof_step_takes_the_round_before_any_swap(w, monkeypatch):
     from offload import substitute as sub, swapproof
     sub._put(w.db, sub.UNDO_KEY, "n1", {"old": "o1"})

@@ -16,7 +16,7 @@ _forget_lazy_imports = TB._forget_lazy_imports
 
 GB = 1e9
 E = "Show.S01E{n:02}."
-P1080, P720, SD = E + "1080p.WEB-DL.DD5.1.H.264-A", E + "720p.HDTV.x264-B", E + "DVDRip.x264-C"
+P1080, P720, SD, GOOD = E + "1080p.WEB-DL.DD5.1.H.265-A", E + "720p.HDTV.x264-B", E + "DVDRip.x264-C", E + "1080p.WEB.x265-E"
 
 
 # ---- the pick
@@ -29,45 +29,46 @@ def pick(*names, size=0.4 * GB, gate=lambda cls, sound: None, **ours):
     return [(t, z / GB) for t, z in got], why
 
 
-def test_1080p_then_720p_then_sd_and_only_what_frees_space():
-    got, why = pick((SD, 0.5), (P720, 1.2), (P1080, 4), (E + "1080p.WEB.x265-E", 0.7), (E + "1080p.WEB.H.264-F", 1.3), (E + "1080p.WEB.H.264-G", 1.1))
-    assert [z for _, z in got] == [0.7, 1.3, 1.1, 1.2, 0.5] and why == ""  # 0.7 GB of HEVC is the better picture; 0.32 GB may stay on disk
-    got, why = pick((P1080, 4), (P720, 1.7), (P720, 1.6))
-    assert got == [] and "it would keep more on disk than 85 % of our file (3)" in why
-    got, _ = pick((E + "1080p.WEB.x265-E", 0.7), (E + "1080p.WEB.x265-F", 1.45), (P720, 0.5))
-    assert [z for _, z in got] == [0.7, 1.45, 0.5]  # 1.45 GB keeps 81 %: behind a smaller one of its resolution, before a lower one
+def test_only_1080p_hevc_is_picked_first_and_as_a_way_back():
+    got, why = pick((SD, 0.5), (P720, 1.2), (E + "720p.WEB.x265-E", 0.7), (E + "1080p.WEB.H.264-F", 1.1), (P1080, 1.45), (GOOD, 0.7), (E + "1080p.WEB.x265-G", 4))
+    assert [z for _, z in got] == [0.7, 1.45] and why == ""  # 1.45 GB keeps 81 %: behind a smaller one
+    got, why = pick((P1080, 4), (P1080, 3), (P720, 1))
+    assert got == [] and "it would keep more on disk than 85 % of our file (2)" in why and "not 1080p HEVC (1)" in why
 
 
-def test_a_season_stays_with_one_group_where_the_resolution_is_the_same():
+def test_one_1080p_hevc_release_is_enough_the_way_back_is_our_own_file():
+    assert pick((GOOD, 1.2), (P720, 1)) == ([(GOOD.format(n=1), 1.2)], "")
+
+
+def test_a_season_stays_with_one_group():
     from offload import pickrules
     rec = {"title": "Show", "name": "Show.HDTV.XviD-OLD", "size": 0.4 * GB, "res": 480, "cut": [], "lang": [], "ours": {"audioChannels": 2}}
-    name = "Show.S01E{}.{}p.WEB.H.264-{}".format
+    name = "Show.S01E{}.{}p.WEB.H.265-{}".format
     eps = {1: [("A", 1080, 1.2), ("B", 1080, 1)], 2: [("C", 1080, 1.2), ("B", 1080, 1)], 3: [("B", 720, 1), ("A", 1080, 1.1), ("C", 1080, 1)]}
 
     def first(group=None):
         got = pickrules.avi_picks({k: (rec, 0.75, [(name(f"0{k}", r, g), int(z * GB)) for g, r, z in v]) for k, v in eps.items()}, lambda c, s: None, group)
         return [got[k][0][0][0][-1].upper() for k in eps]
     assert first() == ["A", "C", "A"]
-    assert first("b") == ["B", "B", "A"]  # never a lower resolution for the group's sake
+    assert first("b") == ["B", "B", "A"]  # its 720p release is none
     assert first("c") == ["A", "C", "C"]
 
 
 @pytest.mark.parametrize("name,size,why", [
-    (E + "DVDRip.XviD-X", 0.4, "not named"), (E + "2160p.WEB.H.265-X", 3, "over 1080p"), (E + "1080i.HDTV.H.264-X", 3, "interlaced"),
-    (E + "GERMAN.1080p.WEB.H.264-X", 2, "dub alone"), (P1080, 5.5, "over 5 GB"), (SD, 0.3, "smaller"), (E + "1080p.WEB.HDR.H.265-X", 2, "HDR")])
+    (E + "DVDRip.XviD-X", 0.4, "not 1080p HEVC"), (E + "2160p.WEB.H.265-X", 3, "not 1080p HEVC"), (E + "1080i.HDTV.H.265-X", 3, "interlaced"),
+    (E + "GERMAN.1080p.WEB.H.265-X", 2, "dub alone"), (P1080, 5.5, "over 5 GB"), (P1080, 0.1, "smaller"), (E + "1080p.WEB.HDR.H.265-X", 2, "HDR")])
 def test_what_is_not_picked(name, size, why):
-    got, said = pick((name, size), (P720, 1))
-    assert got == [] and said.startswith("one suitable release only")
+    assert pick((name, size), (GOOD, 1))[0] == [(GOOD.format(n=1), 1)]
     assert why in pick((name, size))[1]
 
 
 def test_our_channels_and_a_closed_format():
-    two = (P1080, 1.2), (E + "1080p.WEB-DL.DD5.1.H.264-D", 1.2)
-    assert len(pick(*two, (P720, 1), audioChannels=5.1)[0]) == 2  # the third names no sound
-    assert len(pick(*two, (P720, 1))[0]) == 3
+    two = (P1080, 1.2), (E + "1080p.WEB-DL.DD5.1.H.265-D", 1.2)
+    assert len(pick(*two, (GOOD, 1), audioChannels=5.1)[0]) == 2  # the third names no sound
+    assert len(pick(*two, (GOOD, 1))[0]) == 3
     asked = []
     assert "closed" in pick(*two, gate=lambda cls, sound: asked.append((cls, sound)) or "closed")[1]
-    assert asked[0] == ("mkv-avc-8b-sdr-none-prog-nocc-v1-hd", ("ac3", None))
+    assert asked[0] == ("mkv-hevc-8b-sdr-none-prog-nocc-v1-hd", ("ac3", None))
 
 
 # ---- the queue
@@ -108,8 +109,19 @@ def test_an_episode_with_only_bigger_releases_waits_and_says_so(tmp_path, monkey
     assert not w.live.runs and not w.q.eps and got["E01"][0] == "waits" and "it would keep more on disk" in got["E01"][1]
 
 
+def test_when_the_1080p_hevc_release_is_refused_the_episode_waits_and_no_other_format_is_taken(tmp_path, monkeypatch):
+    w, _ = shows(tmp_path, monkeypatch, {"avi_shows": ["0-3"]}, rels=((P1080, 1.2), (E + "1080p.WEB.H.264-F", 1.1), (P720, 1), (P720 + "2", 1)))
+    w.rounds(3, movies_ready=True)
+    w.q.put("0-1", refused=[w.sq.norm(P1080.format(n=1))])  # as a broken import says it
+    assert w.q.check("0-1", w.q.eps["0-1"])[:2] == ("waits", "no 1080p HEVC release left, our file stays")
+    w.t[0] += 3600
+    got = w.rounds(6)
+    assert [r[-1] for r in w.live.runs] == [P1080.format(n=2)]
+    assert got["E01"] == ("waits", "no suitable 1080p HEVC release among 3: not 1080p HEVC (3)")
+
+
 def test_the_group_of_the_seasons_swapped_episodes_goes_first(tmp_path, monkeypatch):
-    w, _ = shows(tmp_path, monkeypatch, {"avi_shows": ["0-3"]}, rels=((P1080, 1.2), (E + "1080p.WEB.H.264-B", 1)))
+    w, _ = shows(tmp_path, monkeypatch, {"avi_shows": ["0-3"]}, rels=((P1080, 1.2), (E + "1080p.WEB.H.265-B", 1)))
     w.q.put("0-3", state="done", release="Show.S01E03.720p.WEB.H.264-B")
     w.q.round(movies_ready=True)
     assert [e["releases"][0][0][-1] for e in w.q.eps.values()] == ["B", "B"]
@@ -157,7 +169,7 @@ def test_a_plan_file_that_cannot_be_read_does_not_end_a_halt(tmp_path, monkeypat
 
 OURS = {"duration_s": 2600.0, "width": 624, "height": 352, "res": 360, "vcodec": "mpeg4", "hdr": [], "audio": [None], "subs": [], "subs_forced": [],
         "audio_tracks": [{"lang": None, "channels": 2, "codec": "mp3", "lossless": False}]}
-NEW = {**OURS, "duration_s": 2609.0, "width": 1920, "height": 1080, "res": 1080, "vcodec": "h264", "audio": ["eng", "spa"], "subs": ["eng"],
+NEW = {**OURS, "duration_s": 2609.0, "width": 1920, "height": 1080, "res": 1080, "vcodec": "hevc", "audio": ["eng", "spa"], "subs": ["eng"],
        "audio_tracks": [{"lang": x, "channels": 6, "codec": "ac3", "lossless": False} for x in ("eng", "spa")]}
 
 
@@ -180,7 +192,7 @@ class Sonarr(TB.Sonarr):
 
 
 def episode(tmp_path, monkeypatch, **kw):
-    monkeypatch.setattr(TB, "OURS", OURS)
+    monkeypatch.setattr(TB, "OURS", {**OURS, **kw.pop("ours", {})})
     return TB.episode(tmp_path, monkeypatch, Sonarr(tags=[]), new={**NEW, **kw.pop("new", {})}, base=kw.pop("base", avi_world), **{"name": "Show.S02E07.1080p-GRP", **kw})
 
 
@@ -200,8 +212,10 @@ def test_an_avi_episode_becomes_an_mkv_passes_the_proofs_comparison_and_can_be_u
     ({"new": {"res": 240}}, "another resolution"),
     ({"new": {"audio": ["spa"], "audio_tracks": [{"lang": "spa", "channels": 6}]}}, "not English"),
     ({"new": {"audio_tracks": [{"lang": "eng", "channels": 1}, {"lang": "spa", "channels": 6}]}}, "channels"),
-    ({"new": {"res": 2160}}, "not HEVC 2160"),
-    ({"name": "Show.S02E07.2160p-GRP"}, "h264 1080, not HEVC 2160"),  # sold as 2160p, and it is not
+    ({"new": {"res": 2160}, "ours": {"audio": ["eng"], "audio_tracks": [{"lang": "eng", "channels": 2, "codec": "mp3", "lossless": False}]}}, "hevc 2160, not HEVC 1080"),
+    ({"new": {"res": 720}}, "hevc 720, not HEVC 1080"),
+    ({"new": {"vcodec": "h264"}}, "h264 1080, not HEVC 1080"),  # sold as HEVC, and it is not
+    ({"name": "Show.S02E07.2160p-GRP"}, "hevc 1080, not HEVC 2160"),  # sold as 2160p, and it is not
     ({"proven": "format not proven: x"}, "format not proven"),
     ({"sound": {"ok": False, "why": "no match"}}, "not our episode's"),
 ])
@@ -213,13 +227,13 @@ def test_an_avi_stays_when_the_release_is_not_as_good(tmp_path, monkeypatch, kw,
 
 
 @pytest.mark.parametrize("proven", [None, "format not proven: x"])
-def test_an_avi_film_is_held_to_the_same_bar(tmp_path, monkeypatch, proven):
+def test_an_avi_film_is_held_to_the_same_bar_and_may_be_h264(tmp_path, monkeypatch, proven):
     from offload import classgate, switch_live
     w = TB.upgraded(tmp_path, monkeypatch, base=avi_world)
     w.movie["movieFile"] = {"path": "/movies/Movie.avi"}
     with w.db:
         w.db.execute("UPDATE files SET kind='movie', play_ms=2600000")
-    w.deps.probe = lambda b: NEW if b and TB.TS.DATA.startswith(b[:9]) else OURS
+    w.deps.probe = lambda b: {**NEW, "vcodec": "h264"} if b and TB.TS.DATA.startswith(b[:9]) else OURS
     monkeypatch.setattr(classgate, "file_why", lambda stub: proven)
     monkeypatch.setattr(switch_live, "default_map", lambda *a: {"ok": True, "new_s": 300.0, "why": "ok"})
     r = TB.run(w, title="Movie.2000.1080p.WEB-GRP")
