@@ -26,13 +26,16 @@ class Line:
         self.last_watched = -1e9
         self.mu = threading.Lock()
 
-    def ask(self, nbytes: int, watched: bool = False) -> None:
-        while not watched:  # a viewer has the line: wait until none asked for GIVE_WAY_S, however long that is
+    def ask(self, nbytes: int, watched=False) -> None:
+        """``watched``: a bool, or a callable asked again on every wait (the file may be played meanwhile)."""
+        now_w = lambda: bool(watched() if callable(watched) else watched)  # noqa: E731
+        while not now_w():  # a viewer has the line: wait until none asked for GIVE_WAY_S, however long that is
             with self.mu:
                 gap = self.last_watched + GIVE_WAY_S - self.clock()
             if gap <= 0:
                 break
-            self.sleep(gap)
+            self.sleep(min(gap, 1.0))  # short naps: a play that starts meanwhile is seen within a second
+        watched = now_w()
         with self.mu:
             now = self.clock()
             if watched:
@@ -49,6 +52,6 @@ class Line:
 _line = Line()
 
 
-def ask(nbytes: int, watched: bool = False) -> None:
+def ask(nbytes: int, watched=False) -> None:
     """Sleep as long as the process's speed limits need before nbytes are read from the providers."""
     _line.ask(nbytes, watched)

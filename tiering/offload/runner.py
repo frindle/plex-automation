@@ -948,7 +948,7 @@ class _Paced:
 
     def _ask(self, n):
         if self.urgent is not None:
-            pacing.ask(n, ops._hot(self.urgent))
+            pacing.ask(n, lambda: ops._hot(self.urgent))
 
     def read_range(self, remote, off, n):
         self._ask(n)
@@ -1583,6 +1583,10 @@ class Runner:
         self.played_devs: tuple = (0.0, frozenset())  # (time, disks) a live Plex session plays from, set each pass
         self.promote_dev: dict = {}  # id -> disk of a running promote
         self.promote_key: dict = {}  # id -> the demote key of the disk a planned promote writes to
+        self.ahead_holding: set = set()  # ids that hold ahead_slot: the only unwatched promotes that hold a disk
+        self.ahead_idle: set = set()  # unwatched promotes refused for room or waiting for the slot: they hold no disk
+        self.ahead_first: set = set()  # ids of this plan's next-episode promotes (and on-deck ones): they go first
+        self.ahead_first_n = 0  # next-episode promotes waiting for the slot: the running unwatched one gives way
         self.ahead_slot = threading.Lock()  # one promote nobody watches at a time (the speed limit is shared anyway)
         self.paced: dict = {}  # id -> when a promote last read from a disk someone plays from
         self.watched: dict = {}  # id -> last want or live-session sighting: its promote goes first, wide
@@ -1998,8 +2002,11 @@ class Runner:
         with self.mu:
             ids = {*planned, *self.promote_todo, *self.promote_running}
         # a test row's promote (its test plays and watches it) never holds the night's demotes
+        # an unwatched promote that only waits for the slot (or was refused for room) holds nothing: that would lock
+        # out the demotes that free the disk; only the one that runs holds its disk
         return {"?" if self.cfg.qualify_full_read or self._urgent(i) else self.promote_key.get(i, "?")
-                for i in ids if not (self.test_marked.get(i, {}).get("row") or _test_row(i))}
+                for i in ids if not (self.test_marked.get(i, {}).get("row") or _test_row(i))
+                and (self._urgent(i) or i not in self.ahead_idle or i in self.ahead_holding)}
 
     @staticmethod
     def _disk_held(held, key) -> bool:
@@ -5865,10 +5872,15 @@ class Runner:
                     whole_rks.add(rk)
         # half a year of keeping is for what is whole; an offloaded file is fetched back only for a play (or a session,
         # or a next episode of one) from this version on: the plays before it were judged at 60 days
-        since = self._kv_get(db, "watch_ahead_since", None)
-        if since is None:
+        try:
+            since = self.state.kv_get(db, "watch_ahead_since", None)
+        except Exception as e:  # a failed read is not "never stored": the start time stays, this pass uses now
+            log.error("kv read watch_ahead_since failed: %s", type(e).__name__)
             since = now
-            self._kv_set(db, "watch_ahead_since", now)
+        else:
+            if since is None:
+                since = now
+                self._kv_set(db, "watch_ahead_since", now)
         idle = cfg.hot.idle_days * DAY
         old = {rk for rk in offloaded_rks if rk in desired
                and desired[rk][0].split(":")[0] in ("played", "season", "next-eps", "next-season")
@@ -5902,6 +5914,7 @@ class Runner:
             log.info("promote %s waits for a viewer: the release was never hashed", id)
         pjobs = [(a, r) for a, r in pjobs if r["id"] not in held]
         pjobs = [(a, r) for a, r in pjobs if not (r["state"] == "offloaded" and _test_hold(r["id"]))]
+        self.ahead_first = {r["id"] for a, r in pjobs if a.priority <= 1}
         keep = {r["id"] for r in rows if r["state"] in ACTIVE_STATES}
         if self.flagged - keep:  # promoted, gone or no longer ours
             self.flagged &= keep
@@ -6355,7 +6368,6 @@ class Runner:
         """Promote one row (already in promote_running). A wanted promote only runs for
         a row that is still offloaded or promoting; for a failed row the want writes the
         marker that ends the player's wait instead."""
-        slot = False
         try:
             cur = self.state.get(db, id) or row
             if wanted and self._unservable(cur):
@@ -6375,13 +6387,30 @@ class Runner:
                 return
             if not wanted and not self._urgent(id):
                 if id not in self.flagged and self._ahead_no_room(cur):
+                    self.ahead_idle.add(id)
                     log.info("promote %s waits: the disk would be left with less than %d GB free", id,
                              self.cfg.ahead_keep_free_gb)
                     return
-                while not self.stop.is_set() and not self._urgent(id):  # first come, first served; a viewer does not wait
-                    if self.ahead_slot.acquire(timeout=1):
-                        slot = True
-                        break
+                first = id in self.ahead_first
+                if first:
+                    with self.mu:
+                        self.ahead_first_n += 1
+                try:  # first come, first served; a viewer does not wait; a next episode goes before the others
+                    while not self.stop.is_set() and not self._urgent(id):
+                        if not first and self.ahead_first_n:
+                            self.ahead_idle.add(id)
+                            self.stop.wait(1)
+                        elif self.ahead_slot.acquire(blocking=False):
+                            self.ahead_holding.add(id)
+                            self.ahead_idle.discard(id)
+                            break
+                        else:
+                            self.ahead_idle.add(id)  # waits: holds no disk until it runs
+                            self.stop.wait(1)
+                finally:
+                    if first:
+                        with self.mu:
+                            self.ahead_first_n -= 1
                 with self.mu:
                     self.promote_started[id] = self.clock()  # the wait for the slot is not "stuck"
             log.info("promote start %s%s", id, " (wanted)" if wanted else "")
@@ -6391,7 +6420,7 @@ class Runner:
             self.test_marked[id] = {"row": _test_row(id), "unread": bool(_test_dead(id) or _test_unreadable(id)),
                                     "route": _test_route(id)}
             kw = {"want": lambda: self.want_off.get(id), "urgent": lambda: self._urgent(id),
-                  "pause": lambda: self._yield_to_watched(id), "stop": self.stop.is_set}
+                  "pause": lambda: (self._yield_to_watched(id), self._give_way(id)), "stop": self.stop.is_set}
             res = self.deps.promote(db, cur, True, **{k: v for k, v in kw.items()
                                                       if _takes(self.deps.promote, k)})
             self._after(db, id, "promote", res)
@@ -6401,7 +6430,8 @@ class Runner:
             self._alert("promote_failed", id, reason=f"{type(e).__name__}: {e}")
             self._backoff(id, "promote", f"{type(e).__name__}")
         finally:
-            if slot:
+            if id in self.ahead_holding:
+                self.ahead_holding.discard(id)
                 self.ahead_slot.release()
             with self.mu:
                 self.promote_running.discard(id)
@@ -6414,6 +6444,24 @@ class Runner:
                 self.paced.pop(id, None)
                 self.reader_seen.pop(id, None)
                 self.test_marked.pop(id, None)
+
+    def _give_way(self, id) -> None:
+        """Between two chunks: an unwatched download that is not a next episode hands the slot to one that waits
+        (it resumes from its fill file once the slot is free again)."""
+        if id not in self.ahead_holding or id in self.ahead_first or not self.ahead_first_n:
+            return
+        self.ahead_holding.discard(id)
+        self.ahead_slot.release()
+        log.info("promote %s gives way to a next episode", id)
+        while not self.stop.is_set() and self.ahead_first_n and not self._urgent(id):
+            self.stop.wait(1)
+        while not self.stop.is_set() and not self._urgent(id):
+            if self.ahead_slot.acquire(timeout=1):
+                self.ahead_holding.add(id)
+                self.ahead_idle.discard(id)
+                with self.mu:
+                    self.promote_started[id] = self.clock()  # the wait is not "stuck" (STUCK_AFTER)
+                return
 
     def _ahead_no_room(self, cur) -> bool:
         """True when fetching the middle of this row would leave its disk with less than ahead_keep_free_gb free
