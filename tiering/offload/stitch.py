@@ -5057,7 +5057,161 @@ def dts_reset_ext(hd_id=DTS_HD_RESET_ID, payload=8):
     return bytes.fromhex("64582025") + body + _crc16(body[1:]).to_bytes(2, "big") + bytes(payload)
 
 
-def dts_with_reset(data):
+def dts_exss_xll(ext):
+    """(has an XLL asset, its hd_stream_id or None) of the extension substream `ext` (its sync word first), None when it cannot be
+    read as ffmpeg reads it: a port of dca_exss.c ff_dca_exss_parse and parse_descriptor (one presentation, one asset)"""
+    v, tot, pos = int.from_bytes(ext, "big"), len(ext) * 8, [0]
+
+    def get(n):
+        if pos[0] + n > tot:
+            raise ValueError("short")
+        pos[0] += n
+        return v >> (tot - pos[0]) & ((1 << n) - 1)
+    cnt = lambda m: bin((m & 0xFFFF) | ((m & 0xAE66) << 16)).count("1")  # noqa: E731  ff_dca_count_chs_for_mask
+    pop = lambda m: bin(m).count("1")  # noqa: E731
+    try:
+        if get(32) != 0x64582025:
+            return None
+        get(8)
+        index, wide = get(2), get(1)
+        get(8 + 4 * wide)
+        nb = 16 + 4 * wide
+        get(nb)
+        static = get(1)
+        mixon, nmix, nmixch = 0, 0, []
+        if static:
+            get(2 + 3)  # reference clock, frame duration
+            if get(1):
+                get(36)
+            if get(3) + 1 > 1 or get(3) + 1 > 1:
+                return None
+            get(pop(get(index + 1)) * 8)
+            mixon = get(1)
+            if mixon:
+                get(2)
+                sn = (get(2) + 1) << 2
+                nmix = get(2) + 1
+                nmixch = [cnt(get(sn)) for _ in range(nmix)]
+        get(nb)  # the asset's size
+        get(9 + 3)  # descriptor size, asset index
+        es = e6 = 0
+        nch = 0
+        if static:
+            if get(1):
+                get(4)
+            if get(1):
+                get(24)
+            if get(1):
+                get((get(10) + 1) * 8)
+            get(5 + 4)  # PCM resolution, maximum sample rate
+            nch = get(8) + 1
+            if get(1):  # one to one map of channels to speakers
+                es = nch > 2 and get(1)
+                e6 = nch > 6 and get(1)
+                sbits = 0
+                if get(1):
+                    sbits = (get(2) + 1) << 2
+                    get(sbits)
+                nsets = get(3)
+                if nsets and not sbits:
+                    return None
+                nspk = [cnt(get(sbits)) for _ in range(nsets)]
+                for i in range(nsets):
+                    nrc = get(5) + 1
+                    for _ in range(nspk[i]):
+                        get(pop(get(nrc)) * 5)
+            else:
+                get(3)
+        drc = get(1)
+        if drc:
+            get(8)
+        if get(1):
+            get(5)
+        if drc and es:
+            get(8)
+        if mixon and get(1):
+            get(1 + 6)  # external mixing flag, gain
+            get(8) if get(2) == 3 else get(3)
+            if get(1):
+                for i in range(nmix):
+                    get(6 * nmixch[i])
+            else:
+                get(6 * nmix)
+            ndmix = nch + (6 if e6 else 0) + (2 if es else 0)
+            for i in range(nmix):
+                if not nmixch[i]:
+                    return None
+                for _ in range(ndmix):
+                    get(pop(get(nmixch[i])) * 6)
+
+        def xll_params():
+            get(nb)
+            if get(1):
+                get(4)
+                get(get(5) + 1)
+                get(nb)
+        mode, mask = get(2), 0
+        if mode == 0:
+            mask = get(12)
+            if mask & 0x010:
+                get(14)
+                if get(1):
+                    get(2)
+            if mask & 0x020:
+                get(14)
+            if mask & 0x040:
+                get(14)
+            if mask & 0x080:
+                get(12)
+            if mask & 0x100:
+                get(14)
+                if get(1):
+                    get(2)
+            if mask & 0x200:
+                xll_params()
+        elif mode == 1:
+            mask = 0x200
+            xll_params()
+        elif mode == 2:
+            mask = 0x100
+            get(14)
+            if get(1):
+                get(2)
+        if mode == 0 and mask & 0x400:
+            get(16)
+        if mode == 0 and mask & 0x800:
+            get(16)
+        return (True, get(3)) if mask & 0x200 else (False, None)
+    except ValueError:
+        return None
+
+
+def dts_kept_xll(data):
+    """(has XLL, hd_stream_id) of the DTS frame `data` (a core frame, its extension substream behind it on a 4-byte boundary),
+    None for a core-only frame or one that cannot be read"""
+    data = bytes(data)
+    if data[:4] != DTS_CORE_SYNC or len(data) < 8:
+        return None
+    end = ((((int.from_bytes(data[4:8], "big") >> 4) & 0x3FFF) + 1) + 3) & ~3
+    return dts_exss_xll(data[end:]) if data[end:end + 4] == bytes.fromhex("64582025") else None
+
+
+def dts_kept_stream_id(orig, n, cA, cB):
+    """hd_stream_id of the XLL asset of the original's own frames of track n next to the stretch (the first behind it, else the
+    last before it); None when they carry none (core only, HRA, unreadable): the reset is for lossless sound that starts again"""
+    for lo, hi in ((cB, cB + 3.0), (max(0.0, cA - 3.0), cA)):
+        try:
+            blocks = window_packets(orig, lo, hi, want={n}).get(n, [])
+        except (ToolError, OSError, ValueError):
+            continue
+        for _t, _k, data, _d in blocks:
+            for fr in audunits.unlace(data, getattr(data, "lace", 0)):
+                if (info := dts_kept_xll(fr)) is not None:
+                    return info[1] if info[0] else None
+    return None
+
+
+def dts_with_reset(data, hd_id=DTS_HD_RESET_ID):
     """the core frame of packet `data` padded to 4 bytes (the extension must start on one) and dts_reset_ext behind it; the
     packet unchanged when it is no single core frame"""
     data = bytes(data)
@@ -5065,17 +5219,17 @@ def dts_with_reset(data):
         return data
     fs = ((int.from_bytes(data[4:8], "big") >> 4) & 0x3FFF) + 1
     end = (fs + 3) & ~3
-    return data[:fs].ljust(end, b"\0") + dts_reset_ext() if len(data) >= fs else data
+    return data[:fs].ljust(end, b"\0") + dts_reset_ext(hd_id) if len(data) >= fs else data
 
 
 def add_dts_reset(rows, tracks):
-    """rows: the rebuilt sound packets (track, tick, data, dur) placed per interval (lists), tracks: DTS-HD MA tracks whose
-    lossless sound starts again behind the stretch. The last rebuilt packet of each gets the reset extension, in place"""
-    for n in tracks:
+    """rows: the rebuilt sound packets (track, tick, data, dur) placed per interval (lists), tracks: {DTS-HD MA track: the reset's
+    hd_stream_id} whose lossless sound starts again behind the stretch. The last rebuilt packet of each gets the reset extension"""
+    for n, hd_id in dict(tracks).items():
         at = max(((i, k) for i, r in enumerate(rows) for k, x in enumerate(r) if x[0] == n), key=lambda ik: rows[ik[0]][ik[1]][1], default=None)
         if at is not None:
             x = rows[at[0]][at[1]]
-            rows[at[0]][at[1]] = (x[0], x[1], dts_with_reset(x[2]), *x[3:])
+            rows[at[0]][at[1]] = (x[0], x[1], dts_with_reset(x[2], hd_id), *x[3:])
 
 
 def aux_whole(t, pk, dur, after):
@@ -8219,8 +8373,12 @@ def _plan(a, rep, work, beside, due):
                       toffs, tk, secs)
     rep["seam_edges"] = {tr: None if e is None else len(e) for tr, e in edge.items()}
     # a DTS-HD MA track's lossless sound starts again behind the stretch: see dts_reset_ext
-    dts_reset = {t["number"] for t in otr if t["type"] == 2 and t["codec"] == "A_DTS" and t["number"] not in ended
-                 and any(k in str((oprof.get(t["number"]) or {}).get("profile") or "") for k in ("MA", "DTS:X"))}
+    dts_reset = {}
+    for t in otr:
+        if t["type"] == 2 and t["codec"] == "A_DTS" and t["number"] not in ended:
+            fid = dts_kept_stream_id(orig, t["number"], cA, cB)
+            if fid is not None:
+                dts_reset[t["number"]] = DTS_HD_RESET_ID if fid != DTS_HD_RESET_ID else (DTS_HD_RESET_ID + 1) % 8
     aux_by = [[] for _ in ivs]
     for x in aux:
         i = place(x[0], x[1], lay, ivt, end_t, tol, x[2], edge)

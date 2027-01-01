@@ -4825,18 +4825,21 @@ def _exss_fields(b):
     out["hsize"] = get(8) + 1
     out["size"] = get(16) + 1
     assert get(1) == 1  # static fields
-    get(2); get(3); assert get(1) == 0  # clock, duration, no timecode
+    get(2 + 3)
+    assert get(1) == 0  # clock, duration, no timecode
     out["npres"], out["nassets"] = get(3) + 1, get(3) + 1
-    get(1); get(8)  # active masks
+    get(1 + 8)  # active masks
     assert get(1) == 0  # no mixing metadata
     out["asset"] = get(16) + 1
     d0 = pos[0]
     out["dsize"] = get(9) + 1
     get(3)
     assert (get(1), get(1), get(1)) == (0, 0, 0)
-    get(5); get(4); out["nch"] = get(8) + 1
+    get(5 + 4)
+    out["nch"] = get(8) + 1
     assert get(1) == 0
-    get(3); assert (get(1), get(1)) == (0, 0)
+    get(3)
+    assert (get(1), get(1)) == (0, 0)
     out["mode"] = get(2)
     out["xll"] = get(16) + 1
     out["xll_sync"] = get(1)
@@ -4872,7 +4875,89 @@ def test_only_the_last_rebuilt_packet_of_a_dts_hd_track_gets_the_reset():
     core[4:8] = (63 << 4).to_bytes(4, "big")
     c = bytes(core)
     rows = [[(1, 10, c, 5), (2, 90, c, 5)], [(1, 30, c, 5), (1, 20, c, 5)], [(2, 95, c, 5)]]
-    st.add_dts_reset(rows, {1})
+    st.add_dts_reset(rows, {1: 5})
     assert rows[1][0][2] == c + st.dts_reset_ext() and rows[0][0][2] == c and rows[1][1][2] == c
     assert rows[0][1][2] == c and rows[2][0][2] == c
-    st.add_dts_reset(rows, {7})  # a track with no rebuilt packet: nothing happens
+    st.add_dts_reset(rows, {7: 5})  # a track with no rebuilt packet: nothing happens
+
+
+def _film_ext(mask, hd_id, mix=False, drc=True):
+    """an extension substream the way a film carries it (DRC, dialog norm, optional mixing metadata, coding mode 0 with the given
+    component flags: 0x200 XLL, 0x020 XBR), written field by field from dca_exss.c and independently of dts_reset_ext"""
+    def pack(fields):
+        v = n = 0
+        for val, nb in fields:
+            v, n = (v << nb) | val, n + nb
+        return v, n
+    d = [(0, 3), (0, 1), (0, 1), (0, 1), (15, 5), (12, 4), (5, 8), (0, 1), (0, 3), (1 if drc else 0, 1)]  # index, static flags, 6 ch, representation
+    d += [(0, 8)] if drc else []
+    d += [(1, 1), (0, 5)]  # dialog norm
+    d += [(1 if drc else 0, 0)] * 0
+    if mix:
+        d += [(1, 1), (0, 1), (0, 6), (1, 2), (0, 3), (0, 1), (0, 6)]  # mixing: external, gain, DRC type 1 + 3 bits, one scale of 6 bits
+        d += [(0, 9)] * 6  # six channels, a 9 channel mask of none each
+    d += [(0, 2), (mask, 12)]
+    d += [(99, 14)] if mask & 0x020 else []
+    d += [(2999, 16), (0, 1)] if mask & 0x200 else []
+    d += [(hd_id, 3)] if mask & 0x200 else []
+    dv, dn = pack(d)
+    dbytes = (9 + dn + 7) // 8
+    dv, dn = ((dbytes - 1) << dn | dv), 9 + dn
+    dsc = dv << (dbytes * 8 - dn)
+    h = [(0, 8), (0, 2), (0, 1)]
+    hdr_tail = [(1, 1), (0, 2), (0, 3), (0, 1), (0, 3), (0, 3), (1, 1), (1, 8), (1 if mix else 0, 1)]
+    if mix:
+        hdr_tail += [(0, 2), (1, 2), (0, 2), (0x3F, 8)]
+    hdr_tail += [(4999, 16)]
+    fixed = sum(nb for _v, nb in h) + 8 + 16 + sum(nb for _v, nb in hdr_tail)
+    hsize = 4 + (fixed + dbytes * 8 + 7) // 8 + 2
+    tot = hsize + 16
+    hv, hn = pack(h + [(hsize - 1, 8), (tot - 1, 16)] + hdr_tail)
+    allv = (hv << dbytes * 8 | dsc) << ((hn + dbytes * 8 + 7) // 8 * 8 - hn - dbytes * 8)
+    body = allv.to_bytes(hsize - 6, "big")
+    return bytes.fromhex("64582025") + body + st._crc16(body[1:]).to_bytes(2, "big") + bytes(16)
+
+
+def test_a_films_own_extension_header_is_read_with_its_mixing_metadata_and_components():
+    assert st.dts_exss_xll(_film_ext(0x200, 3)) == (True, 3)
+    assert st.dts_exss_xll(_film_ext(0x200, 0, mix=True)) == (True, 0)
+    assert st.dts_exss_xll(_film_ext(0x200 | 0x020, 6, mix=True, drc=False)) == (True, 6)
+    assert st.dts_exss_xll(_film_ext(0x020, 0)) == (False, None)  # an HRA-like stream: no lossless asset
+    assert st.dts_exss_xll(_film_ext(0x020, 0, mix=True)) == (False, None)
+
+
+def test_the_kept_frames_own_stream_id_is_read_and_the_reset_takes_another():
+    for i in range(8):
+        assert st.dts_exss_xll(st.dts_reset_ext(i)) == (True, i)
+    assert st.dts_exss_xll(b"\0" * 40) is None and st.dts_exss_xll(st.dts_reset_ext()[:20]) is None
+    core = bytearray(2016)
+    core[:4] = st.DTS_CORE_SYNC
+    core[4:8] = (2012 << 4).to_bytes(4, "big")
+    for i in (0, 5, 7):
+        assert st.dts_kept_xll(bytes(core) + st.dts_reset_ext(i)) == (True, i)
+    assert st.dts_kept_xll(bytes(core)) is None and st.dts_kept_xll(b"\1" * 64) is None
+
+
+def test_the_reset_is_decided_from_the_kept_frames_bytes_not_from_a_probe_profile(monkeypatch):
+    core = bytearray(2016)
+    core[:4] = st.DTS_CORE_SYNC
+    core[4:8] = (2012 << 4).to_bytes(4, "big")
+    core = bytes(core)
+    hra = core + st.dts_reset_ext()[:0]
+    seen = []
+
+    def blocks(frames):
+        def window(orig, lo, hi, want=None, hashed=False):
+            seen.append((lo, hi))
+            return {3: [(lo, True, f, 0.1) for f in frames]}
+        return window
+    for frames, want in (([core + st.dts_reset_ext(0)], 5), ([core + st.dts_reset_ext(5)], 6), ([core + st.dts_reset_ext(7)], 5),
+                         ([core], None), ([hra], None), ([], None)):
+        monkeypatch.setattr(st, "window_packets", blocks(frames))
+        fid = st.dts_kept_stream_id(None, 3, 100.0, 200.0)
+        assert (None if fid is None else st.DTS_HD_RESET_ID if fid != st.DTS_HD_RESET_ID else (st.DTS_HD_RESET_ID + 1) % 8) == want
+    assert seen[0] == (200.0, 203.0) and (97.0, 100.0) in seen  # behind the stretch first, then before it
+    # nothing behind it, a lossless frame before it
+    calls = iter([[], [core + st.dts_reset_ext(2)]])
+    monkeypatch.setattr(st, "window_packets", lambda *a, **k: {3: [(0, True, f, 0.1) for f in next(calls)]})
+    assert st.dts_kept_stream_id(None, 3, 100.0, 200.0) == 2
