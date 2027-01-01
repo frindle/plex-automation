@@ -677,3 +677,21 @@ def test_the_search_beside_the_read_ends_before_the_torrent_is_asked(world, monk
     monkeypatch.setattr(q, "_qualify", refused)
     monkeypatch.setattr(q, "_torrent_only", torrent_only)
     assert world.run().reasons == ["no_exact_nzb"] and alive == [False]
+
+
+def test_a_restore_search_that_runs_long_sends_the_row_back_not_the_worker_waiting(world, monkeypatch):
+    """The search is a safety condition (no restore path, no offload) but the disk's worker waits for it only so long."""
+    import threading
+    import time as _t
+    _beside_read(world, monkeypatch)
+    monkeypatch.setattr(q, "RESTORE_WAIT_S", 0.3)
+    monkeypatch.setattr(q, "hash_local_par2", lambda path, size, p, stop=None: (sha(world.content), "ok"))
+    release = threading.Event()
+    threading.Timer(4, release.set).start()
+    monkeypatch.setattr(q, "score_with_packs", lambda *a, **k: release.wait(4) and None)
+    t0 = _t.monotonic()
+    r = world.run()
+    assert _t.monotonic() - t0 < 2.5
+    assert not r.ok and r.reasons == ["restore_check_unsure"] and r.steps["restore"]["why"] == "restore search slow"
+    assert "restore_score" not in r.fields
+    release.set()

@@ -20,6 +20,7 @@ segments.
 from __future__ import annotations
 
 import collections
+import contextlib
 import gzip
 import logging
 import os
@@ -40,6 +41,20 @@ BACKOFF_S = 1.0  # first retry waits this long, then double
 DOWN_S = {"network": 120.0, "auth": 20.0, "quota": 20.0}
 SOFT = ("auth", "quota")  # a provider that cannot be asked at all
 _sleep = time.sleep
+_LIM = threading.local()
+
+
+@contextlib.contextmanager
+def round_limit(seconds):
+    """STAT rounds begun by this thread in the block end as "busy" (cannot tell, later) when they
+    have run this long: a round has no time of its own, and links shared with other work made one
+    take an hour. Proves nothing either way, so no check is loosened. None: no limit."""
+    old = getattr(_LIM, "until", None)
+    _LIM.until = None if seconds is None else time.monotonic() + seconds
+    try:
+        yield
+    finally:
+        _LIM.until = old
 
 
 class NntpUnavailable(Exception):
@@ -377,14 +392,17 @@ class NntpPool:
     def __init__(self, cfg: ProviderCfg):
         self.cfg = cfg
 
-    def stat_batch(self, ids: list[str], retries: int = 2) -> list[bool]:
+    def stat_batch(self, ids: list[str], retries: int = 2, until: float | None = None) -> list[bool]:
         last: NntpUnavailable | None = None
         fresh = False
         for attempt in range(retries + 1):
+            if until is not None and time.monotonic() >= until:
+                raise NntpUnavailable("busy", "round time limit")
             if attempt:  # back off before a retry, holding no link
                 _sleep(BACKOFF_S * 2 ** (attempt - 1))
             try:
-                conn = take(self.cfg, deadline=time.monotonic() + STAT_WAIT_S, fresh=fresh)
+                wait = time.monotonic() + STAT_WAIT_S
+                conn = take(self.cfg, deadline=wait if until is None else min(wait, until), fresh=fresh)
             except NntpUnavailable as e:
                 if e.kind != "network":  # busy included: cannot tell, the caller decides
                     raise
@@ -457,6 +475,7 @@ def iter_nzb_ids(path: str):
 def check_ids(ids, pool: NntpPool, keep: int | None = 100) -> dict:
     """STAT every id. Returns {total, missing, missing_ids[:keep]}."""
     cfg = pool.cfg
+    until = getattr(_LIM, "until", None)  # read here: the batches run in other threads
     total = missing = 0
     missing_ids: list[str] = []
     window = max(2, cfg.conns * 2)
@@ -480,11 +499,11 @@ def check_ids(ids, pool: NntpPool, keep: int | None = 100) -> dict:
         for mid in ids:
             batch.append(mid)
             if len(batch) >= cfg.batch:
-                pending.append((ex.submit(pool.stat_batch, batch), batch))
+                pending.append((ex.submit(pool.stat_batch, batch, 2, until), batch))
                 batch = []
                 drain()
         if batch:
-            pending.append((ex.submit(pool.stat_batch, batch), batch))
+            pending.append((ex.submit(pool.stat_batch, batch, 2, until), batch))
         drain(block_all=True)
     except BaseException:
         for fut, _ in pending:

@@ -71,7 +71,7 @@ from .newznab import (BadRelease, GrabBudgetSpent, IndexerDropped, IndexersUnava
                       read_archived, title_matches, edition_of, english_kept, language_tags)
 from .newznab import (_after_title, _clean as _nz_clean, _DATE, fold, base_title, episode_nzb, episode_span,
                       pack_matches)
-from .nntp_stat import SOFT as _SOFT, NntpUnavailable, ProviderCfg, iter_nzb_ids
+from .nntp_stat import SOFT as _SOFT, NntpUnavailable, ProviderCfg, iter_nzb_ids, round_limit
 from .usenet_read import CannotTell, UsenetFile
 from . import par2 as par2_mod
 from . import paths
@@ -94,6 +94,8 @@ HASH_REREAD_PAUSE = 2.0  # seconds before a reread (times its number)
 PAR2_SAMPLES = 8  # chunks besides the first and the last that are read back when the PAR2 proves the bytes
 PAR2_SAMPLE_CHUNK = 1 << 20  # bytes per read-back sample: the PAR2 already proves the bytes, so each sample
 # only checks AltMount serves them; 1 MiB spans an article or two instead of 16 MiB of download
+STAT_ROUND_S = 1200.0  # one STAT round (all segments of an NZB) ends as "busy" after this: not tonight, the disk goes on
+RESTORE_WAIT_S = 600.0  # the restore search that ran beside the read may take this long after the read and hash
 HASH_WORKERS = 4  # range reads in flight during the compare
 # Waits before each late read of a chunk AltMount serves wrong while the upload is L (17.5
 # min in all). Seen live: a segment AltMount had restarted mid-read was served with its own
@@ -1749,6 +1751,24 @@ def qualify(row: dict, **kw) -> QualifyResult:
     return _qualify_row(row, **kw)
 
 
+class _Limited:
+    """A STAT checker whose rounds end as "busy" after STAT_ROUND_S (nntp_stat.round_limit)."""
+
+    def __init__(self, inner):
+        self._inner = inner
+
+    def __getattr__(self, name):
+        return getattr(self._inner, name)
+
+    def __call__(self, *a, **k):
+        with round_limit(STAT_ROUND_S):
+            return self._inner(*a, **k)
+
+    def check_ids(self, *a, **k):
+        with round_limit(STAT_ROUND_S):
+            return self._inner.check_ids(*a, **k)
+
+
 def _qualify_row(row: dict, *, reader, importer, indexers, stat_primary, stat_secondary,
             archive_dir: str, clock=time.time, reads=None, uses_path=None,
             par2: bool = True, full_read: bool = True, stop=None) -> QualifyResult:
@@ -1768,6 +1788,10 @@ def _qualify_row(row: dict, *, reader, importer, indexers, stat_primary, stat_se
         if bg:
             bg[1].set()
             bg[0].join()
+    if stat_primary is not None:
+        stat_primary = _Limited(stat_primary)
+    if stat_secondary is not None:
+        stat_secondary = _Limited(stat_secondary)
     try:
         res = _qualify(row, noted, laps=laps, subs=subs, reader=reader, importer=importer, indexers=indexers,
                        stat_primary=stat_primary, stat_secondary=stat_secondary,
@@ -2552,7 +2576,12 @@ def _qualify(row: dict, noted: list, *, laps: list, reader, importer, indexers, 
     steps["hash"] = {"ok": True, **info}
     lap("hash")
     if bg:  # before step 4: its STATs and the search's share the providers' links
-        bg[0].join()
+        bg[0].join(RESTORE_WAIT_S)
+        if bg[0].is_alive():  # a safety condition stays, but the disk's worker does not wait on it for an hour
+            bg[1].set()
+            bg.clear()  # not joined again: it ends by itself at its next candidate or round limit (daemon thread)
+            lap("restore")
+            return fail("restore", "restore_check_unsure", why="restore search slow")
         lap("restore")  # the wait; step 5 below adds only its own work
 
     # 4. every segment on Usenet (two providers count as one, nntp_stat.Checker)
