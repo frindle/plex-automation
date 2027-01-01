@@ -46,6 +46,7 @@ import unicodedata
 import ssl
 import collections
 import contextlib
+import datetime
 import fcntl
 import threading
 import time
@@ -185,6 +186,8 @@ class Release:
     no_id: bool = field(default=False, compare=False, repr=False)
     # The indexer's own "password" attribute: 1 or 2 means it says the set is passworded
     password: int | None = field(default=None, compare=False, repr=False)
+    # When the upload was posted to Usenet (the listing's ``usenetdate``, epoch seconds), None when it says none
+    usenetdate: float | None = field(default=None, compare=False, repr=False)
 
     @property
     def passworded(self) -> bool:
@@ -1166,6 +1169,7 @@ class NewznabClient:
         self._season_locks: dict = {}  # query -> lock: one thread reads a season, the others take its answer
         self._wall = wall  # the clock that survives a restart (state_path only)
         self._state_path = state_path
+        self.archive_index = None  # nzbarchive.ArchiveIndex once attach_archive was called
         self._store = NzbStore(state_path, wall=self._wall)
         self._sync_depth = 0
         self._unsaved = False
@@ -1920,6 +1924,7 @@ class NewznabClient:
             size = int(enc.get("length") or 0)
         said: dict = {}
         password = None
+        posted = None
         for a in it:
             if a.tag.endswith("}attr"):
                 if a.get("name") == "size":
@@ -1929,23 +1934,56 @@ class NewznabClient:
                 elif a.get("name") == "password":
                     v = (a.get("value") or "").strip()
                     password = int(v) if v.isdigit() else None
+                elif a.get("name") == "usenetdate":
+                    posted = _posted(a.get("value"))
                 elif a.get("name") in _SAID:
                     said[a.get("name")] = _said_int(a.get("name"), a.get("value"))
         # the link holds the API key: it is never a fallback for the guid
         return Release(title, guid, size, ix.name, parse_resolution(title), link,
                        tvdbid=said.get("tvdbid"), season=said.get("season"),
-                       episode=said.get("episode"), password=password, imdb=said.get("imdb"))
+                       episode=said.get("episode"), password=password, imdb=said.get("imdb"), usenetdate=posted)
 
     # -- fetch
+    def _from_archive(self, rel: Release, urgent: bool) -> bytes | None:
+        """The bytes of the archived NZB of this very upload (no request), None when the archive holds none. While the index is
+        being built a background fetch waits (unsure, tried again), a viewer's goes on to the site."""
+        idx = self.archive_index
+        if idx is None:
+            return None
+        if not idx.ready.is_set():
+            if urgent:
+                return None
+            self._saw("budget")
+            raise NzbWait("the archive index is being built")
+        what, path = idx.find(rel.title, rel.size, rel.usenetdate)
+        if what == "unsure":
+            self._saw("budget")
+            raise NzbWait("an archived NZB of this name cannot be read: not fetched again")
+        if what == "miss":
+            return None
+        try:
+            return read_archived(path)
+        except (OSError, NewznabError):
+            self._saw("budget")
+            raise NzbWait("the archived NZB of this upload cannot be read: not fetched again") from None
+
+    def attach_archive(self, folder: str) -> None:
+        """Index the service's own NZB archive (in a thread): a listing whose upload is archived is not fetched again."""
+        from . import nzbarchive
+        self.archive_index = nzbarchive.ArchiveIndex(folder)
+
     def fetch_nzb(self, rel: Release) -> bytes:
         """The NZB of a release as raw XML bytes, downloaded only when it is not kept yet."""
         if not rel.link:
             raise NewznabError("release has no link")
         if self.is_bad(rel):
             raise BadRelease("this release had no NZB before")
+        urgent = not getattr(self._bg, "on", False)  # not background work: a play, a repair, a restore
+        got = self._from_archive(rel, urgent)
+        if got is not None:
+            return got
         try:
-            return self._store.fetch(rel.link, rel.guid, lambda: self._download_nzb(rel), gated=True,
-                                     urgent=not getattr(self._bg, "on", False))  # not background work: a play, a repair, a restore
+            return self._store.fetch(rel.link, rel.guid, lambda: self._download_nzb(rel), gated=True, urgent=urgent)
         except NzbWait:
             self._saw("budget")  # this NZB only: the look-ahead goes on with the other files
             raise
@@ -2198,6 +2236,21 @@ def episode_nzb(raw: bytes, season: int | None, episode: int | None, *, local_na
             b'"http://www.newzbin.com/DTD/nzb/nzb-1.1.dtd">\n' + ET.tostring(root, encoding="unicode").encode("utf-8"))
 
 
+def _posted(value) -> float | None:
+    """A listing's ``usenetdate`` (RFC 822, ISO or epoch seconds) as epoch seconds, None when unreadable."""
+    v = (value or "").strip()
+    try:
+        if v.isdigit():
+            return float(v)
+        import email.utils
+        return email.utils.parsedate_to_datetime(v).timestamp()
+    except (TypeError, ValueError, IndexError, OverflowError):
+        try:
+            return datetime.datetime.fromisoformat(v).timestamp()
+        except ValueError:
+            return None
+
+
 def safe_name(name: str) -> str:
     n = re.sub(r"[^A-Za-z0-9._\-]+", "_", name).strip("._") or "release"
     return n[:150]
@@ -2218,6 +2271,8 @@ def archived_recently(path: str, now=None) -> bool:
 def archive_nzb(nzb_bytes: bytes, archive_dir: str, release_name: str) -> str:
     with ARCHIVE_LOCK:
         path = _archive_nzb(nzb_bytes, archive_dir, release_name)
+        from . import nzbarchive
+        nzbarchive.note(archive_dir, path, nzb_bytes)  # the index of the archive knows it at once
         t = time.monotonic()
         for k in [k for k, v in _ARCHIVE_USED.items() if t - v >= ARCHIVE_RECENT]:
             del _ARCHIVE_USED[k]

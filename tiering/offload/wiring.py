@@ -79,6 +79,8 @@ class Clients:
             newznab.load_indexers(e.get("NEWZNAB_INDEXERS", "")), state_path=state_path, **report)
         if (store := getattr(self.indexers, "_store", None)) is not None:
             store.arr_taken = lambda: _mod("arrgrabs").taken(e)  # what the arrs took counts as downloaded
+        if hasattr(self.indexers, "attach_archive"):
+            self.indexers.attach_archive(self.archive)  # a listing of an upload the service archived is not fetched again
         self.reader = altmount.WebDavReader()
         # a RAR set AltMount fails on ("bad volume number") is retried once in its headers' order
         self.importer = altmount.ImportClient(

@@ -57,5 +57,6 @@ COPY tiering/offload ./offload
 # --switch-live maps a play position onto another release with watch_hold.map_offset; ffmpeg runs
 # as watch-align, a name tierfs reads as a background reader (TIERFS_BACKGROUND_COMMS).
 COPY watch_hold.py ./watch_hold.py
-RUN ln -s "$(command -v ffmpeg)" /usr/local/bin/watch-align
+# swapproof-read: the swap proof decodes places in the middle of a new copy; tierfs never refuses that name.
+RUN ln -s "$(command -v ffmpeg)" /usr/local/bin/watch-align && ln -s "$(command -v ffmpeg)" /usr/local/bin/swapproof-read
 CMD ["python", "-u", "-m", "offload.supervise"]
