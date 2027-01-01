@@ -516,8 +516,8 @@ def _night(tmp_path, monkeypatch, proven=True, ruled_out=True, **kw):
     if proven:
         bk.set_proof(w.db, w.row, "plan.nzb", {"ok": True, "facts": {}, "spots": [0]})
     monkeypatch.setattr(bk, "par2_ruled_out", lambda *a, **k: ruled_out)
-    h.rd = []
-    h.run.redownloader = lambda: type("Rd", (), {"process": lambda self, db, lost, info, now=None: h.rd.append(lost)})()
+    h.rd, h.pending = [], {}
+    h.run.redownloader = lambda: type("Rd", (), {"pending": lambda self, db: h.pending, "process": lambda self, db, lost, info, now=None: h.rd.append(lost)})()
     return w, h, [{"id": OLD, "title": "Movie", "articles": 3}]
 
 
@@ -601,6 +601,8 @@ def test_a_mass_loss_is_not_a_night_of_swaps(tmp_path, monkeypatch):
     w, h, lost = _night(tmp_path, monkeypatch)
     many = lost + [{"id": f"{k:016x}", "title": "x", "articles": 1} for k in range(h.run.cfg.redownload_max)]
     assert h.run._night_swaps(w.db, many, {}) == many  # the re-download flow's mass guard judges them
+    h.pending = {m["id"]: {} for m in many[1:]}  # earlier nights found those, nothing mended them yet
+    assert h.run._night_swaps(w.db, lost, {}) == lost
     h.run.join()
     assert h.calls == [] and TR.owner_id(w) == OLD
 

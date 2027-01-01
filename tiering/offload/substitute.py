@@ -130,7 +130,7 @@ class Deps:
     runtime_tol_frac: float = RUNTIME_TOL_FRAC
     reads: object = None  # bgreads.ReadCounter: the hash build's whole-file read takes one first
     spot_check: Callable | None = None  # usenet_read.spot_check(raw) on every provider: "" or what is wrong
-    swap_day_bytes: int | None = None  # new copies for local files, per rolling 24 h (None: no cap)
+    swap_day_bytes: int | None = None  # new copies, per rolling 24 h (None: no cap)
     plex: object = None  # snapshot(rk), rating_key_of(path), rating_keys(paths), apply(rk, state): the watch state
     arr: object = None  # check(row, share, size) -> "synced"|"pending"|"unknown": the arr's file record
     plex_idle: Callable | None = None  # asked again before the swap is committed and while the hash is built: False defers it
@@ -895,9 +895,9 @@ def prove_backup(db, row, d: Deps, path) -> dict:
 
 
 def _swap_room(db, d: Deps, n, take=False) -> bool:
-    """Does a new copy of `n` bytes for a local file fit in the last 24 h's cap? `take` books it. Only these
-    count: a viewer's stream and the repair of an offloaded file never ask."""
-    if d.swap_day_bytes is None or d.plex_idle is None:  # no plex_idle: a viewer's live switch
+    """Does a new copy of `n` bytes fit in the last 24 h's cap? `take` books it. Somebody who waits for a picture
+    (a stream, a page open) never asks."""
+    if d.swap_day_bytes is None or d.plex_idle is None or d.page_open:  # no plex_idle: a viewer's live switch
         return True
     fits = False
 
@@ -1227,7 +1227,7 @@ def _build(db, id, pick, d: Deps, born=None, nohash=False) -> ops.Result:
         why = mine.get("duration_s") and swapproof.compare(mine, new, d)  # ours unread: no refusal, proof (a) is asked as before
         if why:
             return fail(f"{OTHER_FILM}: {why}")
-    if local and not _swap_room(db, d, size, take=True):
+    if not born and not _swap_room(db, d, size, take=True):
         return fail(READS_SPENT)
     nid = id if born else ops.new_id(db)
     stub = os.path.join(stub_root, f"{nid}{ext}")
@@ -2498,8 +2498,8 @@ def substitute_release(db, row, d: Deps, apply=True) -> ops.Result:
         wait = _deferred(db, row["id"], d)
         if wait:
             return ops.Result(False, row["state"], int(row.get("step") or 0), wait)
-    if apply and row.get("state") == "whole" and (
-            (d.reads is not None and not d.reads.available()) or not _swap_room(db, d, row.get("size") or 0)):
+    if apply and (row.get("state") == "whole" and d.reads is not None and not d.reads.available()
+                  or not _swap_room(db, d, row.get("size") or 0)):
         # the whole file would be read: with a cap spent nothing is imported or fetched first
         _defer_until(db, row["id"], READS_SPENT, d)
         return ops.Result(False, row["state"], int(row.get("step") or 0), READS_SPENT)

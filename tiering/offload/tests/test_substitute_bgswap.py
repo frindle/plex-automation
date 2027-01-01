@@ -7,6 +7,8 @@ import sys
 import threading
 import time
 
+import pytest
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 sys.path.insert(0, os.path.join(HERE, "..", "..", ".."))
@@ -133,11 +135,17 @@ def test_the_days_bytes_never_hold_back_a_viewers_live_switch(tmp_path, monkeypa
     assert w.sub.substitute_release(w.db, w.row, w.deps).ok
 
 
-def test_the_days_bytes_never_hold_back_an_offloaded_file(tmp_path, monkeypatch):
-    w = TS.world(tmp_path, monkeypatch)  # its release is dead: a viewer may need the new one now
-    w.deps.swap_day_bytes, w.deps.plex_idle = 0, lambda: True
-    assert w.sub.substitute_release(w.db, w.row, w.deps).ok
-    assert w.st.kv_get(w.db, "swap_bytes") is None
+@pytest.mark.parametrize("page", [False, True])
+def test_the_days_bytes_hold_back_an_offloaded_files_new_copy_unless_its_page_was_opened(tmp_path, monkeypatch, page):
+    w = TS.world(tmp_path, monkeypatch)
+    w.deps.swap_day_bytes, w.deps.plex_idle, w.deps.page_open = 0, lambda: True, page
+    r = w.sub.substitute_release(w.db, w.row, w.deps)
+    assert r.ok is page and (page or r.reason == w.sub.READS_SPENT)
+    if not page:
+        w.t[0] += w.sub.DEFER_S + 1
+        w.deps.swap_day_bytes = len(TS.DATA)
+        assert w.sub.substitute_release(w.db, w.row, w.deps).ok
+        assert w.st.kv_get(w.db, "swap_bytes") == [[w.t[0], len(TS.DATA)]]
 
 
 def test_a_cap_spent_during_the_swap_is_a_deferral_not_a_bad_release(tmp_path, monkeypatch):
@@ -338,7 +346,6 @@ def test_a_size_call_that_fails_in_the_proof_does_not_mark_the_release_bad(tmp_p
 
 
 def test_a_swap_rolled_back_after_a_crash_removes_its_import(tmp_path, monkeypatch):
-    import pytest
     from test_substitute_swap import Crash, once
     w = TS.world(tmp_path, monkeypatch)
     imp = jobs(w)

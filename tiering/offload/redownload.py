@@ -27,11 +27,10 @@ Guards (nothing is deleted, searched or marked if one fails):
 - never on a night when a provider could not be asked, or AltMount did not answer;
 - at most ``TIERING_REDOWNLOAD_MAX_PER_NIGHT`` rows a night; more lost rows than that is
   ``mass_loss``: act on none, alert, log an event (a wiped account looks like this);
-- a row with a restore path (``nzb_path2`` on disk) is handed to the restore first, which verifies the new
-  file before it swaps it in; such a row is not counted toward ``mass_loss``. A try that fails leaves the
-  confirmed row to the arr guards below until the restore's back-off (an hour) ends, so a loss is not
-  left missing meanwhile; one that failed for good (3 tries, or the restore NZB's articles are missing)
-  leaves it to them for good;
+- a row with a restore path (``nzb_path2`` on disk: its first backup) is swapped to a backup first, inside
+  the day's limit for new copies; the whole file is never fetched here, as nobody waits for a picture. A swap
+  that is only put off is tried again; one that fails leaves the confirmed row to the arr guards below until its
+  back-off (an hour) ends, so a loss is not left missing meanwhile, and after 3 tries for good;
 - before the delete the arr must list at least one release for the item (``/api/v3/release``) that it
   does not reject and that is not the dead one: no such release, no delete (an arr that cannot answer
   is no answer either);
@@ -793,24 +792,22 @@ class Redownload:
         night = self.kv_get(db, "redownload_night", {}) or {}
         if night.get("day") != day:
             night = {"day": day, "n": 0}
-        # rows with a way back that deletes nothing are restored, never counted as lost
-        deleters = [i for i in p if not self._restore_first(db, self.state.get(db, i), now)]
-        mass = len(deleters) > self.max_per_night
+        mass = len(p) > self.max_per_night  # also those a backup could be swapped in for: a bad night starts nothing
         if mass:
             if destructive and night.get("mass") != day:
                 night["mass"] = day
                 self.kv_set(db, "redownload_night", night)
-                self.alert("mass_loss", "-", lost=len(deleters), limit=self.max_per_night)
-                for id in sorted(deleters):
-                    self.state.log_event(db, id, "mass_loss", {"lost": len(deleters)})
+                self.alert("mass_loss", "-", lost=len(p), limit=self.max_per_night)
+                for id in sorted(p):
+                    self.state.log_event(db, id, "mass_loss", {"lost": len(p)})
             if destructive:
-                log.error("redownload: %d rows lost (limit %d a night); deleting none. To act on them, set "
+                log.error("redownload: %d rows lost (limit %d a night); replacing none. To act on them, set "
                           "TIERING_REDOWNLOAD_MAX_PER_NIGHT to at least %d and restart; to forget the list "
                           "(the next nightly check marks again what is still lost) run the runner once with "
-                          "--reset-redownload", len(deleters), self.max_per_night, len(deleters))
+                          "--reset-redownload", len(p), self.max_per_night, len(p))
         for id in sorted(p):
             may_delete = destructive and not mass and night["n"] < self.max_per_night
-            res = self._act(db, id, now, may_delete)
+            res = self._act(db, id, now, may_delete, not mass)
             if res == "requested":
                 night["n"] += 1
             if res in ("requested", "dropped"):
@@ -844,7 +841,7 @@ class Redownload:
         log.warning("redownload %s: %s", id, why)
         return "dropped"
 
-    def _act(self, db, id, now, may_delete=True) -> str:
+    def _act(self, db, id, now, may_delete=True, may_restore=True) -> str:
         """requested, dropped (nothing to do for this row any more) or wait."""
         row = self.state.get(db, id)
         if not self._valid(row):
@@ -858,7 +855,7 @@ class Redownload:
         if not self.l_ok(row) and self.l_foreign(row):
             return self._l_not_ours(db, id, row)  # another file is at L: nothing to confirm, restore or delete
         ent = self.pending(db).get(id) or {}
-        can_restore = self._restore_first(db, row, now)
+        can_restore = may_restore and self._restore_first(db, row, now)
         day = self._day(now)
         # confirming is a full STAT of the NZB on every provider: no more than the guards need.
         # While the second look is not due, while a restore of the row runs, and (a row that can only

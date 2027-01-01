@@ -120,7 +120,7 @@ def test_a_page_open_starts_the_rebuild_before_the_redownload_flow_and_only_a_fe
         if want == "starts":
             h.run.promote_running.add(ev["id"])
     monkeypatch.setattr(h.run, "_want", _want)
-    h.run.redownloader = lambda: type("Rd", (), {"process": lambda *a, **k: order.append("process")})()
+    h.run.redownloader = lambda: type("Rd", (), {"pending": lambda *a: {}, "process": lambda *a, **k: order.append("process")})()
     h.run._hand_lost(w.db, lost, {}, page=True)
     ids = [r["id"] for r in lost]
     started = ids[:R.PAGE_FIX_MAX] if want == "starts" else ids

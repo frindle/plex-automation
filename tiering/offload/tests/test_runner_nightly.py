@@ -4,6 +4,8 @@ import json
 import os
 import sys
 
+import pytest
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 sys.path.insert(0, os.path.join(HERE, "..", ".."))
@@ -242,7 +244,7 @@ def test_gone_article_with_a_restore_path_is_restored_and_deletes_nothing(tmp_pa
 
 def test_restore_path_is_used_with_the_default_config_too(tmp_path, monkeypatch):
     """TIERING_AUTO_RESTORE defaults to off; a confirmed lost row with a live restore path is still
-    restored, never sent to the arr delete, and never counted toward mass_loss."""
+    swapped to it, never sent to the arr delete, and never counted toward mass_loss."""
     assert Config.from_env({"TIERING_DB": "x"}).auto_restore is False
     _restore_path_scenario(tmp_path, monkeypatch)
 
@@ -250,13 +252,17 @@ def test_restore_path_is_used_with_the_default_config_too(tmp_path, monkeypatch)
 def _restore_path_scenario(tmp_path, monkeypatch, **cfg):
     restored = []
 
-    def restore(db, row, apply, keep_name=True):
+    def swap(db, row, apply, keep_name=True, plex_idle=None):
         restored.append(row["id"])
         st.update_if(db, row["id"], "offloaded", state="failed", restore_note="restored from the restore path")
         return Res(True, "failed")
+
+    def restore(*a, **k):
+        raise AssertionError("the whole file is fetched only for somebody who waits for a picture")
     r, rid, lib, arr = _lost_rig(tmp_path, monkeypatch, **cfg)
     try:
-        r.deps.restore = restore
+        r.deps.restore, r.deps.substitute = restore, swap
+        monkeypatch.setattr(r.runner, "_plex_idle", lambda row: True)
         _lose(r)
         _check_first(r)
         r.run()
@@ -265,7 +271,7 @@ def _restore_path_scenario(tmp_path, monkeypatch, **cfg):
         assert restored == [] and arr.deleted == []
         r.clock.t += 7200
         r.run()
-        assert restored == [rid], "handed to the restore once the loss was confirmed"
+        assert restored == [rid], "swapped to its backup once the loss was confirmed"
         r.clock.t += 600
         r.run()
         assert arr.deleted == [] and arr.commands == []
@@ -446,6 +452,7 @@ def test_auto_restore_does_not_run_beside_a_lost_flow_restore_of_the_same_id(tmp
             calls.append((row["id"], tuple(sorted(r.runner.restore_running))))
             return Res(True, "failed")
         r.deps.restore = restore
+        r.runner.watched[rid] = r.clock()
         r.runner.restore_running.add(rid)  # a lost-flow restore of this id is running
         r.runner._auto_restore(rid, "bad_chunk")
         r.runner.join()
@@ -581,13 +588,41 @@ def test_a_check_or_retry_thread_that_cannot_start_leaves_no_running_flag(tmp_pa
         r.close()
 
 
+@pytest.mark.parametrize("due", [True, False])
+def test_a_lost_rows_swap_that_was_only_put_off_is_no_failed_try(tmp_path, monkeypatch, due):
+    r = Rig(tmp_path, monkeypatch)
+    try:
+        told, r.runner.deps.substitute = [], lambda *a, **k: None
+        r.runner._redl = type("Rd", (), {"restore_result": lambda self, db, id, ok, *a, **k: told.append((id, ok))})()
+        monkeypatch.setattr(r.runner, "_replace_one", lambda id, why: False)
+        monkeypatch.setattr(r.runner, "_replace_due", lambda db, id: due)
+        monkeypatch.setattr(r.runner, "_l_missing", lambda row: False)
+        assert r.runner._restore_start(r.db, {"id": "x"}) == "started"
+        r.runner.join()
+        assert told == ([] if due else [("x", False)]) and "x" not in r.runner.restore_running
+    finally:
+        r.close()
+
+
+def test_with_nobody_there_a_bad_copy_goes_to_the_lost_flow_and_not_to_a_full_restore(tmp_path, monkeypatch):
+    r, rid, lib, arr = _lost_rig(tmp_path, monkeypatch, auto_restore=True)
+    try:
+        r.deps.restore = lambda *a, **k: pytest.fail("a full restore")
+        r.runner._auto_restore(rid, "promote_short_remote")
+        r.runner.join()
+        assert rid in r.runner._redl.pending(r.db)
+    finally:
+        arr.close()
+        r.close()
+
+
 def test_a_restore_thread_that_cannot_start_leaves_its_id_free(tmp_path, monkeypatch):
     r = Rig(tmp_path, monkeypatch)
     try:
         def no_thread(target):
             raise RuntimeError("can't start new thread")
         r.runner._spawn = no_thread
-        r.runner.deps.restore = lambda *a, **k: None
+        r.runner.deps.restore = r.runner.deps.substitute = lambda *a, **k: None
         try:
             r.runner._restore_start(r.db, {"id": "x"})
         except RuntimeError:
