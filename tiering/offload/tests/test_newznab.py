@@ -1609,3 +1609,25 @@ def test_no_such_item_and_a_page_that_is_no_nzb_are_no_download_and_the_clock_is
                 store.fetch("http://h/1", f"g{type(exc).__name__}", lambda exc=exc: (_ for _ in ()).throw(exc))
             t[0] += 2 * 3600  # past the hour a void waits
         assert store.fetch("http://h/1", f"g{type(exc).__name__}", lambda: raw) == raw
+
+
+def test_an_nzb_behind_a_long_comment_or_zipped_is_one_download_and_final(tmp_path):
+    raw = make_nzb(["a@x"])
+    with contextlib.closing(FakeNewznab({"g1": {"title": "T", "nzb": b"<!--" + b"x" * 5000 + b"-->" + raw}})) as s:
+        c = _kept(tmp_path, s)
+        rel = _rel(s)
+        with pytest.raises(nz.NewznabError):
+            c.fetch_nzb(rel)
+        assert (tmp_path / "nzb-grabbed.log").read_text().splitlines()[-1].endswith("\tok")  # it arrived: one download, final
+        with pytest.raises(nz.BadRelease):  # the second ask is refused, not sent, and it is not a wait
+            c.fetch_nzb(rel)
+        assert len(s.gets) == 1
+
+
+def test_somebody_waiting_for_a_picture_goes_on_when_the_arrs_did_not_answer(tmp_path):
+    store = nz.NzbStore(str(tmp_path / "s.json"))
+    store.arr_taken = lambda: None
+    raw = make_nzb(["a@x"])
+    with pytest.raises(nz.NzbWait):
+        store.fetch("http://h/1", "g", lambda: raw)
+    assert store.fetch("http://h/1", "g", lambda: raw, urgent=True) == raw
