@@ -1789,7 +1789,7 @@ def tierfs_head(name) -> int | None:
         return None
 
 
-def shorten(db, id, manifest_dir, *, play_ms, head_min_s, ok, apply=False, open_check=None, head_of=tierfs_head,
+def shorten(db, id, manifest_dir, *, play_ms, head_min_s, ok, apply=False, open_check=None, head_of=None,
             wait_s=60.0, stop=None) -> Result:
     """Cut an offloaded row's local head down to `head_min_s` of play and punch what it gives up. The remote is not
     read: those bytes are hashed from the stub, whose head is checked first. `ok()` says why the row may not be
@@ -1806,7 +1806,7 @@ def shorten(db, id, manifest_dir, *, play_ms, head_min_s, ok, apply=False, open_
             if apply:
                 settle_shorten(db, id, manifest_dir)
             return _shorten(db, id, manifest_dir, play_ms, head_min_s, ok, apply,
-                            open_check or (lambda p: scan_open_holders(p, ignore_comm=())), head_of, wait_s, stop)
+                            open_check or (lambda p: scan_open_holders(p, ignore_comm=())), head_of or tierfs_head, wait_s, stop)
         except Stopping:
             return Result(False, "offloaded", 7, STOPPED)
         except (OpsError, _StateMoved, OSError, ValueError) as e:
@@ -3393,10 +3393,10 @@ def recheck_chunk_verdict(row, reader, offset, manifest_dir, pauses=(0.0,)) -> s
     (an I/O error, a timeout, a short read)."""
     try:
         off = int(offset)
-        id, start = row["id"], row["head_len"]
-        end = row["size"] - row["tail_len"]
+        id, end = row["id"], row["size"] - row["tail_len"]
         with open(manifest_path(manifest_dir, id)) as f:
             man = json.load(f)
+        start = int(man["head_len"])  # the list's own start: `row` may have been read before a shorten
         with open(chunks_path(manifest_dir, id), "rb") as f:
             blob = f.read()
         chunk_size = int(man.get("chunk_size") or 0)

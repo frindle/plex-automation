@@ -16,8 +16,8 @@ import pytest  # noqa: E402
 import test_hdrkeep as HK  # noqa: E402
 import test_subkeep as SK  # noqa: E402
 from test_offload_avi_shapes import make_mp4  # noqa: E402
-from test_ops import ID, MIB, MTIME_NS, Crash, Env, _punch_supported, assert_whole  # noqa: E402
-from tiering.offload import livestitch, ops, subkeep  # noqa: E402
+from test_ops import ID, MIB, MTIME_NS, Crash, Env, FakeReader, _punch_supported, assert_whole  # noqa: E402
+from tiering.offload import livestitch, lostcheck, ops, subkeep  # noqa: E402
 from tiering.offload import state as st  # noqa: E402
 
 pytestmark = pytest.mark.skipif(not _punch_supported(), reason="filesystem does not support PUNCH_HOLE")
@@ -360,3 +360,22 @@ def test_tierfs_head_asks_the_address_tierfs_listens_on(monkeypatch):
         srv.shutdown()
         srv.server_close()
     assert ops.tierfs_head("a b.mkv") is None
+
+
+def test_a_row_read_before_a_shorten_still_reads_back_right(env):
+    """The weekly check loads its rows once a night; the chunk list on disk starts at the new head."""
+    old = st.get(env.db, ID)
+    assert shorten(env).ok
+    for off in (st.get(env.db, ID)["head_len"], old["head_len"]):
+        assert ops.recheck_chunk_verdict(old, FakeReader(env.data), off, str(env.root / "manifests")) == "right"
+
+
+def test_the_lost_check_does_not_put_an_older_manifest_back(env):
+    """It asks the remote between reading the manifest and writing it: a shorten can end in between."""
+    class Gone:
+        def size(self, path):
+            assert shorten(env).ok
+            raise OSError("status 404")
+    lostcheck._manifest_follows(str(env.root / "manifests"), ID, "/r/new.mkv", Gone())
+    man = json.load(open(env.manifest))
+    assert man["remote_path"] == "/r/new.mkv" and man["head_len"] == st.get(env.db, ID)["head_len"]

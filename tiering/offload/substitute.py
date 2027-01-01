@@ -115,6 +115,7 @@ class Deps:
     mount_wait: float = 30.0
     head_frac: float | None = None
     head_min_s: float = 1200.0  # TIERING_HEAD_MIN_S: a swap keeps this much play time as its head
+    backup: tuple | None = None  # (NZB bytes, title) of another release: archived as the new row's backup (nzb_path2)
     clock: Callable = time.time
     spawn: Callable = None  # spawn(fn): run the hash build; default: a daemon thread
     cooldown_s: float = SEARCH_COOLDOWN_S
@@ -1077,6 +1078,7 @@ def _build(db, id, pick, d: Deps, born=None, nohash=False) -> ops.Result:
     title = pick["title"] or row.get("release_name") or "release"
     st.log_event(db, id, "substitute_start", {"source": pick["source"], "title": title})
     nzb_path = pick["path"] or d.archive(pick["nzb"], title)
+    keep2 = {"nzb_path2": d.archive(*d.backup)} if d.backup else {}
     try:
         remote = pick.get("remote")
         if not remote:
@@ -1234,7 +1236,7 @@ def _build(db, id, pick, d: Deps, born=None, nohash=False) -> ops.Result:
                    "tail_len": lay.tail_len, "head_b3": manifest["head_b3"],
                    "tail_b3": manifest["tail_b3"], "dev": sst.st_dev, "ino": sst.st_ino,
                    "nzb_path": nzb_path, "release_name": title, "state": "offloaded", "step": 0,
-                   **keep})
+                   **keep, **keep2})
     if d.tierfs_mount and not ops._wait_for(lambda: ops._mount_serves(target, size), d.mount_wait):
         _rollback_prepared(db, rec, d)
         return fail("tierfs did not serve the new entry in time")

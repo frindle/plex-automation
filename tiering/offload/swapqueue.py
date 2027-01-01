@@ -151,8 +151,32 @@ class Live:
             born.log.setLevel(old)
         return args, ("unchecked" if rc == 1 and any("articles unchecked" in x for x in seen) else rc)
 
-    def drop(self, args):  # the saved NZB and its sidecar
-        for p in (args[1], args[-1]) if args else ():
+    def spare(self, i, row, args, others):
+        """Where the NZB of another usable release was saved, for a movie nobody watched lately: then the one in `args`
+        needs only the short start. Else None."""
+        from . import born, shortstart
+        if not others or shortstart.unquiet(self.db, row["rating_key"], time.time()):
+            return None
+        p = args[1][:-4] + ".other.nzb"
+        with open(args[1], "rb") as f:
+            raw = f.read()
+        for r in others:
+            try:
+                other = self.fetch(r)
+                if born.other_why(raw, other, self.deps(i, None)):
+                    continue
+            except Exception as x:  # noqa: BLE001  # no spare then; the release in hand stays usable
+                log.info("swapqueue: a second listing failed (%s)", type(x).__name__)
+                continue
+            with open(p, "wb") as f:
+                f.write(other)
+            with open(p[:-4] + ".json", "w") as f:
+                json.dump({"sceneName": r["title"]}, f)
+            return p
+        return None
+
+    def drop(self, args):  # the saved NZBs and their sidecars
+        for p in (args[1], args[-1], args[1][:-4] + ".other.nzb", args[1][:-4] + ".other.json") if args else ():
             try:
                 os.remove(p)
             except OSError:
@@ -192,7 +216,7 @@ class Live:
         said = lambda ws: any(w in x for x in seen for w in ws)  # noqa: E731
         if said(("cannot be imported or read", "a stretch cannot be read")):  # also "the new release cannot be ..."
             return "unread"  # a try, but not a broken import
-        return "later" if said((sub.LOCAL_OPEN, sub.READS_SPENT, sub.STOPPED, ops._BUSY)) else rc
+        return "later" if said((sub.LOCAL_OPEN, sub.READS_SPENT, sub.STOPPED, ops._BUSY, born.NOT_SHORT)) else rc
 
     def torrents(self):
         """Deluge's status of every torrent, asked by the service itself."""
@@ -388,7 +412,7 @@ class Queue:
     # -- the check
     def check(self, key, e, force=False):
         """(state, why, pick, seconds the result is good). pick = what a swap needs:
-        (release listing, args, bytes to book, movie, radarr index, row)."""
+        (release listing, args, bytes to book, movie, radarr index, row, the NZB of its backup or None)."""
         L, i = self.live, e["radarr"]
         searched = False
         try:
@@ -452,7 +476,8 @@ class Queue:
                     elif rc == 2:
                         return "waits", "settings or lookup", None, AFTER_S
                     elif rc == 0:
-                        return "ready", "", (r, args, int(max(e["kept"], r["size"] * 0.2)), m, i, row), GOOD_S
+                        need, spare = self.need(e, r, row, args, [x for x in got if x is not r and norm(x["title"]) not in dead], i)
+                        return "ready", "", (r, args, need, m, i, row, spare), GOOD_S
                 except Exception as x:  # noqa: BLE001  # the type only: a message can hold a URL
                     err = True
                     log.info("swapqueue: %s: listing failed (%s)", key, type(x).__name__)
@@ -464,6 +489,14 @@ class Queue:
             return "no", "no usable release", None, GOOD_S
         except Exception as x:  # noqa: BLE001
             return "outage", f"no answer ({type(x).__name__})", None, AFTER_S if searched else WAITS_S
+
+    def need(self, e, r, row, args, others, i):
+        """(bytes of `r` that stay on disk, the NZB of its backup when that is the short start, else None)"""
+        from . import ops
+        short = getattr(self.cfg, "short_start_s", 0)
+        if short and row["kind"] == "movie" and (spare := self.live.spare(i, row, args, others)):
+            return int(r["size"] * ops.head_share(row["play_ms"], short)) + ops.TAIL_BASE + 2 * ops.MIB, spare
+        return int(max(e["kept"], r["size"] * 0.2)), None
 
     def record_check(self, key, e, force=False):
         state, why, pick, ttl = self.check(key, e, force)
@@ -538,7 +571,7 @@ class Queue:
         """True: imported. False: a broken import. None: not a failure (not started, deferred, refused)."""
         L = self.live
         for _ in range(LISTINGS):
-            r, args, need, m, i, row = pick
+            r, args, need, m, i, row, spare = pick
             now = self.plan()
             if self.stop.is_set() or now[2] != mt or now[0].get(key) != e:  # before EVERY booking
                 return None
@@ -550,7 +583,7 @@ class Queue:
                  "old": row["id"], "n": 0, "next": 0}
             self.put(key, tries=tries, tried=t0, q=q, release=r["title"])  # noted first: a kill counts as a try, and the quality is still to set
             try:
-                rc = L.run(i, args, row)
+                rc = L.run(i, args + (["--backup-nzb", spare] if spare else []), row)
             except Exception as x:  # noqa: BLE001  # the type only
                 rc = type(x).__name__
             if rc == "later":  # later again: no try, and nothing downloaded to count

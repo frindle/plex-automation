@@ -52,9 +52,11 @@ def _manifest_follows(manifest_dir, id, remote, reader=None):
     own path answers 404 is moved; one that still answers, or cannot be asked, is left alone."""
     if not manifest_dir:
         return
-    try:
+    def load():
         with open(os.path.join(manifest_dir, f"{id}.json")) as f:
-            man = json.load(f)
+            return json.load(f)
+    try:
+        man = load()
         if man.get("remote_path") == remote:
             return
         if reader is not None:
@@ -65,6 +67,7 @@ def _manifest_follows(manifest_dir, id, remote, reader=None):
                 if "status 404" not in str(e):
                     return
             log.warning("%s: the manifest was left on an import that is gone; it follows the row now", id)
+            man = load()  # a shorten may have written a new head while the remote was asked
         man["remote_path"] = remote
         from . import ops
         ops.write_manifest(manifest_dir, man)

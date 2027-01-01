@@ -199,6 +199,14 @@ def play_history(since_ts):
     return out
 
 
+def last_seen(rk) -> int:
+    """When any account last played the item, or when it was added if that is later. Raises when Plex cannot say."""
+    it = _get(f"/library/metadata/{int(rk)}")["Metadata"][0]
+    plays = [int(r["viewedAt"]) for r in _paged("/status/sessions/history/all", f"metadataItemID={int(rk)}")
+             if _s(r.get("ratingKey")) == str(rk)]
+    return max([int(it["addedAt"]), int(it.get("lastViewedAt") or 0)] + plays)
+
+
 def sessions():
     out = []
     for r in _get("/status/sessions").get("Metadata") or []:

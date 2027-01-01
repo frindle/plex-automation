@@ -27,6 +27,10 @@ tag `2160p` in Sonarr, and `substitute.uhd_why` and `_same_sound` hold the new f
 English 5.1 and nothing worse than ours.
 
 The middle is not hashed unless TIERING_BORN_HASH=1 (see `substitute.born_hash`).
+
+`--backup-nzb FILE` (a movie, with TIERING_SHORT_START_S on): another release, stored as the new row's backup, and the
+import keeps only the short start. Refused (NOT_SHORT) when somebody watched the movie lately or that release is not
+usable: never the longer start instead, whose download nobody booked.
 """
 from __future__ import annotations
 
@@ -40,7 +44,7 @@ import sys
 import time
 import xml.etree.ElementTree as ET
 
-from . import ops, paths, register, state as st, substitute as sub
+from . import ops, paths, register, shortstart, state as st, substitute as sub
 
 log = logging.getLogger(__name__)
 
@@ -48,6 +52,7 @@ _RAR = re.compile(r"\.(?:rar|r\d{2,3})$", re.I)  # .rar, .part01.rar, .r00
 _OTHER_ARCHIVE = re.compile(r"\.(?:7z|zip|\d{3})$", re.I)  # AltMount is not proven on these here
 _EXTRAS = (".nfo", ".srr", ".sfv", ".txt", ".jpg", ".jpeg", ".png", ".url", ".srt", ".idx", ".sub")
 _SAMPLE = re.compile(r"(?<![a-z0-9])sample(?![a-z0-9])", re.I)
+NOT_SHORT = "no short start"
 TAG = "2160p"  # the owner sets it on a show in Sonarr: without it no 2160p episode is downloaded
 
 
@@ -132,6 +137,42 @@ def born_import(db, raw: bytes, title: str, movie: dict, pairs, d: sub.Deps, *, 
     return ops.Result(res.ok, "offloaded" if res.ok else None, 0, f"imported as {id}" if res.ok else res.reason)
 
 
+def other_why(raw: bytes, other: bytes, d: sub.Deps) -> str | None:
+    """Why `other` could not fill a lost stretch of the release `raw`, or None."""
+    from .qualify import content_key
+    if content_key(other) == content_key(raw):
+        return "the same upload"
+    return reject(other) or (None if (got := d.stat_raw(other)) == "ok" else f"articles {got}")
+
+
+def _short_why(db, cfg, movie: dict, pairs, raw: bytes, other: bytes, d: sub.Deps) -> str | None:
+    """Why the import `raw` of `movie` may not keep only the short start with `other` as its backup, or None. A movie
+    without a file has no plays."""
+    if not cfg.short_start_s:
+        return "TIERING_SHORT_START_S is off"
+    if movie.get("hasFile"):
+        row = st.by_path(db, register.map_path(str((movie.get("movieFile") or {}).get("path") or ""), pairs) or "")
+        if why := shortstart.unquiet(db, (row or {}).get("rating_key"), time.time()):
+            return why
+    return (why := other_why(raw, other, d)) and f"the other release: {why}"
+
+
+def _release(nzb: str, side: str | None) -> tuple[str, dict | None]:
+    """(the release's name, its fields or None) for an NZB file. The row's release name is what every later quality
+    check reads (codec, HDR, Remux words): the release's own name when its file gives one, since a batch names the
+    NZB file by a key."""
+    title = re.sub(r"\.nzb(\.gz)?$", "", os.path.basename(nzb), flags=re.I)
+    try:
+        with open(side or re.sub(r"\.nzb(\.gz)?$", "", nzb, flags=re.I) + ".json") as f:
+            rel = json.load(f)
+        if not isinstance(rel, dict):
+            raise ValueError
+    except (OSError, ValueError):  # missing or unreadable: the import still counts
+        return title, None
+    scene = rel.get("sceneName")
+    return scene.strip() if isinstance(scene, str) and scene.strip() else title, rel
+
+
 def episode(c, eid: int) -> tuple[dict, str | None]:
     """(the episode in the shape of Radarr's movie record, why it is not to be replaced or None)."""
     ep = c.get(f"/api/v3/episode/{eid}", includeEpisodeFile="true")
@@ -194,6 +235,8 @@ def main(argv=None, env=None, deps=None, radarrs=None, sleep=time.sleep, clock=t
                     help="index in TIERING's RADARR_URL (SONARR_URL) list; ids are per instance")
     ap.add_argument("--release-json", help="Radarr release fields (quality, releaseGroup) for the moviefile; "
                     "default: the NZB's .json sidecar")
+    ap.add_argument("--backup-nzb", help="another release of the movie: stored as its backup, and only the short start "
+                    "(TIERING_SHORT_START_S) is kept locally")
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--quality-only", action="store_true",
                     help="the import is done (exit 3 last time): set only the moviefile's quality")
@@ -217,6 +260,7 @@ def main(argv=None, env=None, deps=None, radarrs=None, sleep=time.sleep, clock=t
             d.notify = notify.notify_from_env(env=e, radarrs=[] if tv else radarrs, sonarrs=radarrs if tv else [])
         pairs = paths.parse_path_map(e.get("TIERING_ARR_PATH_MAP") or "")
         raw = ops._read_restore_nzb(args.nzb)
+        other = ops._read_restore_nzb(args.backup_nzb) if args.backup_nzb else None
         db = st.open_db(cfg.db)
     except Exception as ex:  # noqa: BLE001  # a setting or file that cannot be read
         log.error("settings: %s: %s", type(ex).__name__, ex)
@@ -234,20 +278,12 @@ def main(argv=None, env=None, deps=None, radarrs=None, sleep=time.sleep, clock=t
     if why and not args.quality_only:
         log.error("episode %s is not replaced: %s", item, why)
         return 1
-    title = re.sub(r"\.nzb(\.gz)?$", "", os.path.basename(args.nzb), flags=re.I)
-    rj = args.release_json or re.sub(r"\.nzb(\.gz)?$", "", args.nzb, flags=re.I) + ".json"
-    try:
-        with open(rj) as f:
-            rel = json.load(f)
-        if not isinstance(rel, dict):
-            raise ValueError
-    except (OSError, ValueError):  # missing or unreadable: the import still counts
-        rel = None
-    # The row's release name is what every later quality check reads (codec, HDR, Remux words):
-    # the release's own name when its file gives one, since a batch names the NZB file by a key.
-    scene = (rel or {}).get("sceneName")
-    if isinstance(scene, str) and scene.strip():
-        title = scene.strip()
+    title, rel = _release(args.nzb, args.release_json)
+    if other and not args.quality_only:
+        if why := "movies only" if tv else _short_why(db, cfg, movie, pairs, raw, other, d):
+            log.info("%s: %s", NOT_SHORT, why)
+            return 1
+        d.head_min_s, d.backup = cfg.short_start_s, (other, _release(args.backup_nzb, None)[0])
     if not args.quality_only:  # else a second import would swap the row that already holds this release
         res = born_import(db, raw, title, movie, pairs, d, apply=not args.dry_run)
         log.info("%s%s", "dry run: " if args.dry_run else "", res.reason)

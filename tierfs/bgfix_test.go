@@ -165,7 +165,7 @@ func TestDeepCheckNeverSeesOnlyTheHead(t *testing.T) {
 }
 
 // Opening an item's page makes the server read the file's header and tail. Nobody is watching: only
-// a direct play that nears the end of the head asks for the whole file.
+// a direct play that has read a quarter of the head asks for the whole file.
 func TestServerHeaderReadWritesNoWant(t *testing.T) {
 	w := bgSetup(t)
 	w.s.class = newClassifier(fakeProc(t, map[uint32][2]string{serverPid: {"Plex Media Serv", "1"}}), DefaultBackgroundComms)
@@ -178,11 +178,11 @@ func TestServerHeaderReadWritesNoWant(t *testing.T) {
 	if got := w.wants(t); len(got) != 0 {
 		t.Fatalf("a header check asked for the whole file: %v", got)
 	}
-	if _, errno := w.readAs(ctxPid(serverPid), h, w.m.HeadLen*3/4, 4096); errno != 0 {
+	if _, errno := w.readAs(ctxPid(serverPid), h, w.m.HeadLen/4, 4096); errno != 0 {
 		t.Fatal(errno)
 	}
 	if got := w.wants(t); len(got) != 1 {
-		t.Fatalf("a direct play near the end of the head: wants = %v, want one", got)
+		t.Fatalf("a direct play a quarter into the head: wants = %v, want one", got)
 	}
 }
 

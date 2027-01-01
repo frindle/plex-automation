@@ -57,6 +57,7 @@ These names apply to each library file system.
   - Anything else that moves library files between disks (for example a glacier mover) must skip a symlink that points into `${TIERFS_MOUNT}`.
 - `<id>` is 16 lowercase hex characters. It is random, assigned once, and never reused.
 - `head_len` is `ceil(size * head_frac)`. The runner sets `head_frac` per file so the head holds `TIERING_HEAD_MIN_S` (default 1200, 20 minutes) of play: `head_frac = min(0.20, TIERING_HEAD_MIN_S * 1000 / duration_ms)`, at most 20% of the file, with the play time from Plex (the part's `duration`, else the media's, else the item's), else `play_ms`, the play time Radarr or Sonarr measured from the file (`mediaInfo.runTime`). A show's listed slot length is never used: it runs longer than the file and would shrink the head.
+  - **Short start** (`TIERING_SHORT_START_S`, off by default): a movie that nobody watched and that was not added for 182 days (`shortstart.unquiet`: our own `last_plays`, Plex's history of all accounts, `lastViewedAt`, `addedAt`; no answer counts as watched), with another release on record (`twin_nzb_path` or a backup), keeps only that much play. Without the other release it keeps today's head.
   - A file neither gives a play time for is not offloaded ("no play time from Plex or the arr").
   - A file under `TIERING_MIN_PLAY_S` (default 1800, 30 minutes) of play is not offloaded ("under 30 minutes of play"): a half-hour show stays whole.
   - Examples: a 2-hour film keeps 20 minutes (about 17%), a 45-minute episode 20% (9 minutes); a 22- or 29-minute episode stays whole.
@@ -116,7 +117,7 @@ tierfs reads the remote at `${TIERFS_REMOTE_BASE}` + `remote_path`. The credenti
   - **Remote-first:** a stream's or listed player's read of a chunk not listed yet is answered from the verified remote at once, and the `want` still goes out. Only a chunk the live stitch holds, or one the remote cannot serve, waits. A wait that sees no fill file for `TIERFS_NOFILL_S` (default 3) or no progress in it for `TIERFS_FILL_STALL_S` (default 10) reads from the remote too.
   - **Player reads** of the middle come only from the stub, and only for chunks listed in the fill file `${TIERFS_MANIFESTS}/<id>.fill` (see **Promote order**). A read whose chunks are not listed yet waits:
     - On the first wait of a handle, tierfs writes a `want` event with `"offset"` set to the chunk start. It writes another whenever the wanted offset falls outside the 64 MiB after the last `want` of that handle.
-    - Pre-warm: a *stream* writes a `want` at `head_len` on the first read of a handle, so the promote starts when play starts and has the whole head (20 minutes or more) to get ahead of the player. A listed *player* and the Plex server itself write it once a read reaches `0.75 * head_len`.
+    - Pre-warm: a *stream* writes a `want` at `head_len` on the first read of a handle, so the promote starts when play starts and has the whole head (20 minutes, or 5 with a short start) to get ahead of the player. A listed *player* and the Plex server itself write it once a read reaches `head_len / 4`, so 225 s of a short start are left for the rebuild.
     - The read is answered as soon as the fill file lists its chunks. tierfs watches the file, polling at least every 200 ms.
     - A `failed <offset>` line in the fill file returns EIO at once.
     - Otherwise, EIO only after `TIERFS_WAIT_S` (default 900) with no new line in the fill file. There is no limit while the fill file keeps growing.
@@ -299,6 +300,19 @@ The inputs are plain dicts shaped like Plex's JSON: `ratingKey`, `grandparentRat
 5. Wait until no process holds the old inode open. Check `/proc/*/fd`, with a timeout.
 6. Punch holes in the stub, restore its mtime, and check head and tail against `head_b3` and `tail_b3`.
 7. Set `state=offloaded`.
+
+### Short start (`ops.shorten`, `--shorten <id> [--check]`)
+
+Cuts an offloaded row's head from `H` to `H'` and punches what it gives up, without reading the remote. `H - H'` is a multiple of the chunk size, so the chunk grid stays. An open tierfs handle keeps the `head_len` it was opened with and reads below it from the stub unchecked, so a punch under it would play zeros: steps 4 and 5 are there for that.
+
+1. Ask the preconditions (`Runner._short_why`): an offloaded movie, no test, fetch, rebuild or swap on it, nobody watching and nobody for 182 days, every article of its own release and of one other found in this run.
+2. Read the stub's head once: check it against `head_b3`, hash the new head and the chunks of `[H', H)`, keep the subtitle, sound and HDR bytes of the newly punched range.
+3. Journal the old values (`kv shorten:<id>`), then write the chunk list, the manifest and the row.
+4. Wait until tierfs has the new head loaded (`/head?name=`). A handle opened from then on has the new head (`openHandle` looks again after it opened the stub).
+5. Ask the preconditions again, check that the manifest is still ours, and wait until no process, tierfs included, holds the stub.
+6. Mark the journal `punch`, punch, put the mtime back, check head, tail and seams, drop the journal.
+
+A stop or refusal before the mark takes everything back, after it the punch is finished: by the next pass, a promote or the next shorten. A row with no chunk list (a new release that was never hashed) is refused. The undo is a promote.
 
 ### Promote order
 

@@ -154,6 +154,8 @@ STUB_OPEN_CAP_S = 3600.0  # a file seen open this long, with no want and no sess
 YIELD_POLL = 0.5  # a paused promote or demote looks this often for the watched promotes to end
 HEAD_FRAC = 0.20  # the head kept on disk is at most this share of the file (the cap) ...
 HEAD_MIN_S = 1200.0  # ... and holds this much play time (TIERING_HEAD_MIN_S), whichever is smaller
+SHORT_START_S = 300.0  # --shorten without TIERING_SHORT_START_S: a live rebuild's first picture took up to 140 s
+SHORT_PER_NIGHT = 10
 MIN_PLAY_S = 1800.0  # a file with less play time than this stays whole (TIERING_MIN_PLAY_S)
 ATIME_EVERY = 600.0  # whole files are checked for a read this often (a stat of each)
 ATIME_SLACK = 1.0  # an access time this much newer than the one we noted is a read
@@ -307,6 +309,8 @@ class Config:
     pass_seconds: float = PASS_INTERVAL
     hot: hotset.Cfg = field(default_factory=hotset.Cfg)
     head_min_s: float = HEAD_MIN_S
+    short_start_s: float = 0.0  # TIERING_SHORT_START_S: the head of a movie nobody watches (shortstart.py); 0 = off
+    short_per_night: int = SHORT_PER_NIGHT  # TIERING_SHORT_PER_NIGHT: offloaded movies cut down to it a night
     min_play_s: float = MIN_PLAY_S
     only_paths: frozenset = frozenset()  # empty: no allowlist; else only these may be demoted
     only_unset: bool = False  # TIERING_ONLY_PATHS blank or missing: demotes refused (`all` lifts the limit)
@@ -415,6 +419,8 @@ class Config:
             pass_seconds=float(e.get("TIERING_PASS_SECONDS") or PASS_INTERVAL),
             hot=hot,
             head_min_s=max(0.0, float(e.get("TIERING_HEAD_MIN_S") or HEAD_MIN_S)),
+            short_start_s=max(0.0, float(e.get("TIERING_SHORT_START_S") or 0)),
+            short_per_night=max(0, int(e.get("TIERING_SHORT_PER_NIGHT") or SHORT_PER_NIGHT)),
             min_play_s=max(0.0, float(e.get("TIERING_MIN_PLAY_S") or MIN_PLAY_S)),
             only_paths=only or frozenset(),
             only_unset=not spec or (only is None and not only_spec),
@@ -564,6 +570,8 @@ class Deps:
     # rebuild_blockers(path) -> None, or why a live rebuild could not fill a lost stretch of this
     # file (stitch.rebuild_blockers): such a file stays local. None: no check.
     rebuild_blockers: Callable | None = None
+    # stat_each(path) -> {provider: {"status", "missing_ids", ...}} (qualify.stat_detail). None: no short start.
+    stat_each: Callable | None = None
     # repair_exact(db, row, lib, tmp, want) -> (repair.Hook, stats) or None: writes the row's file with its lost
     # pieces rebuilt from the upload's PAR2 to tmp (sha256 `want`); None: no repair is allowed. Raises RepairFailed.
     repair_exact: Callable | None = None
@@ -1356,7 +1364,7 @@ def load_deps(cfg: Config, short_lived: bool = False) -> Deps:
                 stat_ids=stat_ids if confirm_exact is not None else None,
                 page_opens=plex_watch.page_opens if weekly is not None else None,
                 rebuild_blockers=stitch.rebuild_blockers if cfg.rebuild_gate else None,
-                repair_exact=repair_exact)
+                repair_exact=repair_exact, stat_each=stat_each)
 
 
 # --------------------------------------------------------------------------
@@ -1473,6 +1481,7 @@ class Runner:
         self.promote_started: dict = {}  # id -> start time of a running promote
         self.flagged: set = set()  # ids a weekly_flag event asked to promote
         self.replacing: set = set()  # ids a background replace is working on
+        self.short_running = False  # the night's short starts are being made
         self.night_swaps: set = set()  # ids a check swaps for a backup (running or waiting for a viewer): no promote meanwhile
         # id -> {lr, info, why, until, next, pause, busy}: a page-open swap that waits for the viewer to leave (kv page_wait:<id>)
         self.page_wait: dict = {}
@@ -1721,6 +1730,8 @@ class Runner:
             # a restart inside the window must not qualify tonight's rows again, nor forget a hold
             if isinstance(d.get("tried"), list):
                 night["tried"] = [str(x) for x in d["tried"]]
+            if isinstance(d.get("short"), dict):
+                night["short"] = {str(k): v is True for k, v in d["short"].items()}
             if isinstance(d.get("worn"), list):
                 night["worn"] = [str(x) for x in d["worn"]]
             if isinstance(d.get("prelink"), dict):
@@ -5582,6 +5593,7 @@ class Runner:
         self.refresh_only_paths()
         self._load_persisted(db)
         self._swaps()
+        self._settle_short(db)
         needs.poll(self)
         self._resume_hashes()
         self._watch_tierfs()
@@ -5871,6 +5883,8 @@ class Runner:
             with self.demote_cv:
                 self.demote_cv.notify_all()  # a waiting worker sees the new queue now
             self._spawn_demote_worker()
+            if cfg.short_start_s and not block:
+                self._spawn_short(rows)
 
         self.counts = {"promotes_planned": len(pjobs), "promotes_running": len(self.promote_running),
                        "demotes_planned": len(todo), "demote_blocked": block,
@@ -5884,8 +5898,9 @@ class Runner:
             self.join()
         return self.counts
 
-    def _head_frac(self, row):
-        """The head share for a new offload: the smaller of 20 % and TIERING_HEAD_MIN_S of play time, so a
+    def _head_frac(self, row, short=False):
+        """The head share for a new offload: the smaller of 20 % and TIERING_HEAD_MIN_S (`short`:
+        TIERING_SHORT_START_S) of play time, so a
         player always starts with that much on local disk. The play time is Plex's, else the
         one Radarr or Sonarr measured from the file (``play_ms``; never a show's listed slot
         length, which runs longer than the file and would shrink the head). (None, why) when
@@ -5895,8 +5910,127 @@ class Runner:
             return None, "no play time from Plex or the arr (the head is sized by it)"
         if ms < self.cfg.min_play_s * 1000.0:
             return None, f"under {self.cfg.min_play_s / 60:.0f} minutes of play"
-        frac = min(HEAD_FRAC, self.cfg.head_min_s * 1000.0 / ms)
-        return frac, ""
+        return min(HEAD_FRAC, (self.cfg.short_start_s if short else self.cfg.head_min_s) * 1000.0 / ms), ""
+
+    # ---- short start: an offloaded movie nobody watches gives up most of its local head (ops.shorten)
+
+    def _settle_short(self, db):
+        """Take back or finish what a crash left of a shorten. One under way holds the row's lock."""
+        kv_list = getattr(self.state, "kv_list", None)
+        if not (self.cfg.apply and self.cfg.manifests and kv_list):
+            return
+        try:
+            for id in kv_list(db, ops.SHORTEN_KEY):
+                with ops._id_lock(db, id) as mine:
+                    if mine:
+                        why = ops.settle_shorten(db, id, self.cfg.manifests)
+                        log.info("shorten %s: settled after a stop%s", id, f"; not freed: {why}" if why else "")
+        except Exception as e:  # noqa: BLE001
+            log.error("a stopped shorten was not settled: %s: %s", type(e).__name__, e)
+
+    def _short_why(self, db, id, stats) -> str:
+        """Why row `id` may not get the short start right now, "" when it may. ops.shorten asks before it reads the
+        file and again right before it frees anything. `stats` holds the article checks of this run: they are not
+        made twice."""
+        from . import shortstart, substitute as sub
+        row = self.state.get(db, id)
+        if row is None or row["state"] != "offloaded" or row.get("kind") != "movie":
+            return "not an offloaded movie"
+        if _test_row(id):
+            return "a test owns the row"
+        with self.mu:
+            if any(id in s for s in (self.promote_running, self.replacing, self.switching, self.night_swaps, self.grabbing,
+                                     self.page_fix, self.page_wait, self.stitching, self.flagged, self.lost_hold)):
+                return "a fetch, rebuild or swap of it is under way"
+        if ops.grab_running(db, id):
+            return "a restore or swap of it is under way"
+        swaps = list(sub.journal_all(db).items()) + list(sub.undo_all(db).items())
+        if any(id == k or id == r.get("old") for k, r in swaps):
+            return "a swap of it is not settled or can still be undone"
+        if not (spares := shortstart.spares(db, row)):
+            return "no other release is known"
+        if why := shortstart.unquiet(db, row.get("rating_key"), self.clock()):
+            return why
+        if self._someone_watching(row, self.clock()):
+            return "the file is open"
+        if not self._plex_idle(row):
+            return "Plex plays it, or did not answer"
+
+        def whole(p):
+            if p not in stats:
+                stats[p] = shortstart.found(self.deps.stat_each(p))
+            return stats[p]
+        if not row.get("nzb_path") or not whole(row["nzb_path"]):
+            return "not every article of its own release was found"
+        return "" if any(map(whole, spares)) else "no other release has every article"
+
+    def _shorten(self, db, id, apply, head_min_s):
+        row, stats = self.state.get(db, id) or {}, {}
+        if self.deps.stat_each is None:
+            return ops.Result(False, row.get("state"), 0, "no provider can be asked for articles")
+        return ops.shorten(db, id, self.cfg.manifests, play_ms=self.durations.get(id) or row.get("play_ms"),
+                           head_min_s=head_min_s, ok=lambda: self._short_why(db, id, stats), apply=apply,
+                           stop=lambda: self.stop.is_set() or self._is_watched(id))
+
+    def _short_gain(self, row) -> int:
+        ms = self.durations.get(row["id"]) or row.get("play_ms")
+        if row["state"] != "offloaded" or row.get("kind") != "movie" or row.get("punch_lo") is None or not ms:
+            return 0
+        return int(row["head_len"] - row["size"] * ops.head_share(ms, self.cfg.short_start_s))
+
+    def _spawn_short(self, rows):
+        done = self._tonight(self.clock()).get("short") or {}
+        if sum(done.values()) >= self.cfg.short_per_night:
+            return
+        todo = sorted((r for r in rows if r["id"] not in done and self._short_gain(r) > ops.CHUNK_SIZE),
+                      key=self._short_gain, reverse=True)
+        with self.mu:
+            if self.short_running or not todo:
+                return
+            self.short_running = True
+        try:
+            self._spawn(lambda: self._short_night(todo))
+        except BaseException:
+            self.short_running = False
+            raise
+
+    def _short_night(self, todo):
+        """The night's short starts, one at a time, the biggest saving first. What stops a demote stops this."""
+        try:
+            db = self._open()
+            for r in todo:
+                id = r["id"]
+                self._yield_to_watched()
+                now = self.clock()
+                why = "the service stops" if self.stop.is_set() else self._demote_block(now, key=self._demote_key(r["stub_path"]))
+                if why:
+                    log.info("short starts stopped: %s", why)
+                    return
+                done = self._tonight(now).setdefault("short", {})
+                with self.mu:
+                    if sum(done.values()) >= self.cfg.short_per_night:
+                        return
+                    if id in done or id in self.demote_running or id in self.promote_running:
+                        continue
+                    done[id] = False  # before the try: a crash in it is not repeated all night
+                    self._save_night()
+                    self.demote_running.add(id)  # a want meanwhile starts no promote; it is asked again below
+                try:
+                    res = self._shorten(db, id, True, self.cfg.short_start_s)
+                finally:
+                    with self.mu:
+                        self.demote_running.discard(id)
+                log.info("shorten %s: %s", id, res.reason)
+                if res.ok:
+                    with self.mu:
+                        done[id] = True
+                        self._save_night()
+                if self._is_watched(id):
+                    self._want({"ev": "want", "id": id, "ts": self.clock()})
+        except Exception as e:  # noqa: BLE001
+            log.error("short starts ended: %s: %s", type(e).__name__, e)
+        finally:
+            self.short_running = False
 
     @staticmethod
     def _order_promotes(acts, by_rk, sessions):
@@ -6892,7 +7026,10 @@ class Runner:
         head_frac = None
         read = 0  # bytes qualify's whole-upload read already counted against the night's cap
         if not resume:
-            head_frac, why = self._head_frac(row)
+            from . import shortstart
+            short = bool(cfg.short_start_s) and row.get("kind") == "movie" and id not in self.req_active \
+                and not shortstart.unquiet(db, row.get("rating_key"), now)
+            head_frac, why = self._head_frac(row, short)
             if head_frac is None:
                 log.info("demote %s skipped: %s", id, why)
                 return
@@ -7063,6 +7200,8 @@ class Runner:
             if hs.get("path"):  # which proof ran (par2, par2-rar, full) and why a fallback: the morning report counts them
                 st.log_event(db, id, "qualify", {k: hs[k] for k in ("path", "why") if k in hs})
             row = st.get(db, id)
+            if short and not (row.get("nzb_path") and (row.get("nzb_path2") or row.get("twin_nzb_path"))):
+                head_frac = self._head_frac(row)[0]  # no other release could fill a lost stretch: today's head
             block = self._demote_block(self.clock(), own=id, others=False, req=id in self.req_active, key=self._demote_key(disk))  # qualify takes a while
             if block or self._wanted(row) or not self._may_demote(row):
                 log.info("demote %s dropped after qualify: %s", id, block or "wanted again, or not allowed any more")
@@ -7391,6 +7530,28 @@ def switch_main(args, env=None, deps=None, plex=None, **kw) -> int:
     return 0 if out is None and "no session" in res["detail"] else 1
 
 
+def shorten_main(args, env=None, deps=None) -> int:
+    """`--shorten ID [--check]`: cut the local start of offloaded movie ID down to TIERING_SHORT_START_S of play (300 s
+    when that is off), as the nightly step does. `--check` changes nothing and says what would be freed, or why not.
+    Otherwise a dry run unless TIERING_APPLY=1. Like --restore it does not take the runner lock: the row's own lock
+    keeps the service off it. Exit 0: shortened, or it could be. 1: refused. 2: settings or usage."""
+    i = args.index("--shorten")
+    if i + 1 >= len(args) or args[i + 1].startswith("-"):
+        log.error("--shorten needs a row id")
+        return 2
+    try:
+        cfg = Config.from_env(env)
+        deps = deps or load_deps(cfg, short_lived=True)
+        db = deps.state.open_db(cfg.db)
+    except Exception as e:
+        log.error("settings: %s: %s", type(e).__name__, e)
+        return 2
+    id, apply = args[i + 1], cfg.apply and "--check" not in args
+    res = Runner(cfg, deps)._shorten(db, id, apply, cfg.short_start_s or SHORT_START_S)
+    log.info("shorten %s: %s%s", id, "" if apply or not res.ok else "check: ", res.reason)
+    return 0 if res.ok else 1
+
+
 def undo_main(args, env=None, deps=None) -> int:
     """`--undo-substitute NEW_ID`, run as `python -m offload.runner --undo-substitute NEW_ID`: put
     the original release back where a substitute swap replaced it (the new id is in the
@@ -7442,6 +7603,8 @@ def main(argv=None, env=None, deps=None) -> int:
         return restore_main(args, env, deps)
     if "--switch-live" in args:
         return switch_main(args, env, deps)
+    if "--shorten" in args:
+        return shorten_main(args, env, deps)
     if "--undo-substitute" in args:
         return undo_main(args, env, deps)
     if "--mark-failed" in args:
