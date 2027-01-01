@@ -932,9 +932,15 @@ def copy_unbook(db, n, since) -> None:
     st.kv_update(db, "swap_bytes", drop)
 
 
-def _defer_until(db, id, reason, d: Deps) -> None:
-    """Remember a deferral: the row is not tried again (no import, no fetch) for DEFER_S."""
-    st.kv_set(db, f"substitute_defer:{id}", {"until": d.clock() + DEFER_S, "reason": reason})
+def _defer_until(db, id, reason, d: Deps, n=0) -> None:
+    """Remember a deferral: the row is not tried again (no import, no fetch) for DEFER_S. `n`: the bytes it had no room for."""
+    st.kv_set(db, f"substitute_defer:{id}", {"until": d.clock() + DEFER_S, "reason": reason, "bytes": n})
+
+
+def _swap_size(db, row) -> int:
+    """What a swap will download: the new file once, whole (the start now, the rest for its hashes). That of the first backup
+    on the list, else taken to be ours."""
+    return next((n for e in bk.load(db, row) if (n := (e.get("diff") or {}).get("bytes"))), int(row.get("size") or 0))
 
 
 def _deferred(db, id, d: Deps) -> str | None:
@@ -1023,14 +1029,16 @@ def _hash_region(path, off, n):
     return h.hexdigest()
 
 
-def fetch_seams(reader, remote, stub, size, head_len, tail_len) -> dict:
+def fetch_seams(reader, remote, stub, size, head_len, tail_len, room=None) -> dict:
     """The bytes from the local head to the next video cue and from the last cue to the local tail, fetched into a stub
     that has only head and tail: an offload leaves them on disk (ops.seam_cut), because a lost stretch is rebuilt from
-    one cue to another. {}: the file has no such cut, and its whole middle stays as it is."""
+    one cue to another. {}: the file has no such cut, and its whole middle stays as it is. `room(n)` books them, or refuses."""
     cut = ops.seam_cut(stub, size, head_len, tail_len)
     parts = [(head_len, cut[0] - head_len), (cut[1], size - tail_len - cut[1])] if cut else []
     if not cut or sum(n for _off, n in parts) > SEAMS_MAX:
         return {}
+    if room is not None and not room(sum(n for _off, n in parts)):
+        raise ops.OpsError("no room tonight")
     fd = os.open(stub, os.O_WRONLY)
     try:
         sums = [_write_region(reader, remote, fd, off, n, "bytes beside a video cue") for off, n in parts]
@@ -1042,7 +1050,7 @@ def fetch_seams(reader, remote, stub, size, head_len, tail_len) -> dict:
     return {"punch_lo": cut[0], "punch_hi": cut[1], "seams_b3": ops.seams_b3(stub, size, head_len, tail_len, *cut)}
 
 
-def add_seams(db, id, reader, manifest_dir) -> ops.Result:
+def add_seams(db, id, reader, manifest_dir, room=None) -> ops.Result:
     """fetch_seams for an offloaded row that came in without them. The stub has a hole there, tierfs reads the middle of
     a row at rest from the remote, and the row changes last: a crash or a reader on the way finds the row as it was."""
     from . import livestitch
@@ -1061,7 +1069,7 @@ def add_seams(db, id, reader, manifest_dir) -> ops.Result:
             if not stat.S_ISREG(s.st_mode) or (s.st_nlink, s.st_size) != (1, size):
                 return no("the stub is not the one that was made")
             try:
-                facts = fetch_seams(reader, row["remote_path"], stub, size, *ends)
+                facts = fetch_seams(reader, row["remote_path"], stub, size, *ends, room)
             finally:
                 os.utime(stub, ns=(s.st_atime_ns, row["mtime_ns"] or s.st_mtime_ns))
         except Exception as e:  # noqa: BLE001  # remote faults, missing segments, disk faults: the row plays as before
@@ -1249,7 +1257,9 @@ def _build(db, id, pick, d: Deps, born=None, nohash=False) -> ops.Result:
         if why:
             return fail(f"{OTHER_FILM}: {why}")
     if not born and not _swap_room(db, d, size, take=True):
-        return fail(READS_SPENT)
+        res = fail(READS_SPENT)
+        _defer_until(db, id, READS_SPENT, d, size)
+        return res
     nid = id if born else ops.new_id(db)
     stub = os.path.join(stub_root, f"{nid}{ext}")
     target = os.path.join(d.tierfs_mount, f"{nid}{ext}") if d.tierfs_mount else stub
@@ -2518,9 +2528,9 @@ def substitute_release(db, row, d: Deps, apply=True) -> ops.Result:
         if wait:
             return ops.Result(False, row["state"], int(row.get("step") or 0), wait)
     if apply and (row.get("state") == "whole" and d.reads is not None and not d.reads.available()
-                  or not _swap_room(db, d, row.get("size") or 0)):
+                  or not _swap_room(db, d, _swap_size(db, row))):
         # the whole file would be read: with a cap spent nothing is imported or fetched first
-        _defer_until(db, row["id"], READS_SPENT, d)
+        _defer_until(db, row["id"], READS_SPENT, d, _swap_size(db, row))
         return ops.Result(False, row["state"], int(row.get("step") or 0), READS_SPENT)
     if apply and row.get("state") == "whole" and row.get("lib_path") and d.open_holders is not None:
         # a local file someone is reading is never swapped (build checks again before and after

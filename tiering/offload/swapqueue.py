@@ -540,7 +540,8 @@ class Queue:
             return None
         e = movies[key]
         from .redownload import waiting
-        cap -= waiting(self.db)  # a lost film goes before a better copy
+        at, ends = st.kv_get(self.db, "ends_wait") or (0, 0)  # Runner._spawn_short
+        cap -= waiting(self.db) + (ends if self.clock() - at < 86400 else 0)  # both go before a better copy
         if self.spent() + int(self.recs[key]["gb"] * GB + 0.5) > cap:
             return None  # not a smaller one out of order
         if sum(t > self.clock() - 86400 for t in st.kv_get(self.db, self.SEARCHED, []) or []) >= 2 * SEARCHES:

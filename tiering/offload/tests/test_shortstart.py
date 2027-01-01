@@ -278,7 +278,7 @@ def test_rows_without_cue_aligned_ends_get_them_first_and_once_a_night(tmp_path,
     w.row("t1", 9, w.movie(9), "offloaded", size=GB, kind="movie", punch_lo=None, head_len=GB, stub_path=str(tmp_path / "m1.stub"))
     monkeypatch.setattr(orunner, "_test_row", lambda id: id == "t1")
 
-    def seams(db, id):
+    def seams(db, id, room):
         assert id in w.runner.demote_running
         w.cut.append(id + " ends")
         return Res(id == "m2", "offloaded")
@@ -290,6 +290,42 @@ def test_rows_without_cue_aligned_ends_get_them_first_and_once_a_night(tmp_path,
     w.clock.t += 86400
     w.run()
     assert w.cut == night * 2  # the fake state still has no ends for them
+
+
+@pytest.mark.parametrize("full", ["the night's limit", "the day's limit"])
+def test_the_ends_have_a_limit_a_night_and_stand_between_lost_files_and_swaps(tmp_path, monkeypatch, full):
+    """A file that finds no room is asked again an hour later; the swap queue leaves the rest of the night's 10 GB free."""
+    from offload import substitute
+    w = _nights(tmp_path, monkeypatch, n=3)
+    for id in ("m1", "m2", "m3"):
+        w.state.rows[id]["punch_lo"] = None
+    day, booked = [full != "the day's limit"], []
+    monkeypatch.setenv("TIERING_SWAP_GB_PER_DAY", "100")
+    monkeypatch.setattr(orunner, "waiting", lambda db: 30 * GB_)
+    monkeypatch.setattr(substitute, "copy_room",
+                        lambda db, n, cap, now, take=False: booked.append((n, cap, take)) or day[0])
+
+    def seams(db, id, room):
+        w.cut.append(id)
+        return Res(room(4 * GB_), "offloaded")
+    w.runner.deps = dataclasses.replace(w.runner.deps, seams=seams)
+    w.run()
+    if day[0]:
+        assert w.cut == ["m1", "m2", "m3"] and w.state.kv["ends_wait"][1] == 10 * GB_
+    else:
+        assert w.cut == ["m1"]
+        day[0], w.cut[:] = True, []
+    assert set(booked) == {(4 * GB_, 70 * GB_, True)}  # behind what the lost files wait for
+    w.cut.clear()
+    w.run()
+    assert w.cut == []  # not every minute
+    w.clock.t += 3601
+    w.run()
+    assert w.cut == (["m3"] if full != "the day's limit" else ["m1", "m2", "m3"])
+    assert w.runner._load_night()["ends"] == 8 * GB_ and w.runner._load_night()["short"]["m1"] is False  # also after a restart
+    w.clock.t += 3601
+    w.run()
+    assert w.state.kv["ends_wait"] == [w.clock.t, 2 * GB_]
 
 
 @pytest.mark.parametrize("how", ["mover", "stop", "window"])

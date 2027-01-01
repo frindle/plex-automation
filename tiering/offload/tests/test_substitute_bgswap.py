@@ -148,6 +148,21 @@ def test_the_days_bytes_hold_back_an_offloaded_files_new_copy_unless_its_page_wa
         assert w.st.kv_get(w.db, "swap_bytes") == [[w.t[0], len(TS.DATA)]]
 
 
+@pytest.mark.parametrize("said", ["less", "more"])
+def test_a_swap_asks_for_room_for_the_backup_not_for_our_file(tmp_path, monkeypatch, said):
+    """A backup known to be too big is not imported; one that turns out bigger is noted with its real size."""
+    from offload import backups
+    w = TS.world(tmp_path, monkeypatch)
+    n = len(TS.DATA)
+    w.deps.plex_idle, w.deps.swap_day_bytes = lambda: True, n - 1 if said == "less" else n
+    backups.add(w.db, w.row, [backups.new_entry("plan.nzb", None, {"bytes": 5 if said == "less" else n + 7})])
+    w.row = w.st.get(w.db, w.row["id"])
+    r = w.sub.substitute_release(w.db, w.row, w.deps)
+    assert not r.ok and r.reason == w.sub.READS_SPENT
+    assert w.st.kv_get(w.db, f"substitute_defer:{w.row['id']}")["bytes"] == (n if said == "less" else n + 7)
+    assert bool(w.importer.calls) is (said == "less")
+
+
 def test_a_cap_spent_during_the_swap_is_a_deferral_not_a_bad_release(tmp_path, monkeypatch):
     w = local_world(tmp_path, monkeypatch)
     imp = jobs(w)

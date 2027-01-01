@@ -630,8 +630,10 @@ def test_the_redownload_flow_books_in_the_ledger_of_new_copies_and_gives_back(tm
         r.close()
 
 
-def test_a_lost_rows_swap_that_waits_for_room_is_noted_as_waiting(tmp_path, monkeypatch):
-    """So it is no part of a mass loss, and the swap queue leaves its room free."""
+@pytest.mark.parametrize("gb", [30, 120])
+def test_a_lost_rows_swap_that_waits_for_room_is_noted_as_waiting(tmp_path, monkeypatch, gb):
+    """So it is no part of a mass loss, and the swap queue leaves its room free: that of the backup, not of our file. One that
+    is over a whole day's limit keeps nothing free, and is said once."""
     from tiering.offload import redownload as rdl, substitute as sub
     r, rid, *_ = _lost_rig(tmp_path, monkeypatch)
     try:
@@ -640,10 +642,15 @@ def test_a_lost_rows_swap_that_waits_for_room_is_noted_as_waiting(tmp_path, monk
         monkeypatch.setattr(r.runner, "_l_missing", lambda row: False)
         monkeypatch.setattr(r.runner, "_replace_on", lambda: True)
         monkeypatch.setattr(r.runner, "_replace_one", lambda id, why, head: sub._defer_until(
-            r.runner._open(), id, sub.READS_SPENT, type("D", (), {"clock": r.runner.clock})) or False)
+            r.runner._open(), id, sub.READS_SPENT, type("D", (), {"clock": r.runner.clock}), gb * 10 ** 9) or False)
+        assert rd.room(r.db, 90 * 10 ** 9, True)
         assert r.runner._restore_start(r.db, {**st.get(r.db, rid), "size": 7}) == "started"
         r.runner.join()
-        assert rd.pending(r.db)[rid]["needs"] == rdl.waiting(r.db) == 7 and r.runner._unmended(r.db) == set()
+        p = rd.pending(r.db)[rid]
+        assert (p["needs"], p["too_big"]) == ((30 * 10 ** 9, None) if gb == 30 else (None, 120 * 10 ** 9))
+        assert rdl.waiting(r.db) == (30 * 10 ** 9 if gb == 30 else 0) and r.runner._unmended(r.db) == set()
+        kinds = [json.loads(x)["kind"] for x in open(r.cfg.alerts)] if os.path.exists(r.cfg.alerts) else []
+        assert kinds.count("lost_no_way_back") == (gb == 120)
     finally:
         r.close()
 
