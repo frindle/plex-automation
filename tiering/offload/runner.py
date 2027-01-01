@@ -4673,6 +4673,17 @@ class Runner:
         except Exception as e:  # noqa: BLE001  # a watcher must never stop the pass
             log.warning("format watch failed: %s", type(e).__name__)
 
+    def _plex_scan(self, db, rows, now):
+        """plexscan.step: one forced credits/voice request per pass for a whole file whose Plex checks are open."""
+        if not self.plexdone or not self.cfg.apply:
+            return
+        try:
+            from . import plexscan
+            plexscan.step(db, rows, self.plexdone, now, lambda: not plex_watch.sessions(), plex_watch.WatchState.rating_key_of,
+                          plex_watch.detect, plex_watch.has_intro)
+        except Exception as e:  # noqa: BLE001
+            log.warning("plex scan step failed (%s)", type(e).__name__)
+
     def _stitched_pass(self, db, now):
         """Follow-up of a live-stitched promote (kv `stitched_pending`: id -> {was, since}). The
         file plays correctly but is a hybrid no release has the hash of, so a background replace
@@ -5872,6 +5883,7 @@ class Runner:
         rows = st.list_files(db)
         self._sync_markers(db, rows)
         self._cue_gap_backfill(rows)
+        self._plex_scan(db, rows, now)
 
         path_rks = {}
         by_rk_item = {}

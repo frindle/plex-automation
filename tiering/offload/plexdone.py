@@ -24,9 +24,14 @@ def _finished(rx, x) -> bool:
     return any(m.group(1) is None or int(m.group(1)) >= GIVE_UP for m in rx.finditer(x))
 
 
+def _ran(rx, x) -> bool:
+    return any(m.group(1) is None for m in rx.finditer(x))
+
+
 class PlexDone:
     def __init__(self, folder):
         self.folder, self.key, self.done, self.tried, self.said = folder, None, frozenset(), frozenset(), ""
+        self.status = {}  # (name, size) -> (voices ran, credits ran: a given-up check is not) in the newest backup
 
     def _load(self, now) -> bool:
         path = max(glob.glob(os.path.join(glob.escape(self.folder), "com.plexapp.plugins.library.db-20??-??-??")), default=None)
@@ -38,6 +43,7 @@ class PlexDone:
             try:
                 rows = [(os.path.basename(f), n, x) for f, n, x in db.execute(_SQL)]
                 self.tried = frozenset((f, n) for f, n, x in rows if _ERRORS.search(x))
+                self.status = {(f, n): (_ran(_VOICES, x), _ran(_CREDITS, x)) for f, n, x in rows}
                 self.done = frozenset((f, n) for f, n, x in rows
                                       if _finished(_VOICES, x) and _finished(_CREDITS, x))
             finally:
