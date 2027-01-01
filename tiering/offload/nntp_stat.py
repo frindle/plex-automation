@@ -44,17 +44,46 @@ _sleep = time.sleep
 _LIM = threading.local()
 
 
+ROUND_LIMIT = "round time limit"  # the detail of the "busy" a round that ran out of time ends with
+
+
+class Limit:
+    """The time one STAT round may take: `floor` seconds, or more for a big one: `rate` articles a second
+    of what was asked so far (a round of 115,000 articles needs 96 a second to fit 1200 s). `stop()`: the
+    caller gave up, the round ends at its next batch."""
+
+    def __init__(self, floor, rate=None, stop=None):
+        self.t0, self.floor, self.rate, self.stop, self.n = time.monotonic(), floor, rate, stop, 0
+
+    def at(self) -> float:
+        return self.t0 + max(self.floor, self.n / self.rate if self.rate else 0)
+
+    def over(self) -> bool:
+        return time.monotonic() >= self.at() or bool(self.stop and self.stop())
+
+
 @contextlib.contextmanager
-def round_limit(seconds):
+def round_limit(seconds, rate=None):
     """STAT rounds begun by this thread in the block end as "busy" (cannot tell, later) when they
     have run this long: a round has no time of its own, and links shared with other work made one
     take an hour. Proves nothing either way, so no check is loosened. None: no limit."""
-    old = getattr(_LIM, "until", None)
-    _LIM.until = None if seconds is None else time.monotonic() + seconds
+    old = getattr(_LIM, "lim", None)
+    _LIM.lim = None if seconds is None else Limit(seconds, rate, getattr(_LIM, "stop", None))
     try:
         yield
     finally:
-        _LIM.until = old
+        _LIM.lim = old
+
+
+@contextlib.contextmanager
+def stop_when(fn):
+    """STAT rounds begun by this thread in the block end at their next batch once fn() is true."""
+    old = getattr(_LIM, "stop", None)
+    _LIM.stop = fn
+    try:
+        yield
+    finally:
+        _LIM.stop = old
 
 
 class NntpUnavailable(Exception):
@@ -66,6 +95,7 @@ class NntpUnavailable(Exception):
     def __init__(self, kind: str, detail: str = ""):
         super().__init__(f"{kind}: {detail}" if detail else kind)
         self.kind = kind
+        self.detail = detail
 
 
 @dataclass(frozen=True)
@@ -313,6 +343,8 @@ def take(cfg: ProviderCfg, *, priority: bool = False, deadline: float | None = N
         deadline = time.monotonic() + cfg.timeout
     limit = max(1, cfg.conns)
     share = max(1, limit - 2)
+    if share == 1:
+        lane = "now"  # one link to share: one line for everybody, or the lane order would flip
     close_now: list = []
     waiting = False
     tok = object()
@@ -437,17 +469,17 @@ class NntpPool:
     def __init__(self, cfg: ProviderCfg):
         self.cfg = cfg
 
-    def stat_batch(self, ids: list[str], retries: int = 2, until: float | None = None, lane: str = "now") -> list[bool]:
+    def stat_batch(self, ids: list[str], retries: int = 2, until: Limit | None = None, lane: str = "now") -> list[bool]:
         last: NntpUnavailable | None = None
         fresh = False
         for attempt in range(retries + 1):
-            if until is not None and time.monotonic() >= until:
-                raise NntpUnavailable("busy", "round time limit")
+            if until is not None and until.over():
+                raise NntpUnavailable("busy", ROUND_LIMIT)
             if attempt:  # back off before a retry, holding no link
                 _sleep(BACKOFF_S * 2 ** (attempt - 1))
             try:
                 wait = time.monotonic() + STAT_WAIT_S
-                conn = take(self.cfg, deadline=wait if until is None else min(wait, until), fresh=fresh, lane=lane)
+                conn = take(self.cfg, deadline=wait if until is None else min(wait, until.at()), fresh=fresh, lane=lane)
             except NntpUnavailable as e:
                 if e.kind != "network":  # busy included: cannot tell, the caller decides
                     raise
@@ -520,7 +552,7 @@ def iter_nzb_ids(path: str):
 def check_ids(ids, pool: NntpPool, keep: int | None = 100) -> dict:
     """STAT every id. Returns {total, missing, missing_ids[:keep]}."""
     cfg = pool.cfg
-    until = getattr(_LIM, "until", None)  # read here: the batches run in other threads
+    until = getattr(_LIM, "lim", None)  # read here: the batches run in other threads
     lane = getattr(_LIM, "lane", "now")
     total = missing = 0
     missing_ids: list[str] = []
@@ -545,10 +577,14 @@ def check_ids(ids, pool: NntpPool, keep: int | None = 100) -> dict:
         for mid in ids:
             batch.append(mid)
             if len(batch) >= cfg.batch:
+                if until is not None:
+                    until.n += len(batch)
                 pending.append((ex.submit(pool.stat_batch, batch, 2, until, lane), batch))
                 batch = []
                 drain()
         if batch:
+            if until is not None:
+                until.n += len(batch)
             pending.append((ex.submit(pool.stat_batch, batch, 2, until, lane), batch))
         drain(block_all=True)
     except BaseException:

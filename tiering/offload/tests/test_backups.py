@@ -418,12 +418,16 @@ def test_the_proofs_run_after_the_check_is_done_on_a_thread_of_their_own(tmp_pat
     w = TS.world(tmp_path, monkeypatch)
     h = TR.runner_for(tmp_path, monkeypatch, w)
     who = []
-    h.deps.prove_backup = lambda db, row, path: who.append(threading.current_thread()) or {"ok": True}
-    h.deps.weekly = lambda db: None
+    from offload import nntp_stat as ns  # the copy the runner itself uses
+    lanes = []
+    h.deps.prove_backup = lambda db, row, path: (who.append(threading.current_thread()),
+                                                 lanes.append(("proof", ns._LIM.__dict__.get("lane", "now")))) and {"ok": True}
+    h.deps.weekly = lambda db: lanes.append(("check", ns._LIM.__dict__.get("lane", "now")))
     h.run._weekly_worker()
     assert not h.run.weekly_running  # a proof that hangs cannot keep the check (and the demotes behind it) waiting
     h.run.join()
     assert len(who) == 1 and who[0] is not threading.current_thread()
+    assert lanes == [("check", "later"), ("proof", "later")]  # neither takes the links an offload waits for
 
 
 def test_a_proof_that_could_not_be_checked_is_no_verdict(tmp_path, monkeypatch):

@@ -573,8 +573,12 @@ def test_the_real_live_against_fake_services(tmp_path, monkeypatch):
     monkeypatch.setattr(wiring, "substitute_deps", lambda cfg: NS())
     monkeypatch.setattr(born, "reject", lambda raw: None)
 
+    from offload import nntp_stat as _ns  # the copy the queue itself uses
+    lanes = []
+
     def main(args, deps=None, radarrs=None):
         seen.append((args, deps))
+        lanes.append(getattr(_ns._LIM, "lane", "now"))
         if "--dry-run" in args:
             born.log.info("dry run: rejected: articles unchecked")
             return 1
@@ -586,6 +590,7 @@ def test_the_real_live_against_fake_services(tmp_path, monkeypatch):
     L.drop(args)
     assert not os.path.exists(args[1]) and not os.path.exists(args[-1])
     assert L.run(0, args, row) == 0 and seen[1][1].plex_idle() is True
+    assert lanes == ["later", "now"]  # a check serves a swap later; the swap itself asks in the offloads' lane
     st.log_event(db, "r1", "substitute_failed", {"why": "it cannot be rebuilt"})
     assert L.refused("r1", time.time()) is True and L.refused("r2", time.time()) is False
     from offload import substitute

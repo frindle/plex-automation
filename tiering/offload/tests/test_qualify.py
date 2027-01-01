@@ -695,3 +695,60 @@ def test_a_restore_search_that_runs_long_sends_the_row_back_not_the_worker_waiti
     assert not r.ok and r.reasons == ["restore_check_unsure"] and r.steps["restore"]["why"] == "restore search slow"
     assert "restore_score" not in r.fields
     release.set()
+
+
+@pytest.fixture
+def kept(monkeypatch):
+    store = {}
+    monkeypatch.setattr(nz.NewznabClient, "kept_json", lambda self, k: store.get(k))
+    monkeypatch.setattr(nz.NewznabClient, "keep_json", lambda self, k, v: store.__setitem__(k, v))
+    return store
+
+
+def _alt_checks(world, monkeypatch, store, mark=None):
+    """How often the restore candidate's articles were asked for, with its kept mark set as `mark` says."""
+    import time as _t
+    alt = world.nz.releases["alt"]["nzb"]
+    asked, real = [], q._stat_ok
+    monkeypatch.setattr(q, "_stat_ok", lambda raw, *a, **k: asked.append(raw) or real(raw, *a, **k))
+    key = q._stat_mark(alt, ns.Checker(world.prim.cfg()))
+    if mark is not None:
+        store[key] = {"t": _t.time() - mark[0], "total": mark[1]}
+    r = world.run()
+    return r, [a for a in asked if a == alt], store.get(key)
+
+
+@pytest.mark.parametrize("age,total,asked", [(3600, 5, 0), (q.STAT_KEEP_S + 60, 5, 1), (3600, 0, 1)])
+def test_a_fresh_mark_of_a_restore_candidate_spares_its_full_check(world, monkeypatch, kept, age, total, asked):
+    """Fresh: not asked again. Older than a mark counts elsewhere, or voided (total 0): asked."""
+    r, calls, mark = _alt_checks(world, monkeypatch, kept, (age, total))
+    assert r.ok and len(calls) >= asked and (asked == 0) == (len(calls) == 0)
+
+
+def test_a_candidate_whose_full_check_finished_is_marked_for_the_next_night(world, monkeypatch, kept):
+    r, calls, mark = _alt_checks(world, monkeypatch, kept)
+    assert r.ok and calls and mark and mark["total"] == 5
+
+
+def test_the_stat_rounds_of_a_qualify_carry_a_time_limit_scaled_by_articles(world, monkeypatch):
+    seen, real = [], ns.check_ids
+    monkeypatch.setattr(ns, "check_ids", lambda ids, pool, keep=100: seen.append(ns._LIM.__dict__.get("lim")) or real(ids, pool, keep))
+    assert world.run().ok
+    assert seen and all(x is not None and x.floor == q.STAT_ROUND_S and x.rate == q.STAT_RATE for x in seen)
+
+
+def test_a_row_cut_three_times_is_named_in_the_log_once(world, monkeypatch, kept, caplog):
+    import threading
+    _beside_read(world, monkeypatch)
+    monkeypatch.setattr(q, "RESTORE_WAIT_S", 0.2)
+    monkeypatch.setattr(q, "STAT_RATE", 1e9)
+    monkeypatch.setattr(q, "hash_local_par2", lambda path, size, p, stop=None: (sha(world.content), "ok"))
+    release = threading.Event()
+    threading.Timer(3, release.set).start()
+    monkeypatch.setattr(q, "score_with_packs", lambda *a, **k: release.wait(3) and None)
+    with caplog.at_level("WARNING"):
+        for _ in range(4):
+            assert world.run().reasons == ["restore_check_unsure"]
+    msgs = [m for m in caplog.messages if "cut 3 times" in m]
+    assert len(msgs) == 1 and "aaaaaaaa" in msgs[0]
+    release.set()

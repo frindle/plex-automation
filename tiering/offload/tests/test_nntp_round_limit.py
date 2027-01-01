@@ -21,7 +21,7 @@ def test_a_round_ends_as_busy_when_links_come_free_too_slowly(monkeypatch):
 
 
 def test_no_limit_outside_the_block(monkeypatch):
-    assert getattr(n._LIM, "until", None) is None
+    assert getattr(n._LIM, "lim", None) is None
     with n.round_limit(5):
-        assert n._LIM.until is not None
-    assert n._LIM.until is None
+        assert n._LIM.lim is not None
+    assert n._LIM.lim is None
