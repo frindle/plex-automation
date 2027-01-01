@@ -4002,8 +4002,16 @@ def audio_wait_s():
     return getattr(_audio_tl, "wait", 0.0)
 
 
+LIVE_AUDIO_NICE = 10  # while a live rebuild plans (a viewer waits): 42 of its first plan's 49 s were a sound encode at nice 19 on a busy box (5695g-88f1); work at nice 0 loses under 10 % of a core to it
+_live_plans, _live_lock = [0], threading.Lock()
+
+
+def audio_nice():
+    return LIVE_AUDIO_NICE if _live_plans[0] > 0 else 19
+
+
 def _audio_limits(pin=True):
-    os.nice(19)
+    os.nice(audio_nice())
     if pin and hasattr(os, "sched_setaffinity"):  # -threads 1 still leaves ffmpeg's demux, filter and encode threads (lab: 1.5 to 2 cores): one core
         os.sched_setaffinity(0, {max(os.sched_getaffinity(0))})
     resource.setrlimit(resource.RLIMIT_AS, (AUDIO_MEM_B, AUDIO_MEM_B))
@@ -7322,6 +7330,10 @@ def plan(a, rep, work):
     if avistitch.is_avi(a.orig):
         return avistitch.plan(a, rep, work)
     due = []  # the steps started early whose own turn has come: their failure goes before that of any later step
+    live = getattr(a, "at", None) is not None
+    if live:
+        with _live_lock:
+            _live_plans[0] += 1
     try:
         with ThreadPoolExecutor(2) as ex:
             return _plan(a, rep, work, ex.submit, due)
@@ -7329,6 +7341,10 @@ def plan(a, rep, work):
         for f in due:
             f.result()
         raise
+    finally:
+        if live:
+            with _live_lock:
+                _live_plans[0] -= 1
 
 
 def _plan(a, rep, work, beside, due):
