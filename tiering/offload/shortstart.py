@@ -79,8 +79,16 @@ def gather(db, row, d) -> str:
     def spent():
         return had + getattr(ix, "grabs", 0) - g0
 
+    came = False
+
+    def busy():
+        """Somebody pressed play on the old file, whose lock the swap holds. Once seen it stays so."""
+        nonlocal came
+        came = came or d.plex_idle is not None and not d.plex_idle()
+        return came
+
     def whole(raw):
-        return {"ok": True, "missing": False}.get(d.stat_both(raw))
+        return None if busy() else {"ok": True, "missing": False}.get(d.stat_both(raw))
     if spent() >= most:
         raise OSError("the day's NZB downloads are used up")
     try:
@@ -94,10 +102,12 @@ def gather(db, row, d) -> str:
         for c in sc.get("candidates") or []])
     for e in backups.load(db, row):
         if len(others(db, row)) < COPIES - 1:
-            if d.plex_idle is not None and not d.plex_idle():
-                return LOCAL_OPEN  # somebody pressed play on the old file, whose lock the swap holds
+            if busy():
+                return LOCAL_OPEN
             backups.set_proof(db, row, e["nzb"], prove_backup(db, row, d, e["nzb"]), now=now)
     why = copies(db, row, d.read_nzb, lambda p: whole(d.read_nzb(p)))
+    if busy():
+        return LOCAL_OPEN
     if why and sc.get("unsure"):
         raise OSError("a search site or a provider did not answer")
     return why

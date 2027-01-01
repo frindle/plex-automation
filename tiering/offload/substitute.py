@@ -645,7 +645,7 @@ def choose(db, row, d: Deps, apply=True, avoid=frozenset(), only=None) -> dict:
             break  # a provider that did not answer ends the try: a release under the limit may still be good
         was, res = res, _choose(db, row, d, apply, avoid, only=p)
         if not res["ok"] and not res.get("unchecked"):
-            res["reason"] = was["reason"]
+            res["reason"], res["unsure"] = was["reason"], was.get("unsure")
         res["why"] = dict(Counter(was["why"]) + Counter(res.get("why")))
         res["rejected"] = was["rejected"] + (res.get("rejected") or [])
     return res
@@ -2602,6 +2602,10 @@ def substitute_release(db, row, d: Deps, apply=True) -> ops.Result:
     said = {"why": pick.get("why") or {}, "rejected": (pick.get("rejected") or [])[:MAX_NAMED]}
     if not pick["ok"]:
         st.log_event(db, row["id"], "substitute_failed", {"reason": pick["reason"], **said})
+        if apply and OVER_DAY in said["why"] and row.get("state") != "whole" and not (pick.get("unchecked") or pick.get("unsure")):
+            # only copies no day has room for are left: it waits as one of them, with its alert (Redownloader._no_room)
+            _defer_until(db, row["id"], READS_SPENT, d, d.swap_day_bytes + 1)
+            return ops.Result(False, row["state"], int(row.get("step") or 0), READS_SPENT)
         return ops.Result(False, row["state"], int(row.get("step") or 0), pick["reason"])
     st.log_event(db, row["id"], "substitute_pick", {
         "source": pick["source"], "title": pick.get("name") or pick["title"], "resolution": pick.get("resolution"),

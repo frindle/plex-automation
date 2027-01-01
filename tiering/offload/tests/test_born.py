@@ -941,13 +941,21 @@ def test_without_three_whole_copies_an_import_does_not_start_small(tmp_path, mon
     assert not w.db.execute("SELECT count(*) FROM kv WHERE key LIKE 'backups:%' AND key!='backups:aaaaaaaaaaaaaaaa'").fetchone()[0]
 
 
-def test_a_viewer_who_comes_ends_the_proofs_of_a_small_start(tmp_path, monkeypatch):
-    """The swap holds the old row's lock: it ends before the next proof, as a deferral, not as a release without copies."""
+@pytest.mark.parametrize("comes, stats, proofs", [("search", 0, 0), ("proof", 3, 1), ("last check", 3, 2)])
+def test_a_viewer_who_comes_ends_the_checks_of_a_small_start(tmp_path, monkeypatch, comes, stats, proofs):
+    """The swap holds the old row's lock: it ends before the next copy is looked at, as a deferral, not as a release without
+    copies, also when he stops again at once."""
     from offload import substitute
     w = _small(tmp_path, monkeypatch)
-    w.deps.plex_idle = lambda: not w.proved
+    asked, seen = [], []
+    w.deps.stat_both = lambda raw: asked.append(raw) or "ok"
+
+    def idle():
+        seen.append({"search": w.indexers.grabs > 7, "proof": len(w.proved) == 1, "last check": len(w.proved) == 2}[comes])
+        return not seen[-1] or seen.count(True) > 1
+    w.deps.plex_idle = idle
     r = run(w)
-    assert r.reason == substitute.LOCAL_OPEN and len(w.proved) == 1
+    assert r.reason == substitute.LOCAL_OPEN and (len(asked), len(w.proved)) == (stats, proofs)
     nothing_left(w)
 
 

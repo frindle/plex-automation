@@ -144,6 +144,22 @@ def test_a_backup_over_the_whole_days_limit_is_passed_over_unless_a_viewer_waits
     assert w.sub._swap_size(w.db, w.row, w.deps) == 30 * GB  # none fits: the smallest
 
 
+@pytest.mark.parametrize("case, waits", [("lost", True), ("a whole file", False), ("a site is silent", False)])
+def test_a_film_whose_only_living_copy_is_over_the_whole_days_limit_waits_for_it(tmp_path, monkeypatch, case, waits):
+    """No miss with its cooldown, after which the arr would fetch: the runner notes it as too big, with the alert."""
+    w = over_world(tmp_path, monkeypatch, found=b"n1,n2" if case == "a site is silent" else None)
+    w.nzbs["fit.nzb"], w.stat[b"f1,f2"], w.stat[b"n1,n2"] = b"f1,f2", "missing", "unchecked"
+    w.st.kv_set(w.db, "backups:aaaaaaaaaaaaaaaa", {"list": [
+        {"nzb": p, "hash": None, "seen": None, "proven": None, "diff": {"bytes": n}}
+        for p, n in (("plan.nzb", 120 * GB), ("fit.nzb", 30 * GB))]})
+    w.deps.swap_day_bytes = 100 * GB
+    if case == "a whole file":
+        w.row["state"] = "whole"
+    r = w.sub.substitute_release(w.db, w.row, w.deps)
+    put_off = w.st.kv_get(w.db, "substitute_defer:aaaaaaaaaaaaaaaa") or {}
+    assert not r.ok and (r.reason == w.sub.READS_SPENT) is waits and (put_off.get("bytes", 0) > 100 * GB) is waits
+
+
 @pytest.mark.parametrize("gb", [101, 99])
 def test_a_search_result_over_the_whole_days_limit_is_not_imported(tmp_path, monkeypatch, gb):
     w = over_world(tmp_path, monkeypatch, bytes_=120 * GB, found=None)
