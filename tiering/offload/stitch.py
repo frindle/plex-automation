@@ -24,6 +24,7 @@ phase". Stdlib plus the ffmpeg and ffprobe CLIs only.
 from __future__ import annotations
 
 import argparse
+import base64
 import bisect
 import contextlib
 import functools
@@ -1213,6 +1214,23 @@ def cue_gap(stub_path, head_len):
     if not pos:
         return 0
     return max([b - a for a, b in zip(pos, pos[1:])] + [pos[0] - head_len, 0])
+
+
+def cue_keys(stub_path, head_len, chunk, end) -> dict:
+    """A manifest's keys for how far tierfs verifies ahead of a remote-first read (cueThrough): cue_gap, and cue_next, a
+    byte per chunk of the middle [head_len, end) in base64: how many chunks after it have to be there first, which is
+    livestitch.listable's rule ("" without cues). {}: the index could not be read; tierfs keeps its default."""
+    gap = cue_gap(stub_path, head_len)
+    if gap is None:
+        return {}
+    pos = sorted(p for _t, p in open_layout(stub_path).vcues()) if gap else []
+    n = -(-(end - head_len) // chunk) if pos else 0
+    out = bytearray(n)
+    for k in range(n):
+        i = bisect.bisect_left(pos, head_len + (k + 1) * chunk)
+        if i < len(pos):
+            out[k] = min(255, max(0, min(n - 1, (pos[i] - head_len) // chunk) - k))
+    return {"cue_gap": gap, "cue_next": base64.b64encode(out).decode()}
 
 
 # ---------------------------------------------------------------- codec private, NAL units, bits

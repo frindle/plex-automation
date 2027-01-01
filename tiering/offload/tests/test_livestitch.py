@@ -2,6 +2,7 @@
 step 2 accepts a stitched stub only when every byte outside the rebuilt stretch is the
 original's, and the rebuild itself (with stitch.py's planning and building faked) picks the
 stretch, writes it, patches outside it with the original bytes kept, and resumes after a stop."""
+import base64
 import hashlib
 import http.client
 import io
@@ -1700,6 +1701,12 @@ def test_a_chunk_is_listable_only_once_the_chunks_through_the_next_cue_are_verif
         assert not r.listable(2, {2}) and not r.listable(2, {2, 3})
         assert r.listable(2, {2, 3, 4})
         assert r.listable(13, {13})  # the last chunk: no cue after it
+        # cue_next is the same rule, for tierfs
+        got = base64.b64decode(sx.cue_keys(stub.path, r.start, r.cs, r.end)["cue_next"])
+        assert len(got) == r.n and len(set(got)) > 1
+        for k, ahead in enumerate(got):
+            assert r.listable(k, set(range(k, k + ahead + 1)))
+            assert ahead == 0 or not r.listable(k, set(range(k, k + ahead)))
     finally:
         r.close()
 

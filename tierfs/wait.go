@@ -443,16 +443,25 @@ const cueAheadMax = 64 << 20
 // then waits for the promote, whose stitch takes the chunks first. False: the cues are too far
 // apart, or the remote already failed to verify a chunk this read would need.
 func (h *handle) cueThrough(first, end int64) (int64, bool) {
-	gap := int64(cueAheadMax)
-	if h.m.CueGap != nil {
-		gap = *h.m.CueGap
-	}
-	if gap > cueAheadMax {
-		return 0, false
-	}
+	last := h.ck.alignDown(end - 1)
 	through := end
-	if gap > 0 {
-		through = min(h.ck.alignDown(h.ck.alignDown(end-1)+h.ck.size+gap)+h.ck.size, h.m.MidEnd())
+	if k := (last - h.m.HeadLen) / h.ck.size; k < int64(len(h.m.CueNext)) {
+		ahead := int64(h.m.CueNext[k]) * h.ck.size
+		if ahead > cueAheadMax {
+			return 0, false
+		}
+		through = min(last+h.ck.size+ahead, h.m.MidEnd())
+	} else {
+		gap := int64(cueAheadMax)
+		if h.m.CueGap != nil {
+			gap = *h.m.CueGap
+		}
+		if gap > cueAheadMax {
+			return 0, false
+		}
+		if gap > 0 {
+			through = min(h.ck.alignDown(last+h.ck.size+gap)+h.ck.size, h.m.MidEnd())
+		}
 	}
 	if b := h.badRemote.Load(); b >= first && b < through {
 		return 0, false

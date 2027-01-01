@@ -407,11 +407,11 @@ def test_the_next_cue_is_looked_for_from_the_new_start(env, monkeypatch):
     from tiering.offload import stitch
     before = facts(env)
     gaps = {before[0]["head_len"]: 5}
-    monkeypatch.setattr(stitch, "cue_gap", lambda stub, head: gaps.get(head, 7))
-    assert shorten(env).ok and facts(env)[1]["cue_gap"] == 7
+    monkeypatch.setattr(stitch, "cue_keys", lambda stub, head, chunk, end: {"cue_gap": gaps.get(head, 7), "cue_next": "AQI="})
+    assert shorten(env).ok and (facts(env)[1]["cue_gap"], facts(env)[1]["cue_next"]) == (7, "AQI=")
     other = offloaded(env.root / "b")
-    monkeypatch.setattr(stitch, "cue_gap", lambda stub, head: None)
-    assert shorten(other).ok and "cue_gap" not in facts(other)[1]
+    monkeypatch.setattr(stitch, "cue_keys", lambda *a: {})
+    assert shorten(other).ok and not {"cue_gap", "cue_next"} & set(facts(other)[1])
     other.db.close()
 
 

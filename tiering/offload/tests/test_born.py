@@ -559,10 +559,11 @@ def test_release_json_overrides_the_sidecar(tmp_path, monkeypatch):
 def test_pending_manifest_carries_cue_gap(tmp_path, monkeypatch):
     from offload import stitch
     w = born_world(tmp_path, monkeypatch)
-    monkeypatch.setattr(stitch, "cue_gap", lambda stub, head_len: 4321)
+    monkeypatch.setattr(stitch, "cue_keys", lambda stub, head, chunk, end: {"cue_gap": 4321, "cue_next": "AQI="})
     assert run(w).ok
     new = w.db.execute("SELECT id FROM files WHERE id!='aaaaaaaaaaaaaaaa'").fetchall()
-    assert TS.man(w, new[0][0])["cue_gap"] == 4321
+    got = TS.man(w, new[0][0])
+    assert (got["cue_gap"], got["cue_next"]) == (4321, "AQI=")
 
 
 # ---- an episode of a show with the tag 2160p in Sonarr (--episode-id)
