@@ -291,7 +291,8 @@ def test_promote_concurrency_cap(tmp_path, monkeypatch):
     for i in range(5):
         w.row(f"m{i}", i, w.movie(i), "offloaded")
         w.deck.append({"ratingKey": str(i)})
-    w.run()
+    for _ in range(8):  # a row that finds the slot taken stays queued for the next pass: no worker waits for it
+        w.run()
     assert w.maxc == 1  # two workers, but what nobody watches is fetched one file at a time
     assert sorted(w.ops("promote")) == [f"m{i}" for i in range(5)]
 
