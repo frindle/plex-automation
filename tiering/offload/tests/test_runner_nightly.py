@@ -482,7 +482,7 @@ def test_auto_restore_does_not_run_beside_a_lost_flow_restore_of_the_same_id(tmp
             calls.append((row["id"], tuple(sorted(r.runner.restore_running))))
             return Res(True, "failed")
         r.deps.restore = restore
-        r.runner.watched[rid] = r.clock()
+        r.runner.asked[rid] = r.clock()
         r.runner.restore_running.add(rid)  # a lost-flow restore of this id is running
         r.runner._auto_restore(rid, "bad_chunk")
         r.runner.join()
@@ -623,24 +623,53 @@ def test_a_lost_rows_swap_that_was_only_put_off_is_no_failed_try(tmp_path, monke
     r = Rig(tmp_path, monkeypatch)
     try:
         told, r.runner.deps.substitute = [], lambda *a, **k: None
-        r.runner._redl = type("Rd", (), {"restore_result": lambda self, db, id, ok, *a, **k: told.append((id, ok))})()
-        monkeypatch.setattr(r.runner, "_replace_one", lambda id, why: False)
+        heads, asked = [], {"x": {"asked": True}} if due else {}
+        r.runner._redl = type("Rd", (), {"pending": lambda self, db: asked, "restore_result": lambda self, db, id, ok, *a, **k: told.append((id, ok))})()
+        monkeypatch.setattr(r.runner, "_replace_one", lambda id, why, head: heads.append(head) or False)
         monkeypatch.setattr(r.runner, "_replace_due", lambda db, id: due)
         monkeypatch.setattr(r.runner, "_l_missing", lambda row: False)
         assert r.runner._restore_start(r.db, {"id": "x"}) == "started"
         r.runner.join()
+        assert heads == [120.0 if due else None]  # somebody asked for it: as for a page open, the day's limit is not asked
         assert told == ([] if due else [("x", False)]) and "x" not in r.runner.restore_running
     finally:
         r.close()
 
 
-def test_with_nobody_there_a_bad_copy_goes_to_the_lost_flow_and_not_to_a_full_restore(tmp_path, monkeypatch):
-    r, rid, lib, arr = _lost_rig(tmp_path, monkeypatch, auto_restore=True)
+@pytest.mark.parametrize("played", [True, False])
+def test_a_remote_found_short_restores_at_once_for_a_play_also_one_that_just_stopped(tmp_path, monkeypatch, played):
+    """The event is read after the promote has ended and taken its `watched` mark along. With nobody there the row goes
+    to the lost flow, which swaps it to its backup."""
+    r, rid, _lib, arr = _lost_rig(tmp_path, monkeypatch, auto_restore=True)
     try:
-        r.deps.restore = lambda *a, **k: pytest.fail("a full restore")
-        r.runner._auto_restore(rid, "promote_short_remote")
+        nzb2 = tmp_path / "n2.nzb"
+        nzb2.write_text("x")
+        assert st.update_if(r.db, rid, "offloaded", nzb_path2=str(nzb2))
+        restored = []
+
+        def promote(db, row, apply, **k):
+            st.update_if(db, rid, row["state"], state="failed", restore_note="remote permanently short")
+            st.log_event(db, rid, "promote_short_remote", {"offset": 5})
+            return Res(False, "failed", 0, "remote permanently short")
+
+        def restore(db, row, apply, keep_name=True):
+            restored.append(row["id"])
+            st.update_if(db, rid, "failed", restore_note="restored from the restore path")
+            return Res(True, "failed")
+        r.deps.promote, r.deps.restore = promote, restore
+        r.run()  # reads the events up to now
+        if played:
+            r.runner._want({"id": rid, "ts": r.clock(), "offset": 5000})
+        else:
+            r.runner.promote_running.add(rid)
+            r.runner._promote_one(r.db, rid, None)
         r.runner.join()
-        assert rid in r.runner._redl.pending(r.db)
+        assert rid not in r.runner.watched and rid not in r.runner.promote_running and restored == []
+        r.clock.t += 60
+        r.run()
+        r.runner.join()
+        assert restored == ([rid] if played else []) and not r.runner.restore_running
+        assert (rid in r.runner.redownloader().pending(r.db)) is not played
     finally:
         arr.close()
         r.close()

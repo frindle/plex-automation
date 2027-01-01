@@ -30,7 +30,7 @@ def runner_for(tmp_path, monkeypatch, w, **env):
     h.run = h.runner.Runner(h.runner.Config.from_env(h.env), h.deps)
     h.run.clock = lambda: w.t[0]
     h.lost = []
-    h.run._lost = lambda db, id, res, why, asked=False: h.lost.append((id, why, asked))
+    h.run._lost = lambda db, id, res, why: h.lost.append((id, why))
     return h
 
 
@@ -87,14 +87,20 @@ def test_it_is_off_without_apply_or_when_turned_off(tmp_path, monkeypatch):
     assert h2.run._replace_one(OLD, "x") is False and h2.calls == []
 
 
-def test_a_failed_replace_falls_back_to_the_plain_restore(tmp_path, monkeypatch):
+@pytest.mark.parametrize("played", [True, False])
+def test_a_failed_replace_falls_back_to_the_plain_restore_for_somebody_who_waits(tmp_path, monkeypatch, played):
     w = TS.world(tmp_path, monkeypatch, planned=None, found=None)
     h = runner_for(tmp_path, monkeypatch, w, TIERING_AUTO_RESTORE="1")
     seen = []
     h.run._auto_restore_plain = lambda id, why, in_thread=False: seen.append((id, why, in_thread))
+    nobody = []
+    h.run._lost_after_failed_restore = lambda id, why, what: nobody.append((id, why))
+    if played:
+        h.run.asked[OLD] = w.t[0]
     h.run._auto_restore(OLD, "bad chunk")
     h.run.join()
-    assert h.calls == [OLD] and seen == [(OLD, "bad chunk", True)]
+    assert h.calls == [OLD]
+    assert (seen, nobody) == (([(OLD, "bad chunk", True)], []) if played else ([], [(OLD, "bad chunk")]))
 
 
 def test_a_replace_that_works_skips_the_plain_restore(tmp_path, monkeypatch):
@@ -150,13 +156,7 @@ def test_an_unobtainable_promote_tries_replace_then_the_lost_file_flow(tmp_path,
     h2.run._auto_switch = lambda *a, **k: "no_session"
     h2.run._after(w2.db, OLD, "promote", res)
     h2.run.join()
-    assert h2.lost and h2.lost[0][0] == OLD and not h2.lost[0][2]  # nothing qualified: the old flow
-    w2.st.kv_set(w2.db, "replace_next", {})
-    h2.run.watched[OLD] = w2.t[0]
-    h2.run._after(w2.db, OLD, "promote", res)
-    h2.run.watched.clear()  # the promote's end takes it away while the replace is still looking
-    h2.run.join()
-    assert h2.lost[-1][2]  # somebody had pressed play
+    assert h2.lost and h2.lost[0][0] == OLD  # nothing qualified: the old flow
 
 
 
