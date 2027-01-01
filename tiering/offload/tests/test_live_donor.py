@@ -632,3 +632,25 @@ def test_a_dark_or_narrow_scene_before_the_gap_does_not_black_out_the_edges_behi
     assert abs((by + bh / 2) / 1.0 - donor[1] / 2) <= 4 and abs(bh / bw - ah / aw) < 0.003
     if donor == (1920, 1036):
         assert not vf.get("pre_vf") and not vf.get("post_vf")
+
+
+@pytest.mark.parametrize("osz, oa, rsz, ra, sars", (
+    ((3840, 2074), (2000, 1000, 920, 536), (1920, 1080), (1000, 496, 460, 292), (1.0, 1.0)),  # grown, the two would differ by more than the tolerance
+    ((1920, 1080), (1920, 800, 0, 140), (3840, 2160), (3840, 1600, 0, 300), (1.0, 1.0)),      # the donor's picture sits 10 of our pixels lower
+    ((3840, 2160), (2800, 1606, 520, 276), (1280, 720), (934, 536, 173, 92), (1.0, 1.0)),
+    ((1440, 1080), (1080, 1080, 180, 0), (1920, 1080), (1440, 1080, 240, 0), (4 / 3, 1.0)),   # anamorphic
+    ((3840, 2160), (2880, 2160, 480, 0), (1920, 804), (1440, 804, 240, 0), (1.0, 1.0)),
+    ((1920, 800), (1072, 800, 424, 0), (3840, 2160), (2144, 1600, 848, 280), (1.0, 1.0)),
+))
+def test_opened_out_areas_stay_in_their_frames_and_show_the_same_picture(osz, oa, rsz, ra, sars):
+    for (o, a, r, b, sar) in ((osz, oa, rsz, ra, sars), (rsz, ra, osz, oa, sars[::-1])):
+        na, nb = st.open_out(o, a, r, b, *sar)
+        for (w, h), old, (gw, gh, gx, gy) in ((o, a, na), (r, b, nb)):
+            assert 0 <= gx and 0 <= gy and gx + gw <= w and gy + gh <= h and not any(v % 2 for v in (gw, gh, gx, gy) if (gw, gh, gx, gy) != old)
+            assert gw >= old[0] - 2 and gh >= old[1] - 2
+        for i in (0, 1):  # a corner of the old area lies where it did, to the two pixels cropdetect and even sizes cost in the smaller frame
+            k = b[i] / a[i]
+            for p_, q_ in ((a[i + 2], b[i + 2]), (a[i + 2] + a[i], b[i + 2] + b[i])):
+                assert abs(nb[i + 2] + (p_ - na[i + 2]) * nb[i] / na[i] - q_) <= 2.5 * max(1, k)
+        if abs((b[0] * sar[1] / b[1]) / (a[0] * sar[0] / a[1]) - 1) <= st.DONOR_ASPECT_TOL:
+            st.donor_vf(o, na, r, nb, *sar)  # and is not refused as framed otherwise

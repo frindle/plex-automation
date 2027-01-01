@@ -1762,21 +1762,27 @@ def cut_to(oa, o_sar, ra, r_sar):
 def open_out(osz, oa, rsz, ra, o_sar=1.0, r_sar=1.0):
     """(oa, ra) grown alike as far as both frames reach. They were measured in the seconds before the gap: padded to what
     a dark or a 4:3 scene showed there, every wider scene behind it had black sides (f4 on 100: 0.80 against the
-    original, its middle 0.99). Real bars lie at the same place in both frames and stay black."""
+    original, its middle 0.99). Bars both files have stay black; a donor that alone opens up behind the gap shows more."""
     (ow, oh), (rw, rh), (aw, ah, ax, ay), (bw, bh, bx, by) = osz, rsz, oa, ra
-    if (abs((rw * r_sar / rh) / (ow * o_sar / oh) - 1) <= 0.003 and abs(bw * ow / (aw * rw) - 1) <= DONOR_ASPECT_TOL
-            and abs(bx / rw - ax / ow) <= DONOR_ASPECT_TOL and abs(by / rh - ay / oh) <= DONOR_ASPECT_TOL):
+    near = lambda o, a, x, r, b, y: max(abs(y - x * r / o), abs(y + b - (x + a) * r / o)) <= 2 + 2 * r / o  # noqa: E731  cropdetect reads to 2 pixels, in both
+    if abs((rw * r_sar / rh) / (ow * o_sar / oh) - 1) <= 0.003 and near(ow, aw, ax, rw, bw, bx) and near(oh, ah, ay, rh, bh, by):
         return (ow, oh, 0, 0), (rw, rh, 0, 0)
 
     def axis(o, a, x, r, b, y):
         k = b / a  # donor pixels to one of ours
+        if k > 1:
+            m = axis(r, b, y, o, a, x)
+            return m[2:] + m[:2]
         lo, hi = min(x * k, y), min((o - x - a) * k, r - y - b)
         if lo + hi < 8:
             return a, x, b, y
-        even = lambda lo_, hi_: (math.floor((hi_ - math.ceil(lo_ / 2) * 2) / 2) * 2, math.ceil(lo_ / 2) * 2)  # noqa: E731
-        return *even(x - lo / k, x + a + hi / k), *even(y - lo, y + b + hi)
-    (aw, ax, bw, bx), (ah, ay, bh, by) = axis(ow, aw, ax, rw, bw, bx), axis(oh, ah, ay, rh, bh, by)
-    return (aw, ah, ax, ay), (bw, bh, bx, by)
+        y0, y1 = math.ceil((y - lo) / 2) * 2, math.floor((y + b + hi) / 2) * 2  # even pixels of the smaller frame, the larger's nearest
+        x0, x1 = (min(o // 2, max(0, round((x + (v - y) / k) / 2))) * 2 for v in (y0, y1))
+        return x1 - x0, x0, y1 - y0, y0
+    (nw, nx, mw, mx), (nh, ny, mh, my) = axis(ow, aw, ax, rw, bw, bx), axis(oh, ah, ay, rh, bh, by)
+    if abs((mw * r_sar / mh) / (nw * o_sar / nh) - 1) > DONOR_ASPECT_TOL:
+        return oa, ra
+    return (nw, nh, nx, ny), (mw, mh, mx, my)
 
 
 def tonemap_vf(rv, pix_fmt):

@@ -23,7 +23,7 @@ subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", pat, "-vf", 
 rep = {}
 f = st.donor_fit(o, r, 5.0, 0.0, (640, 360), {"pix_fmt": "yuv420p"}, {"width": 1280, "height": 720}, rep)
 print(json.dumps(rep))
-assert f.get("pre_vf", "").startswith("crop=1280:") and f["post_vf"].startswith("pad=640:360:0:"), f
+assert f == {}, f  # the same bars in the same frame: the whole frame, scaled (crop and pad run below)
 assert rep["donor"]["framing"] < st.DONOR_FRAME_MAX, rep
 
 # an HDR (PQ) donor for our SDR file: crop, scale, tonemap and pad give our frame
