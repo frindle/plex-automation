@@ -1190,6 +1190,7 @@ def test_a_record_that_cannot_be_read_once_is_not_taken_for_no_record(stub, monk
 
 
 def test_the_shared_gpu_is_looked_at_again_after_a_minute(monkeypatch):
+    monkeypatch.setenv("TIERING_QSV", "1")
     monkeypatch.setattr(ls, "_ENC_CACHE", {})
     calls, t = [], [0.0]
 
@@ -1203,7 +1204,7 @@ def test_the_shared_gpu_is_looked_at_again_after_a_minute(monkeypatch):
     t[0] = 30.0
     assert pick() == ("libx265", ls.X265_LIVE_PRESET) and len(calls) == 1
     t[0] = 61.0
-    assert pick() == ("hevc_nvenc", None) and len(calls) == 2
+    assert pick() == ("hevc_qsv", None) and len(calls) == 2
 
 
 def test_prewarm_probes_once_and_a_pick_during_it_waits_for_its_answer(stub, monkeypatch):
@@ -1227,7 +1228,7 @@ def test_prewarm_probes_once_and_a_pick_during_it_waits_for_its_answer(stub, mon
         if calls:
             break
         time.sleep(0.01)
-    assert calls == ["hevc_nvenc"]  # the prewarm's probe is out
+    assert calls == ["hevc_qsv"]  # the prewarm's probe is out
     got = []
     t = threading.Thread(target=lambda: got.append(ls.pick_encoder("V_MPEGH/ISO/HEVC")))
     t.start()
@@ -1235,14 +1236,14 @@ def test_prewarm_probes_once_and_a_pick_during_it_waits_for_its_answer(stub, mon
     assert not got  # it waits for the prewarm, it does not probe beside it
     gate.set()
     t.join(5)
-    assert got == [("hevc_qsv", None)] and calls == ["hevc_nvenc", "hevc_qsv"]
+    assert got == [("hevc_qsv", None)] and calls == ["hevc_qsv"]
     calls.clear()
     ls.Rescue(stub.row, stub.path, stub.fpath, KIB, 14, lambda *a: None, encoder=("libx264", "veryfast")).prewarm()
     time.sleep(0.05)
     assert not calls  # an encoder given: nothing to look at
 
 
-def test_hevc_qsv_is_probed_only_when_switched_on_and_after_nvenc(monkeypatch):
+def test_hevc_qsv_is_the_only_encoder_probed_and_only_when_switched_on(monkeypatch):
     def pick(qsv, ok):
         monkeypatch.setattr(ls, "_ENC_CACHE", {})
         monkeypatch.delenv("TIERING_QSV", raising=False)
@@ -1254,17 +1255,48 @@ def test_hevc_qsv_is_probed_only_when_switched_on_and_after_nvenc(monkeypatch):
             calls.append(cmd)
             return SimpleNamespace(returncode=0 if any(e in cmd for e in ok) else 1)
         return ls.pick_encoder("V_MPEGH/ISO/HEVC", run=run, now=lambda: 0.0), calls
-    got, calls = pick(False, ("hevc_qsv",))  # off: the one NVENC probe, as before
-    assert got == ("libx265", ls.X265_LIVE_PRESET) and len(calls) == 1 and "hevc_qsv" not in calls[0]
-    assert calls[0] == ["ffmpeg", "-nostdin", "-v", "error", "-f", "lavfi", "-i", "color=s=256x144:d=0.2",
-                        "-c:v", "hevc_nvenc", "-f", "null", "-"]
+    got, calls = pick(False, ("hevc_qsv", "hevc_nvenc"))  # off: nothing is probed, a graphics card is never asked
+    assert got == ("libx265", ls.X265_LIVE_PRESET) and calls == []
     got, calls = pick(True, ("hevc_qsv",))
-    assert got == ("hevc_qsv", None) and len(calls) == 2 and "-init_hw_device" in calls[1]
-    assert pick(True, ("hevc_nvenc", "hevc_qsv"))[0] == ("hevc_nvenc", None)
+    assert got == ("hevc_qsv", None) and len(calls) == 1 and "-init_hw_device" in calls[0]
+    got, calls = pick(True, ("hevc_nvenc", "hevc_qsv"))  # a card that would open is never probed
+    assert got == ("hevc_qsv", None) and not any("nvenc" in " ".join(c) for c in calls)
     assert pick(True, ())[0] == ("libx265", ls.X265_LIVE_PRESET)
 
 
-def test_a_live_avc_rebuild_asks_h264_qsv_after_nvenc(monkeypatch):
+def _card_only(monkeypatch, tmp_path):
+    (tmp_path / "pci" / "0000:03:00.0").mkdir(parents=True)
+    (tmp_path / "sys" / "renderD128").mkdir(parents=True)
+    (tmp_path / "sys" / "renderD128" / "device").symlink_to(tmp_path / "pci" / "0000:03:00.0")
+    monkeypatch.setattr(sx, "DRM_SYSFS", str(tmp_path / "sys"))
+    monkeypatch.delenv("TIERING_QSV_DEVICE", raising=False)
+    monkeypatch.setenv("TIERING_QSV", "1")
+    monkeypatch.setenv("TIERING_CPU_ENCODE", "0")
+    monkeypatch.setattr(ls, "_ENC_CACHE", {})
+
+
+def test_without_the_built_in_chip_no_encoder_is_asked_and_the_error_names_the_chip(monkeypatch, tmp_path):
+    _card_only(monkeypatch, tmp_path)
+    asked = []
+    with pytest.raises(ls._NoChip, match=r"no video rebuild is possible: .*built-in chip \(PCI 0000:00:02.0\)"):
+        ls.pick_encoder("V_MPEGH/ISO/HEVC", run=lambda cmd, **kw: asked.append(cmd), now=lambda: 0.0)
+    assert asked == []  # not even a probe reached the card
+
+
+def test_a_rebuild_without_the_built_in_chip_ends_at_once_and_does_not_hold_the_viewer(stub, monkeypatch, tmp_path):
+    _card_only(monkeypatch, tmp_path)
+    monkeypatch.setattr(ls, "HOLD_PAUSES", (30.0,))  # a hold would last 30 s: the test waits 5
+    monkeypatch.setattr(ls, "GIVE_UP_S", 3600.0)
+    _hevc_layout(monkeypatch)
+    looks, errs = [], []
+    real = ls.pick_encoder
+    monkeypatch.setattr(ls, "pick_encoder", lambda c: looks.append(c) or real(c))
+    r = ls.Rescue(stub.row, stub.path, stub.fpath, KIB, 14, _picker([]), plan=_plan, build=_build, on_error=errs.append)
+    _run(r, 5.0)
+    assert len(looks) == 1 and isinstance(r.error(), ls._NoChip) and len(errs) == 1
+
+
+def test_a_live_avc_rebuild_asks_h264_qsv_only(monkeypatch):
     monkeypatch.setattr(ls, "_ENC_CACHE", {})
     monkeypatch.setenv("TIERING_QSV", "1")
     calls = []
@@ -1273,7 +1305,7 @@ def test_a_live_avc_rebuild_asks_h264_qsv_after_nvenc(monkeypatch):
         calls.append(cmd[cmd.index("-c:v") + 1])
         return SimpleNamespace(returncode=0 if calls[-1] == "h264_qsv" else 1)
     assert ls.pick_encoder("V_MPEG4/ISO/AVC", run=run, now=lambda: 0.0) == ("h264_qsv", None)
-    assert calls == ["h264_nvenc", "h264_qsv"]
+    assert calls == ["h264_qsv"]
 
 
 def test_a_live_av1_rebuild_asks_the_gpus_first_then_libsvtav1(monkeypatch):
@@ -1289,10 +1321,10 @@ def test_a_live_av1_rebuild_asks_the_gpus_first_then_libsvtav1(monkeypatch):
             calls.append(cmd[cmd.index("-c:v") + 1])
             return SimpleNamespace(returncode=0 if calls[-1] in ok else 1)
         return ls.pick_encoder("V_AV1", run=run, now=lambda: 0.0), calls, ls.open_gpus("V_AV1")
-    assert pick(False, ("av1_qsv",)) == (("libsvtav1", None), ["av1_nvenc"], ())  # its preset: stitch.av1_fit
-    assert pick(True, ("av1_qsv",)) == (("av1_qsv", None), ["av1_nvenc", "av1_qsv"], ("av1_qsv",))
-    assert pick(True, ("av1_nvenc", "av1_qsv")) == (("av1_nvenc", None), ["av1_nvenc", "av1_qsv"], ("av1_nvenc", "av1_qsv"))
-    assert pick(True, ()) == (("libsvtav1", None), ["av1_nvenc", "av1_qsv"], ())
+    assert pick(False, ("av1_qsv",)) == (("libsvtav1", None), [], ())  # its preset: stitch.av1_fit
+    assert pick(True, ("av1_qsv",)) == (("av1_qsv", None), ["av1_qsv"], ("av1_qsv",))
+    assert pick(True, ("av1_nvenc", "av1_qsv")) == (("av1_qsv", None), ["av1_qsv"], ("av1_qsv",))
+    assert pick(True, ()) == (("libsvtav1", None), ["av1_qsv"], ())
     for picked in (("av1_qsv", None), ("libsvtav1", None)):
         assert ls.live_encoder("V_AV1", 1920, 1080, pick=lambda c: picked) == picked + (None,)
 
@@ -1306,37 +1338,22 @@ def test_a_live_hevc_rebuild_falls_back_to_qsv_when_libx265_cannot_keep_the_sps(
 
 
 @pytest.mark.parametrize("codec,w,h,gpu,want", [
-    ("V_MPEGH/ISO/HEVC", 1920, 1080, True, ("libx265", "superfast", "hevc_nvenc")),  # keeps the SPS; GPU if not
+    ("V_MPEGH/ISO/HEVC", 1920, 1080, True, ("libx265", "superfast", "hevc_qsv")),  # keeps the SPS; GPU if not
     ("V_MPEGH/ISO/HEVC", 1920, 800, False, ("libx265", "superfast", None)),
-    ("V_MPEGH/ISO/HEVC", 3840, 2160, True, ("libx265", "superfast", "hevc_nvenc")),
-    ("V_MPEGH/ISO/HEVC", 7680, 4320, True, ("hevc_nvenc", None, None)),  # too slow on the CPU
+    ("V_MPEGH/ISO/HEVC", 3840, 2160, True, ("libx265", "superfast", "hevc_qsv")),
+    ("V_MPEGH/ISO/HEVC", 7680, 4320, True, ("hevc_qsv", None, None)),  # too slow on the CPU
     ("V_MPEGH/ISO/HEVC", 3840, 2160, False, ("libx265", "superfast", None)),
-    ("V_MPEG4/ISO/AVC", 1920, 1080, True, ("h264_nvenc", None, None)),
+    ("V_MPEG4/ISO/AVC", 1920, 1080, True, ("h264_qsv", None, None)),
     ("V_MPEG4/ISO/AVC", 1920, 1080, False, ("libx264", "veryfast", None))])
 def test_a_live_hevc_rebuild_up_to_1080p_is_encoded_to_keep_the_original_sps(codec, w, h, gpu, want):
     hevc = codec == "V_MPEGH/ISO/HEVC"
-    picked = (("hevc_nvenc" if hevc else "h264_nvenc"), None) if gpu else \
+    picked = (("hevc_qsv" if hevc else "h264_qsv"), None) if gpu else \
         (("libx265", ls.X265_LIVE_PRESET) if hevc else ("libx264", "veryfast"))
     assert ls.live_encoder(codec, w, h, pick=lambda c: picked) == want
 
 
-@pytest.mark.parametrize("gpu,want", [(True, ("hevc_nvenc", None, None)), (False, ("libx265", "superfast", None))])
-def test_with_hevc_live_gpu_set_an_hevc_rebuild_goes_to_the_gpu_when_it_opens(monkeypatch, gpu, want):
-    monkeypatch.setenv("TIERING_HEVC_LIVE_GPU", "1")
-    picked = ("hevc_nvenc", None) if gpu else ("libx265", ls.X265_LIVE_PRESET)
-    assert ls.live_encoder("V_MPEGH/ISO/HEVC", 3840, 2160, pick=lambda c: picked) == want
-
-
-@pytest.mark.parametrize("w,h,want", [(3840, 2160, ("hevc_nvenc", None, None)),
-                                      (1920, 1080, ("libx265", "superfast", "hevc_nvenc")),
-                                      (2560, 1440, ("libx265", "superfast", "hevc_nvenc"))])
-def test_with_hevc_live_gpu_4k_only_pictures_above_1440p_go_to_the_gpu(monkeypatch, w, h, want):
-    monkeypatch.setenv("TIERING_HEVC_LIVE_GPU", "4k")
-    assert ls.live_encoder("V_MPEGH/ISO/HEVC", w, h, pick=lambda c: ("hevc_nvenc", None)) == want
-
-
-@pytest.mark.parametrize("enc,fails,ok", [(("hevc_nvenc", None), 2, True), (("hevc_nvenc", None), 3, True),
-                                          (("hevc_nvenc", None), 6, True), (("hevc_nvenc", None), 99, False),
+@pytest.mark.parametrize("enc,fails,ok", [(("hevc_qsv", None), 2, True), (("hevc_qsv", None), 3, True),
+                                          (("hevc_qsv", None), 6, True), (("hevc_qsv", None), 99, False),
                                           (("libx265", "veryfast"), 1, True), (("libx265", "veryfast"), 3, True),
                                           (("libx265", "veryfast"), 99, False)])
 def test_a_failed_encode_is_tried_again_until_no_release_is_left(stub, monkeypatch, enc, fails, ok):
@@ -1700,20 +1717,20 @@ def test_a_gpu_that_cannot_encode_hands_the_stretch_to_the_cpu_encoder(stub, mon
         return S
 
     def build(S, c):
-        if S.enc.endswith("_nvenc"):
+        if S.enc.endswith("_qsv"):
             raise sx.ToolError("ffmpeg failed: no encode session")
         return _build(S, c)
 
     def pick(remote=None):
         return BytesReader(os.urandom(SIZE)), "/r/other.mkv"
-    r = ls.Rescue(stub.row, stub.path, stub.fpath, KIB, 14, pick, encoder=("hevc_nvenc", None), plan=plan, build=build)
+    r = ls.Rescue(stub.row, stub.path, stub.fpath, KIB, 14, pick, encoder=("hevc_qsv", None), plan=plan, build=build)
     try:
         assert r.take(4)
         r.seen(set(range(14)) - {4})
         _wait(r)
     finally:
         r.close()
-    assert encs == ["hevc_nvenc", "libx265"]  # planned again for the CPU, every piece anew
+    assert encs == ["hevc_qsv", "libx265"]  # planned again for the CPU, every piece anew
     assert ls.applied(stub.path, ID) == [(5 * KIB, 7 * KIB)]
     assert open(stub.path, "rb").read()[5 * KIB:7 * KIB] == b"\xaa" * (2 * KIB)
     assert _net(stub.fpath)[1] == set()
@@ -1727,7 +1744,7 @@ def test_a_live_hevc_rebuild_plans_for_libx265_and_names_the_gpu_for_a_stretch_w
         m.tracks, m.vtrack, m.f = {1: {"codec": ls.HEVC, "w": 1920, "h": 1080}}, 1, SimpleNamespace(close=lambda: None)
         return m
     monkeypatch.setattr(sx, "open_layout", lay)
-    monkeypatch.setattr(ls, "pick_encoder", lambda codec: ("hevc_nvenc", None))
+    monkeypatch.setattr(ls, "pick_encoder", lambda codec: ("hevc_qsv", None))
     asked = []
 
     def plan(a, rep, work):
@@ -1745,8 +1762,8 @@ def test_a_live_hevc_rebuild_plans_for_libx265_and_names_the_gpu_for_a_stretch_w
         _wait(r)
     finally:
         r.close()
-    assert asked == [("libx265", ls.X265_LIVE_PRESET, "hevc_nvenc")]
-    assert [x["encoder"] for x in r.report] == ["hevc_nvenc"]
+    assert asked == [("libx265", ls.X265_LIVE_PRESET, "hevc_qsv")]
+    assert [x["encoder"] for x in r.report] == ["hevc_qsv"]
 
 
 def test_the_piece_a_viewer_waits_at_is_built_first_and_the_wish_is_read_again(stub, monkeypatch):
@@ -3320,7 +3337,7 @@ def test_articles_gone_before_the_copy_was_uploaded_again_do_not_count(env):
     assert not ops._articles_gone(env.db, ID, st.get(env.db, ID))
 
 
-def test_every_gpu_that_opens_is_listed_fastest_first(monkeypatch):
+def test_every_gpu_that_opens_is_listed(monkeypatch):
     def look(qsv):
         monkeypatch.setattr(ls, "_ENC_CACHE", {})
         monkeypatch.delenv("TIERING_QSV", raising=False)
@@ -3328,8 +3345,8 @@ def test_every_gpu_that_opens_is_listed_fastest_first(monkeypatch):
             monkeypatch.setenv("TIERING_QSV", "1")
         got = ls.pick_encoder("V_MPEGH/ISO/HEVC", run=lambda cmd, **kw: SimpleNamespace(returncode=0), now=lambda: 0.0)
         return got, ls.open_gpus("V_MPEGH/ISO/HEVC")
-    assert look(True) == (("hevc_nvenc", None), ("hevc_nvenc", "hevc_qsv"))
-    assert look(False) == (("hevc_nvenc", None), ("hevc_nvenc",))
+    assert look(True) == (("hevc_qsv", None), ("hevc_qsv",))
+    assert look(False) == (("libx265", ls.X265_LIVE_PRESET), ())
 
 
 # ---- TIERING_CPU_ENCODE=0: no video encode on the CPU
@@ -3342,11 +3359,12 @@ def _gpu_probe(ok):
 
 def test_with_cpu_encodes_off_only_a_gpu_encoder_is_picked(monkeypatch):
     monkeypatch.setenv("TIERING_CPU_ENCODE", "0")
+    monkeypatch.setenv("TIERING_QSV", "1")
     monkeypatch.setattr(ls, "_ENC_CACHE", {})
     hevc = "V_MPEGH/ISO/HEVC"
     pick = lambda ok: (lambda c: ls.pick_encoder(c, run=_gpu_probe(ok), now=lambda: 0.0))  # noqa: E731
     # a GPU opens: it is the main encoder even for a small HEVC picture (its own SPS, no libx265 first)
-    assert ls.live_encoder(hevc, 1920, 1080, pick=pick(("hevc_nvenc",))) == ("hevc_nvenc", None, None)
+    assert ls.live_encoder(hevc, 1920, 1080, pick=pick(("hevc_qsv",))) == ("hevc_qsv", None, None)
     # none opens: the rebuild is refused through RescueError, which Rescue reports to its on_error
     monkeypatch.setattr(ls, "_ENC_CACHE", {})
     for codec in (hevc, "V_AV1", "V_MPEG4/ISO/AVC"):
@@ -3362,6 +3380,7 @@ def _hevc_layout(monkeypatch):
 
 
 def test_with_cpu_encodes_off_one_failed_gpu_probe_does_not_end_the_rebuild(stub, monkeypatch):
+    monkeypatch.setenv("TIERING_QSV", "1")
     # The GPU is shared with Plex. One probe encode that failed was final for the file (and kept 60 s
     # for every other rebuild): the viewer's read failed although the GPU opened again a moment later.
     monkeypatch.setenv("TIERING_CPU_ENCODE", "0")
@@ -3374,13 +3393,13 @@ def test_with_cpu_encodes_off_one_failed_gpu_probe_does_not_end_the_rebuild(stub
 
     def pick(codec):
         looks.append(codec)
-        return real(codec, run=_gpu_probe(() if len(looks) == 1 else ("hevc_nvenc",)))
+        return real(codec, run=_gpu_probe(() if len(looks) == 1 else ("hevc_qsv",)))
     monkeypatch.setattr(ls, "pick_encoder", pick)
     r = ls.Rescue(stub.row, stub.path, stub.fpath, KIB, 14, _picker([]), plan=_plan, build=_build,
                   on_error=errs.append)
     _run(r)
     assert r.error() is None and errs == [] and len(looks) == 2
-    assert r.report[0]["encoder"] == "hevc_nvenc"
+    assert r.report[0]["encoder"] == "hevc_qsv"
 
 
 def test_with_cpu_encodes_off_a_gpu_that_never_opens_ends_the_rebuild_after_the_time_limit(stub, monkeypatch):
@@ -3408,6 +3427,7 @@ def test_with_cpu_encodes_off_a_gpu_that_never_opens_ends_the_rebuild_after_the_
 
 def test_a_failed_gpu_look_is_asked_again_sooner_than_a_good_one(monkeypatch):
     monkeypatch.setenv("TIERING_CPU_ENCODE", "0")
+    monkeypatch.setenv("TIERING_QSV", "1")
     monkeypatch.setattr(ls, "_ENC_CACHE", {})
     hevc, probes = "V_MPEGH/ISO/HEVC", []
 
@@ -3420,9 +3440,9 @@ def test_a_failed_gpu_look_is_asked_again_sooner_than_a_good_one(monkeypatch):
         look(0.0, False)
     with pytest.raises(ls.RescueError):
         look(ls.GPU_WAIT_S - 1, True)  # the answer of the last look
-    assert look(ls.GPU_WAIT_S, True) == ("hevc_nvenc", None)
+    assert look(ls.GPU_WAIT_S, True) == ("hevc_qsv", None)
     n = len(probes)
-    assert look(ls.GPU_WAIT_S + ls.ENC_RECHECK_S - 1, False) == ("hevc_nvenc", None) and len(probes) == n
+    assert look(ls.GPU_WAIT_S + ls.ENC_RECHECK_S - 1, False) == ("hevc_qsv", None) and len(probes) == n
 
 
 def test_with_cpu_encodes_off_a_gpu_failure_does_not_fall_back_to_the_cpu(monkeypatch):
@@ -3438,7 +3458,7 @@ def test_with_cpu_encodes_off_a_gpu_failure_does_not_fall_back_to_the_cpu(monkey
         _jobs=[{"state": "wait", "need": set(), "A": 0, "B": 1, "undo": [], "seq": 0}])
 
     def one(job):
-        raise ls._GpuGaveUp(r._enc[0] if r._enc else "hevc_nvenc", "Impossible to convert between the formats")
+        raise ls._GpuGaveUp(r._enc[0] if r._enc else "hevc_qsv", "Impossible to convert between the formats")
     r._one = one
     r._main()
     assert r._enc is None and len(errs) == 1 and isinstance(errs[0], ls.RescueError)
@@ -4199,22 +4219,23 @@ def test_a_donor_that_hands_bad_data_goes_to_the_next_release_without_a_retry_on
     assert r.error() is None and picks == [[], ["/r/other1.mkv"]]
 
 
-def test_a_gpu_that_gave_up_hands_the_file_to_another_gpu_encoder_while_none_of_it_is_built(stub, monkeypatch):
-    monkeypatch.setitem(ls._GPUS, "hevc", ("hevc_nvenc", "hevc_qsv"))
-    r = _rescue(stub, [], encoder=("hevc_nvenc", None))
+def test_a_quick_sync_that_gave_up_leaves_no_other_encoder_and_never_the_cpu_or_a_card(stub, monkeypatch):
+    monkeypatch.setitem(ls._GPUS, "hevc", ("hevc_qsv",))
+    monkeypatch.setattr(ls, "HOLD_PAUSES", (0.01,))
+    r = _rescue(stub, [], encoder=("hevc_qsv", None))
     job = {"state": "planning", "need": set(), "A": 0, "B": 1, "undo": [], "seq": 0}
     r._jobs = [job]
-    r._machine(job, ls._GpuGaveUp("hevc_nvenc", "device failed"))
-    assert r._enc == ("hevc_qsv", None) and r._bad_enc == {"hevc_nvenc"}
+    r._machine(job, ls._GpuGaveUp("hevc_qsv", "device failed"))
+    assert r._enc is None
 
 
 def test_a_file_with_a_piece_built_keeps_its_encoder_and_the_stretch_holds(stub, monkeypatch):
-    monkeypatch.setitem(ls._GPUS, "hevc", ("hevc_nvenc", "hevc_qsv"))
+    monkeypatch.setitem(ls._GPUS, "hevc", ("hevc_qsv",))
     monkeypatch.setattr(ls, "HOLD_PAUSES", (0.01,))
-    r = _rescue(stub, [], encoder=("hevc_nvenc", None))
+    r = _rescue(stub, [], encoder=("hevc_qsv", None))
     job = {"state": "planning", "need": set(), "A": 0, "B": 1, "undo": [], "seq": 0, "built": {0: (1, 2)}}
     r._jobs = [job]
-    r._machine(job, ls._GpuGaveUp("hevc_nvenc", "device failed"))  # holds 0.01 s, then returns: no error
+    r._machine(job, ls._GpuGaveUp("hevc_qsv", "device failed"))  # holds 0.01 s, then returns: no error
     assert r._enc is None and job["holds"] == 1  # looked at again, never the CPU
 
 

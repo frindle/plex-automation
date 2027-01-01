@@ -289,7 +289,7 @@ def test_a_matroska_plan_tells_donor_level_the_originals_channels(monkeypatch, t
                      junction_at_b=lambda *a: ([], [], None, None), mean_period=lambda *a: 0, std_fps=lambda p: sx.Fraction(24),
                      donor_level=stop).items():
         monkeypatch.setattr(sx, k, v)
-    a = SimpleNamespace(orig="o", repl="r", at=100, to=900, lost=False, synth_lost=False, synth_shift=None, video_encoder="h264_nvenc")
+    a = SimpleNamespace(orig="o", repl="r", at=100, to=900, lost=False, synth_lost=False, synth_shift=None, video_encoder="h264_qsv")
     with sx.ThreadPoolExecutor(1) as ex, pytest.raises(Seen):
         sx._plan(a, {}, str(tmp_path), ex.submit, [])
     assert (seen["oc"], seen["int_enc"]) == (8, False)
@@ -325,7 +325,7 @@ def test_the_plan_runs_the_packet_hashes_beside_the_video_alignment(monkeypatch,
                      junction_at_b=lambda *a: ([], [], None, None), mean_period=lambda *a: 0, std_fps=lambda p: sx.Fraction(24),
                      donor_level=stop).items():
         monkeypatch.setattr(sx, k, v)
-    a = SimpleNamespace(orig="o", repl="r", at=100, to=900, lost=False, synth_lost=False, synth_shift=None, video_encoder="h264_nvenc")
+    a = SimpleNamespace(orig="o", repl="r", at=100, to=900, lost=False, synth_lost=False, synth_shift=None, video_encoder="h264_qsv")
     with sx.ThreadPoolExecutor(1) as ex, pytest.raises(Seen):
         sx._plan(a, {}, str(tmp_path), ex.submit, [])
     fails.append(1)

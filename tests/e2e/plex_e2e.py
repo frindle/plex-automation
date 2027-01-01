@@ -1598,12 +1598,10 @@ class _Viewer:
 
 
 def _qsv_dev():
-    import glob
-    for vp in sorted(glob.glob("/sys/class/drm/renderD*/device/vendor")):
-        try:
-            if open(vp).read().strip() == "0x8086": return "/dev/dri/" + vp.split("/")[-3]
-        except OSError: pass
-    return "/dev/dri/renderD128"
+    import glob, os
+    for d in sorted(glob.glob("/sys/class/drm/renderD*")):  # the chip built into the processor, by its PCI address; never a card
+        if os.path.basename(os.path.realpath(d + "/device")) == "0000:00:02.0": return "/dev/dri/" + os.path.basename(d)
+    raise SystemExit("no render node of the built-in chip (PCI 0000:00:02.0)")
 
 
 def _decode_lines(path, start_s, length_s):

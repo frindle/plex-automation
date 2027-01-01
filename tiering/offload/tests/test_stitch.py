@@ -1086,11 +1086,6 @@ def test_h264_ctx_finds_the_sps_and_pps_the_i_picture_names():
     assert st.h264_ctx([], d, 4) is None
 
 
-def test_nvenc_gets_p010_for_10_bit():
-    assert st.nvenc_pix_fmt("yuv420p10le") == "p010le"
-    assert st.nvenc_pix_fmt("yuv420p") == "yuv420p"
-
-
 def test_frame_shift_finds_the_video_offset():
     rnd = random.Random(7)
     frames = [bytes(rnd.randrange(256) for _ in range(64)) for _ in range(40)]
@@ -1103,7 +1098,7 @@ def test_frame_shift_finds_the_video_offset():
 
 
 def test_video_cmd_forces_keyframes_by_frame_number():
-    v = dict(enc="hevc_nvenc", w=1920, h=1080, fps="24000/1001", pix_fmt="yuv420p", hdr={"master": None, "cll": None})
+    v = dict(enc="hevc_qsv", w=1920, h=1080, fps="24000/1001", pix_fmt="yuv420p", hdr={"master": None, "cll": None})
     cmd = st.video_cmd(v, "in.mkv", 10.0, 5.0, 1e6, 2e6, 2e6, [0, 24, 48], "out.mkv", frames=72)
     assert cmd[cmd.index("-force_key_frames") + 1] == "expr:eq(n,0)+eq(n,24)+eq(n,48)"
     assert cmd[cmd.index("-frames:v") + 1] == "72"
@@ -2176,7 +2171,7 @@ def test_every_libx265_encode_names_its_thread_pool(monkeypatch):
     monkeypatch.setattr(st.os, "sched_getaffinity", lambda pid: {0, 1}, raising=False)
     x = st.video_cmd(v, "r", 0, 1, 1e6, 2e6, 2e6, [], "o.mkv")
     assert "pools=2" in x[x.index("-x265-params") + 1].split(":")  # never more threads than CPUs
-    v["enc"] = "hevc_nvenc"
+    v["enc"] = "hevc_qsv"
     assert "-x265-params" not in st.video_cmd(v, "r", 0, 1, 1e6, 2e6, 2e6, [], "o.mkv")
 
 
@@ -2230,87 +2225,9 @@ def test_share_sps_falls_back_when_libx265_refuses_the_parameters(monkeypatch):
 _NV_SETS = _SETS + ("0" + _ue(1) + _ue(0) + _ue(0) + "1",)
 
 
-def _nv_env(monkeypatch, gpu_sps, cpu_sps, refuse_gpu=False):
-    """share_sps on an NVENC-shaped original: the probe writes gpu_sps on the GPU, cpu_sps on libx265"""
-    v, pv, cmds = _share_env(monkeypatch, None)
-    pv["nals"][1] = _hevc_sps_x265(min_cb=1, ctu_diff=1, sets=_NV_SETS)
-    monkeypatch.setattr(st, "_NV_SHARED", {})
-    last = []
-
-    def run(cmd):
-        cmds.append(cmd)
-        last[:] = [cmd]
-        if refuse_gpu and "hevc_nvenc" in cmd:
-            raise st.ToolError("ffmpeg failed: No capable devices found")
-    vps, pps = pv["nals"][0], pv["nals"][2]
-    monkeypatch.setattr(st, "parse_cp", lambda codec, cp: {
-        "nals": [vps, gpu_sps if "hevc_nvenc" in last[0] else cpu_sps, pps], "nal_len": 4})
-    return v, pv, cmds, run
-
-
-def _share(v, pv, run, notes, gpu="hevc_nvenc"):
+def _share(v, pv, run, notes, gpu="hevc_qsv"):
     return st.share_sps(v, {"codec": HEVC}, pv, {"vps": 1, "sps": 1, "pps": 15}, "repl", 10.0,
                         lambda n: "/w/" + n, notes, run=run, gpu=gpu)
-
-
-def test_share_sps_takes_the_gpu_when_its_encoder_writes_the_original_sps(monkeypatch):
-    orig = _hevc_sps_x265(min_cb=1, ctu_diff=1, sets=_NV_SETS)
-    v, pv, cmds, run = _nv_env(monkeypatch, orig, _hevc_sps_x265(h=1088))
-    notes = []
-    ids, shared, _est = _share(v, pv, run, notes)
-    assert shared and ids["share"] and len(cmds) == 1 and "hevc_nvenc" in cmds[0]
-    assert (v["enc"], v["nvenc"], v["x265"]) == ("hevc_nvenc", st.NVENC_SHARE[0], [])
-    assert notes == ["the original's SPS (GPU p5 hq 0 disabled 0)"]
-    a = st.video_cmd(v, "r", 0, 1, 1e6, 2e6, 2e6, [], "o.mkv")  # the stretch is encoded with that setting
-    assert a[a.index("-preset") + 1] == "p5" and a[a.index("-b_ref_mode") + 1] == "disabled"
-    assert "-x265-params" not in a and "-refs" not in a
-    cmds.clear()
-    v.update(enc="libx265", nvenc=None)
-    assert _share(v, pv, run, [])[1] and len(cmds) == 1  # the next stretch of that format probes the kept setting only
-
-
-def test_share_sps_tries_the_gpu_settings_then_libx265(monkeypatch):
-    orig = _hevc_sps_x265(min_cb=1, ctu_diff=1, sets=_NV_SETS)
-    v, pv, cmds, run = _nv_env(monkeypatch, _hevc_sps_x265(h=1088), orig)
-    notes = []
-    ids, shared, _est = _share(v, pv, run, notes)
-    assert shared and len(cmds) == len(st.NVENC_SHARE) + 1 and "-x265-params" in cmds[-1]
-    assert (v["enc"], v["nvenc"]) == ("libx265", None) and notes == ["the original's SPS"]
-    assert list(st._NV_SHARED.values()) == [None]  # every GPU setting was compared: none is probed again
-    cmds.clear()
-    v["enc"] = "libx265"
-    assert _share(v, pv, run, [])[1] and len(cmds) == 1 and "-x265-params" in cmds[0]
-
-
-def test_a_gpu_that_fails_to_encode_is_not_taken_for_one_that_cannot_write_it(monkeypatch):
-    orig = _hevc_sps_x265(min_cb=1, ctu_diff=1, sets=_NV_SETS)
-    v, pv, cmds, run = _nv_env(monkeypatch, orig, _hevc_sps_x265(h=1088), refuse_gpu=True)
-    notes = []
-    pid, shared, est = _share(v, pv, run, notes)
-    assert not shared and est == 250 and len(cmds) == 2  # one GPU probe, then libx265
-    assert (v["enc"], v["nvenc"], v["x265"]) == ("libx265", None, [])
-    assert st._NV_SHARED == {}  # tried again next time: its sessions may have been taken
-    assert notes[0].startswith("own SPS: ") and "GPU: " in notes[0] and "matched encode failed" in notes[0]
-
-
-def test_share_sps_does_not_try_the_gpu_on_an_original_with_64_pixel_trees(monkeypatch):
-    v, pv, cmds = _share_env(monkeypatch, _hevc_sps_x265(h=1088))
-    monkeypatch.setattr(st, "_NV_SHARED", {})
-    notes = []
-    _pid, shared, _est = _share(v, pv, cmds.append, notes)
-    assert not shared and len(cmds) == 1 and "-x265-params" in cmds[0]
-    assert "the GPU's encoder cannot write it (64-pixel trees, 0 reference sets)" in notes[0]
-
-
-def test_the_gpu_alone_keeps_its_own_sets_on_an_original_it_cannot_write(monkeypatch):
-    # a 2160p stretch the GPU encodes (libx265 is too slow live): no libx265 probe, no GPU probe
-    v, pv, cmds = _share_env(monkeypatch, _hevc_sps_x265())
-    monkeypatch.setattr(st, "_NV_SHARED", {})
-    v.update(enc="hevc_nvenc", preset=None)
-    notes = []
-    pid, shared, est = _share(v, pv, cmds.append, notes)
-    assert (shared, est, cmds, v["enc"]) == (False, 250, [], "hevc_nvenc")
-    assert "64-pixel trees" in notes[0]
 
 
 def test_a_rebuilt_set_that_already_has_ids_is_refused():
@@ -2826,12 +2743,11 @@ def test_the_qsv_switch_is_off_unless_set(monkeypatch):
         if val is not None:
             monkeypatch.setenv("TIERING_QSV", val)
         assert st.qsv_on() is want
-    # off: an NVENC or libx265 command carries nothing of QSV's
+    # off: a libx265 command carries nothing of QSV's
     v, _pv, _cmds = _share_env(monkeypatch, None)
-    for enc in ("libx265", "hevc_nvenc"):
-        v.update(enc=enc, nvenc=None)
-        a = st.video_cmd(v, "r", 0, 1, 1e6, 2e6, 2e6, [], "o.mkv")
-        assert "-init_hw_device" not in a and "-forced-idr" in a and "-forced_idr" not in a
+    v.update(enc="libx265", nvenc=None)
+    a = st.video_cmd(v, "r", 0, 1, 1e6, 2e6, 2e6, [], "o.mkv")
+    assert "-init_hw_device" not in a and "-forced-idr" in a and "-forced_idr" not in a
 
 
 def test_share_sps_takes_hevc_qsv_when_its_encoder_writes_the_original_sps(monkeypatch):
@@ -2856,12 +2772,11 @@ def test_share_sps_leaves_hevc_qsv_alone_on_an_original_it_cannot_write(monkeypa
 def _both_gpus(monkeypatch, orig_sps):
     v, pv, cmds = _share_env(monkeypatch, orig_sps)
     pv["nals"][1] = orig_sps
-    monkeypatch.setattr(st, "_NV_SHARED", {})
     monkeypatch.setattr(st, "_QSV_SHARED", {})
     return v, pv, cmds
 
 
-def test_share_sps_given_both_gpus_takes_the_one_that_may_write_the_original(monkeypatch):
+def test_share_sps_never_tries_a_graphics_card_and_quick_sync_only_on_an_original_it_may_write(monkeypatch):
     v, pv, cmds = _both_gpus(monkeypatch, _hevc_sps_x265(dpb=(4, 2, 4)))  # 64-pixel trees
     _ids, shared, _est = _share(v, pv, cmds.append, [], gpu=("hevc_nvenc", "hevc_qsv"))
     assert shared and len(cmds) == 1 and "hevc_qsv" in cmds[0] and "hevc_nvenc" not in cmds[0]
@@ -2870,20 +2785,67 @@ def test_share_sps_given_both_gpus_takes_the_one_that_may_write_the_original(mon
     monkeypatch.setattr(st, "parse_cp", lambda codec, cp: {"nals": [pv["nals"][0], pv["nals"][1], pv["nals"][2]],
                                                            "nal_len": 4})
     _ids, shared, _est = _share(v, pv, cmds.append, [], gpu=("hevc_nvenc", "hevc_qsv"))
-    assert shared and all("hevc_qsv" not in c for c in cmds) and v["enc"] == "hevc_nvenc"
+    assert all("nvenc" not in " ".join(map(str, c)) for c in cmds) and v["enc"] != "hevc_nvenc"
 
 
-def test_qsv_device_is_the_env_then_the_intel_render_node_then_renderD128(monkeypatch, tmp_path):
-    monkeypatch.setattr(st, "DRM_SYSFS", str(tmp_path))
+def test_no_encoder_but_quick_sync_opens_and_a_card_has_no_command(monkeypatch):
+    monkeypatch.setenv("TIERING_QSV", "1")
+    ran = []
+    monkeypatch.setattr(st, "_GPU_OPEN", {})
+    assert not st.gpu_opens("hevc_nvenc", "yuv420p", run=lambda *a, **k: ran.append(a))
+    assert ran == [] and not hasattr(st, "nvenc_args") and "av1_nvenc" not in st.AV1_ENCS
+    assert st.is_cpu_enc("hevc_nvenc") and st.is_cpu_enc("h264_vaapi") and not st.is_cpu_enc("hevc_qsv")
+    v = dict(enc="hevc_nvenc", w=1920, h=1080, fps="24000/1001", pix_fmt="yuv420p", hdr={"master": None, "cll": None})
+    monkeypatch.setenv("TIERING_CPU_ENCODE", "0")
+    with pytest.raises(st.OrigRefuse, match="TIERING_CPU_ENCODE"):
+        st.video_cmd(v, "in.mkv", 0, 1.0, 1e6, 2e6, 2e6, [], "out.mkv")
+    monkeypatch.setenv("TIERING_CPU_ENCODE", "1")  # even then there is no command for a card
+    with pytest.raises(st.ToolError):
+        st.video_cmd(v, "in.mkv", 0, 1.0, 1e6, 2e6, 2e6, [], "out.mkv")
+
+
+def _drm(tmp_path, **nodes):
+    """render nodes by name with the PCI address each sits at"""
+    for n, addr in nodes.items():
+        (tmp_path / "pci" / addr).mkdir(parents=True, exist_ok=True)
+        (tmp_path / "sys" / n).mkdir(parents=True, exist_ok=True)
+        (tmp_path / "sys" / n / "device").symlink_to(tmp_path / "pci" / addr)
+    return str(tmp_path / "sys")
+
+
+def test_qsv_device_is_the_built_in_chip_by_its_pci_address_and_a_named_node_is_checked(monkeypatch, tmp_path):
     monkeypatch.delenv("TIERING_QSV_DEVICE", raising=False)
+    monkeypatch.setattr(st, "DRM_SYSFS", str(tmp_path / "none"))
     dev = lambda: st.qsv_device_args()[1].split("child_device=")[1]  # noqa: E731
-    assert dev() == "/dev/dri/renderD128"
-    for n, vendor in (("renderD128", "0x10de"), ("renderD129", "0x8086")):
-        (tmp_path / n / "device").mkdir(parents=True)
-        (tmp_path / n / "device" / "vendor").write_text(vendor + "\n")
+    assert dev() == "/dev/dri/renderD128"  # no drm entries to check (a test box)
+    # a card renumbered to renderD129 and an Arc (also Intel) at another address: only 0000:00:02.0 is the chip
+    monkeypatch.setattr(st, "DRM_SYSFS", _drm(tmp_path, renderD128="0000:03:00.0", renderD129="0000:00:02.0", renderD130="0000:04:00.0"))
     assert dev() == "/dev/dri/renderD129"
-    monkeypatch.setenv("TIERING_QSV_DEVICE", "/dev/dri/renderD130")
-    assert dev() == "/dev/dri/renderD130"
+    monkeypatch.setenv("TIERING_QSV_DEVICE", "/dev/dri/renderD129")
+    assert dev() == "/dev/dri/renderD129"
+    monkeypatch.setenv("TIERING_QSV_DEVICE", "/dev/dri/renderD130")  # an Intel Arc, named by hand
+    with pytest.raises(st.NoIntelChip, match="not the built-in chip"):
+        st.intel_node()
+    monkeypatch.delenv("TIERING_QSV_DEVICE")
+    monkeypatch.setattr(st, "DRM_SYSFS", _drm(tmp_path / "b", renderD128="0000:03:00.0"))
+    with pytest.raises(st.NoIntelChip, match="built-in chip"):
+        st.intel_node()
+
+
+def test_without_the_built_in_chip_the_gate_names_it_and_says_so_once(monkeypatch, tmp_path, caplog):
+    monkeypatch.setenv("TIERING_QSV", "1")
+    monkeypatch.setenv("TIERING_CPU_ENCODE", "0")
+    monkeypatch.delenv("TIERING_QSV_DEVICE", raising=False)
+    monkeypatch.setattr(st, "DRM_SYSFS", _drm(tmp_path, renderD128="0000:03:00.0"))
+    monkeypatch.setattr(st, "_GPU_OPEN", {})
+    vt = {"codec": "V_MPEGH/ISO/HEVC", "private": b""}
+    monkeypatch.setattr(st, "parse_cp", lambda c, p: {"nals": [bytes([33 << 1, 1])]})
+    monkeypatch.setattr(st, "hevc_sps_fields", lambda n: {"chroma_format_idc": 1, "bit_depth_luma": 10})
+    with caplog.at_level("ERROR", logger="tiering.stitch"):
+        why = st._mkv_gpu_blocker(vt)
+        st._mkv_gpu_blocker(vt)
+    assert why.startswith("no GPU encoder opens hevc") and "built-in chip (PCI 0000:00:02.0)" in why
+    assert len([r for r in caplog.records if "no video rebuild is possible" in r.message]) == 1
 
 
 def test_with_qsv_on_rebuild_decodes_run_on_the_gpu_but_the_error_check_stays_on_the_cpu(monkeypatch):
@@ -2912,7 +2874,7 @@ def test_with_qsv_on_rebuild_decodes_run_on_the_gpu_but_the_error_check_stays_on
     assert "-hwaccel" not in st.video_cmd(v, "in.mkv", 0, 1.0, 1e6, 2e6, 2e6, [], "out.mkv")
     monkeypatch.delenv("TIERING_HWDEC")
     monkeypatch.setenv("TIERING_QSV", "0")
-    assert "-hwaccel" not in st.video_cmd(dict(v, enc="hevc_nvenc"), "in.mkv", 0, 1.0, 1e6, 2e6, 2e6, [], "out.mkv")
+    assert "-hwaccel" not in st.video_cmd(dict(v, enc="libx265", hdr={"master": None, "cll": None}), "in.mkv", 0, 1.0, 1e6, 2e6, 2e6, [], "out.mkv")
 
 
 GPU_DEV = ["-init_hw_device", "vaapi=va:/dev/dri/renderD129", "-init_hw_device", "qsv=qs@va", "-filter_hw_device", "va"]
@@ -3029,7 +2991,8 @@ def test_gpu_form_refuses_a_filter_it_has_no_form_for(monkeypatch):
 
 
 def test_cpu_encoder_or_hwdec_off_keeps_the_cpu_filter_command(monkeypatch):
-    c = gpu_cmd(monkeypatch, dict(TONE_V, enc="hevc_nvenc"))
+    monkeypatch.setenv("TIERING_CPU_ENCODE", "1")
+    c = gpu_cmd(monkeypatch, dict(TONE_V, enc="libx265", hdr={"master": None, "cll": None}))
     assert "-hwaccel_output_format" not in c and c[c.index("-vf") + 1] == st.video_filter(TONE_V) and "-pix_fmt" in c
     monkeypatch.setenv("TIERING_HWDEC", "0")
     c = st.video_cmd(TONE_V, "in.mkv", 0, 1.0, 1e6, 2e6, 2e6, [], "out.mkv")
@@ -3041,10 +3004,10 @@ def test_with_cpu_encodes_off_a_cpu_encoder_is_refused(monkeypatch):
     monkeypatch.setenv("TIERING_CPU_ENCODE", "0")
     cmd = lambda enc: st.video_cmd(dict(enc=enc, pix_fmt="yuv420p", fps=24, w=64, h=64, x264=[], x265=[], hdr={}),  # noqa: E731
                                    "in.mkv", 0, 1.0, 1e6, 2e6, 2e6, [], "out.mkv")
-    for enc in ("libx265", "libx264", "libsvtav1", "libaom-av1"):
-        with pytest.raises(st.OrigRefuse, match="TIERING_CPU_ENCODE"):
+    for enc in ("libx265", "libx264", "libsvtav1", "libaom-av1", "hevc_nvenc", "h264_nvenc", "av1_nvenc", "hevc_vaapi"):
+        with pytest.raises(st.OrigRefuse, match="TIERING_CPU_ENCODE"):  # a graphics card's encoder counts as no GPU encoder
             cmd(enc)
-    assert "hevc_nvenc" in cmd("hevc_nvenc")
+    assert "hevc_qsv" in cmd("hevc_qsv")
     # av1_fit skips the software encoders with the reason instead of running them
     v = dict(av1={}, w=64, h=64, pix_fmt="yuv420p", fps=24)
     why = st.av1_fit(v, b"", st.AV1_CPU, lambda n: n)
@@ -3077,14 +3040,14 @@ def _gate_mkv(tmp_path, profile, depth_minus8=0):
 
 
 def _gpu_ffmpeg(monkeypatch, ok_for):
-    """ffmpeg opens an encoder only for the pix_fmts in ok_for; returns the commands it was asked"""
+    """ffmpeg opens Quick Sync only for the pix_fmts in ok_for (as QSV names them); returns the commands it was asked"""
     cmds = []
     monkeypatch.setattr(st, "_GPU_OPEN", {})
-    monkeypatch.setattr(st, "qsv_on", lambda: False)
+    monkeypatch.setattr(st, "qsv_on", lambda: True)
 
     def run(cmd, **kw):
         cmds.append(cmd)
-        return SimpleNamespace(returncode=0 if cmd[cmd.index("-pix_fmt") + 1] in ok_for else 1)
+        return SimpleNamespace(returncode=0 if cmd[cmd.index("-vf") + 1].split(",")[0][len("format="):] in ok_for else 1)
     monkeypatch.setattr(st.subprocess, "run", run)
     return cmds
 
@@ -3110,9 +3073,9 @@ def test_gate_with_cpu_encodes_off_refuses_avi_and_asks_the_mp4_gate_for_the_gpu
 
 def test_gate_with_cpu_encodes_off_asks_the_gpu_to_open_the_files_picture_format(tmp_path, monkeypatch):
     monkeypatch.setenv("TIERING_CPU_ENCODE", "0")
-    cmds = _gpu_ffmpeg(monkeypatch, {"yuv420p"})
+    cmds = _gpu_ffmpeg(monkeypatch, {"nv12"})
     assert st.rebuild_blockers(_gate_mkv(tmp_path, 100)) is None  # 8-bit 4:2:0
-    assert "h264_nvenc" in cmds[0]
+    assert "h264_qsv" in cmds[0] and not any("nvenc" in " ".join(c) for c in cmds)
     why = st.rebuild_blockers(_gate_mkv(tmp_path, 110, 2))  # Hi10P
     assert why == "no GPU encoder opens h264 yuv420p10le (%s)" % st.CPU_OFF
     n = len(cmds)
@@ -3401,7 +3364,7 @@ def test_a_qsv_encode_keeps_room_for_one_picture():
     assert c[c.index("-bufsize") + 1] == str(1280 * 720)
     c = st.video_cmd(v, "in.mkv", 0, 1.0, 8e6, 16e6, 16e6, [], "out.mkv")  # a normal rate keeps its own buffer
     assert c[c.index("-bufsize") + 1] == "16000000"
-    c = st.video_cmd(dict(v, enc="hevc_nvenc"), "in.mkv", 0, 31.0, 17132, 20155, 20155, [], "out.mkv")
+    c = st.video_cmd(dict(v, enc="libx265", hdr={"master": None, "cll": None}), "in.mkv", 0, 31.0, 17132, 20155, 20155, [], "out.mkv")
     assert c[c.index("-bufsize") + 1] == "20155"
 
 
@@ -3412,7 +3375,7 @@ def test_a_qsv_encode_never_asks_for_a_rate_under_its_floor():
     assert c[c.index("-b:v") + 1] == c[c.index("-maxrate") + 1] == str(st.QSV_MIN_BPS)
     c = st.video_cmd(v, "in.mkv", 0, 3.0, 21414, 23556, 10707, [], "out.mkv")  # a rate above it is left alone
     assert c[c.index("-b:v") + 1] == "21414" and c[c.index("-maxrate") + 1] == "23556"
-    c = st.video_cmd(dict(v, enc="hevc_nvenc"), "in.mkv", 0, 3.0, 1300, 1430, 650, [], "out.mkv")
+    c = st.video_cmd(dict(v, enc="libx265", hdr={"master": None, "cll": None}), "in.mkv", 0, 3.0, 1300, 1430, 650, [], "out.mkv")
     assert c[c.index("-b:v") + 1] == "1300" and c[c.index("-maxrate") + 1] == "1430"
 
 
