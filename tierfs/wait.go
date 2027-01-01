@@ -445,8 +445,8 @@ const cueAheadMax = 64 << 20
 func (h *handle) cueThrough(first, end int64) (int64, bool) {
 	last := h.ck.alignDown(end - 1)
 	through := end
-	if k := (last - h.m.HeadLen) / h.ck.size; k < int64(len(h.m.CueNext)) {
-		ahead := int64(h.m.CueNext[k]) * h.ck.size
+	if int64(len(h.m.CueNext)) == h.m.NumChunks() { // else it was made for another head or tail
+		ahead := int64(h.m.CueNext[(last-h.m.HeadLen)/h.ck.size]) * h.ck.size
 		if ahead > cueAheadMax {
 			return 0, false
 		}

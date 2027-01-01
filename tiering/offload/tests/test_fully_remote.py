@@ -401,6 +401,8 @@ def test_too_many_files_without_a_first_minute_get_one_alert_and_nothing_else(li
     monkeypatch.setattr(r, "_hand_lost", lambda db, lost, info, page=False: handed.append(([x["id"] for x in lost], page)))
     monkeypatch.setattr(r, "_undo_lost", lambda db, lost: lost)
     monkeypatch.setattr(r, "_night_swaps", lambda db, lost, info, page=False: lost)
+    r._redl = type("Rd", (), {"pending": lambda self, db: {"m9": {"needs": 1}, "m1": {"too_big": 1}}})()  # no news
+    assert r._unmended(None) == r.night_swaps
     r._first_minutes(None, r.clock() + 500)
     if case == "cut off":
         assert told == [] and full == []

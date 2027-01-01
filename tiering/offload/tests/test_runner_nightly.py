@@ -618,19 +618,49 @@ def test_a_check_or_retry_thread_that_cannot_start_leaves_no_running_flag(tmp_pa
         r.close()
 
 
-@pytest.mark.parametrize("due", [True, False])
+def test_the_redownload_flow_books_in_the_ledger_of_new_copies_and_gives_back(tmp_path, monkeypatch):
+    monkeypatch.setenv("TIERING_SWAP_GB_PER_DAY", "100")
+    r, *_ = _lost_rig(tmp_path, monkeypatch)
+    try:
+        rd, gb, t0 = r.runner.redownloader(), 10 ** 9, r.runner.clock()
+        assert [rd.room(r.db, n * gb, True) for n in (40, 101, 40, 40)] == [True, None, True, False]
+        rd.unroom(r.db, 40 * gb, t0)
+        assert [x[1] for x in st.kv_get(r.db, "swap_bytes")] == [40 * gb]
+    finally:
+        r.close()
+
+
+def test_a_lost_rows_swap_that_waits_for_room_is_noted_as_waiting(tmp_path, monkeypatch):
+    """So it is no part of a mass loss, and the swap queue leaves its room free."""
+    from tiering.offload import redownload as rdl, substitute as sub
+    r, rid, *_ = _lost_rig(tmp_path, monkeypatch)
+    try:
+        rd = r.runner.redownloader()
+        rd.mark_lost(r.db, rid, "b", "test")
+        monkeypatch.setattr(r.runner, "_l_missing", lambda row: False)
+        monkeypatch.setattr(r.runner, "_replace_on", lambda: True)
+        monkeypatch.setattr(r.runner, "_replace_one", lambda id, why, head: sub._defer_until(
+            r.runner._open(), id, sub.READS_SPENT, type("D", (), {"clock": r.runner.clock})) or False)
+        assert r.runner._restore_start(r.db, {**st.get(r.db, rid), "size": 7}) == "started"
+        r.runner.join()
+        assert rd.pending(r.db)[rid]["needs"] == rdl.waiting(r.db) == 7 and r.runner._unmended(r.db) == set()
+    finally:
+        r.close()
+
+
+@pytest.mark.parametrize("due", [True, False, "opened long ago"])
 def test_a_lost_rows_swap_that_was_only_put_off_is_no_failed_try(tmp_path, monkeypatch, due):
     r = Rig(tmp_path, monkeypatch)
     try:
         told, r.runner.deps.substitute = [], lambda *a, **k: None
-        heads, asked = [], {"x": {"asked": True}} if due else {}
+        heads, asked = [], {"x": {"asked": r.runner.clock() - (3601 if due == "opened long ago" else 3500)}} if due else {}
         r.runner._redl = type("Rd", (), {"pending": lambda self, db: asked, "restore_result": lambda self, db, id, ok, *a, **k: told.append((id, ok))})()
         monkeypatch.setattr(r.runner, "_replace_one", lambda id, why, head: heads.append(head) or False)
         monkeypatch.setattr(r.runner, "_replace_due", lambda db, id: due)
         monkeypatch.setattr(r.runner, "_l_missing", lambda row: False)
         assert r.runner._restore_start(r.db, {"id": "x"}) == "started"
         r.runner.join()
-        assert heads == [120.0 if due else None]  # somebody asked for it: as for a page open, the day's limit is not asked
+        assert heads == [120.0 if due is True else None]  # somebody asked for it: as for a page open, the day's limit is not asked
         assert told == ([] if due else [("x", False)]) and "x" not in r.runner.restore_running
     finally:
         r.close()

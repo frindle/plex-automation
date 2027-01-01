@@ -17,6 +17,7 @@ reached through a `Deps` object (see `load_deps`), so tests can inject fakes.
 from __future__ import annotations
 
 import collections
+import base64
 import contextlib
 import fcntl
 import importlib
@@ -41,6 +42,7 @@ from typing import Callable
 
 from . import alerting, backups, bgreads, classgate, escalate, fmtwatch, hotset, needs, newznab, ops, paths, plex_watch, plexdone, stitch, subkeep, torrent, windows
 from . import nntp_stat, pacing, pagestart
+from .redownload import ASKED_TTL, held, still_asked
 
 log = logging.getLogger("tiering.runner")
 
@@ -136,6 +138,7 @@ HISTORY_EDGE = 120.0  # plays this close to the window edge are not counted as e
 CHECK_EVERY_H = 24.0  # the integrity check runs nightly: when the last start is this old (TIERING_CHECK_EVERY_H)
 CHECK_MAX_H = 4.0  # ... and stops starting rows after this long, to go on the next night (TIERING_CHECK_MAX_H)
 CUE_GAP_BATCH = 200  # manifests given a cue_gap per pass
+CUE_GAP_SECS = 2.0  # and none is begun after this long: each reads a file's index, and the pass waits for it
 REDOWNLOAD_MAX = 3  # lost rows acted on per night (TIERING_REDOWNLOAD_MAX_PER_NIGHT)
 WEEKLY_RETRY = 3600.0  # after a failed weekly check, wait this long before trying again
 PAGE_CHECK_FRESH = 1800.0  # a play-screen open re-checks an offloaded row last checked longer ago than this
@@ -151,7 +154,6 @@ FOLLOW_POLL = 0.25  # the tierfs event file is read this often (a want starts a 
 WANT_SPACING = 60.0  # wanted attempts on one id are at least this far apart
 MARK_CHECK_SPACING = 3.0  # a want inside WANT_SPACING has the row's marker checked at most this often
 READER_CHECK_TTL = 20.0  # the open-reader scan of a promoting file is reused this long
-ASKED_TTL = 3600.0  # somebody who asked for a file this long ago gets it whole when its copy is bad (`_asked_for`)
 WATCHED_TTL = 600.0  # a file counts as watched this long after its last want or live-session sighting
 STUB_OPEN_CAP_S = 3600.0  # a file seen open this long, with no want and no session sighting in that time, holds no swap any more (_open_idle)
 YIELD_POLL = 0.5  # a paused promote or demote looks this often for the watched promotes to end
@@ -653,6 +655,14 @@ def _unlinked(row) -> bool:
     arr's file) until the swap links the new row, so no check of L, the arr or Plex applies to it:
     the arr's file there is the original's, never an upgrade that replaced this row."""
     return row.get("state") == "offloaded" and not row.get("lib_path")
+
+
+def _cue_next_fits(man) -> bool:
+    """A manifest's cue_next has one byte per chunk of its middle (or there are no video cues): tierfs uses no other."""
+    if "cue_next" not in man:
+        return False
+    mid = man["size"] - man["tail_len"] - int(man.get("head_len") or 0)
+    return man.get("cue_gap") == 0 or len(base64.b64decode(man["cue_next"])) == -(-mid // man["chunk_size"])
 
 
 def _stat_key(path):
@@ -1524,7 +1534,6 @@ class Runner:
         self.rechecking: set = set()  # ids whose bad chunk is being read again
         self.slot_alerted: set = set()  # (night start, id)
         self.ops_alerted: set = set()  # (kind, id), once per id, ever
-        self.cue_gap_unknown: set = set()  # ids whose cue_gap could not be told: not retried this process
         self.guard_alerted: set = set()  # arr_guard names alerted as unmatched, once per process
         self.busy_since: dict = {}  # id -> (first, last) time a promote or demote found its lock held (until it does not)
         self.swap_stuck = None  # new id -> (first seen, alerted) of the swaps the journal cannot finish or undo
@@ -2545,7 +2554,7 @@ class Runner:
             ok = False
             try:
                 relinked = self._l_missing(row) and self._relink_l(row)  # the swap replaces the link, so it has to be there
-                asked = (self._redl.pending(self._open()).get(id) or {}).get("asked") if self._redl else None
+                asked = self._redl and still_asked(self._redl.pending(self._open()).get(id) or {}, self.clock())
                 ok = self._replace_one(id, "lost", PAGE_HEAD_MIN_S if asked else None)  # as for a page open: no day's limit
                 if relinked and not ok:
                     self._detach_l(row)
@@ -2556,6 +2565,8 @@ class Runner:
                     rd, db = self._redl, self._open()
                     if rd is not None and (ok or not self._replace_due(db, id)):  # due: it was only put off
                         rd.restore_result(db, id, ok, "" if ok else "no backup could be swapped in", now=self.clock())
+                    elif rd is not None and (self._kv_get(db, f"substitute_defer:{id}") or {}).get("reason") == READS_SPENT:
+                        rd._pend_set(db, id, needs=int(row.get("size") or 0))  # the day is full: as one the arr would fetch
                 except Exception as e:  # noqa: BLE001
                     log.error("restore result of %s not noted: %s", id, type(e).__name__)
         try:
@@ -2597,7 +2608,8 @@ class Runner:
             watching=lambda id: self._is_watched(id) or id in self.want_off,
             l_missing=self._l_missing, relink_l=self._relink_l, reattach=self._reattach,
             l_link=self._l_link, l_foreign=self._l_foreign,
-            room=lambda db, n, take: sub.copy_room(db, n, sub.day_bytes(os.environ), self.clock(), take))
+            room=lambda db, n, take: sub.copy_room(db, n, sub.day_bytes(os.environ), self.clock(), take),
+            unroom=sub.copy_unbook)
         return self._redl
 
     def _on_lost(self, db, lost, info, page=False):
@@ -2733,7 +2745,7 @@ class Runner:
     def _unmended(self, db) -> set:
         """The files a check found lost that nothing has mended yet: on the re-download flow's list or being swapped."""
         rd = self.redownloader()
-        return (set(rd.pending(db)) if rd else set()) | self.night_swaps
+        return ({id for id, e in rd.pending(db).items() if not held(e)} if rd else set()) | self.night_swaps
 
     def _night_swaps(self, db, lost, info, page=False):
         """The rows a check confirmed lost (a piece on no provider and no live twin) that can be
@@ -5802,18 +5814,19 @@ class Runner:
     def _cue_gap_backfill(self, rows):
         """Manifests written before cue_gap and cue_next existed get them: at most CUE_GAP_BATCH per pass, only
         offloaded rows with a settled (not pending) manifest. A manifest that changed while the stub
-        was read, or whose row is being promoted, is left for the next pass. A row whose gap cannot
-        be told is not tried again until the process restarts."""
+        was read, or whose row is being promoted, is left for the next pass. One whose gap cannot be told, or
+        that is broken in any way, is not tried again until it changes, and never stops the pass."""
         cfg = self.cfg
         if not (cfg.cue_gap_backfill and cfg.apply and cfg.manifests):
             return
         done = skipped = 0
+        stop = time.monotonic() + CUE_GAP_SECS
         # a manifest with nothing to add is not opened again until it changes: this runs at every pass
         seen = self.__dict__.setdefault("cue_gap_seen", {})
         for r in rows:
-            if done >= CUE_GAP_BATCH:
+            if done >= CUE_GAP_BATCH or time.monotonic() > stop:
                 break
-            if r["state"] != "offloaded" or r["id"] in self.cue_gap_unknown:
+            if r["state"] != "offloaded":
                 continue
             mpath = ops.manifest_path(cfg.manifests, r["id"])
             key = _stat_key(mpath)
@@ -5823,12 +5836,12 @@ class Runner:
                 before = os.stat(mpath).st_mtime_ns
                 with open(mpath) as f:
                     man = json.load(f)
-                if "cue_next" in man or man.get("pending") or not man.get("stub_path"):
+                if man.get("pending") or not man.get("stub_path") or _cue_next_fits(man):
                     seen[r["id"]] = key
                     continue
                 keys = stitch.cue_keys(man["stub_path"], int(man.get("head_len") or 0), man["chunk_size"], man["size"] - man["tail_len"])
                 if not keys:
-                    self.cue_gap_unknown.add(r["id"])
+                    seen[r["id"]] = key
                     skipped += 1
                     continue
                 with self.mu:
@@ -5848,8 +5861,9 @@ class Runner:
                 finally:
                     with self.mu:
                         self.demote_running.discard(r["id"])
-            except (OSError, ValueError):
-                continue
+            except Exception as e:  # noqa: BLE001
+                seen[r["id"]] = key
+                log.warning("cue_gap backfill: the manifest of %s: %s", r["id"], type(e).__name__)
         if done or skipped:
             log.info("cue_gap backfill: %d written, %d unknown", done, skipped)
 
