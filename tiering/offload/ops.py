@@ -27,6 +27,7 @@ import stat as stat_mod
 import tempfile
 import threading
 import time
+from collections import ChainMap
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor
 from concurrent.futures import wait as _wait_futures
 from dataclasses import dataclass
@@ -3033,7 +3034,7 @@ def _search(reader, paths, idx, n_chunks, skip, start, end, chunk_size, digests,
     each keeps its own verdicts, merged into `seen` after. `busy`: chunks being fetched, left out of the
     probe's picks but not a run's end. A gone release has no run (as in the sequential path). `tick`
     (the fill's wait lines) is called in the calling thread only: the run read's thread keeps the abort check."""
-    run_seen, probe_seen = {}, {}
+    run_seen, probe_seen = ChainMap({}, seen), {}  # the run also sees what the fill reads wrong meanwhile
 
     stop = threading.Event()  # set once the probe says gone: the run's result is thrown away then
 
@@ -3062,8 +3063,13 @@ def _search(reader, paths, idx, n_chunks, skip, start, end, chunk_size, digests,
     finally:
         stop.set()
         pool.shutdown(wait=False, cancel_futures=True)
-    seen.update(run_seen)
+    seen.update(run_seen.maps[0])
     seen.update(probe_seen)
+    for d in (1, -1):  # read wrong next to the run by the probe or the fill: taken with it, not searched for again
+        c = idx + d
+        while c in run or (seen.get(c) == "wrong" and c not in skip):
+            run.add(c)
+            c += d
     return gone, run
 
 
@@ -3142,13 +3148,16 @@ def _dead_run(reader, paths, idx, n_chunks, skip, start, end, chunk_size, digest
                 limit = min(hard, max(until, _mono() + 5.0))
             while out and _mono() < limit:
                 _done, out = _wait_futures(out, timeout=min(1.0, max(0.0, limit - _mono())))
+                out = {f for f in out if seen.get(futs[f]) is None}  # the fill's own read told it (_search)
                 if grew and _done:
                     limit = min(hard, max(until, _mono() + 5.0))
                 if out and tick is not None:
                     tick()
             for f, c in futs.items():
                 if f.done():
-                    seen[c] = f.result() if f.exception() is None else "unknown"
+                    v = f.result() if f.exception() is None else "unknown"
+                    if v != "unknown" or seen.get(c) is None:
+                        seen[c] = v
             for d, ks in steps.items():
                 e, near = ends[d], None  # near: the first unknown chunk after the last wrong one
                 for k in ks:
@@ -3457,6 +3466,8 @@ def _fill_middle(reader, row, stub, lib, chunk_size, digests, fpath, want, retry
             def ask():
                 r = resc  # bound once: the fill sets it to None when the rebuild gives up, while this runs on a fetch thread
                 suspect[idx] = _mono()
+                if seen.get(idx) != "right" and len([p for p in src.order() if not _is_torrent(p)]) == 1:
+                    seen[idx] = "wrong"  # read once from every copy, as a search's own read: it need not be read for that again
                 wrong_n[idx] = wrong_n.get(idx, 0) + 1
                 now = _mono()
                 if marks.setdefault("wrong", now) == now:
@@ -3620,7 +3631,7 @@ def _fill_middle(reader, row, stub, lib, chunk_size, digests, fpath, want, retry
                         not 0 <= w - (start + cursor * chunk_size) < WANT_SPAN
                         and not _span_done(done, widx, n_chunks, chunk_size))):
                     cursor = widx
-                first = False
+                first = first and w <= start  # the start of the middle is a guess (tierfs wantNow): the first read's own place still counts
             hot = _hot(urgent)
             if not hot and not busy and pause is not None and not (resc is not None and resc.active()):
                 pause()  # a promote nobody watches waits while a watched one runs
@@ -3794,6 +3805,7 @@ def _fill_middle(reader, row, stub, lib, chunk_size, digests, fpath, want, retry
                                 run = found[1] if found else set() if absent else _dead_run(
                                     reader, [p for p in src.order() if not _is_torrent(p)], idx, n_chunks,
                                     done | resc.owned(), start, end, chunk_size, digests, seen, wait_line, lower)
+                            run = run - {k for f, k in busy.items() if f.done() and f.exception() is None}  # its re-read came right
                             if gone:
                                 resc.seen(done - parked, done - parked - unsynced())  # the rest is every chunk that is not local now
                             if resc.take(idx, rest=gone, more=run):

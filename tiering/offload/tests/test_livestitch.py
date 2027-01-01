@@ -1546,6 +1546,48 @@ def test_a_cue_patch_in_the_local_tail_holds_the_stretch_end_until_it_is_written
     assert _avail(stub.fpath, _off(5)) and open(stub.path, "rb").read()[at] == 0x77
 
 
+def test_a_viewer_who_came_in_behind_the_start_passes_the_end_before_the_pieces_behind_them_are_built(stub, monkeypatch):
+    # 12-31 f3e: the picture stopped 31 s at B, for eight pieces the viewer had never been near
+    at, B = SIZE - 100, 7 * KIB  # a cue in the local tail; the picture at B lies in chunk 6
+    ref = {"pos": 5 * KIB, "pos_at": at, "pos_len": 1, "rel_at": None, "rel_len": 0}
+    monkeypatch.setattr(sx, "end_patches", lambda S, index: (sx.b_patches(S), [(at, 0x77)], {"ok": 1}))
+    built, go = [], threading.Event()
+
+    def plan(a, rep, work):
+        S = _plan(a, rep, work)
+        S.copy_video, S.bpatch, S.nxt, S.after_v = False, [(3, 0x55)], (B, B + 64), [(0, stub.data[B:B + 16])]
+        S.orig = SimpleNamespace(cues_crc=None, cue_refs=[ref], seg=0, _read=lambda pos, n: stub.data[pos:pos + n])
+        return S
+
+    def build(S, c):
+        built.append(c)
+        if c == 0:
+            go.wait(10)
+        return _build(S, c)
+    monkeypatch.setattr(sx, "chunk_span", lambda S, c: S.chunks[c])
+    r = ls.Rescue(stub.row, stub.path, stub.fpath, KIB, 14,
+                  lambda remote=None, skip=(): (BytesReader(os.urandom(SIZE)), remote or "/r/other.mkv"),
+                  encoder=("libx264", "veryfast"), plan=plan, build=build, want=lambda: _off(5))
+    with open(stub.fpath, "w") as f:
+        f.write(f"{_off(6)}\n")  # the fill listed the chunk after the stretch
+    try:
+        assert r.take(4)  # [5, 7) x 4 KiB: chunks 4 and 5; the viewer waits in chunk 5, the second piece
+        r.seen(set(range(14)) - {4})
+        t = time.monotonic() + 10
+        while built != [1, 0] and time.monotonic() < t:
+            time.sleep(0.01)
+        assert built == [1, 0]
+        assert _avail(stub.fpath, _off(5)) and _avail(stub.fpath, _off(6))  # through B and on, while piece 0 is built
+        data = open(stub.path, "rb").read()
+        assert data[B + 3] == 0x55 and data[at] != 0x77 and not _avail(stub.fpath, _off(4))
+        go.set()
+        _wait(r)
+    finally:
+        go.set()
+        r.close()
+    assert open(stub.path, "rb").read()[at] == 0x77 and _avail(stub.fpath, _off(4))
+
+
 def test_a_restart_holds_the_chunks_of_a_stretch_still_to_rebuild_and_opens_stale_holds(stub):
     A, B = 5 * KIB, 7 * KIB
     _write_record(stub, "/r/kept.mkv", [_record(stub, A, B, "building")])
@@ -2378,6 +2420,36 @@ def test_a_gone_release_does_not_wait_for_its_run_search(monkeypatch):
         t0 = time.monotonic()
         out = ops._search(rd, ["/r/a"], 10, rd.n, set(), 0, rd.n * KIB, KIB, rd.digests, {})
         assert out == (True, set()) and time.monotonic() - t0 < 2
+    finally:
+        rd.go.set()
+
+
+def test_what_the_fill_and_the_probe_read_wrong_meanwhile_is_taken_with_the_run(monkeypatch):
+    # 12-31 f3e: all eight lost chunks were known, two were taken, and a second search read the other six again
+    monkeypatch.setattr(ops, "RUN_S", 0.3)
+    rd, seen = RunReader(40, range(10, 18), hang=set(range(12, 40))), {}
+
+    def probe(reader, paths, picks, start, end, chunk_size, digests, tick, told):
+        time.sleep(0.6)  # the run's time is up, its reads from 12 on are still out
+        seen.update({12: "wrong", 13: "wrong", 19: "wrong"})  # the fill's
+        told.update({14: "wrong", 15: "wrong", 16: "wrong", 17: "wrong", 18: "right"})
+        return False
+    monkeypatch.setattr(ops, "_probe_gone", probe)
+    try:
+        assert ops._search(rd, ["/r/a"], 10, rd.n, set(range(10)), 0, rd.n * KIB, KIB, rd.digests, seen) == (False, set(range(11, 18)))
+    finally:
+        rd.go.set()
+
+
+def test_the_run_search_does_not_wait_for_a_read_the_fill_has_answered(monkeypatch):
+    monkeypatch.setattr(ops, "RUN_S", 4.0)
+    rd, seen = RunReader(14, range(10, 13), hang={11, 12}), {}
+    monkeypatch.setattr(ops, "_probe_gone", lambda *a, **kw: False)
+    threading.Timer(0.2, lambda: seen.update({11: "wrong", 12: "wrong"})).start()
+    try:
+        t0 = time.monotonic()
+        assert ops._search(rd, ["/r/a"], 10, rd.n, set(range(10)), 0, rd.n * KIB, KIB, rd.digests, seen) == (False, {11, 12})
+        assert time.monotonic() - t0 < 3
     finally:
         rd.go.set()
 

@@ -116,12 +116,20 @@ func (h *handle) maybeWant(readEnd int64) {
 }
 
 // wantNow asks for the start of the middle, once per handle. A Plex stream
-// calls it on its first read of any part of the file.
+// calls it on its first read of any part of the file. It is a guess, so it is not
+// kept as this handle's last want: the first read that misses then sends its own,
+// also within wantSpan (12 minutes of a small file), and none follows a real one.
 func (h *handle) wantNow() {
 	if !h.warmed.CompareAndSwap(false, true) {
 		return
 	}
-	h.noteWant(h.m.HeadLen)
+	h.wantMu.Lock()
+	asked := h.hasWant
+	h.wantMu.Unlock()
+	if !asked {
+		h.srv.m.WantEvents.Add(1)
+		h.srv.ev.EmitWant(h.m.ID, h.m.HeadLen)
+	}
 }
 
 // anyHeld reports whether a chunk in [first, last] is held back by the live stitch. A read of

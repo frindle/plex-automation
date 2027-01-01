@@ -99,6 +99,27 @@ func (w *wEnv) wants(t *testing.T) []int64 {
 	return out
 }
 
+// The want at the open is a guess at the start of the middle. It must not swallow the want of the
+// first read that misses near it (on a small file 64 MiB is 12 minutes of film), and it must not
+// send the promote back there once a read has asked.
+func TestWantAtTheOpenLeavesTheFirstReadItsOwn(t *testing.T) {
+	w := wSetup(t)
+	near := w.m.HeadLen + 3*w.m.ChunkSize
+	h := w.open(t)
+	h.wantNow()
+	h.noteWant(near)
+	h.noteWant(near + w.m.ChunkSize) // inside the span of a real want: none, as before
+	if got := w.wants(t); len(got) != 2 || got[0] != w.m.HeadLen || got[1] != near {
+		t.Errorf("wants = %v, want [%d %d]", got, w.m.HeadLen, near)
+	}
+	h = w.open(t)
+	h.noteWant(near)
+	h.wantNow()
+	if got := w.wants(t); len(got) != 3 || got[2] != near {
+		t.Errorf("wants after a read asked first = %v", got)
+	}
+}
+
 func TestWaitPlayerReadBlocksUntilFillLine(t *testing.T) {
 	w := wSetup(t)
 	h := w.open(t)

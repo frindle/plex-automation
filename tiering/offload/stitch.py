@@ -9272,10 +9272,9 @@ def drop_voids(S, head=True):
     return out
 
 
-def end_patches(S, index):
-    """(byte patches outside [A, B), cue report) once every chunk is built: the picture at B made a broken
-    link if leading pictures after it referred into the gap, and the cues inside the gap pointed at the rebuilt
-    blocks. index: block_index of the whole rebuilt range"""
+def b_patches(S):
+    """the byte patches at the original's picture at B: made a broken link if leading pictures after it referred into the
+    gap. They depend on the plan alone, so they can go in before the first chunk is built"""
     patches = []
     if not S.copy_video and S.bpatch:
         buf = S.orig._read(S.nxt[0], S.nxt[1] - S.nxt[0])
@@ -9291,7 +9290,13 @@ def end_patches(S, index):
         if k < 0:
             raise ToolError("the picture at B was not found in its cluster")
         patches += [(S.nxt[0] + k + o_, nb) for o_, nb in bp]
-    patches += drop_voids(S)
+    return patches
+
+
+def end_patches(S, index):
+    """(byte patches outside [A, B), cue report) once every chunk is built: those at B (b_patches) and the cues
+    inside the gap pointed at the rebuilt blocks. index: block_index of the whole rebuilt range"""
+    patches = b_patches(S) + drop_voids(S)
     patches += getattr(S, "tvoids", [])
     cpatch, cue_rep = cue_patches(S.orig.cue_refs, S.orig.seg, S.A, S.B, index, S.vtn)
     return patches, cpatch, cue_rep
