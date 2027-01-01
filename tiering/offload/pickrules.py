@@ -113,8 +113,7 @@ SOUNDS = [(re.compile("(?i)" + rx), name, gate) for rx, name, gate in (  # gate:
 HDR10P_MAY_GO = {t.strip().lower() for t in os.environ.get("TIERING_HDR10P_MAY_GO", "").split("|") if t.strip()}  # titles where the owner lets HDR10+ go when Dolby Vision and HDR10 stay
 UHD_HDR = {"DV + HDR10": "hdr10-dv8", "HDR10+": "hdr10-none", "HDR10": "hdr10-none", "SDR 10 bit": "sdr-none"}  # best first: the format it promises
 
-AVC = re.compile(r"(?i)[xh][ .]?264|(?<![a-z0-9])avc(?![a-z0-9])")
-AVI_KEEPS, AVI_WANTS = 0.85, 0.8  # what stays on disk of a release that replaces an .avi is at most this share of the .avi; of one resolution one under the second share goes first
+AVI_KEEPS, AVI_WANTS = 0.85, 0.8  # what stays on disk of a release that replaces an .avi is at most this share of the .avi; one under the second share goes first
 AVI_BIG = "it would keep more on disk than 85 % of our file"
 INTERLACED = re.compile(r"(?i)(?:1080|576|480)i(?![a-z0-9])")
 
@@ -185,36 +184,34 @@ def two_or_none(ok, no, what):
     return [], f"no suitable {what} " + (f"among {sum(no.values())}: " + ", ".join(f"{w} ({n})" for w, n in no.most_common(3)) if no else "is listed")
 
 def avi_unfit(t, size, rec, gate):
-    """As `uhd_unfit`, for the place of an .avi of ours: H.264 or HEVC, SDR, up to 1080p."""
+    """As `uhd_unfit`, for the place of an .avi of ours: 1080p HEVC in SDR, nothing else is approved."""
     from . import newznab as N, qualify
-    res, hevc = N.parse_resolution(t) or 480, X265.search(t)
     if FULL.search(t) or INTERLACED.search(t): return "a whole disc, MP4 or interlaced"
-    if res > 1080: return "over 1080p"
-    if not hevc and not AVC.search(t): return "H.264 or HEVC not named"
+    if N.parse_resolution(t) != 1080 or not X265.search(t): return "not 1080p HEVC"
     if name_layers(t): return "HDR"
     if not N.english_kept(t, rec["title"], frozenset(rec["lang"])): return "a dub alone or burned-in subtitles"
     if size > qualify.size_limit(rec): return "over 5 GB larger than ours"
-    why = gate(f"mkv-{'hevc' if hevc else 'avc'}-{10 if TEN.search(t) else 8}b-sdr-none-prog-nocc-v1-hd", uhd_says(t)[2] or ("ac3", None))
+    why = gate(f"mkv-hevc-{10 if TEN.search(t) else 8}b-sdr-none-prog-nocc-v1-hd", uhd_says(t)[2] or ("ac3", None))
     if why: return why
-    lost, unk, _ = judge(rec, [t, res, size], N.edition_of, N.language_tags)
+    lost, unk, _ = judge(rec, [t, 1080, size], N.edition_of, N.language_tags)
     if (own_sound(rec["ours"], "")["ch"] or 0) <= 2: unk = [x for x in unk if x != "ch?"]  # any sound covers stereo; the import looks
     if lost or unk: return "worse than ours: " + ", ".join(lost + unk)
     return AVI_BIG if kept(size) > AVI_KEEPS * rec["size"] else None  # last: everything else about it suits
 
 def avi_picks(eps, gate, group=None):
-    """For .avi files of ours; `eps`, `group` and the answer as `uhd_picks`. Only releases that free disk space: 1080p, else 720p, else SD;
-    of one resolution the season's `group` first (none yet: the one with the most episodes), then the better picture by its size."""
-    from . import newznab as N
+    """For .avi files of ours; `eps`, `group` and the answer as `uhd_picks`. Only releases that free disk space: the season's `group` first
+    (none yet: the one with the most episodes), then the better picture by its size. One is enough: the way back is our own file,
+    kept until the new one is proven, 7 days at least (swapproof.proven)."""
     from .qualify import _group
-    fit, no, res, lines = {}, {}, lambda t: N.parse_resolution(t) or 480, collections.defaultdict(dict)
+    fit, no, lines = {}, {}, collections.defaultdict(dict)
     for k, (rec, _, names) in eps.items():
         rec, fit[k], no[k] = {**rec, "res": rec["res"] or 480}, [], collections.Counter()
         for t, size in names:
             why = avi_unfit(t, size, rec, gate)
             if why: no[k][why] += 1
-            else: fit[k].append((t, size))
-        for t, size in fit[k]:
-            if res(t) == max(res(x) for x, _ in fit[k]) and _group(t): lines[_group(t)][k] = h264_size(size, t)
+            else:
+                fit[k].append((t, size))
+                if _group(t): lines[_group(t)][k] = size
     group = group or max(lines, key=lambda g: (len(lines[g]), sum(lines[g].values())), default=None)
-    for k, v in fit.items(): v.sort(key=lambda r: (-res(r[0]), kept(r[1]) > AVI_WANTS * eps[k][0]["size"], _group(r[0]) != group, -h264_size(r[1], r[0])))
-    return {k: two_or_none(v, no[k], "release") for k, v in fit.items()}
+    for k, v in fit.items(): v.sort(key=lambda r: (kept(r[1]) > AVI_WANTS * eps[k][0]["size"], _group(r[0]) != group, -r[1]))
+    return {k: (v, "") if v else two_or_none(v, no[k], "1080p HEVC release") for k, v in fit.items()}

@@ -1140,6 +1140,8 @@ def _build(db, id, pick, d: Deps, born=None, nohash=False) -> ops.Result:
             return fail(f"the new release cannot be imported or read ({type(e).__name__}: {e})")
         # by its name too: the show's 2160p tag asked for it as that
         why = (avi_why if avi and 2160 not in (new.get("res"), parse_resolution(title)) else uhd_why)(mine, new, d)
+        if avi and not why and row.get("kind") == "episode" and parse_resolution(title) != 2160 and (new.get("vcodec"), new.get("res")) != ("hevc", 1080):
+            why = f"its picture is {new.get('vcodec') or '?'} {new.get('res') or '?'}, not HEVC 1080"
         if why:
             return fail(f"{UNFIT}: {why}")
     elif upgrade and row.get("kind") == "movie" and d.probe:  # the bar of proof (a), before the swap: after it a miss costs an undo and a halt

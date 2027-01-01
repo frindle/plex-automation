@@ -6,7 +6,7 @@ Only a listed movie is touched. Each movie gets a record in kv (`swap_queue`, al
 `waits` (asked again soon, no try), `no`, `done`, `check` (imported, not as expected).
 `TvQueue` does the same for the episodes of the shows with the tag `2160p` in Sonarr (tv-status.json): it makes its own plan.
 And for the .avi episodes (no GPU rebuild) of the shows named in plan.json: "avi_shows": ["<Sonarr index>-<series id>", ...];
-of a show in "avi_episodes": {"<Sonarr index>-<series id>": ["S01E02", ...]} only the episodes listed there.
+of a show in "avi_episodes": {"<Sonarr index>-<series id>": ["S01E02", ...]} only the episodes listed there. Only 1080p HEVC releases are taken for them.
 A CHECK reads no movie data (the guards of the one-shot jobs this replaces, up to `born.main --dry-run`); a
 SWAP is the same check again, then the booking of the day's bytes (`swap_bytes`) and the import.
 """
@@ -749,8 +749,11 @@ class TvQueue(Queue):
 
     def check(self, key, e, force=False):
         dead = (self.recs.get(key) or {}).get("refused") or []
-        if sum(norm(t) not in dead for t, _ in e["releases"]) < 2:
+        left = sum(norm(t) not in dead for t, _ in e["releases"])
+        if e["tag"] and left < 2:
             return "no", "one suitable release left only, nothing to go back to", None, GOOD_S
+        if not left:  # an .avi: the way back is our own file (`pickrules.avi_picks`)
+            return "waits", "no 1080p HEVC release left, our file stays", None, GOOD_S
         if not e["tag"]:  # asked again, as the tag is: taking the show or the episode out stops the swap
             named = self.avi_shows() or {}
             if e["show"] not in named or named[e["show"]] is not None and e["ep"] not in named[e["show"]]:
