@@ -28,18 +28,19 @@ def test_a_file_waits_for_both_checks_then_goes_after_two_weeks(tmp_path):
     folder.mkdir()
     _backup(folder, [("/plex/done.mkv", 5, VOICES + "," + CREDITS),
                      ("/plex/tried.mkv", 5, '"pv:vadErrorCount":"1","pv:creditsDetectionErrorCount":"2"'),
+                     ("/plex/gaveup.mkv", 5, '"pv:vadErrorCount":"4","pv:creditsDetectionErrorCount":"5"'),
                      ("/plex/half.mkv", 5, VOICES), ("/plex/newcopy.mkv", 4, VOICES + "," + CREDITS)])
     (folder / "com.plexapp.plugins.library.db").write_text("the live database is never opened")
     gate = plexdone.PlexDone(str(folder))
     now = time.time()
-    rows = [_row(n, seen=now) for n in ("done", "tried", "half", "newcopy")] + [_row("unknown", came=now), _row("resumed", state="offloading")]
+    rows = [_row(n, seen=now) for n in ("done", "tried", "gaveup", "half", "newcopy")] + [_row("unknown", came=now), _row("resumed", state="offloading")]
     old = _row("old", came=now - plexdone.WAIT, seen=now)  # the arr's date counts, not the day the service met it
     assert gate.ready([old], now) == [old]
 
     def ids(at):
         return [r["id"] for r in gate.ready(rows, at)]
 
-    assert ids(now) == ["done", "tried", "resumed"]
+    assert ids(now) == ["done", "gaveup", "resumed"]  # one or two errors: Plex still tries
     _backup(folder, [("/plex/half.mkv", 5, VOICES + "," + CREDITS)], day="2026-01-05")  # the newest one counts
     assert ids(now + 60) == ["half", "resumed"]
     os.utime(folder / "com.plexapp.plugins.library.db-2026-01-05", (now + plexdone.WAIT,) * 2)
@@ -65,3 +66,11 @@ def test_without_a_usable_backup_nothing_is_held(tmp_path):
     assert gate.ready(rows, time.time()) == rows  # too old
     p.write_text("not a database, and long enough to be read as a broken one" * 20)
     assert gate.ready(rows, time.time()) == rows  # broken
+
+
+def test_a_file_goes_once_plex_has_checked_files_that_came_later(tmp_path):
+    _backup(tmp_path, [("/plex/late.mkv", 5, VOICES + "," + CREDITS)])
+    gate, now = plexdone.PlexDone(str(tmp_path)), time.time()
+    skipped, recent = _row("skipped", came=now - 10 * 86400), _row("recent", came=now - 2 * 86400)
+    late = _row("late", came=now - 1 * 86400)
+    assert gate.ready([skipped, recent, late], now) == [skipped, late]  # Plex passed the first; the second is within the margin

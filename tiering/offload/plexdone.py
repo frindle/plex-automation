@@ -10,11 +10,17 @@ from urllib.parse import quote
 
 log = logging.getLogger("tiering.runner")
 DAY = 86400.0
-WAIT = 14 * DAY  # Plex never checks some files (a check is off for the library): those go then
+WAIT = 60 * DAY  # safety end, measured from the file's arrival: Plex never checks some files (a check is off for a library)
+SKIPPED = 3 * DAY  # a file is skipped when one that came this much later has been checked: waiting brings nothing
+GIVE_UP = 4  # errors per check after which Plex stops trying ("has failed too many times"); 4971: counts pile up at 4
 STALE = 10 * DAY  # Plex writes a backup every 3 days; an older one says nothing about new files
-_VOICES = re.compile("voiceActivityDetectionVersion|vadErrorCount")
-_CREDITS = re.compile(r"pv:credits\b|creditsDetectionErrorCount")  # an error counts: Plex gave the file a try
+_VOICES = re.compile(r"voiceActivityDetectionVersion|vadErrorCount\W+([0-9]+)")  # a check is finished when it ran
+_CREDITS = re.compile(r"pv:credits\b|creditsDetectionErrorCount\W+([0-9]+)")  # or failed GIVE_UP times
 _SQL = "SELECT file, size, extra_data FROM media_parts WHERE deleted_at IS NULL AND extra_data IS NOT NULL"
+
+
+def _finished(rx, x) -> bool:
+    return any(m.group(1) is None or int(m.group(1)) >= GIVE_UP for m in rx.finditer(x))
 
 
 class PlexDone:
@@ -30,7 +36,7 @@ class PlexDone:
             db = sqlite3.connect(f"file:{quote(path)}?mode=ro&immutable=1", uri=True)
             try:
                 self.done = frozenset((os.path.basename(f), n) for f, n, x in db.execute(_SQL)
-                                      if _VOICES.search(x) and _CREDITS.search(x))
+                                      if _finished(_VOICES, x) and _finished(_CREDITS, x))
             finally:
                 db.close()
             self.key = key
@@ -43,11 +49,13 @@ class PlexDone:
             usable, why = self._load(now), "none is recent"
         except Exception as e:  # Plex may be writing the newest one right now: what the last one said still holds
             usable, why = self.key is not None, type(e).__name__
-        out = [r for r in rows if not usable or r["state"] != "whole"
-               or (os.path.basename(r["lib_path"] or ""), r["size"]) in self.done
-               # the arr's date for the file, else when the service first saw it; the disk's dates move with every read
-               or now - float(r.get("imported_ts") or r.get("created_ts") or 0) >= WAIT]
-        said = f"files held until Plex has checked them: {len(rows) - len(out)}" if usable else \
+        key = lambda r: (os.path.basename(r["lib_path"] or ""), r["size"])  # noqa: E731
+        # the arr's date for the file, else when the service first saw it; the disk's dates move with every read
+        came = lambda r: float(r.get("imported_ts") or r.get("created_ts") or 0)  # noqa: E731
+        latest = max((came(r) for r in rows if r["state"] == "whole" and key(r) in self.done), default=0.0)
+        out = [r for r in rows if not usable or r["state"] != "whole" or key(r) in self.done
+               or now - came(r) >= WAIT or came(r) <= latest - SKIPPED]  # Plex got to newer files and left this one
+        said = f"files held until Plex has checked them or given up ({GIVE_UP} errors): {len(rows) - len(out)}" if usable else \
             f"no usable Plex database backup ({why}): files are offloaded without asking whether Plex has checked them"
         if said != self.said:
             log.log(logging.INFO if usable else logging.WARNING, "%s", said)
