@@ -120,6 +120,7 @@ class Deps:
     head_frac: float | None = None
     head_min_s: float = 1200.0  # TIERING_HEAD_MIN_S: a swap keeps this much play time as its head
     backup: tuple | None = None  # (NZB bytes, title) of another release: archived as the new row's backup (nzb_path2)
+    small: bool = False  # only the smallest part is downloaded (fully remote), or the build is refused: NOT_SMALL
     clock: Callable = time.time
     spawn: Callable = None  # spawn(fn): run the hash build; default: a daemon thread
     cooldown_s: float = SEARCH_COOLDOWN_S
@@ -141,7 +142,10 @@ class Deps:
     donor: bool = False  # a live rebuild's source, scaled into our picture: any resolution class (same_cut donor)
 
 
+NOT_SMALL = "cannot start with its smallest part"  # born answers it with rc NOT_SMALL_RC; the normal head is the way then
 LOCAL_OPEN = "the local file is open; deferred"  # not a failure: the runner keeps no cooldown for it
+NO_ROOM = "no room in the day's limit for new copies"  # born answers it with rc NO_ROOM_RC
+SMALL_MORE = 150 * 10 ** 6  # beside the small start: header, tail and the proofs of its copies (about 28 MB each)
 READS_SPENT = "the cap on whole-file background reads is spent; deferred"
 STOPPED = "the runner is stopping; deferred"
 DEFER_S = 3600.0  # after a deferral nothing is imported or fetched for this row for this long
@@ -920,6 +924,13 @@ def copy_room(db, n, cap, now, take=False) -> bool | None:
     return fits if n <= cap else None
 
 
+def first(db, now) -> int:
+    """Bytes of the day's limit that go before a better copy: lost files that wait, cue-aligned ends (Runner._spawn_short)."""
+    from .redownload import waiting
+    at, ends = st.kv_get(db, "ends_wait") or (0, 0)
+    return waiting(db) + (ends if now - at < 86400 else 0)
+
+
 def copy_unbook(db, n, since) -> None:
     """Give back a booking whose download did not happen (the newest one of that size since then)."""
     def drop(cur):
@@ -1191,6 +1202,13 @@ def _build(db, id, pick, d: Deps, born=None, nohash=False) -> ops.Result:
         pms = row.get("play_ms") or _probed_ms(d, remote, size)
         frac = d.head_frac if d.head_frac is not None else ops.head_share(pms, d.head_min_s)
         lay = ops.plan_layout(share, size, frac)  # also for a fully remote file: the nightly cut shortens it, after its gate
+        if d.small:  # the day's booking counts this, never the head of minutes
+            from . import stitch
+            try:
+                lay = ops.plan_layout(share, size, ops.small_head(stitch.RangeFile(
+                    lambda off, n: _read_region(d.reader, remote, off, n, "index"), size), pms) / size)
+            except (ValueError, stitch.Unsupported) as e:
+                return fail(f"{NOT_SMALL}: {e}")
     except Exception as e:  # noqa: BLE001  # import, size, layout, remote faults
         return fail(f"the new release cannot be imported or read ({type(e).__name__}: {e})")
     if d.backup and not pms:  # the day's booking counts a head of minutes, not a fifth of the file
@@ -1273,7 +1291,12 @@ def _build(db, id, pick, d: Deps, born=None, nohash=False) -> ops.Result:
            "nzb_path": nzb_path, "old_nzb": row.get("nzb_path"),
            "old_nzb2": row.get("nzb_path2"), "old_state": state, "old_note": row.get("restore_note"),
            "dead": dead and os.path.join(os.path.dirname(share), dead), "ts": d.clock(),
-           "watch": _watch_snapshot(d, row)}
+           "watch": _watch_snapshot(d, row),
+           # what born downloads, by hand or for born_batch (the swap queue books its own)
+           "booked": lay.head_len + lay.tail_len + (SMALL_MORE if d.small else 0)
+           if pick["source"] == "born" and d.swap_day_bytes is not None else 0}
+    if rec["booked"] and not copy_room(db, rec["booked"], d.swap_day_bytes - first(db, rec["ts"]), d.clock(), take=True):
+        return fail(NO_ROOM)
     # the journal comes first: a crash from here on is rolled back or forward by recover_swaps
     journal_put(db, rec)
     try:
@@ -1325,6 +1348,24 @@ def _build(db, id, pick, d: Deps, born=None, nohash=False) -> ops.Result:
     if why:
         _rollback_prepared(db, rec, d)
         return fail(f"{UNFIT}: {why}")
+    keep = {k: row.get(k) for k in ("title", "year", "imdb_id", "tvdb_id", "season", "episode",
+                                    "kind", "is4k", "rating_key", "play_ms")}
+    keep["play_ms"] = keep["play_ms"] or pms
+    if d.small:
+        from . import shortstart
+        part = {**keep, "id": nid, "state": "offloaded", "lib_path": new_share, "stub_path": stub, "remote_path": remote,
+                "size": size, "head_len": lay.head_len, "tail_len": lay.tail_len, "nzb_path": nzb_path, "release_name": title}
+        try:
+            why = shortstart.gather(db, part, d) if seams else "no cue-aligned cut"
+        except Exception as e:  # noqa: BLE001  # a search site or provider did not answer: asked again later
+            bk.forget(db, nid)
+            _rollback_prepared(db, rec, d)
+            return fail(f"the new release cannot be imported or read ({type(e).__name__}: {e})")
+        if why:
+            bk.forget(db, nid)
+            _rollback_prepared(db, rec, d)
+            return fail(f"{NOT_SMALL}: {why}")
+        keep2 = {"nzb_path2": bk.load(db, part)[0]["nzb"]}
     manifest = {"v": 1, "id": nid, "ext": ext, "size": size, "mtime_ns": sst.st_mtime_ns,
                 "head_len": lay.head_len, "tail_len": lay.tail_len, "stub_path": stub,
                 "remote_path": remote, "head_b3": head_b3,
@@ -1332,13 +1373,10 @@ def _build(db, id, pick, d: Deps, born=None, nohash=False) -> ops.Result:
                 "pending": True}
     from . import stitch as _sx
     manifest.update(_sx.cue_keys(stub, lay.head_len, ops.CHUNK_SIZE, size - lay.tail_len))
-    manifest.update(ops.short_mark(pms, size, lay.head_len))
+    manifest.update({"small": True} if d.small else ops.short_mark(pms, size, lay.head_len))
     if born or nohash:
         manifest["born"] = True  # the runner leaves its hash build to TIERING_BORN_HASH
     ops.write_manifest(d.manifest_dir, manifest)
-    keep = {k: row.get(k) for k in ("title", "year", "imdb_id", "tvdb_id", "season", "episode",
-                                    "kind", "is4k", "rating_key", "play_ms")}
-    keep["play_ms"] = keep["play_ms"] or pms
     st.upsert(db, {"id": nid, "lib_path": None, "stub_path": stub, "remote_path": remote,
                    "size": size, "mtime_ns": sst.st_mtime_ns, "head_len": lay.head_len,
                    "tail_len": lay.tail_len, "head_b3": manifest["head_b3"],
@@ -1517,6 +1555,8 @@ def _rollback_prepared(db, rec, d: Deps) -> None:
             _unlink_quiet(p)
     with db:
         db.execute("DELETE FROM files WHERE id=? AND lib_path IS NULL", (nid,))
+    if rec.get("booked"):
+        copy_unbook(db, rec["booked"], rec["ts"])
     journal_drop(db, nid)
     _discard_import(db, d, rec.get("remote"))  # recovery has no build to do it; a path a row uses stays
 

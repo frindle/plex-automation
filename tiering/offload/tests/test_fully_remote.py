@@ -14,6 +14,7 @@ import test_usenet_read as TU  # noqa: E402
 from test_ops import ID  # noqa: E402
 from tiering.offload import backups, nntp_stat, ops, pagestart, runner, shortstart, usenet_read  # noqa: E402
 from tiering.offload import state as st  # noqa: E402
+from tiering.offload import substitute as sub  # noqa: E402
 
 srv, rig = TU.srv, SS.rig
 DATA = bytes(range(256)) * 40
@@ -225,6 +226,29 @@ def test_a_page_start_takes_the_twin_for_a_bad_piece_and_names_one_no_copy_has(p
     e.store._drop(ID)
     assert e.fetch(Remote(own=bytes(hurt), twin=bytes(hurt)), twin_remote_path="twin") == base + cs
     assert e.store.get(ID, base + cs, cs) is None
+
+
+def test_a_new_copy_without_a_chunk_list_is_fetched_ahead_too(page):
+    """Checked as its promote does it: no long run of zeros, which is what AltMount gives for an article it lacks."""
+    import json
+    e, rd = page, Remote(own=page.data)
+    base, cs = e.man["head_len"], e.man["chunk_size"]
+    with open(ops.manifest_path(str(e.root / "manifests"), ID), "w") as f:
+        json.dump({**{k: v for k, v in e.man.items() if k != "chunks_b3"}, "pending": True}, f)
+    os.unlink(e.chunks)
+    assert e.fetch(rd) is None
+    asked = len(rd.asked)
+    assert asked >= len(range(base, e.end, cs)) > 1
+    row = {**st.get(e.db, ID), "remote_path": "own"}
+    got = ops._Unhashed(pagestart.Reader(rd, e.store, ID), row).read_range("own", base, cs)  # its promote
+    assert got == e.data[base:base + cs] and isinstance(got, ops.Checked) and len(rd.asked) == asked
+    e.store._drop(ID)
+    hurt = bytearray(e.data)
+    hurt[base + cs:base + cs + 2 * sub.ZERO_RUN] = bytes(2 * sub.ZERO_RUN)
+    zeros = Remote(own=bytes(hurt))
+    assert e.fetch(zeros) == base + cs and e.store.get(ID, base + cs, 10) is None
+    zeros.read_articles = lambda p, off, n: ops.Checked(hurt[off:off + n])  # the zeros are the film's own
+    assert e.fetch(zeros) is None and e.store.get(ID, base + cs, 10) == bytes(10)
 
 
 @pytest.mark.parametrize("twin", [None, "twin"])

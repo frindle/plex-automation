@@ -153,6 +153,11 @@ class Live:
             born.log.setLevel(old)
         return args, ("unchecked" if rc == 1 and any("articles unchecked" in x for x in seen) else rc)
 
+    def quiet(self, row) -> bool:
+        """Nobody watched it lately: what somebody watched stays on disk."""
+        from . import shortstart
+        return not shortstart.unquiet(self.db, row["rating_key"], time.time())
+
     def spare(self, i, row, args, others):
         """Where the NZB of another usable release was saved, for a movie nobody watched lately: then the one in `args`
         needs only the short start. Else None."""
@@ -407,7 +412,7 @@ class Queue:
     # -- the check
     def check(self, key, e, force=False):
         """(state, why, pick, seconds the result is good). pick = what a swap needs:
-        (release listing, args, bytes to book, movie, radarr index, row, the NZB of its backup or None)."""
+        (release listing, args, bytes to book, movie, radarr index, row, born's arguments for a smaller start)."""
         L, i = self.live, e["radarr"]
         searched = False
         try:
@@ -471,8 +476,9 @@ class Queue:
                     elif rc == 2:
                         return "waits", "settings or lookup", None, AFTER_S
                     elif rc == 0:
-                        need, spare = self.need(e, r, row, args, [x for x in got if x is not r and norm(x["title"]) not in dead], i)
-                        return "ready", "", (r, args, need, m, i, row, spare), GOOD_S
+                        need, more = self.need(e, r, row, args, [x for x in got if x is not r and norm(x["title"]) not in dead], i,
+                                               norm(r["title"]) in rec.get("big", []))
+                        return "ready", "", (r, args, need, m, i, row, more), GOOD_S
                 except Exception as x:  # noqa: BLE001  # the type only: a message can hold a URL
                     err = True
                     log.info("swapqueue: %s: listing failed (%s)", key, type(x).__name__)
@@ -485,13 +491,16 @@ class Queue:
         except Exception as x:  # noqa: BLE001
             return "outage", f"no answer ({type(x).__name__})", None, AFTER_S if searched else WAITS_S
 
-    def need(self, e, r, row, args, others, i):
-        """(bytes of `r` that stay on disk, the NZB of its backup when that is the short start, else None)"""
-        from . import ops
+    def need(self, e, r, row, args, others, i, big=False):
+        """(bytes of `r` that are downloaded, born's arguments for a start smaller than usual). `big`: it did not have the
+        copies to come in with only its smallest part."""
+        from . import ops, substitute as sub
+        if getattr(self.cfg, "fully_remote", False) and not big and row["kind"] == "movie" and self.live.quiet(row):
+            return ops.small_start(r["size"], row["play_ms"]) + sub.SMALL_MORE, ["--small"]
         short = getattr(self.cfg, "short_start_s", 0)
         if short and row["kind"] == "movie" and (spare := self.live.spare(i, row, args, others)):
-            return int(r["size"] * ops.head_share(row["play_ms"], short)) + ops.TAIL_BASE + 2 * ops.MIB, spare
-        return int(max(e["kept"], r["size"] * 0.2)), None
+            return int(r["size"] * ops.head_share(row["play_ms"], short)) + ops.TAIL_BASE + 2 * ops.MIB, ["--backup-nzb", spare]
+        return int(max(e["kept"], r["size"] * 0.2)), []
 
     def record_check(self, key, e, force=False):
         state, why, pick, ttl = self.check(key, e, force)
@@ -539,9 +548,8 @@ class Queue:
         if key is None or not gate_ok():
             return None
         e = movies[key]
-        from .redownload import waiting
-        at, ends = st.kv_get(self.db, "ends_wait") or (0, 0)  # Runner._spawn_short
-        cap -= waiting(self.db) + (ends if self.clock() - at < 86400 else 0)  # both go before a better copy
+        from .substitute import first
+        cap -= first(self.db, self.clock())
         if self.spent() + int(self.recs[key]["gb"] * GB + 0.5) > cap:
             return None  # not a smaller one out of order
         if sum(t > self.clock() - 86400 for t in st.kv_get(self.db, self.SEARCHED, []) or []) >= 2 * SEARCHES:
@@ -567,9 +575,10 @@ class Queue:
 
     def import_(self, key, e, cap, pick, mt):
         """True: imported. False: a broken import. None: not a failure (not started, deferred, refused)."""
+        from . import born
         L = self.live
         for _ in range(LISTINGS):
-            r, args, need, m, i, row, spare = pick
+            r, args, need, m, i, row, more = pick
             now = self.plan()
             if self.stop.is_set() or now[2] != mt or now[0].get(key) != e:  # before EVERY booking
                 return None
@@ -581,12 +590,17 @@ class Queue:
                  "old": row["id"], "n": 0, "next": 0}
             self.put(key, tries=tries, tried=t0, q=q, release=r["title"])  # noted first: a kill counts as a try, and the quality is still to set
             try:
-                rc = L.run(i, args + (["--backup-nzb", spare] if spare else []), row)
+                rc = L.run(i, args + more, row)
             except Exception as x:  # noqa: BLE001  # the type only
                 rc = type(x).__name__
             if rc == "later":  # later again: no try, and nothing downloaded to count
                 self.unbook(t0, need)
                 self.put(key, tries=tries - 1, tried=0, q=None, why="deferred: the file is open, or Plex or AltMount did not answer")
+                return None
+            if rc == born.NOT_SMALL_RC:  # fewer than three whole copies: its next turn downloads and books today's head
+                self.unbook(t0, need)
+                self.put(key, tries=tries - 1, tried=0, q=None, big=[*self.recs[key].get("big", []), norm(r["title"])],
+                         why="not three whole copies yet: it comes in with the normal start")
                 return None
             if rc == "unread":  # a try (the 20 h gap), the bytes back, no halt
                 self.unbook(t0, need)

@@ -60,6 +60,43 @@ def others(db, row) -> list[str]:
         e["nzb"] for e in backups.load(db, row) if (p := e.get("proven") or {}).get("ok") and p.get("crc")]
 
 
+def gather(db, row, d) -> str:
+    """The other copies of a release that is about to come in with only its smallest part on disk (`row`: as it will be, its
+    start written): searched, stored and opened now, where the top-up would do it some later night. Why it does not have
+    COPIES whole uploads, or ""."""
+    from contextlib import nullcontext
+
+    from .qualify import Fit, source_resolution
+    from .substitute import prove_backup
+    ix, now = d.indexers, d.clock()
+    had = backups.grabbed(db, now)
+    g0, most = getattr(ix, "grabs", 0), min(backups.NIGHT_GRABS, int(backups.day_budget(ix)[0] * backups.FILL_SHARE))
+
+    def spent():
+        return had + getattr(ix, "grabs", 0) - g0
+
+    def whole(raw):
+        return {"ok": True, "missing": False}.get(d.stat_raw(raw))
+    if spent() >= most:
+        raise OSError("the day's NZB downloads are used up")
+    try:
+        with getattr(ix, "background", nullcontext)():
+            sc = d.score(row, ix, d.ids_of(d.read_nzb(row["nzb_path"])), stop_at=COPIES, fit=Fit(),
+                         verify=lambda raw: whole(raw) if spent() < most else None)
+    finally:
+        backups.grabbed(db, now, spent() - had)
+    backups.add(db, row, [backups.new_entry(d.archive(c["nzb"], c["title"]), c["nzb"], {
+        "title": c["title"], "resolution": c["resolution"], "source_resolution": source_resolution(row)}, seen=now)
+        for c in sc.get("candidates") or []])
+    for e in backups.load(db, row):
+        if len(others(db, row)) < COPIES - 1:
+            backups.set_proof(db, row, e["nzb"], prove_backup(db, row, d, e["nzb"]), now=now)
+    why = copies(db, row, d.read_nzb, lambda p: whole(d.read_nzb(p)))
+    if why and sc.get("unsure"):
+        raise OSError("a search site or a provider did not answer")
+    return why
+
+
 def no_spare(db, row) -> bool:
     """True when every release known for the row was looked at and none loses nothing against it (`others`: a proof asks for the
     same cut, resolution, HDR, sound and subtitles, and for a picture that is not noticeably smaller)."""

@@ -31,6 +31,9 @@ The middle is not hashed unless TIERING_BORN_HASH=1 (see `substitute.born_hash`)
 `--backup-nzb FILE` (a movie, with TIERING_SHORT_START_S on): another release, stored as the new row's backup, and the
 import keeps only the short start. Refused (NOT_SHORT) when somebody watched the movie lately or that release is not
 usable: never the longer start instead, whose download nobody booked.
+
+`--small` (a movie, with TIERING_FULLY_REMOTE on): only the smallest part is downloaded, once three whole copies were found
+and opened (shortstart.gather). Without them, or when somebody watched the movie lately, nothing is changed: exit 5.
 """
 from __future__ import annotations
 
@@ -53,6 +56,8 @@ _OTHER_ARCHIVE = re.compile(r"\.(?:7z|zip|\d{3})$", re.I)  # AltMount is not pro
 _EXTRAS = (".nfo", ".srr", ".sfv", ".txt", ".jpg", ".jpeg", ".png", ".url", ".srt", ".idx", ".sub")
 _SAMPLE = re.compile(r"(?<![a-z0-9])sample(?![a-z0-9])", re.I)
 NOT_SHORT = "no short start"
+NOT_SMALL_RC = 5
+NO_ROOM_RC = 6
 TAG = "2160p"  # the owner sets it on a show in Sonarr: without it no 2160p episode is downloaded
 
 
@@ -145,16 +150,16 @@ def other_why(raw: bytes, other: bytes, d: sub.Deps) -> str | None:
     return reject(other) or (None if (got := d.stat_raw(other)) == "ok" else f"articles {got}")
 
 
-def _short_why(db, cfg, movie: dict, pairs, raw: bytes, other: bytes, d: sub.Deps) -> str | None:
-    """Why the import `raw` of `movie` may not keep only the short start with `other` as its backup, or None. A movie
-    without a file has no plays."""
-    if not cfg.short_start_s:
-        return "TIERING_SHORT_START_S is off"
+def _short_why(db, cfg, movie: dict, pairs, raw: bytes, other: bytes | None, d: sub.Deps) -> str | None:
+    """Why the import `raw` of `movie` may not keep only the short start with `other` as its backup (None: only its smallest
+    part), or None. A movie without a file has no plays."""
+    if not (cfg.short_start_s if other else cfg.fully_remote):
+        return "TIERING_SHORT_START_S is off" if other else "TIERING_FULLY_REMOTE is off"
     if movie.get("hasFile"):
         row = st.by_path(db, register.map_path(str((movie.get("movieFile") or {}).get("path") or ""), pairs) or "")
         if why := shortstart.unquiet(db, (row or {}).get("rating_key"), time.time()):
             return why
-    return (why := other_why(raw, other, d)) and f"the other release: {why}"
+    return other and (why := other_why(raw, other, d)) and f"the other release: {why}"
 
 
 def _release(nzb: str, side: str | None) -> tuple[str, dict | None]:
@@ -237,6 +242,7 @@ def main(argv=None, env=None, deps=None, radarrs=None, sleep=time.sleep, clock=t
                     "default: the NZB's .json sidecar")
     ap.add_argument("--backup-nzb", help="another release of the movie: stored as its backup, and only the short start "
                     "(TIERING_SHORT_START_S) is kept locally")
+    ap.add_argument("--small", action="store_true", help="download only the smallest part (TIERING_FULLY_REMOTE), or exit 5")
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--quality-only", action="store_true",
                     help="the import is done (exit 3 last time): set only the moviefile's quality")
@@ -279,16 +285,18 @@ def main(argv=None, env=None, deps=None, radarrs=None, sleep=time.sleep, clock=t
         log.error("episode %s is not replaced: %s", item, why)
         return 1
     title, rel = _release(args.nzb, args.release_json)
-    if other and not args.quality_only:
+    if (other or args.small) and not args.quality_only:
         if why := "movies only" if tv else _short_why(db, cfg, movie, pairs, raw, other, d):
             log.info("%s: %s", NOT_SHORT, why)
-            return 1
-        d.head_min_s, d.backup = cfg.short_start_s, (other, _release(args.backup_nzb, None)[0])
+            return NOT_SMALL_RC if args.small else 1
+        if other:
+            d.head_min_s, d.backup = cfg.short_start_s, (other, _release(args.backup_nzb, None)[0])
+        d.small = args.small
     if not args.quality_only:  # else a second import would swap the row that already holds this release
         res = born_import(db, raw, title, movie, pairs, d, apply=not args.dry_run)
         log.info("%s%s", "dry run: " if args.dry_run else "", res.reason)
         if not res.ok:
-            return 1
+            return NO_ROOM_RC if res.reason == sub.NO_ROOM else NOT_SMALL_RC if sub.NOT_SMALL in (res.reason or "") else 1
     if args.dry_run:
         return 0
     if rel is None:
