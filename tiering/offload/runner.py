@@ -2528,29 +2528,31 @@ class Runner:
         return bool(self.cfg.apply and self.deps.restore is not None and p and os.path.exists(p))
 
     def _restore_start(self, db, row):
-        """Run a restore of a lost row from its restore path in its own thread; the outcome goes back
-        to the orchestrator. "busy" while one runs or a promote or demote holds the row."""
+        """Swap a lost row to its backup in its own thread: nobody waits for a picture here (a row somebody does
+        wait for is the promote's), so the whole file is not fetched. The outcome goes back to the orchestrator; a swap
+        only put off (a reader, the day's limit, a stop) is none, and it asks again. "busy" while one runs, a promote
+        or demote holds the row, or swaps are off."""
         id = row["id"]
         with self.mu:
-            if id in self.restore_running or id in self.promote_running or id in self.demote_running:
+            if id in self.restore_running or id in self.promote_running or id in self.demote_running \
+                    or not self._replace_on():
                 return "busy"
-            if self.deps.restore is None:
-                return "unavailable"
             self.restore_running.add(id)
 
         def run():
-            ok, why = False, "restore did not run"
+            ok = False
             try:
-                res = self._restore_one(id, "lost")
-                if res is not None:
-                    ok, why = bool(res.ok), res.reason
+                relinked = self._l_missing(row) and self._relink_l(row)  # the swap replaces the link, so it has to be there
+                ok = self._replace_one(id, "lost")
+                if relinked and not ok:
+                    self._detach_l(row)
             finally:
                 with self.mu:
                     self.restore_running.discard(id)
                 try:
-                    rd = self._redl
-                    if rd is not None and why != STOPPED:  # a stop is no result: the lost flow asks again
-                        rd.restore_result(self._open(), id, ok, why, now=self.clock())
+                    rd, db = self._redl, self._open()
+                    if rd is not None and (ok or not self._replace_due(db, id)):  # due: it was only put off
+                        rd.restore_result(db, id, ok, "" if ok else "no backup could be swapped in", now=self.clock())
                 except Exception as e:  # noqa: BLE001
                     log.error("restore result of %s not noted: %s", id, type(e).__name__)
         try:
@@ -2674,9 +2676,7 @@ class Runner:
                     log.warning("%s: a piece of its first minutes is gone; full check now", r["id"])
                     lacking.add(r["id"])
         log.info("first minutes: %d articles of %d files asked for, %d files left to the monthly check", n, len(rows), skipped)
-        rd = self.redownloader()
-        unmended = (set(rd.pending(db)) if rd else set()) | self.night_swaps
-        open_now = lacking | {r["id"] for r, _ in rows if r["id"] in unmended}
+        open_now = lacking | ({r["id"] for r, _ in rows} & self._unmended(db))
         self.first_mass = lacking if len(open_now) > self.cfg.redownload_max else set()
         if self.first_mass:
             self._alert("first_minutes_mass", "-", lost=len(open_now), limit=self.cfg.redownload_max,
@@ -2724,6 +2724,11 @@ class Runner:
         except Exception as e:  # noqa: BLE001  # a proof never fails the night
             log.warning("backup proofs failed: %s", type(e).__name__)
 
+    def _unmended(self, db) -> set:
+        """The files a check found lost that nothing has mended yet: on the re-download flow's list or being swapped."""
+        rd = self.redownloader()
+        return (set(rd.pending(db)) if rd else set()) | self.night_swaps
+
     def _night_swaps(self, db, lost, info, page=False):
         """The rows a check confirmed lost (a piece on no provider and no live twin) that can be
         swapped now. Each is swapped in its own thread through `_replace_one` (the old stub stays,
@@ -2735,7 +2740,7 @@ class Runner:
         button; a viewer on the file makes it wait (`_page_swap_retry`), never refuse."""
         if not lost or info.get("provider_trouble") or not self._replace_on():
             return lost
-        if len(lost) > self.cfg.redownload_max:
+        if len({lr["id"] for lr in lost} | (set() if page else self._unmended(db))) > self.cfg.redownload_max:
             return lost  # a mass loss is the re-download flow's guard to judge (a bad night at a provider), not a night of swaps
         rest, now = [], self.clock()
         why = ("a play-screen open found a piece on no copy, a backup takes over" if page
@@ -4990,9 +4995,12 @@ class Runner:
 
     def _auto_restore_plain(self, id, why, in_thread=False):
         """When TIERING_AUTO_RESTORE is on, bring the file back as the restore path's release, in
-        its own thread. Once per id and process: a failed try is not repeated every pass."""
+        its own thread. Once per id and process: a failed try is not repeated every pass. Only for somebody who
+        waits for a picture: with nobody there the lost flow swaps to the backup."""
         if not self.cfg.auto_restore or id in self.restore_tried:
             return
+        if not self._is_watched(id):
+            return self._lost_after_failed_restore(id, why)
         self.restore_tried.add(id)
         if not self.cfg.apply:
             log.error("dry run: would restore %s from the restore path (%s)", id, why)

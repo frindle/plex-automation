@@ -244,7 +244,7 @@ def test_a_row_marked_again_while_a_pass_works_on_another_stays_on_the_list(rada
     w.state.rows["b"] = dict(w.state.rows["a"], id="b", state="failed", restore_note="chunk mismatch")
     w.rd._save_pending(None, {"a": {"since": 0}, "b": {"since": 0}})  # b: failed, its note not written yet
 
-    def act(db, id, now, may_delete=True):
+    def act(db, id, now, may_delete=True, may_restore=True):
         assert id == "a" and "b" not in w.rd.pending(None)
         assert w.rd.mark_lost(None, "b", "b", "chunk mismatch")
         return "dropped"
@@ -619,10 +619,29 @@ def test_restore_path_is_the_way_back_and_nothing_is_deleted(radarr):
     assert "a" not in w.rd.pending(None) and radarr.deleted == []
 
 
-def test_restore_rows_do_not_count_toward_mass_loss():
+@pytest.mark.parametrize("earlier", [0, 2])
+def test_more_lost_files_than_a_nights_limit_start_nothing_also_with_a_backup(earlier):
+    """Counted is what is open now: a night that finds one more on top of those not mended yet is over the limit too."""
+    a = FakeArr(movies=[movie(i, 10 + i, f"/share/Movies/M{i}/M{i}.mkv") for i in range(1, 4)])
+    started = []
+    try:
+        w = W(arrs_for(a), ids=("1", "2", "3"), max_per_night=2, has_restore=lambda row: True,
+              restore_start=lambda db, row: started.append(row["id"]) or "busy")
+        lost = [{"id": i, "title": i, "articles": 1} for i in ("1", "2", "3")]
+        w.process(lost[:earlier])
+        assert len(started) == earlier
+        w.process(lost[earlier:])
+        w.process([], now=NOW + 60)
+        assert len(started) == earlier and a.deleted == []
+        assert [k for k, _ in w.alerts] == ["mass_loss"]
+    finally:
+        a.close()
+
+
+def test_restore_rows_within_the_limit_are_no_mass_loss():
     a = FakeArr(movies=[movie(i, 10 + i, f"/share/Movies/M{i}/M{i}.mkv") for i in range(1, 4)])
     try:
-        w = W(arrs_for(a), ids=("1", "2", "3"), max_per_night=1,
+        w = W(arrs_for(a), ids=("1", "2", "3"), max_per_night=3,
               restore_start=lambda db, row: "started", has_restore=lambda row: True)
         w.process([{"id": i, "title": i, "articles": 1} for i in ("1", "2", "3")])
         assert "mass_loss" not in [k for k, _ in w.alerts] and a.deleted == []
