@@ -1338,6 +1338,7 @@ def _fake_intake(monkeypatch, calls):
         m = types.ModuleType(f"{pkg}.{name}")
         m.__dict__.update(attrs)
         monkeypatch.setitem(sys.modules, f"{pkg}.{name}", m)
+        monkeypatch.setattr(sys.modules[pkg], name, m, raising=False)  # `from . import x` takes the package's own when a test before imported it
 
     class Cfg:
         @staticmethod

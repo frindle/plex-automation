@@ -3497,7 +3497,7 @@ def recheck_chunk_verdict(row, reader, offset, manifest_dir, pauses=(0.0,)) -> s
         id, end = row["id"], row["size"] - row["tail_len"]
         with open(manifest_path(manifest_dir, id)) as f:
             man = json.load(f)
-        start = int(man["head_len"])  # the list's own start: `row` may have been read before a shorten
+        start = int(man.get("head_len") or row["head_len"])  # the list's own start: `row` may have been read before a shorten
         with open(chunks_path(manifest_dir, id), "rb") as f:
             blob = f.read()
         chunk_size = int(man.get("chunk_size") or 0)
