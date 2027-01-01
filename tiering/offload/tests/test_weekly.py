@@ -361,11 +361,11 @@ def test_a_torrent_only_row_with_a_live_backup_counts_as_confirmed(env):
 
 def test_the_nightly_run_gets_the_archive_folder(monkeypatch, tmp_path):
     from tiering.offload import wiring
-    seen, c = {}, types.SimpleNamespace(archive=str(tmp_path), stat_primary=None, stat_secondary=None, indexers=[], report="", reader=None)
+    seen, c = {}, types.SimpleNamespace(archive=str(tmp_path), stat_primary=None, stat_secondary=None, indexers=[], importer="im", report="", reader=None)
     monkeypatch.setattr(wiring, "clients", lambda e: c)
     monkeypatch.setattr(weekly, "run_weekly", lambda db, **kw: seen.update(kw))
     wiring.weekly_from_env({})(None)
-    assert seen["archive_dir"] == str(tmp_path)
+    assert seen["archive_dir"] == str(tmp_path) and seen["importer"] == "im"
 
 
 def test_a_torrent_only_row_whose_backups_could_not_be_asked_is_not_checked(env):

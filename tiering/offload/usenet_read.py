@@ -22,6 +22,7 @@ import contextlib
 import io
 import os
 import re
+import secrets
 import struct
 import threading
 import time
@@ -160,6 +161,63 @@ def nzb_entries(nzb_bytes: bytes) -> list[tuple[str, list[str]]]:
         return []
     files.sort(key=lambda f: -f[0])
     return [(subj, ids) for _, subj, ids in files]
+
+
+PAR2 = re.compile(r"\.par2|\.vol\d+[+-]\d+", re.I)
+_PARTS = re.compile(r"\(\d+/(\d+)\)")
+
+
+def _posted_name(subject: str) -> str:
+    q = re.search(r'"([^"]+)"', subject)
+    return q.group(1) if q else subject.strip()
+
+
+def volume_no(subject: str) -> int | None:
+    """Which volume of a RAR set a posted file is, from its name: ".partN.rar" is volume N; the old naming runs ".rar",
+    ".r00", ".r01"..."""
+    from .rar_peek import _BARE, _PART  # lazy: rar_peek imports ydecode from here
+    name = _posted_name(subject)
+    m, r = _PART.search(name), re.search(r"\.r(\d{2})$", name, re.I)
+    return int(m.group(1)) if m else 1 if _BARE.search(name) else 2 + int(r.group(1)) if r else None
+
+
+def nzb_gap(nzb_bytes: bytes) -> str:
+    """Why the NZB does not name every part of every file it posts (its numbers are not 1..n, or its subject counts
+    more parts), or "". Par2 files do not count: the media reads without them."""
+    try:
+        files = [el for _, el in iterparse(io.BytesIO(nzb_bytes)) if el.tag.rsplit("}", 1)[-1] == "file"]
+    except ParseError:
+        return "the NZB cannot be read"
+    media = sum(1 for f in files if not PAR2.search(f.get("subject") or ""))
+    entries = [(s, ids) for s, ids in nzb_entries(nzb_bytes) if not PAR2.search(s)]
+    if not media or len(entries) != media:
+        return "the NZB leaves out parts of a file"
+    for subject, ids in entries:
+        said = _PARTS.findall(subject)
+        if said and int(said[-1]) not in (0, len(ids)):
+            return f"the NZB names {len(ids)} of a file's {said[-1]} parts"
+    return ""
+
+
+def spot_check(nzb_bytes: bytes, cfgs, conn_factory=_Conn) -> str:
+    """Why this upload is no good, from a few articles each provider is made to send (start, middle, end and three
+    random places of the media), or "": each one's yEnc checksum was right. CannotTell: a provider did not answer."""
+    ids = [i for s, part in sorted(nzb_entries(nzb_bytes), key=lambda e: e[0]) if not PAR2.search(s) for i in part]
+    if not ids:
+        return "the NZB leaves out parts of a file"
+    at = sorted({0, len(ids) // 2, len(ids) - 1, *(secrets.randbelow(len(ids)) for _ in range(3))})
+    for cfg in cfgs:
+        f = UsenetFile(nzb_bytes, cfg, 0, conn_factory)
+        try:
+            for i in at:
+                f.fetch_parts([ids[i]])
+        except ArticleMissing:
+            return "a provider lacks an article it says it has"
+        except Permanent as e:
+            return f"an article is damaged ({e})"
+        finally:
+            f.close()
+    return ""
 
 
 def rar5_head(data: bytes, size: int | None = None) -> dict:
@@ -452,14 +510,9 @@ class UsenetFile:
 
     def _find_rar(self, entries):
         """The NZB's ``.partN.rar`` files as volumes 1..V; the local file stored in them."""
-        from .rar_peek import _BARE, _PART  # lazy: rar_peek imports ydecode from here
         vols = []
         for subj, ids in entries:
-            q = re.search(r'"([^"]+)"', subj)
-            name = q.group(1) if q else subj.strip()
-            # ".partN.rar" is volume N; the old naming runs ".rar", ".r00", ".r01"...
-            m, r = _PART.search(name), re.search(r"\.r(\d{2})$", name, re.I)
-            n = int(m.group(1)) if m else 1 if _BARE.search(name) else 2 + int(r.group(1)) if r else None
+            name, n = _posted_name(subj), volume_no(subj)
             if n is not None:
                 vols.append((n, ids, re.sub(r"(\.part\d+)?\.r(ar|\d{2})$", "", name, flags=re.I).lower()))
         if sorted(v[0] for v in vols) != list(range(1, len(vols) + 1)):

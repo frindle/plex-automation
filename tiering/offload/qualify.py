@@ -67,7 +67,7 @@ import xml.etree.ElementTree as ET
 from xml.etree.ElementTree import ParseError
 
 from .altmount import AltMountAuthError, AltMountError, ImportFailed, ImportTimeout
-from .newznab import (BadRelease, GrabBudgetSpent, IndexerDropped, IndexersUnavailable, RateLimited, ItemFailed, NewznabError, NotNzb, Release, SearchResult, archive_nzb, nzb_segment_ids, parse_resolution,
+from .newznab import (BadRelease, GrabBudgetSpent, NzbWait, IndexerDropped, IndexersUnavailable, RateLimited, ItemFailed, NewznabError, NotNzb, Release, SearchResult, archive_nzb, nzb_segment_ids, parse_resolution,
                       read_archived, title_matches, edition_of, english_kept, language_tags)
 from .newznab import (_after_title, _clean as _nz_clean, _DATE, fold, base_title, episode_nzb, episode_span,
                       pack_matches)
@@ -86,6 +86,7 @@ MISSING_STRIKE_FRACTION = 0.01  # an NZB is gone when this share of its articles
 MAX_FAILED_GRABS = 3  # failed NZB grabs for one row before it is called unsure
 GRAB_FAILED_NIGHTS = 3  # nights in a row a row's own grabs fail before it is called a miss
 _READ = 1 << 20
+NZB_WAITS = "not checked: this NZB is asked for again a day after it did not arrive"
 TWIN_GRABS = 3  # NZB grabs one qualify may spend looking for a twin
 TWIN_SAMPLES = 5  # places (1 MiB each) a twin's bytes are compared with the local file
 HASH_CHUNK = 16 << 20  # bytes per range read when the remote copy is compared with L
@@ -221,6 +222,7 @@ _HEVC = re.compile(r"(?i)(?<![a-z0-9])(?:x\.?265|h\.?265|hevc)(?![a-z0-9])")
 _AV1 = re.compile(r"(?i)(?<![a-z0-9])av1(?![a-z0-9])")
 _HDR = re.compile(r"(?i)(?<![a-z0-9])(?:hdr10\+?|hdr|dv|dovi|dolby[ .-]?vision)(?![a-z0-9])")
 # a 4K disc release is HDR unless its name says SDR (4421: Beverly Hills Cop II, a PQ picture its name does not mention)
+from .pickrules import REMUX  # noqa: E402  # (pickrules imports this module only inside its functions)
 _UHD_DISC = re.compile(r"(?i)^(?!.*(?<![a-z0-9])sdr(?![a-z0-9]))(?=.*(?<![a-z0-9])2160p(?![a-z0-9])).*(?<![a-z0-9])uhd[ ._-]?blu-?ray(?![a-z0-9])")
 PICTURE_MIN_FRAC = 0.8
 # names of video Quick Sync cannot decode (MPEG-4 ASP, VC-1, H.264 10-bit); MPEG-2 decodes
@@ -630,17 +632,24 @@ def audio_alike(title: str, own: str) -> int:
 
 
 def size_limit(row: dict) -> int | None:
-    """The size a replacement should stay within (a soft target, only the order uses it): ours + 5 GB; None when ours is unknown."""
+    """Up to here a replacement is about as big as ours: ours + 5 GB; None when ours is unknown. For a movie only the
+    order uses it (Penn 01-01: upgrade, don't downgrade); an episode over it is refused while our file plays."""
     return int(row["size"]) + 5_000_000_000 if row.get("size") else None
 
 
 def size_tier(rel, row: dict, limit: int | None, pack: bool = False) -> tuple:
-    """Sort key part: 0 at or under the limit with the picture kept (an unknown size counts as under), 1 a
-    noticeably smaller picture, 2 over the limit and smallest first. A season pack's size is not a file's."""
+    """Sort key part: 0 at or under the limit with the picture kept (an unknown size counts as under). Then for a movie:
+    1 over it, the smallest first, 2 a remux when ours is none (Penn wants those by tag), 3 a noticeably smaller picture;
+    for an episode the smaller picture, then over the limit. A season pack's size is not a file's."""
     n = getattr(rel, "size", 0)
-    if not pack and limit and n > limit:
+    over, less = bool(limit and n > limit), picture_kept(rel, row) is False
+    if pack:
+        return (0, 0)
+    if row.get("kind") == "episode":
+        return (2, n) if over else (int(less), 0)
+    if REMUX.search(getattr(rel, "title", "") or "") and not REMUX.search(release_name_of(row)):
         return (2, n)
-    return (1 if not pack and picture_kept(rel, row) is False else 0, 0)
+    return (3, 0) if less else (1, n) if over else (0, 0)
 
 
 def score_restore(row: dict, indexers, own_ids: frozenset | None,
@@ -791,9 +800,9 @@ def score_restore(row: dict, indexers, own_ids: frozenset | None,
             break
         try:
             ids, raw = indexers.fetch_nzb_ids(rel)
-        except GrabBudgetSpent:
+        except GrabBudgetSpent as e:
             unsure = True
-            drop(rel, "not checked: the grab budget is spent")
+            drop(rel, NZB_WAITS if isinstance(e, NzbWait) else "not checked: the grab budget is spent")
             continue
         except BadRelease:
             dead += 1  # known to have no NZB: no restore path, and no grab was spent
@@ -902,12 +911,13 @@ def score_restore(row: dict, indexers, own_ids: frozenset | None,
 
 def find_twin(found, name: str, own_ids: frozenset, lib_path: str, *, indexers, importer,
               reader, verify, grabs: int = TWIN_GRABS, own_link: str | None = None,
-              uses_path=None):
+              uses_path=None, same=None):
     """A second upload of the very same file, for a promote to read from when the first
     one fails. It has the same release name, no message-id in common with ``own_ids``,
     ``verify(raw)`` says every article is there, and once imported it has the local
     file's size and the local file's bytes at TWIN_SAMPLES places. A promote still checks
-    every chunk it reads from it against the chunk list.
+    every chunk it reads from it against the chunk list. `same(path)` takes the place of the
+    bytes' comparison for a file that is offloaded (`lib_path` is then its stub, for the size).
 
     Best effort: returns {title, nzb, remote_path} or None, and raises nothing of its
     own. At most ``grabs`` NZBs are grabbed (cached per client); the listing ``own_link``
@@ -927,6 +937,8 @@ def find_twin(found, name: str, own_ids: frozenset, lib_path: str, *, indexers, 
         grabs -= 1
         try:
             ids, raw = indexers.fetch_nzb_ids(rel)
+        except NzbWait:
+            continue
         except GrabBudgetSpent:
             break
         except _ERRORS:
@@ -945,7 +957,7 @@ def find_twin(found, name: str, own_ids: frozenset, lib_path: str, *, indexers, 
             if not v:
                 continue
             path = importer.import_nzb(raw, name, want_size=size)
-            if reader.size(path) != size or not _same_samples(reader, path, lib_path, size):
+            if reader.size(path) != size or not (same(path) if same else _same_samples(reader, path, lib_path, size)):
                 _drop_import(importer, path, uses_path)
                 continue  # the same name, other bytes (a repack, say)
         except _ERRORS:

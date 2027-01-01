@@ -42,6 +42,10 @@ STOPPED = {
                   "More files are lost than the automation may download again in one night, so it downloads none of them. "
                   "Check the disks and the Usenet accounts. If the files are really gone, raise "
                   "TIERING_REDOWNLOAD_MAX_PER_NIGHT and restart."),
+    "first_minutes_mass": ("first_minutes", "Many offloaded files lack their first minutes",
+                           "More files lack a piece of their first minutes on Usenet than the automation may replace in one "
+                           "night, so it replaces none of them. Check the Usenet accounts. If the pieces are really gone, "
+                           "raise TIERING_REDOWNLOAD_MAX_PER_NIGHT and restart."),
     "l_gone_mass": _DISK,
     "l_superseded_mass": _DISK,
     "weekly_failed": ("weekly", "The nightly check has not worked for days",

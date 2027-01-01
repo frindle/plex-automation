@@ -607,6 +607,11 @@ class Checker:
     def __call__(self, nzb_path: str) -> dict:
         return self.check_ids(iter_nzb_ids(nzb_path))
 
+    def whole_on_each(self, nzb_path: str) -> bool:
+        """Every article is on every provider, not only on some. NntpUnavailable: one could not be asked."""
+        ids = list(iter_nzb_ids(nzb_path))
+        return bool(ids) and all(not check_ids(iter(ids), pool)["missing"] for pool in self.pools)
+
     def check_ids(self, ids) -> dict:
         """STAT these message-ids; each provider is asked only for what the ones before it lack."""
         left, total, failed, new = list(ids), None, [], {}

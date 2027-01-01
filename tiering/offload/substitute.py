@@ -52,6 +52,7 @@ import threading
 import time
 from collections import Counter
 from dataclasses import dataclass
+from types import SimpleNamespace
 from typing import Callable
 
 import blake3
@@ -66,6 +67,7 @@ from .newznab import nzb_named_resolution, parse_resolution
 from . import qualify
 from . import state as st
 from . import subkeep
+from . import usenet_read
 
 log = logging.getLogger(__name__)
 
@@ -127,6 +129,7 @@ class Deps:
     runtime_tol_s: float = RUNTIME_TOL_S
     runtime_tol_frac: float = RUNTIME_TOL_FRAC
     reads: object = None  # bgreads.ReadCounter: the hash build's whole-file read takes one first
+    spot_check: Callable | None = None  # usenet_read.spot_check(raw) on every provider: "" or what is wrong
     swap_day_bytes: int | None = None  # new copies for local files, per rolling 24 h (None: no cap)
     plex: object = None  # snapshot(rk), rating_key_of(path), rating_keys(paths), apply(rk, state): the watch state
     arr: object = None  # check(row, share, size) -> "synced"|"pending"|"unknown": the arr's file record
@@ -621,7 +624,7 @@ def choose(db, row, d: Deps, apply=True, avoid=frozenset(), only=None) -> dict:
     """`_choose`, except that a background replace nobody waits for (it sets `plex_idle` and is no page open;
     a live rebuild and a swap for a viewer keep the backup order and speed) tries a stored backup over
     the size limit only after the live search found nothing, the smallest first. A file that is whole plays,
-    so nothing over the limit is ever taken for it (`accept` in `_choose`).
+    so nothing over the limit is ever taken for an episode (`accept` in `_choose`).
     A release with the language somebody is listening to comes first; without one, English goes on rather than nothing."""
     keep = frozenset() if only or d.heard is None or not row.get("lib_path") else _heard(row, d)
     if keep:  # shortcut: asked once per pick, so a language changed after it, or a second viewer's, gets the best other sound
@@ -672,7 +675,7 @@ def _choose(db, row, d: Deps, apply=True, avoid=frozenset(), only=None, late=Non
     def accept(rel, raw):
         """Import the candidate and probe its first bytes beside our own: None, or why not.
         A dry run imports nothing, so it cannot probe: its pick is unproven."""
-        if local and not only and not d.donor and (limit := qualify.size_limit(row)) \
+        if local and row.get("kind") == "episode" and not only and not d.donor and (limit := qualify.size_limit(row)) \
                 and (bk.media_bytes(raw) or 0) > limit:
             return OVER_LIMIT
         if not apply:
@@ -771,6 +774,10 @@ def _choose(db, row, d: Deps, apply=True, avoid=frozenset(), only=None, late=Non
         elif d.probe and not d.donor and _other_res(nzb_named_resolution(raw), qualify.source_resolution(row)):
             # same_cut would refuse it after its import (12-13 L smoke: 11 s while a viewer waited)
             refuse("another resolution by its name", mark=False)
+        elif (only or d.plex_idle is not None) and not d.donor and qualify.picture_kept(SimpleNamespace(
+                title=named.get(p2, {}).get("title") or _nzb_name(raw),
+                size=named.get(p2, {}).get("bytes") or bk.media_bytes(raw)), row) is False:
+            refuse("a noticeably smaller picture than ours by its size", mark=False)  # only a waiting viewer gets it
         else:
             v = stat(raw, what)
             no = accept(None, raw) if v == "ok" and d.probe else None
@@ -850,10 +857,18 @@ def _mark_bad(db, id, path) -> None:
 def prove_backup(db, row, d: Deps, path) -> dict:
     """The proof of one backup that needs no GPU: the same checks a swap makes (the NZB's articles
     on every provider, an import, the first bytes probed beside our own, same_cut), then a small read
-    at the middle and at the end. Result {"ok", "why", "durable", "facts" (durations, tracks, picture
-    and size of both: what a rebuild starts from), "spots": [offsets read]}. It does not show that the
-    audio, the encode or the bytes a rebuild writes are right. The import is removed again; the row
+    at the middle and at the end, and with `d.spot_check` a few articles from each provider by their checksum
+    ("crc": true, without which shortstart.copies does not count it). Result {"ok", "why", "durable",
+    "facts" (durations, tracks, picture and size of both: what a rebuild starts from), "spots": [offsets
+    read]}. It does not show that the audio, the encode or the bytes a rebuild writes are right. The import is removed again; the row
     and its files are not touched, and a failure only moves the entry down (backups.set_proof)."""
+    raw = b""
+    try:
+        gap = usenet_read.nzb_gap(raw := d.read_nzb(path)) if d.spot_check else ""
+    except (OSError, EOFError):
+        gap = ""  # choose says what is wrong with it
+    if gap:
+        return {"ok": False, "why": gap, "durable": True}
     res = choose(db, row, d, apply=True, only=path)
     if res.get("unchecked"):
         raise OSError(res["reason"])  # a provider that did not answer is no verdict on the backup
@@ -868,7 +883,11 @@ def prove_backup(db, row, d: Deps, path) -> dict:
         for at in (size // 2, max(0, size - bk.SPOT_LEN)):
             _read_region(d.reader, res["remote"], at, min(bk.SPOT_LEN, size - at), "backup proof")
             spots.append(at)
-        return {"ok": True, "facts": res.get("facts"), "spots": spots, "framing": os.path.splitext(res["remote"])[1]}
+        if d.spot_check and (bad := d.spot_check(raw)):
+            return {"ok": False, "why": bad, "durable": False}
+        return {"ok": True, "crc": bool(d.spot_check), "facts": res.get("facts"), "spots": spots, "framing": os.path.splitext(res["remote"])[1]}
+    except usenet_read.CannotTell as e:  # a provider did not answer the spot check
+        raise OSError(str(e)) from None
     except Exception as e:  # noqa: BLE001  # an unreadable stretch is no durable verdict
         return {"ok": False, "why": f"a stretch cannot be read ({type(e).__name__})", "durable": False}
     finally:
@@ -1141,8 +1160,8 @@ def _build(db, id, pick, d: Deps, born=None, nohash=False) -> ops.Result:
             imported.append(remote)
         size = int(d.reader.size(remote))
         pms = row.get("play_ms") or _probed_ms(d, remote, size)
-        lay = ops.plan_layout(share, size, d.head_frac if d.head_frac is not None
-                              else ops.head_share(pms, d.head_min_s))
+        frac = d.head_frac if d.head_frac is not None else ops.head_share(pms, d.head_min_s)
+        lay = ops.plan_layout(share, size, frac)  # also for a fully remote file: the nightly cut shortens it, after its gate
     except Exception as e:  # noqa: BLE001  # import, size, layout, remote faults
         return fail(f"the new release cannot be imported or read ({type(e).__name__}: {e})")
     if d.backup and not pms:  # the day's booking counts a head of minutes, not a fifth of the file
@@ -1342,6 +1361,14 @@ def _build(db, id, pick, d: Deps, born=None, nohash=False) -> ops.Result:
             # (the new row holds the path) would leave an import nothing removes after a rollback
             imported.clear()
         return fail(err)
+    try:  # the copies that are left go with the file; each is proven against the new one
+        key = qualify.content_key(pick["nzb"])
+        left = [] if born else [{**e, "proven": None} for e in bk.load(db, row)
+                                if e.get("hash") not in (None, key) and (e.get("proven") or {}).get("ok", True)]
+        if left and (new := st.get(db, nid)):
+            bk.sync(db, new, bk.add(db, new, left))
+    except Exception as e:  # noqa: BLE001  # the swap is done; the nightly search finds them again
+        log.warning("substitute %s: the other copies were not taken over (%s)", nid[:8], type(e).__name__)
     return ops.Result(True, "failed", 0, ops.RESTORED_NOTE)
 
 

@@ -5,7 +5,7 @@ and keeps the local original for the grace days.
 
 --tag LABEL (a Radarr tag, looked up case-insensitively) is the only way to a Remux: just the movies
 carrying it, the best Remux that loses nothing against our file, of any size. Without the tag a movie
-gets no Remux bigger than our file + 5 GB. A waiting tagged movie is retried at every run; removing
+gets the copy closest to ours that loses nothing, else the smallest upgrade, and a Remux only when nothing else will do. A waiting tagged movie is retried at every run; removing
 the tag changes nothing for a movie already done.
 
 --keep takes any usenet copy that loses nothing against our file (pickrules.judge: resolution,
@@ -35,7 +35,6 @@ from . import arrgrabs, born, newznab, paths, pickrules, register as reg, wiring
 
 log = logging.getLogger(__name__)
 RETRY_AFTER = timedelta(days=14)
-EXTRA_BYTES = 5 * 10**9  # Penn: the same size as ours or at most 5 GB bigger, unless the movie is tagged
 
 
 def hdr_need(t):
@@ -107,8 +106,8 @@ def _listed(c, m):
 
 
 def _pick_keep(c, m, rec, tagged=False):
-    """The (at most 3) usenet releases that lose no axis of our file, most gains first, and why none
-    when it is empty. While our own release is still listed the row offloads as it is, so only a copy
+    """The (at most 3) usenet releases that lose no axis of our file, and why none when it is empty: the one closest to
+    ours first, then the smallest that gains something, a Remux last; for a tagged movie the most gains first. While our own release is still listed the row offloads as it is, so only a copy
     that gains something is worth a swap."""
     rels = _listed(c, m)
     own = (rec.get("name") or "").lower()
@@ -120,15 +119,18 @@ def _pick_keep(c, m, rec, tagged=False):
         if (qual(r).get("name") or "").upper() == "BR-DISK":
             continue  # a full disc (BDMV or ISO) is no playable file to offload (12-19: Wolf Man's COMPLETE.UHD.BLURAY)
         remux = "remux" in (qual(r).get("name") or "").lower()
-        if (tagged and not remux) or (not tagged and (r.get("size") or 0) > (rec.get("size") or 0) + EXTRA_BYTES):
+        if tagged and not remux:
             continue
         rel = [r["title"], qual(r).get("resolution") or 0, r.get("size") or 0]
         lost, unk, gained = pickrules.judge(rec, rel, newznab.edition_of, newznab.language_tags)
         if not lost and not unk and (gained or not listed):
-            out.append((len(gained), r))
-    out.sort(key=lambda x: (-x[0], -(x[1].get("customFormatScore") or 0), -(x[1].get("size") or 0)))
+            out.append((len(gained), r, remux))
+    ours = rec.get("size") or 0
+    out.sort(key=lambda x: (-x[0], -(x[1].get("customFormatScore") or 0), -(x[1].get("size") or 0)) if tagged else
+             (x[2] and not pickrules.REMUX.search(rec.get("name") or ""), x[0] > 0,
+              (x[1].get("size") or 0) if x[0] else abs((x[1].get("size") or 0) - ours)))
     why = "our release is still listed and no copy gains anything" if listed else "no usenet copy keeps every axis"
-    return [r for _, r in out[:3]], why
+    return [r for _, r, _ in out[:3]], why
 
 
 def _own_rec(m, f):

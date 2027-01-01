@@ -146,6 +146,7 @@ func (h *handle) Read(ctx context.Context, dest []byte, off int64) (fuse.ReadRes
 		p := dest[sg.Off-off : sg.Off-off+sg.N]
 		if sg.Kind == Mid && !background {
 			began := time.Now()
+			ctx := h.pageOnly(ctx, kind, sg.Off+sg.N)
 			viaRemote, err := h.readPlayerMid(ctx, p, sg.Off)
 			// A pending manifest no promote works on (the hash build has the row, its NZB is gone): the remote is
 			// the stream's only copy. A connection gap is waited out for as long as any other player read waits,

@@ -40,7 +40,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Callable
 
 from . import alerting, backups, bgreads, classgate, escalate, fmtwatch, hotset, needs, newznab, ops, paths, plex_watch, plexdone, stitch, subkeep, torrent, windows
-from . import nntp_stat, pacing
+from . import nntp_stat, pacing, pagestart
 
 log = logging.getLogger("tiering.runner")
 
@@ -212,6 +212,16 @@ def parse_window(spec: str) -> tuple[int, int]:
     return out[0], out[1]
 
 
+MOVERS_AT = 3  # o'clock, local: the server's movers start, and no long check runs into them
+
+
+def until_movers(now: float) -> float:
+    """Seconds until they start next."""
+    dt = datetime.fromtimestamp(now)
+    at = dt.replace(hour=MOVERS_AT, minute=0, second=0, microsecond=0)
+    return ((at if at > dt else at + timedelta(days=1)) - dt).total_seconds()
+
+
 def night_start(now: float, window: tuple[int, int]) -> float | None:
     """Start (epoch) of the local night `now` is in, or None outside the window.
     Handles windows that cross midnight."""
@@ -313,6 +323,9 @@ class Config:
     hot: hotset.Cfg = field(default_factory=hotset.Cfg)
     head_min_s: float = HEAD_MIN_S
     short_start_s: float = 0.0  # TIERING_SHORT_START_S: the head of a movie nobody watches (shortstart.py); 0 = off
+    # TIERING_FULLY_REMOTE=1: a file with three whole copies keeps only its header, its index and a few MB (shortstart.copies,
+    # ops.small_head); takes the place of TIERING_SHORT_START_S
+    fully_remote: bool = False
     short_per_night: int = SHORT_PER_NIGHT  # TIERING_SHORT_PER_NIGHT: offloaded movies cut down to it a night
     min_play_s: float = MIN_PLAY_S
     only_paths: frozenset = frozenset()  # empty: no allowlist; else only these may be demoted
@@ -423,7 +436,9 @@ class Config:
             pass_seconds=float(e.get("TIERING_PASS_SECONDS") or PASS_INTERVAL),
             hot=hot,
             head_min_s=max(0.0, float(e.get("TIERING_HEAD_MIN_S") or HEAD_MIN_S)),
-            short_start_s=max(0.0, float(e.get("TIERING_SHORT_START_S") or 0)),
+            short_start_s=0.0 if (remote := (e.get("TIERING_FULLY_REMOTE") or "").strip() == "1")
+            else max(0.0, float(e.get("TIERING_SHORT_START_S") or 0)),
+            fully_remote=remote,
             short_per_night=max(0, int(e.get("TIERING_SHORT_PER_NIGHT") or SHORT_PER_NIGHT)),
             min_play_s=max(0.0, float(e.get("TIERING_MIN_PLAY_S") or MIN_PLAY_S)),
             only_paths=only or frozenset(),
@@ -509,6 +524,8 @@ class Deps:
     # page_opens(stop) yields the rating key of each play-screen open (plex_watch.page_opens);
     # None: no check on a play-screen open
     page_opens: Callable | None = None
+    # the first minutes of a file whose page was opened (pagestart.Store; its fetch bound to our reader). None: no page start.
+    page_start: object | None = None
     # arrs() -> redownload.Arrs (built on first use) and altmount_ok() -> bool; None: no
     # automatic re-download
     arrs: Callable | None = None
@@ -576,6 +593,8 @@ class Deps:
     rebuild_blockers: Callable | None = None
     # stat_each(path) -> {provider: {"status", "missing_ids", ...}} (qualify.stat_detail). None: no short start.
     stat_each: Callable | None = None
+    # stat_both(path) -> bool: every article is on every provider, not only on some. None: nothing goes fully remote.
+    stat_both: Callable | None = None
     # seams(db, id) -> ops Result: the cue-aligned ends of a swapped-in or imported row that lacks them (substitute.add_seams)
     seams: Callable | None = None
     # repair_exact(db, row, lib, tmp, want) -> (repair.Hook, stats) or None: writes the row's file with its lost
@@ -1157,6 +1176,15 @@ def load_deps(cfg: Config, short_lived: bool = False) -> Deps:
 
     reader = altmount.WebDavReader()
     reads = bgreads.ReadCounter(cfg.db, cfg.max_bg_reads)
+    begin = pagestart.Store(os.path.join(os.path.dirname(os.path.abspath(cfg.db)), "page-start")) \
+        if not short_lived else None
+
+    def page_start(row, play_ms, stop):
+        begin.sweep()
+        if row is None:
+            return None
+        dead = _test_dead(row["id"])
+        return begin.fetch(row, _ZeroRanges(reader, dead) if dead else reader, cfg.manifests, play_ms, stop)
 
     def promote(db, row, apply, want=None, urgent=None, pause=None, stop=None):
         if apply:
@@ -1174,6 +1202,7 @@ def load_deps(cfg: Config, short_lived: bool = False) -> Deps:
                                   row.get("twin_remote_path"): row.get("twin_nzb_path")},
                          int(row.get("size") or 0), ops._read_restore_nzb)
         arts = _Paced(arts, urgent)
+        arts = pagestart.Reader(arts, begin, row["id"]) if begin is not None else arts
         rd = _HeldCopy(arts, row, urgent) if _test_holdcopy(row["id"]) else arts
         rd = _ZeroRanges(rd, dead) if dead else rd  # `dead` stays for this promote, also when the entry goes meanwhile
         if (rh := _repair_hook(db, row, arts, dead, apply)) is not None:
@@ -1270,6 +1299,9 @@ def load_deps(cfg: Config, short_lived: bool = False) -> Deps:
         # different article read every article from the other one: not a lost one
         qmod, provs = _providers()
         return qmod.stat_detail(path, provs)
+
+    def stat_both(path):
+        return importlib.import_module(f"{__package__}.wiring").clients().stat_primary.whole_on_each(path)
 
     def seams(db, id):
         from . import substitute
@@ -1398,8 +1430,9 @@ def load_deps(cfg: Config, short_lived: bool = False) -> Deps:
                 id_lock=id_lock, confirm_exact=confirm_exact, doubt=doubt, strike=strike, room=room,
                 stat_ids=stat_ids if confirm_exact is not None else None,
                 page_opens=plex_watch.page_opens if weekly is not None else None,
+                page_start=page_start if begin is not None else None,
                 rebuild_blockers=stitch.rebuild_blockers if cfg.rebuild_gate else None,
-                repair_exact=repair_exact, stat_each=stat_each, seams=seams)
+                repair_exact=repair_exact, stat_each=stat_each, stat_both=stat_both, seams=seams)
 
 
 # --------------------------------------------------------------------------
@@ -1517,6 +1550,7 @@ class Runner:
         self.flagged: set = set()  # ids a weekly_flag event asked to promote
         self.replacing: set = set()  # ids a background replace is working on
         self.short_running = False  # the night's short starts are being made
+        self.first_mass: set = set()  # files that lacked a first minute in a night with too many of them (_first_minutes)
         self.night_swaps: set = set()  # ids a check swaps for a backup (running or waiting for a viewer): no promote meanwhile
         # id -> {lr, info, why, until, next, pause, busy}: a page-open swap that waits for the viewer to leave (kv page_wait:<id>)
         self.page_wait: dict = {}
@@ -1571,6 +1605,8 @@ class Runner:
         self.check_mu = threading.Lock()  # one scheduled integrity check at a time (a page open's check runs beside it)
         self.page_q: collections.OrderedDict = collections.OrderedDict()  # rating key -> when it opened
         self.page_wake = threading.Event()
+        self.page_top = self.page_now = None  # the page opened last; the one whose articles are being asked for
+        self.play_told: dict = {}  # rating key -> when its play was last passed on
         self._redl = None  # redownload.Redownload, built on first use
         self._redl_mu = threading.Lock()  # one build, from the main loop or a thread
         self._lost_running = False  # a lost pass (confirming, restoring, acting) is running
@@ -2190,7 +2226,7 @@ class Runner:
             summary: dict = {}
             kw: dict = {}
             if _accepts(fn, "budget_s"):
-                kw["budget_s"] = self.cfg.check_max_h * 3600.0
+                kw["budget_s"] = min(self.cfg.check_max_h * 3600.0, until_movers(started))
             if _accepts(fn, "summary"):
                 kw["summary"] = summary
             if _accepts(fn, "lost_hook"):
@@ -2200,6 +2236,13 @@ class Runner:
             if _accepts(fn, "stop"):
                 kw["stop"] = self.stop.is_set
             with self.check_mu, nntp_stat.later():  # serves later: a demote's STATs come first
+                end = started + min(self.cfg.check_max_h * 3600.0, until_movers(started))
+                try:
+                    self._first_minutes(db, end)
+                except Exception as e:  # noqa: BLE001  # the night's check runs without it
+                    log.warning("the check of the first minutes failed: %s: %s", type(e).__name__, e)
+                if "budget_s" in kw:  # one budget for both
+                    kw["budget_s"] = max(0.0, end - self.clock())
                 fn(db, **kw)
             if self.stop.is_set() and summary.get("finished") is False:
                 # a stop is not a night's check: it re-runs at the next start (rows checked go last)
@@ -2242,9 +2285,13 @@ class Runner:
         """Queue each play-screen open Plex reports; the newest replaces an older one of the same title."""
         wait = 30.0
         while not self.stop.is_set():
+            kw = {"on_play": self._play_pressed} if _accepts(self.deps.page_opens, "on_play") else {}
             try:
-                for rk in self.deps.page_opens(self.stop):
+                for rk in self.deps.page_opens(self.stop, **kw):
                     wait = 30.0
+                    self.page_top = rk
+                    if self.deps.page_start is not None:
+                        self._spawn(lambda rk=rk: self._page_start(rk))
                     with self.mu:
                         self.page_q.pop(rk, None)
                         self.page_q[rk] = self.clock()
@@ -2254,6 +2301,47 @@ class Runner:
                 wait = min(wait * 2, 600.0)
             self.stop.wait(wait)
 
+    def _play_pressed(self, rk):
+        """Plex says somebody plays `rk`: an offloaded file of it is fetched from here on, not once its local start is
+        nearly read or the next pass sees the session. Told every few seconds: looked at once a minute."""
+        now = self.clock()
+        if now - self.play_told.get(rk, -1e9) < 60:
+            return
+        self.play_told = {k: t for k, t in self.play_told.items() if now - t < 60} | {rk: now}
+        try:
+            for r in self.state.list_files(self._open(), "offloaded"):
+                if str(r.get("rating_key")) == str(rk) and ops.is_small(self.cfg.manifests, r["id"]):
+                    self._want({"id": r["id"], "ts": now})
+        except Exception as e:  # noqa: BLE001  # tierfs and the next pass ask too
+            log.warning("a pressed play was not passed on: %s", type(e).__name__)
+
+    def _page_start(self, rk):
+        """An opened page: the first minutes of its fully remote file are fetched at once, beside the check of its
+        articles. The page opened last wins, and a viewer's fetch or the file's own ends it. A piece that is there but
+        wrong on every copy gets the head start with the live rebuild, unless the check hands the file on."""
+        try:
+            for r in self.state.list_files(self._open(), "offloaded"):
+                id, ms = r["id"], self.durations.get(r["id"]) or r.get("play_ms")
+                if str(r.get("rating_key")) != str(rk) or not ms:
+                    continue
+
+                def stop(id=id):
+                    return self.page_top != rk or self.stop.is_set() or id in self.promote_running \
+                        or self._watched_running(but=id)
+                t0 = self.clock()
+                bad = None if stop() else self.deps.page_start(r, ms, stop)
+                log.info("play-screen open: the first minutes of %s: %s (%.0f s)", id, "stopped" if stop() else
+                         "a piece is wrong on every copy" if bad is not None else "here", self.clock() - t0)
+                if bad is None or stop():
+                    continue
+                while self.page_now == rk or rk in self.page_q:  # the check: a healthy copy goes before a rebuild
+                    if self.stop.wait(1) or self.clock() - t0 > PAGE_OPEN_TTL:
+                        break
+                if id not in self.night_swaps:
+                    self._head_start(id)
+        except Exception as e:  # noqa: BLE001  # only a head start: a play works without it
+            log.warning("the first minutes of an opened page: %s: %s", type(e).__name__, e)
+
     def _page_check_forever(self):
         db = None
         while not self.stop.is_set():
@@ -2262,6 +2350,8 @@ class Runner:
             try:
                 if db is None:  # opened here: a database that is busy at the start must not end the thread
                     db = self._open()
+                if self.deps.page_start is not None:
+                    self.deps.page_start(None, None, None)  # what was kept long enough goes
                 self._page_swap_retry(db)
             except Exception as e:  # noqa: BLE001
                 log.error("play-screen swap retry failed: %s: %s", type(e).__name__, e)
@@ -2270,11 +2360,13 @@ class Runner:
                     if not self.page_q:
                         break
                     rk, ts = self.page_q.popitem(last=True)  # the newest open first
+                    self.page_now = rk
                 if self.clock() - ts <= PAGE_OPEN_TTL:
                     try:
                         self._page_check(db, rk)
                     except Exception as e:  # noqa: BLE001
                         log.error("play-screen check failed: %s: %s", type(e).__name__, e)
+                self.page_now = None
 
     def _page_check(self, db, rk) -> bool:
         """A play-screen open checks its offloaded rows now (a STAT of every article, as the nightly
@@ -2291,7 +2383,7 @@ class Runner:
         if known:
             log.info("play-screen open: %d row(s) with a known loss, the rebuild is prepared now", len(known))
         ids = {r["id"] for r in mine if r["state"] == "offloaded" and r["id"] not in known
-               and now - float(r.get("last_check_ts") or 0) > PAGE_CHECK_FRESH}
+               and (now - float(r.get("last_check_ts") or 0) > PAGE_CHECK_FRESH or ops._articles_gone(db, r["id"], r))}
         if not ids:
             return False
         log.info("play-screen open: checking %d offloaded row(s) now", len(ids))
@@ -2504,6 +2596,8 @@ class Runner:
 
     def _on_lost(self, db, lost, info, page=False):
         """Called by a check, once, with the rows it confirmed lost (`page`: a play-screen open's)."""
+        if not page:  # a mass loss waits for a person: the nightly check does not restore its share of it
+            lost = [lr for lr in lost if lr["id"] not in self.first_mass]
         self._hand_lost(db, self._night_swaps(db, self._undo_lost(db, lost), info, page), info, page)
 
     def _undo_lost(self, db, lost):
@@ -2544,6 +2638,64 @@ class Runner:
         except Exception as e:  # noqa: BLE001
             log.error("re-download pass failed: %s: %s", type(e).__name__, e)
 
+    def _first_minutes(self, db, until):
+        """Every night: are the articles of the first minutes of each fully remote file still there? A piece that is gone
+        there leaves a player no time. The files that lack one get their full check now and are handed on together.
+        More than a night's limit of them, with those an earlier check lost and nothing mended yet, is a bad night at a
+        provider: one alert, no swap and no restore. Ends at `until`; what a cut-off look found says nothing of the rest."""
+        from . import shortstart
+        rows, n, skipped, lacking = [], 0, 0, set()
+        for r in self.state.list_files(db, "offloaded"):
+            ms = self.durations.get(r["id"]) or r.get("play_ms")
+            end = min(r["size"], int(r["size"] * pagestart.START_S * 1000 / ms)) if ms else 0
+            if r.get("nzb_path") and ops.is_small(self.cfg.manifests, r["id"]) and end > r["head_len"]:
+                rows.append((r, end))
+
+        def ids_of(r, end):
+            try:
+                return shortstart.first_ids(ops._read_restore_nzb(r["nzb_path"]), r["size"], end)
+            except Exception:  # noqa: BLE001  # unreadable: the full check says so
+                return []
+
+        def gone(ids):
+            per = list(self.deps.stat_ids(ids).values())
+            return bool(per) and all(p["status"] == "missing" for p in per)
+        for at in range(0, len(rows), 50):  # asked for together: most nights nothing is missing
+            if self.stop.is_set() or self.clock() >= until:
+                log.info("first minutes: ended after %d of %d files, nothing is handed on", at, len(rows))
+                return
+            part = [(r, ids_of(r, end)) for r, end in rows[at:at + 50]]
+            skipped += sum(not ids for _, ids in part)
+            n += sum(len(ids) for _, ids in part)
+            if not gone([i for _, ids in part for i in ids]):
+                continue
+            for r, ids in part:
+                if ids and gone(ids):
+                    log.warning("%s: a piece of its first minutes is gone; full check now", r["id"])
+                    lacking.add(r["id"])
+        log.info("first minutes: %d articles of %d files asked for, %d files left to the monthly check", n, len(rows), skipped)
+        rd = self.redownloader()
+        unmended = (set(rd.pending(db)) if rd else set()) | self.night_swaps
+        open_now = lacking | {r["id"] for r, _ in rows if r["id"] in unmended}
+        self.first_mass = lacking if len(open_now) > self.cfg.redownload_max else set()
+        if self.first_mass:
+            self._alert("first_minutes_mass", "-", lost=len(open_now), limit=self.cfg.redownload_max,
+                        reason=f"{len(open_now)} files lack a piece of their first minutes, more than {self.cfg.redownload_max}")
+            return
+        needs.solved(self, "first_minutes")
+        if not lacking or self.stop.is_set() or self.clock() >= until:
+            return  # no time left: the next night finds them again
+        lost, trouble = [], False
+
+        def found(rows, info):  # told per file
+            nonlocal trouble
+            lost.extend(rows)
+            trouble = trouble or bool(info.get("provider_trouble"))
+        kw = {"budget_s": until - self.clock()} if _accepts(self.deps.weekly, "budget_s") else {}
+        self.deps.weekly(db, only=lacking, lost_hook=found, **kw)
+        if lost:
+            self._on_lost(db, lost, {"provider_trouble": trouble, "finished": True})
+
     def _prove_backups(self, db):
         """A few backups a night get the GPU-free proof (backups.prove_some); a failure only moves
         the entry down. Rows somebody is watching are left alone."""
@@ -2552,9 +2704,23 @@ class Runner:
         try:
             now = self.clock()
             rows = [r for r in self.state.list_files(db, "offloaded") if not self._someone_watching(r, now)]
+            end = now + until_movers(now)
             with nntp_stat.later():
                 backups.prove_some(db, rows, lambda row, path: self.deps.prove_backup(db, row, path),
-                                   stop=self.stop.is_set, s=self.state, now=now)
+                                   stop=lambda: self.stop.is_set() or self.clock() >= end, s=self.state, now=now,
+                                   remote=self.cfg.fully_remote)
+            from . import shortstart
+            told = self.state.kv_get(db, "no_full_backup") or []
+            bare = [r for r in (rows if self.cfg.fully_remote else ()) if r.get("kind") == "movie" and shortstart.no_spare(db, r)]
+            new = [r for r in bare if r["id"] not in told]
+            if new:  # told once per movie, a night's together; the digest shows the first 200 characters
+                path = os.path.join(os.path.dirname(self.cfg.db), "no-full-backup.txt")
+                with open(path + ".tmp", "w") as f:
+                    f.write("".join(f"{t}\n" for t in sorted(str(r.get("title")) for r in bare)))
+                os.replace(path + ".tmp", path)
+                self._alert("no_full_backup", "-", rows=len(new), reason=f"{len(new)} more movie(s), {len(bare)} in all, do not "
+                            f"go fully remote: no backup is as good as the file. All names: {path}")
+                self.state.kv_set(db, "no_full_backup", told + [r["id"] for r in new])
         except Exception as e:  # noqa: BLE001  # a proof never fails the night
             log.warning("backup proofs failed: %s", type(e).__name__)
 
@@ -2588,7 +2754,8 @@ class Runner:
                       and not torrent.twin_of(db, id)
                       and (self._page_backup(db, row) if page
                            else backups.best_proven(db, row, self.state) is not None
-                           and backups.par2_ruled_out(db, row, ops._read_restore_nzb, now, self.state)))
+                           and (ops.is_small(self.cfg.manifests, id)  # a whole copy now, not a repair some night
+                                or backups.par2_ruled_out(db, row, ops._read_restore_nzb, now, self.state))))
                 watched = ok and self._someone_watching(row, now, swap=True)
                 mine = ok and (page or not watched)
                 if mine and watched:
@@ -6022,13 +6189,13 @@ class Runner:
             except Exception as e:  # noqa: BLE001  # the others still get their turn, this one again at the next pass
                 log.error("shorten %s: not settled after a stop: %s: %s", id, type(e).__name__, e)
 
-    def _short_why(self, db, id, stats) -> str:
-        """Why row `id` may not get the short start right now, "" when it may. ops.shorten asks before it reads the
+    def _short_why(self, db, id, stats, small=False) -> str:
+        """Why row `id` may not get the short start (`small`: go fully remote) right now, "" when it may. ops.shorten asks before it reads the
         file and again right before it frees anything. `stats` holds the article checks of this run: they are not
         made twice."""
         from . import shortstart, substitute as sub
         row = self.state.get(db, id)
-        if row is None or row["state"] != "offloaded" or row.get("kind") != "movie":
+        if row is None or row["state"] != "offloaded" or row.get("kind") != "movie" and not small:
             return "not an offloaded movie"
         if _test_row(id):
             return "a test owns the row"
@@ -6041,10 +6208,11 @@ class Runner:
         swaps = list(sub.journal_all(db).items()) + list(sub.undo_all(db).items())
         if any(id == k or id == r.get("old") for k, r in swaps):
             return "a swap of it is not settled or can still be undone"
-        if not (spares := shortstart.spares(db, row)):
-            return "no other release is known"
-        if why := shortstart.unquiet(db, row.get("rating_key"), self.clock()):
-            return why
+        if not small:
+            if not (spares := shortstart.spares(db, row)):
+                return "no other release is known"
+            if why := shortstart.unquiet(db, row.get("rating_key"), self.clock()):
+                return why
         if self._someone_watching(row, self.clock()):
             return "the file is open"
         if not self._plex_idle(row):
@@ -6052,36 +6220,46 @@ class Runner:
 
         def whole(p):
             if p not in stats:
-                stats[p] = shortstart.found(self.deps.stat_each(p))
+                try:
+                    stats[p] = self.deps.stat_both(p) if small else shortstart.found(self.deps.stat_each(p))
+                except nntp_stat.NntpUnavailable:
+                    return False
             return stats[p]
+        if small:
+            return shortstart.copies(db, row, ops._read_restore_nzb, whole)
         if not row.get("nzb_path") or not whole(row["nzb_path"]):
             return "not every article of its own release was found"
         return "" if any(map(whole, spares)) else "no other release has every article"
 
     def _shorten(self, db, id, apply, head_min_s):
         row, stats = self.state.get(db, id) or {}, {}
-        if self.deps.stat_each is None:
+        if (self.deps.stat_each if head_min_s else self.deps.stat_both) is None:
             return ops.Result(False, row.get("state"), 0, "no provider can be asked for articles")
         return ops.shorten(db, id, self.cfg.manifests, play_ms=self.durations.get(id) or row.get("play_ms"),
-                           head_min_s=head_min_s, ok=lambda: self._short_why(db, id, stats), apply=apply,
+                           head_min_s=head_min_s, ok=lambda: self._short_why(db, id, stats, not head_min_s), apply=apply,
                            stop=lambda: self.stop.is_set() or self._is_watched(id))
 
     def _short_gain(self, row) -> int:
         ms = self.durations.get(row["id"]) or row.get("play_ms")
-        if row["state"] != "offloaded" or row.get("kind") != "movie" or row.get("punch_lo") is None or not ms:
+        if row["state"] != "offloaded" or row.get("punch_lo") is None or not ms:
+            return 0
+        if self.cfg.fully_remote:
+            return row["head_len"] - ops.small_start(row["size"], ms)
+        if row.get("kind") != "movie":
             return 0
         return int(row["head_len"] - row["size"] * ops.head_share(ms, self.cfg.short_start_s))
 
     def _spawn_short(self, rows):
         """The night's small work on offloaded rows: first the cue-aligned ends of those that came in without them, movies
-        before TV (a few MB each; a row is asked once a night), then the short starts."""
+        before TV (a few MB each; a row is asked once a night), then the short starts, or with TIERING_FULLY_REMOTE every
+        file that may give its local start up, movies before TV."""
         done = self._tonight(self.clock()).get("short") or {}
         todo = [] if self.deps.seams is None else sorted(
             (r for r in rows if r["id"] not in done and r["state"] == "offloaded" and r.get("punch_lo") is None),
             key=lambda r: r.get("kind") != "movie")
-        if self.cfg.short_start_s and sum(done.values()) < self.cfg.short_per_night:
+        if self.cfg.fully_remote or self.cfg.short_start_s and sum(done.values()) < self.cfg.short_per_night:
             todo += sorted((r for r in rows if r["id"] not in done and self._short_gain(r) > ops.CHUNK_SIZE),
-                           key=self._short_gain, reverse=True)
+                           key=lambda r: (r.get("kind") != "movie", -self._short_gain(r)))
         with self.mu:
             if self.short_running or not todo:
                 return
@@ -6095,9 +6273,12 @@ class Runner:
     def _short_night(self, todo):
         """One row at a time, the short starts by their saving. What stops a demote stops this."""
         try:
-            db = self._open()
+            from . import shortstart
+            db, remote = self._open(), self.cfg.fully_remote
             for r in todo:
                 id = r["id"]
+                if remote and r.get("punch_lo") is not None and len(shortstart.others(db, r)) < shortstart.COPIES - 1:
+                    continue  # not asked about tonight's articles, and not marked: its proof may come later tonight
                 self._yield_to_watched()
                 now = self.clock()
                 why = "the service stops" if self.stop.is_set() else self._demote_block(now, key=self._demote_key(r["stub_path"]))
@@ -6106,7 +6287,7 @@ class Runner:
                     return
                 done, ends = self._tonight(now).setdefault("short", {}), r.get("punch_lo") is None
                 with self.mu:
-                    if not ends and sum(done.values()) >= self.cfg.short_per_night:
+                    if not ends and not remote and sum(done.values()) >= self.cfg.short_per_night:
                         return
                     if id in self.demote_running or id in self.promote_running or ends and _test_row(id):
                         continue
@@ -6114,7 +6295,8 @@ class Runner:
                     self._save_night()
                     self.demote_running.add(id)  # a want meanwhile starts no promote; it is asked again below
                 try:
-                    res = self.deps.seams(db, id) if ends else self._shorten(db, id, True, self.cfg.short_start_s)
+                    res = self.deps.seams(db, id) if ends else self._shorten(
+                        db, id, True, 0.0 if remote else self.cfg.short_start_s)
                 finally:
                     with self.mu:
                         self.demote_running.discard(id)
@@ -7706,7 +7888,7 @@ def switch_main(args, env=None, deps=None, plex=None, **kw) -> int:
 
 def shorten_main(args, env=None, deps=None) -> int:
     """`--shorten ID [--check]`: cut the local start of offloaded movie ID down to TIERING_SHORT_START_S of play (300 s
-    when that is off), as the nightly step does. `--check` changes nothing and says what would be freed, or why not.
+    when that is off), or with TIERING_FULLY_REMOTE that of any offloaded file to a few MB, as the nightly step does. `--check` changes nothing and says what would be freed, or why not.
     Otherwise a dry run unless TIERING_APPLY=1. Like --restore it does not take the runner lock: the row's own lock
     keeps the service off it. Exit 0: shortened, or it could be. 1: refused. 2: settings or usage."""
     i = args.index("--shorten")
@@ -7721,7 +7903,7 @@ def shorten_main(args, env=None, deps=None) -> int:
         log.error("settings: %s: %s", type(e).__name__, e)
         return 2
     id, apply = args[i + 1], cfg.apply and "--check" not in args
-    res = Runner(cfg, deps)._shorten(db, id, apply, cfg.short_start_s or SHORT_START_S)
+    res = Runner(cfg, deps)._shorten(db, id, apply, 0.0 if cfg.fully_remote else cfg.short_start_s or SHORT_START_S)
     log.info("shorten %s: %s%s", id, "" if apply or not res.ok else "check: ", res.reason)
     return 0 if res.ok else 1
 

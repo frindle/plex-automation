@@ -64,6 +64,7 @@ services:
       # and how many offloaded movies a night are cut down to it
       TIERING_SHORT_START_S: "${TIERING_SHORT_START_S:-0}"
       TIERING_SHORT_PER_NIGHT: "${TIERING_SHORT_PER_NIGHT:-10}"
+      TIERING_FULLY_REMOTE: "${TIERING_FULLY_REMOTE:-0}"
       # 1: besides the TIERING_ONLY_PATHS list, files of a class whose tests all passed
       TIERING_CLASS_OFFLOAD: "${TIERING_CLASS_OFFLOAD:-0}"
       # Whole-file remote reads per rolling 20 h; background ones (qualify, monthly sample,

@@ -25,6 +25,7 @@ and a rebuild may still try it.
 from __future__ import annotations
 
 import logging
+import os
 import time
 
 from . import state as st
@@ -40,12 +41,16 @@ DEAD_MAX = 8
 # budgets, summed), so the rest is left for offloads, a viewer's live search and swaps. A file
 # takes about 2 grabs (candidates are verified by grab) and 4 searches (a search reads up to 3 pages).
 FILL_SHARE = 0.4
+NIGHT_GRABS = 500  # NZB downloads of the top-ups in any 24 h, all sites together (the owner's number)
 GRABS_PER_FILE = 2
 SEARCHES_PER_FILE = 4
 DEFAULT_DAY = (10, 30)  # the indexer client's default grab and search budgets per indexer
-FILL_RETRY_S = 3 * 86400.0  # a row searched is not searched again for this long, found or not
+FILL_RETRY_S = 30 * 86400.0  # a row searched is not searched again for this long, found or not (`merge`: a copy died, at once)
+GRABBED = "backup_fill_grabs"  # kv: [when the 24 h began, the top-ups' downloads since]
+UNSURE_MAX = 5  # searches in a row with an answer missing end the night's top-up
 PROVE_FILES = 15  # proofs per night, so about 500 rows get one in a month: each one import and about 10 MiB read, no indexer call
 PROVE_RETRY_S = 7 * 86400.0
+PROVE_REMOTE = (500, 3 * 3600.0)  # ... with TIERING_FULLY_REMOTE: what fits in 3 hours (one is 20 MB and, with the providers busy or not, 15 s to 3 min)
 SPOT_LEN = 1 << 20
 
 
@@ -60,9 +65,10 @@ def day_budget(indexers) -> tuple[int, int]:
 
 
 def fill_caps(day) -> tuple[int, int, int]:
-    """(files, grabs, searches) one night's top-up may use, from a day's (grabs, searches)."""
-    grabs, searches = int(day[0] * FILL_SHARE), int(day[1] * FILL_SHARE)
-    return max(1, min(grabs // GRABS_PER_FILE, searches // SEARCHES_PER_FILE)), grabs, searches
+    """(files, grabs, searches) one night's top-up may use, from a day's (grabs, searches). The grabs are counted as they
+    are made: an NZB stored before (a season pack, taken for another episode) costs none."""
+    grabs, searches = min(NIGHT_GRABS, int(day[0] * FILL_SHARE)), int(day[1] * FILL_SHARE)
+    return max(1, searches // SEARCHES_PER_FILE), grabs, searches
 
 
 def _of(rec, row) -> dict:
@@ -174,12 +180,12 @@ def _kinds(title) -> tuple:
 
 def closeness(e, own) -> tuple:
     """How far the entry is from the original, by what is known without a download (smaller is closer;
-    an unknown part counts as the same): the cut, the resolution (the nearest first), the HDR kinds, the
+    an unknown part counts as the same): the cut, a remux when ours is none, the resolution (the nearest first), the HDR kinds, the
     source (Blu-ray, remux, web), the video codec, the size (tenths of the original's; the proof's read
     of the file when there is one, else the NZB's), the first sound track (the proof's codec and
     channels) and the name's language and sound words."""
     from .newznab import edition_of, language_tags, parse_resolution
-    from .qualify import _AUDIO_TAGS, _clean, _nearest_first
+    from .qualify import REMUX, _AUDIO_TAGS, _clean, _nearest_first
     d, p = e.get("diff") or {}, (e.get("proven") or {}).get("facts") or {}
     title = d.get("title") or ""
 
@@ -206,7 +212,7 @@ def closeness(e, own) -> tuple:
     size_d = round(abs(ns / ms - 1) * 10) if ms and ns else 0
     mt, nt = pair("tracks")
     sound = sum(a != b for a, b in zip(mt[0], nt[0])) if mt and nt else 0
-    return (cut, _nearest_first(own["res"])(res) if res else (0, 0), hdr_d, src, codec_d, size_d, sound, lang, -shared)
+    return (cut, bool(REMUX.search(title)) and not REMUX.search(own["name"]), _nearest_first(own["res"])(res) if res else (0, 0), hdr_d, src, codec_d, size_d, sound, lang, -shared)
 
 
 def _ranked(entries, own) -> list[dict]:
@@ -287,6 +293,8 @@ def merge(db, row, seen, gone=(), s=st, was_dead=()) -> str | None:
         dd = [p for p in dd if p not in gone] + list(gone)
         # an entry a proof failed for meanwhile (dead now) is not put back by the check that loaded it earlier
         return out + [v for k, v in seen.items() if k not in dd or k in was_dead], dd
+    if gone:
+        s.kv_del(db, NEXT + str(row["id"]))  # its replacement is searched tonight, not a month after the last search
     return _write(db, row, fn, s)
 
 
@@ -329,32 +337,37 @@ def par2_ruled_out(db, row, read_nzb, now=None, s=st) -> bool:
         return False
 
 
-def prove_some(db, rows, prove, stop=None, s=st, now=None) -> int:
+def prove_some(db, rows, prove, stop=None, s=st, now=None, remote=False, clock=time.monotonic) -> int:
     """Prove up to PROVE_FILES backups of these rows: the first entry that is unproven (or failed
     long ago), rows with no proven backup first, and among those a backup never tried before one
     tried again (else the retries of the first few rows take every night and no later row is
     proven). `prove(row, path)` -> {"ok", "why", "durable", "facts", "spots"}
     (substitute.prove_backup). A proof that could not be answered leaves no verdict, only the time of
     the try (kv TRIED): for PROVE_RETRY_S the row goes after every other one, so a row that can never
-    be answered is tried when a slot is free and does not hold the front. Returns how many were proven."""
+    be answered is tried when a slot is free and does not hold the front. Returns how many were proven.
+    `remote` (TIERING_FULLY_REMOTE): up to PROVE_REMOTE, both backups a file needs, files that can come to three
+    copies first and movies before TV; a proof without the checksums counts as none."""
     now = time.time() if now is None else now
-    todo = []
+    files, seconds = PROVE_REMOTE if remote else (PROVE_FILES, None)
+    t0, todo = clock(), []
     for r in rows:
         row = s.get(db, r["id"])
         if row is None or row["state"] != "offloaded":
             continue
         es = load(db, row, s)
         pend = [e for e in es if not e.get("proven")
-                or (not e["proven"].get("ok") and now - float(e["proven"].get("ts") or 0) >= PROVE_RETRY_S)]
+                or ((not e["proven"].get("ok") or remote and not e["proven"].get("crc")) and now - float(e["proven"].get("ts") or 0) >= PROVE_RETRY_S)]
         if pend:
             new = [e for e in pend if not e.get("proven")]
             tried = float(s.kv_get(db, TRIED + str(row["id"])) or 0)
-            todo.append((tried > 0 and now - tried < PROVE_RETRY_S, any((e.get("proven") or {}).get("ok") for e in es),
-                         not new, tried, str(row["id"]), row, (new or pend)[0]["nzb"]))
+            first = (bool(row.get("twin_nzb_path")) + sum(_tier(e) < 2 for e in es) < 2, row.get("kind") != "movie") \
+                if remote else (any((e.get("proven") or {}).get("ok") for e in es),)
+            todo += [(tried > 0 and now - tried < PROVE_RETRY_S, first, not new, tried, str(row["id"]), row, e["nzb"])
+                     for e in (new or pend)[:2 if remote else 1]]
     todo.sort(key=lambda t: t[:5])
     n = 0
-    for *_, tried, _, row, path in todo[:PROVE_FILES]:
-        if stop is not None and stop():
+    for *_, tried, _, row, path in todo[:files]:
+        if stop is not None and stop() or seconds is not None and clock() - t0 >= seconds:
             break
         try:
             res = prove(row, path)
@@ -370,15 +383,16 @@ def prove_some(db, rows, prove, stop=None, s=st, now=None) -> int:
 
 
 def fill(db, rows, *, search, archive, stop=None, spent=None, now=None, day=DEFAULT_DAY, s=st) -> int:
-    """Top short lists up, a few rows a night: those never searched first, then the one searched longest ago,
-    then the fewest backups, so a row that cannot be filled does not keep its turn ahead of the others.
+    """Top short lists up, a few rows a night: files with fewer than three copies first, of them those never searched
+    (movies before TV), then the one searched longest ago, then the fewest backups, so a row that cannot be filled does not keep its turn ahead of the others.
     `archive(row, raw, title)` -> path; `search(row, exclude_ids, need, over)` ->
     qualify.score_with_packs' result with its "candidates" (`over()` is true once the night's grab allowance is used: the verify it builds must then answer None).
+    Its "twin" is a second upload of the very same file: it becomes the row's twin, read before every backup.
     `spent()` -> (grabs, searches) the indexers' client has counted. Rows with no backup at all are
     left to the nightly's own search. `day`: (grabs, searches) the indexers allow in a day (day_budget).
     Returns how many rows were searched."""
     from .newznab import NewznabError
-    from .qualify import content_key, source_resolution
+    from .qualify import NZB_WAITS, content_key, source_resolution
     max_files, max_grabs, max_searches = fill_caps(day)
     now = time.time() if now is None else now
     spent = spent or (lambda: (0, 0))
@@ -389,23 +403,28 @@ def fill(db, rows, *, search, archive, stop=None, spent=None, now=None, day=DEFA
             continue
         n = len(load(db, row, s))
         nxt = float(s.kv_get(db, NEXT + str(row["id"])) or 0)  # when it is due again; 0: never searched
-        if 1 <= n < MAX_BACKUPS and nxt <= now:
-            todo.append((nxt, n, str(row["id"]), row))
-    todo.sort(key=lambda t: t[:3])
+        if n and nxt <= now and (n < MAX_BACKUPS or row.get("nzb_path") and not row.get("twin_nzb_path")):
+            todo.append((n + bool(row.get("twin_nzb_path")) >= 2, nxt > 0, row.get("kind") != "movie", nxt,
+                         os.path.dirname(row.get("lib_path") or ""), n, str(row["id"]), row))  # a season together: one pack can serve it
+    todo.sort(key=lambda t: t[:7])
     g0, s0 = spent()
-    done = 0
-    for _, _, rid, row in todo:
+    done = unsure = 0
+    since, had = s.kv_get(db, GRABBED) or (0, 0)
+    if now - since >= 86400:
+        since, had = now, 0
+    for *_, rid, row in todo:
         if done >= max_files or (stop is not None and stop()):
             break
         g, q = spent()
-        if done and (g - g0 >= max_grabs or q - s0 >= max_searches):
+        s.kv_set(db, GRABBED, [since, had + g - g0])
+        if had + g - g0 >= max_grabs or done and q - s0 >= max_searches:
             break
         s.kv_set(db, NEXT + rid, now + FILL_RETRY_S)  # before the search, as substitute does
         done += 1
         es = load(db, row, s)
         try:
             exclude = _ids([row["nzb_path"], *(e["nzb"] for e in es), *dead(db, row, s)])
-            sc = search(row, exclude, MAX_BACKUPS - len(es), lambda: spent()[0] - g0 >= max_grabs)
+            sc = search(row, exclude, MAX_BACKUPS - len(es), lambda: had + spent()[0] - g0 >= max_grabs)
         except NewznabError:  # every indexer failed or its budget is spent: tomorrow, not in 3 days
             s.kv_set(db, NEXT + rid, now)  # not deleted: it was tried, so it goes behind the rows never searched
             break
@@ -420,7 +439,14 @@ def fill(db, rows, *, search, archive, stop=None, spent=None, now=None, day=DEFA
         if fresh:
             sync(db, row, add(db, row, fresh, s), s)
             s.log_event(db, rid, "backup_added", {"count": len(fresh), "list": len(es) + len(fresh)})
-        if sc.get("unsure"):  # a provider or indexer did not answer: more rows would not fare better
+        if (t := sc.get("twin")) and s.update_if(db, rid, "offloaded", twin_nzb_path=archive(row, t["nzb"], t["title"]),
+                                                 twin_remote_path=t["remote_path"]):
+            s.log_event(db, rid, "twin_found", {})
+        # one site's budget is spent and the other still finds, or one NZB has to wait a day: the next file is not held up
+        unsure = unsure + 1 if sc.get("unsure") and not fresh and NZB_WAITS not in (sc.get("why") or ()) else 0
+        if sc.get("unsure"):
             s.kv_set(db, NEXT + rid, now)  # as above: one row that is unsure every time must not stop the rest for ever
+        if unsure >= UNSURE_MAX:  # a provider or indexer does not answer: more rows would not fare better
             break
+    s.kv_set(db, GRABBED, [since, had + spent()[0] - g0])
     return done

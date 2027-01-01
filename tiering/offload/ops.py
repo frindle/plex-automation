@@ -45,6 +45,7 @@ log = logging.getLogger("tiering.offload")
 
 MIB = 1024 * 1024
 TAIL_BASE = 32 * MIB
+SMALL_START = 4 * MIB  # a fully remote file keeps its container's header and this much after it, or `small_start`
 CHUNK = 8 * MIB
 CHUNK_SIZE = 4 * MIB  # granularity of the chunk list
 PUNCH_SLACK = 64 * MIB  # most a punched stub may use past its kept head and tail
@@ -209,15 +210,75 @@ def head_share(play_ms, head_min_s: float = 1200.0) -> float:
     return min(0.20, head_min_s * 1000.0 / play_ms)
 
 
-def plan_layout(lib_path, size: int, head_frac: float = 0.20) -> Layout:
+def small_start(size, play_ms) -> int:
+    """What a fully remote file keeps after its header. More for a big picture rate: before the first picture about 22 s
+    of play are read, and the slowest stream measured brings 70 MB in 4.5 s (15.6 MB/s, two films, job 4921)."""
+    return max(SMALL_START, int(size * 22_000 / play_ms) - 70 * 10 ** 6 if play_ms else 0)
+
+
+def small_head(path, play_ms=None) -> int:
+    """The local start of a fully remote file: all before its first picture (header, track facts, an index at the
+    front) and `small_start` after it. ValueError: no picture index, so nothing could be rebuilt either."""
+    from . import stitch
+    lay = stitch.open_layout(path)
+    try:
+        return min(p for _t, p in lay.vcues()) + small_start(os.path.getsize(path), play_ms)
+    finally:
+        lay.f.close()
+
+
+def is_small(manifest_dir, id) -> bool:
+    """Does the file keep only its smallest part (TIERING_FULLY_REMOTE when it was cut down)?"""
+    try:
+        with open(manifest_path(manifest_dir, id)) as f:
+            return bool(json.load(f).get("small"))
+    except (OSError, ValueError, TypeError):
+        return False
+
+
+def same_chunks(reader, remote, manifest_dir, id) -> bool:
+    """Is what is behind `remote` the offloaded file `id`? Six of its chunks from start to end, by our chunk list."""
+    with open(manifest_path(manifest_dir, id)) as f:
+        man = json.load(f)
+    with open(chunks_path(manifest_dir, id), "rb") as f:
+        blob = f.read()
+    n, cs, end = len(blob) // 32, man["chunk_size"], man["size"] - man["tail_len"]
+    if not n or blake3.blake3(blob).hexdigest() != man["chunks_b3"]:
+        return False
+    for k in sorted({(n - 1) * i // 5 for i in range(6)}):
+        off = man["head_len"] + k * cs
+        if blake3.blake3(reader.read_range(remote, off, min(cs, end - off))).digest() != blob[32 * k:32 * k + 32]:
+            return False
+    return True
+
+
+def small_tail(path, size: int) -> int:
+    """The tail of a new offload: from the last picture that can be jumped to, so the index behind it stays local, and
+    never more than today's 32 MiB. Today's while TIERING_FULLY_REMOTE is off, or the index cannot be read."""
+    tail = TAIL_BASE + size % MIB
+    if os.environ.get("TIERING_FULLY_REMOTE", "").strip() != "1":
+        return tail
+    from . import stitch
+    try:
+        lay = stitch.open_layout(path)
+        try:
+            return min(tail, size - max(p for _t, p in lay.vcues()) // MIB * MIB)
+        finally:
+            lay.f.close()
+    except Exception as e:  # noqa: BLE001  # as seam_cut: a parse failure only means today's tail
+        log.info("%s: the tail stays %d bytes (%s)", path, tail, type(e).__name__)
+        return tail
+
+
+def plan_layout(lib_path, size: int, head_frac: float = 0.20, tail: int | None = None) -> Layout:
     """head_len = ceil(size * head_frac) rounded up to 1 MiB;
-    tail_len = 32 MiB + size mod 1 MiB, so the middle is 1 MiB aligned."""
+    tail_len = 32 MiB + size mod 1 MiB (or `tail`, see small_tail), so the middle is 1 MiB aligned."""
     if size <= 0:
         raise LayoutError(f"{lib_path}: empty file")
     head = -(-int(size * head_frac * 1000000) // 1000000)  # ceil, tolerant of float noise
     head = max(1, head)
     head = -(-head // MIB) * MIB
-    tail = TAIL_BASE + size % MIB
+    tail = TAIL_BASE + size % MIB if tail is None else tail
     if head + tail >= size:
         raise LayoutError(
             f"{lib_path}: size {size} too small (head {head} + tail {tail} >= size)"
@@ -1274,7 +1335,7 @@ def prescan_open(id, disk, size, head_frac, stub_root=None):
     (no stub root, a plan that refuses, a tap that does not open): it then reads for itself."""
     try:
         sr, why = _pick_stub_root(disk, stub_root)
-        lay = plan_layout(disk, size, head_frac)
+        lay = plan_layout(disk, size, head_frac, small_tail(disk, size))
         if why:
             return None
         plan, why = _offload_plan(disk, size, lay.head_len, lay.tail_len)
@@ -1381,7 +1442,7 @@ def _offload(db, row, stub_root, manifest_dir, tierfs_mount, apply, open_check,
             return Result(False, state, step, reason)
         lst = os.lstat(lib)
         try:
-            lay = plan_layout(lib, lst.st_size, head_frac)
+            lay = plan_layout(lib, lst.st_size, head_frac, small_tail(lib, lst.st_size))
         except LayoutError as e:
             return Result(False, state, step, str(e))
         for k, v in (("size", lst.st_size), ("mtime_ns", lst.st_mtime_ns)):
@@ -1808,8 +1869,8 @@ def short_mark(play_ms, size, head_len) -> dict:
 
 def shorten(db, id, manifest_dir, *, play_ms, head_min_s, ok, apply=False, open_check=None, head_of=None,
             wait_s=60.0, stop=None) -> Result:
-    """Cut an offloaded row's local head down to `head_min_s` of play and punch what it gives up. The remote is not
-    read: those bytes are hashed from the stub, whose head is checked first. `ok()` says why the row may not be
+    """Cut an offloaded row's local head down to `head_min_s` of play (0: to small_head, a fully remote file) and punch
+    what it gives up. The remote is not read: those bytes are hashed from the stub, whose head is checked first. `ok()` says why the row may not be
     touched right now, or ""; it is asked before the read and again right before the punch. The row stays offloaded and
     playable all along; until the punch everything is taken back (_unshorten), and a promote undoes the rest.
 
@@ -1863,7 +1924,8 @@ def _shorten(db, id, manifest_dir, play_ms, head_min_s, ok, apply, open_check, h
         return no("AVI is not supported")
     if not play_ms or play_ms <= 0:
         return no("play time unknown")
-    k = (head - plan_layout(stub, size, head_share(play_ms, head_min_s)).head_len) // cs  # the chunk grid stays
+    want = plan_layout(stub, size, head_share(play_ms, head_min_s)).head_len if head_min_s else small_head(stub, play_ms)
+    k = (head - want) // cs  # the chunk grid stays
     cut = seam_cut(stub, size, head - k * cs, tail) if k > 0 else None
     if k <= 0 or cut and cut[0] >= lo:
         return no("the head is short already")
@@ -1898,7 +1960,8 @@ def _shorten(db, id, manifest_dir, play_ms, head_min_s, ok, apply, open_check, h
     facts = {"head_len": short, "head_b3": head_b3, "punch_lo": lo2, "dev": s.st_dev, "ino": s.st_ino,
              "seams_b3": seams_b3(stub, size, short, tail, lo2, hi)}
     mfacts = {"head_len": short, "head_b3": head_b3, "chunks_b3": blake3.blake3(new).hexdigest(),
-              "cue_gap": stitch.cue_gap(stub, short), **short_mark(play_ms, size, short)}
+              "cue_gap": stitch.cue_gap(stub, short),
+              **(short_mark(play_ms, size, short) if head_min_s else {"small": True, "short": False})}
     if mfacts["cue_gap"] is None:  # the middle is longer now, so the old gap says nothing; tierfs keeps its default lookahead
         man.pop("cue_gap", None)
         del mfacts["cue_gap"]

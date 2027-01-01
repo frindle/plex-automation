@@ -69,13 +69,14 @@ import os
 import random
 import time
 import uuid
+from contextlib import nullcontext
 from datetime import datetime, timezone
 
 from .newznab import NewznabError, archive_nzb, nzb_segment_ids, read_archived
 from .nntp_stat import NntpUnavailable
 from . import backups, lostlog, ops
-from .qualify import (_SOFT, HASH_FAULT_PAUSES, content_key, present, score_with_packs,
-                      stat_nzb_bytes, stat_status)
+from .qualify import (_SOFT, HASH_FAULT_PAUSES, Fit, _enough_for, _search, content_key, find_twin, identity, present,
+                      release_name_of, score_with_packs, stat_nzb_bytes, stat_status)
 from .substitute import BAD_KEY
 
 log = logging.getLogger(__name__)
@@ -89,6 +90,7 @@ RB_AGAIN_KEY = "readback_again:"  # kv prefix: the offset of a row's chunk that 
 GONE_ASK_MAX = 100  # missing articles of a file asked for once more before it counts as lost
 UNANSWERED_KEY = "check_unanswered:"  # kv prefix: nights in a row a provider answered for others, not for this file
 UNANSWERED_NIGHTS = 3  # after so many the row waits for its next turn like the others
+BACKUP_DAYS = 45  # a backup seen whole since then is not asked for again: every second turn of its row, so every 60 days
 STALE_DAYS = 45  # no complete STAT check this long (the rotation plus slack) raises an alert
 
 
@@ -148,7 +150,8 @@ def run_weekly(db, *, stat_primary, stat_secondary, indexers, report_path: str,
                state=None, reader=None, manifest_dir=None, now: float | None = None,
                alert=None, on_promote=None, budget_s: float | None = None, clock=time.time,
                summary: dict | None = None, lost_hook=None, only=None, on_trouble=None,
-               stop=None, is_test=None, rng=random, archive_dir: str | None = None) -> list[dict]:
+               stop=None, is_test=None, rng=random, archive_dir: str | None = None,
+               importer=None, uses_path=None) -> list[dict]:
     """The nightly check of tonight's share of the rows (see the module text). ``budget_s``: stop
     starting rows once this many seconds have passed (rows are taken oldest check first, so the
     rows of the share not reached go first the next night). ``summary`` (a dict) is filled with
@@ -382,7 +385,13 @@ def run_weekly(db, *, stat_primary, stat_secondary, indexers, report_path: str,
                 exclude = own  # a dead one is excluded only from tonight's search: an upload that came back may be taken again
                 keep, gone, ok_n, unch = [], [], 0, False
                 was_dead = backups.dead(db, row, state)
+                fresh = now - BACKUP_DAYS * 86400 if only is None and not tor and not any(
+                    lr["id"] == rid for lr in lost_rows) else now  # a file that lost a piece needs to know tonight
                 for e in backups.load(db, row, state):
+                    if float(e.get("seen") or 0) > fresh and e.get("hash") and os.path.exists(e["nzb"]):
+                        ok_n += 1
+                        keep.append(e)
+                        continue
                     status, ids2 = check_backup(rid, nzb, own, e["nzb"])
                     if status == "ok":
                         e["seen"] = now
@@ -564,19 +573,43 @@ def run_weekly(db, *, stat_primary, stat_secondary, indexers, report_path: str,
     # short backup lists are topped up last, a few rows a night: the files' own check is done and the
     # lost rows are handed on, so no search can hold either up
     if only is None and not stopped and not (stop is not None and stop()):
+        asked: dict = {}  # upload -> whole or not: a season pack is asked for once, not for each of its episodes
+
         def search_more(row, exclude, need, over):
             def verify(raw: bytes):
                 if over():
                     return None
-                v = stat_nzb_bytes(raw, providers, _archive_dir(row, archive_dir), dead)
-                return True if v == "ok" else (False if v == "missing" else None)
-            return score_with_packs(row, indexers, exclude, stop_at=need, verify=verify)
+                k = content_key(raw)
+                if k not in asked:
+                    v = stat_nzb_bytes(raw, providers, _archive_dir(row, archive_dir), dead)
+                    if v not in ("ok", "missing"):
+                        return None
+                    asked[k] = v == "ok"
+                return asked[k]
+            if over():
+                return {"unsure": True}
+            ident, twin = identity(row), None
+            found = _search(indexers, ident, _enough_for(row, ident))
+            if importer is not None and manifest_dir and row.get("nzb_path") and not row.get("twin_nzb_path"):
+                # first of all the very same file once more: it mends a play piece by piece, without any encoding
+                twin = find_twin(found, release_name_of(row), exclude, row["stub_path"], indexers=indexers, importer=importer,
+                                 reader=reader, verify=verify, uses_path=uses_path,
+                                 same=lambda path: ops.same_chunks(reader, path, manifest_dir, row["id"]))
+            sc = {} if not need or over() else score_with_packs(
+                row, indexers, exclude | (nzb_segment_ids(twin["nzb"]) if twin else frozenset()), stop_at=need,
+                found=found, verify=verify, fit=Fit())  # never worse than ours by its name and size
+            return {**sc, "twin": twin}
 
         try:
-            backups.fill(db, [r["row"] for r in res.values() if not r["moved"]], search=search_more,
-                         archive=lambda row, raw, title: archive_nzb(raw, _archive_dir(row, archive_dir), title),
-                         stop=stop, now=now, s=state, day=backups.day_budget(indexers),
-                         spent=lambda: (getattr(indexers, "grabs", 0), getattr(indexers, "searches", 0)))
+            # every offloaded row, not tonight's thirtieth: the sites' budgets (the last 15 % stays for plays) and the
+            # hours are the limit
+            with getattr(indexers, "background", nullcontext)():
+                backups.fill(db, rows, search=search_more,
+                             archive=lambda row, raw, title: archive_nzb(raw, _archive_dir(row, archive_dir), title),
+                             stop=lambda: (stop is not None and stop()) or (
+                                 budget_s is not None and clock() - t0 >= budget_s),
+                             now=now, s=state, day=backups.day_budget(indexers),
+                             spent=lambda: (getattr(indexers, "grabs", 0), getattr(indexers, "searches", 0)))
         except Exception as e:  # noqa: BLE001  # a top-up never fails the night
             log.warning("backup top-up failed: %s", type(e).__name__)
 

@@ -143,7 +143,7 @@ def test_a_dead_mount_opens_an_item_and_closes_it_when_the_mount_answers(w, tmp_
 
 
 @pytest.mark.parametrize("kind,key", [
-    ("mass_loss", "mass_loss"), ("l_gone_mass", "missing"), ("l_superseded_mass", "missing"), ("redownload_stalled", "lost:a"),
+    ("mass_loss", "mass_loss"), ("first_minutes_mass", "first_minutes"), ("l_gone_mass", "missing"), ("l_superseded_mass", "missing"), ("redownload_stalled", "lost:a"),
     ("lost_no_way_back", "lost:a"), ("lost_recover_blocked", "lost:a"), ("lost_file", "lost:a"), ("l_shuffle", "link:a"),
     ("arr_detached_stuck", "link:a"), ("local_file_damaged", "damaged:a"), ("weekly_failed", "weekly"),
     ("provider_silent", "provider")])

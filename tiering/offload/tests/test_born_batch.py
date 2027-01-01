@@ -423,11 +423,25 @@ def test_a_tagged_movie_that_waits_is_asked_again_and_is_no_failure(world):
     assert r.searched == [1] and world.st()["r0-m1"]["status"] == "no_remux"
 
 
-def test_keep_caps_an_untagged_movie_at_5_gb_more(world):
-    r = Radarr([{**movie(1, 10 * GB), "tags": []}], {1: [rel("a", size=16 * GB), rel("b", 1, size=15 * GB)]})
+def _remux(key, gb):
+    return rel(key, 9, size=gb * GB, title=MARK + ".2160p.Remux.TrueHD.7.1.Atmos")
+
+
+def _web(key, gb, more=""):
+    return rel(key, 9 if gb > 50 else 1, size=gb * GB, name="WEBDL-2160p", title=MARK + f".2160p.WEB-DL.TrueHD.7.1.Atmos{more}-{key}")
+
+
+@pytest.mark.parametrize("rels, first", [
+    ([_remux("a", 16), _web("b", 90)], "b"),  # bigger is fine, a remux only when nothing else will do
+    ([_remux("a", 16)], "a"),
+    ([_web("c", 60), _web("d", 17), _web("b", 11)], "b"),  # the closest to ours
+    ([_web("c", 60, ".DV.HDR10"), _web("d", 30, ".DV.HDR10")], "d"),  # all gain something: the smallest
+])
+def test_keep_takes_the_closest_then_the_smallest_upgrade_then_a_remux(world, rels, first):
+    r = Radarr([{**movie(1, 10 * GB), "tags": []}], {1: rels}, mi=ATMOS)
     world.row(1)
     assert world.go(r, "--apply", "--keep") == 0
-    assert world.fetched == ["http://x/%s/b" % MARK]
+    assert world.fetched[0] == "http://x/%s/%s" % (MARK, first)
 
 
 def test_without_tag_or_keep_nothing_runs(world):

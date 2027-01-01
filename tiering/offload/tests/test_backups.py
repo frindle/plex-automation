@@ -1,6 +1,7 @@
 """The ranked list of backups per offloaded file (offload.backups): kept in the state db, read by the
 substitute before any search, STATed by the nightly check, topped up a few rows a night inside the
 indexer budgets, and swapped in the same night when a piece is on no copy and a backup is proven."""
+import contextlib
 import dataclasses
 import os
 import sys
@@ -17,7 +18,7 @@ from fakes_intake import make_nzb  # noqa: E402
 from test_substitute_swap import OLD  # noqa: E402
 from test_weekly import DAY15, Env  # noqa: E402
 from tiering.offload import backups as wbk  # noqa: E402  (the weekly tests' copy of the package)
-from tiering.offload import newznab as nz  # noqa: E402
+from tiering.offload import newznab as nz, weekly  # noqa: E402
 
 
 # ---- the list in the state database, and the substitute reading it
@@ -197,13 +198,16 @@ def _set(e, rid, backups, tmp_path):
     return es
 
 
-def test_nightly_replaces_a_dead_first_entry_by_the_second_and_asks_no_indexer(tmp_path):
+def test_nightly_replaces_a_dead_first_entry_by_the_second_and_asks_no_indexer(tmp_path, monkeypatch):
     e = Env(tmp_path, ["Alpha"])
     try:
         rid = f"{0:016x}"
         es = _set(e, rid, [["gone-Alpha@t"], ["alt-Alpha@t"]], tmp_path)
-        e.state.kv[wbk.NEXT + rid] = DAY15 + 10 ** 6  # no top-up tonight: only the check itself
+        e.state.kv[wbk.NEXT + rid] = DAY15 + 10 ** 6  # searched lately
+        filled = []
+        monkeypatch.setattr(wbk, "fill", lambda db, rows, **k: filled.append([r["id"] for r in rows]))  # only the check itself
         assert e.run() == []
+        assert filled == [[rid]] and wbk.NEXT + rid not in e.state.kv  # the dead one's replacement is due tonight
         assert e.state.rows[rid]["nzb_path2"] == es[1]["nzb"]
         rec = e.state.kv[f"backups:{rid}"]
         assert [x["nzb"] for x in rec["list"]] == [es[1]["nzb"]] and rec["dead"] == [es[0]["nzb"]]
@@ -249,6 +253,175 @@ def test_a_spent_budget_leaves_the_list_alone_and_the_check_finishes(tmp_path, k
         assert "Files OK: 2." in e.text()
     finally:
         e.close()
+
+
+@pytest.mark.parametrize("case", ["seen lately", "long ago", "page open", "own upload hurt"])
+def test_a_backup_is_asked_for_every_second_turn_unless_its_file_needs_it_now(tmp_path, monkeypatch, case):
+    e = Env(tmp_path, ["Alpha"])
+    try:
+        rid = f"{0:016x}"
+        monkeypatch.setattr(wbk, "fill", lambda db, rows, **k: None)
+        es = _set(e, rid, [["gone-Alpha@t"], ["alt-Alpha@t"]], tmp_path)
+        for x in es:
+            x.update(seen=DAY15 - (31 if case != "long ago" else 60) * 86400, hash="h" + x["nzb"])
+        if case == "own upload hurt":
+            own = set(nz.nzb_segment_ids(nz.read_archived(e.state.rows[rid]["nzb_path"])))
+            e.prim.ids -= own
+            e.sec.ids -= own
+        e.run(**({"only": {rid}} if case == "page open" else {}))
+        left = [x["nzb"] for x in e.state.kv[f"backups:{rid}"]["list"]]
+        assert left == [x["nzb"] for x in es][0 if case == "seen lately" else 1:]
+    finally:
+        e.close()
+
+
+def _offloaded(w, bk, *specs):
+    rows = []
+    for id, kind, n, kw in specs:
+        w.st.upsert(w.db, {"id": id, "lib_path": w.lib + id, "stub_path": w.row["stub_path"] + id, "state": "offloaded",
+                           "size": 1000, "nzb_path": "own.nzb", "title": "Movie", "kind": kind, **kw})
+        rows.append(w.st.get(w.db, id))
+        bk.save(w.db, rows[-1], [bk.new_entry(f"{id}{k}.nzb", b"%d" % k) for k in range(n)])
+    return rows
+
+
+def test_the_top_up_takes_files_below_three_copies_first_movies_before_tv_and_a_season_together(tmp_path, monkeypatch):
+    w = TS.world(tmp_path, monkeypatch)
+    from offload import backups as bk
+    rows = _offloaded(w, bk, ("a", "episode", 1, {"lib_path": "/tv/S2/a"}), ("b", "episode", 1, {"lib_path": "/tv/S1/b"}),
+                      ("c", "episode", 1, {"lib_path": "/tv/S2/c"}), ("full", "movie", 2, {}), ("m1", "movie", 1, {}),
+                      ("twin", "movie", 1, {"twin_nzb_path": "t"}), ("tried", "movie", 1, {}))
+    w.st.kv_set(w.db, bk.NEXT + "tried", 5.0)
+    seen = []
+    kw = dict(archive=None, now=1000.0, day=(100, 1000))
+    bk.fill(w.db, rows, search=lambda row, *a: seen.append(row["id"]) or {}, **kw)
+    assert seen == ["m1", "b", "a", "c", "tried", "twin", "full"]
+    seen.clear()  # no answer for some rows in a row: the night ends; for one, the next gets its turn
+    kw["now"] += bk.FILL_RETRY_S
+    bk.fill(w.db, rows, search=lambda row, *a: seen.append(row["id"]) or {"unsure": len(seen) != 2}, **kw)
+    assert len(seen) == 2 + bk.UNSURE_MAX
+    seen.clear()  # one site's budget is spent, the other still finds something for every row: nothing stops
+    kw["now"] += bk.FILL_RETRY_S
+    bk.fill(w.db, rows, search=lambda row, *a: seen.append(row["id"]) or {"unsure": True, "candidates": [
+        {"nzb": make_nzb([row["id"] + "@t"]), "title": "x", "resolution": 1080}]}, **{**kw, "archive": lambda r, n, t: r["id"]})
+    assert len(seen) == 7
+    seen.clear()  # an NZB that has to wait a day says nothing about the next file
+    kw["now"] += bk.FILL_RETRY_S
+    from offload.qualify import NZB_WAITS
+    bk.fill(w.db, rows, search=lambda row, *a: seen.append(row["id"]) or {"unsure": True, "why": {NZB_WAITS: 1}}, **kw)
+    assert len(seen) == 7
+
+
+def test_an_nzb_that_has_to_wait_a_day_is_named_so_and_the_other_listings_are_still_tried(tmp_path, monkeypatch):
+    from tiering.offload import qualify as q
+    e = Env(tmp_path, ["Alpha"], alts=[])
+    try:
+        row, real = e.state.rows[f"{0:016x}"], e.indexers.fetch_nzb_ids
+        e.nz.releases.update({k: {"title": f"Alpha.2020.1080p.WEB-DL-{k}", "nzb": make_nzb([f"{k}@t"])} for k in ("A1", "B2")})
+
+        def fetch(rel):
+            if rel.title.endswith("A1"):
+                raise nz.NzbWait("x")
+            return real(rel)
+        monkeypatch.setattr(e.indexers, "fetch_nzb_ids", fetch)
+        sc = q.score_restore(row, e.indexers, frozenset({"own"}), verify=lambda raw: True)
+        assert sc["why"] == {q.NZB_WAITS: 1} and sc["count"] == 1 and sc["unsure"]
+    finally:
+        e.close()
+
+
+def test_the_top_ups_of_a_day_download_500_nzbs_at_most(tmp_path, monkeypatch):
+    w = TS.world(tmp_path, monkeypatch)
+    from offload import backups as bk
+    rows = _offloaded(w, bk, *((k, "movie", 1, {}) for k in "abcd"))
+    got, seen = [0], []
+
+    def search(row, ids, need, over):
+        seen.append(row["id"])
+        while not over() and got[0] % 200 != 199:  # 200 a file
+            got[0] += 1
+        got[0] += not over()
+        return {}
+    kw = dict(search=search, archive=None, day=(6000, 7300), spent=lambda: (got[0], 0))
+    bk.fill(w.db, rows, now=1e6, **kw)
+    assert seen == ["a", "b", "c"] and got[0] == bk.NIGHT_GRABS
+    bk.fill(w.db, rows, now=1e6 + 3600, **kw)  # a second run the same night
+    assert len(seen) == 3
+    bk.fill(w.db, rows, now=1e6 + 86400, **kw)
+    assert seen[3:] == ["d"]
+
+
+def test_the_very_same_file_is_looked_for_first_and_becomes_the_twin(tmp_path, monkeypatch):
+    e = Env(tmp_path, ["Alpha"])
+    try:
+        rid = f"{0:016x}"
+        _set(e, rid, [[f"b{k}-Alpha@t"] for k in range(3)], tmp_path)  # a full list
+        for srv in (e.prim, e.sec):
+            srv.ids |= {f"b{k}-Alpha@t" for k in range(3)}
+        e.state.rows[rid]["stub_path"] = "/stub"
+        asked = []
+
+        def find_twin(found, name, own, stub, **kw):
+            asked.append((name, stub, kw["verify"](make_nzb(["alt-Alpha@t"])), kw["same"]("/twin")))
+            return {"title": name, "nzb": make_nzb(["alt-Alpha@t"]), "remote_path": "/twin"}
+        monkeypatch.setattr(weekly, "find_twin", find_twin)
+        monkeypatch.setattr(weekly.ops, "same_chunks", lambda reader, path, man, id: (path, man, id))
+        monkeypatch.setattr(weekly, "score_with_packs", lambda *a, **k: pytest.fail("three backups are enough"))
+        e.run(importer=object(), manifest_dir="/man")
+        assert asked == [("Alpha.2020.1080p.BluRay-GRP", "/stub", True, ("/twin", "/man", rid))]
+        row = e.state.rows[rid]
+        assert row["twin_remote_path"] == "/twin" and os.path.exists(row["twin_nzb_path"])
+        e.run(importer=object(), manifest_dir="/man", now=DAY15 + 31 * 86400)
+        assert len(asked) == 1  # it has one
+    finally:
+        e.close()
+
+
+def test_the_top_up_takes_nothing_worse_than_the_file(tmp_path, monkeypatch):
+    e, fits = Env(tmp_path, ["Alpha"]), []
+    try:
+        _set(e, f"{0:016x}", [["b-Alpha@t"]], tmp_path)
+        for srv in (e.prim, e.sec):
+            srv.ids |= {"b-Alpha@t"}
+        monkeypatch.setattr(weekly, "score_with_packs", lambda *a, fit=None, **k: fits.append(fit) or {})
+        e.run()
+        assert len(fits) == 1 and not fits[0].donor and fits[0].same_res
+    finally:
+        e.close()
+
+
+def test_the_top_up_leaves_the_last_of_each_sites_budget_to_plays(tmp_path, monkeypatch):
+    e, on = Env(tmp_path, ["Alpha"]), []
+    try:
+        @contextlib.contextmanager
+        def background():
+            on.append("in")
+            yield set()
+            on.append("out")
+        monkeypatch.setattr(e.indexers, "background", background, raising=False)
+        monkeypatch.setattr(wbk, "fill", lambda db, rows, **k: on.append("fill"))
+        e.run()
+        assert on == ["in", "fill", "out"]
+    finally:
+        e.close()
+
+
+def test_proofs_for_fully_remote_files(tmp_path, monkeypatch):
+    """both backups of a file in one night, those that can reach three copies first, movies before TV, for three hours"""
+    w = TS.world(tmp_path, monkeypatch)
+    from offload import backups as bk
+    rows = _offloaded(w, bk, ("e2", "episode", 2, {}), ("m1", "movie", 1, {}), ("m2", "movie", 2, {}))
+    seen, t = [], [0.0]
+
+    def prove(row, path):
+        seen.append(path)
+        t[0] += 3600.0
+        return {"ok": True}  # without checksums: asked again later
+    assert bk.prove_some(w.db, rows, prove, now=1000.0, remote=True, clock=lambda: t[0]) == 3
+    assert seen == ["m20.nzb", "m21.nzb", "e20.nzb"]
+    later = 1000.0 + bk.PROVE_RETRY_S
+    for n in (4, 1, 0):  # of a file with a backup never tried, that one first
+        assert bk.prove_some(w.db, rows, lambda row, p: {"ok": True, "crc": True}, now=later, remote=True) == n
 
 
 def test_a_stop_ends_the_check_before_any_top_up(tmp_path):
@@ -356,6 +529,25 @@ def test_a_loss_with_a_proven_backup_swaps_the_same_night_and_keeps_the_old_stub
     assert TR.owner_id(w) != OLD and h.calls == [OLD] and h.rd == []
     assert os.path.exists(w.row["stub_path"])  # the old release's stub: an undo and an open player still work
     assert OLD not in h.run.flagged and OLD not in h.run.night_swaps
+
+
+def test_a_fully_remote_file_does_not_wait_for_a_repair_and_its_new_copy_has_a_normal_head_and_keeps_the_others(tmp_path, monkeypatch):
+    import json
+    w, h, lost = _night(tmp_path, monkeypatch, ruled_out=False)
+    from offload import backups as bk, ops as oops
+    man = oops.manifest_path(w.deps.manifest_dir, OLD)
+    was = json.load(open(man)) if os.path.exists(man) else {}
+    with open(man, "w") as f:
+        json.dump({**was, "small": True}, f)
+    bk.add(w.db, w.row, [{**bk.new_entry("good.nzb", b"g"), "proven": {"ok": True, "crc": True}},
+                         {**bk.new_entry("bad.nzb", b"b"), "proven": {"ok": False}}])
+    monkeypatch.setattr(oops, "small_start", lambda size, ms: oops.MIB)
+    assert h.run._night_swaps(w.db, lost, {}) == []
+    h.run.join()
+    new = w.st.get(w.db, TR.owner_id(w))
+    assert new["id"] != OLD and new["head_len"] > oops.MIB  # the night cuts it down later, after its own three-copy gate
+    assert not oops.is_small(w.deps.manifest_dir, new["id"])
+    assert [(e["nzb"], e["proven"]) for e in bk.load(w.db, new)] == [("good.nzb", None)]
 
 
 def test_a_loss_without_a_proven_backup_goes_the_old_way(tmp_path, monkeypatch):
