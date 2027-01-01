@@ -42,7 +42,7 @@ from typing import Callable
 
 from . import alerting, backups, bgreads, classgate, escalate, fmtwatch, hotset, needs, newznab, ops, paths, plex_watch, plexdone, stitch, subkeep, torrent, windows
 from . import nntp_stat, pacing, pagestart
-from .redownload import ASKED_TTL, held, still_asked
+from .redownload import ASKED_TTL, held, still_asked, waiting
 
 log = logging.getLogger("tiering.runner")
 
@@ -138,6 +138,7 @@ HISTORY_EDGE = 120.0  # plays this close to the window edge are not counted as e
 CHECK_EVERY_H = 24.0  # the integrity check runs nightly: when the last start is this old (TIERING_CHECK_EVERY_H)
 CHECK_MAX_H = 4.0  # ... and stops starting rows after this long, to go on the next night (TIERING_CHECK_MAX_H)
 CUE_GAP_BATCH = 200  # manifests given a cue_gap per pass
+ENDS_NIGHT = 10 * 10 ** 9  # most to download in a night for cue-aligned ends (substitute.add_seams)
 CUE_GAP_SECS = 2.0  # and none is begun after this long: each reads a file's index, and the pass waits for it
 REDOWNLOAD_MAX = 3  # lost rows acted on per night (TIERING_REDOWNLOAD_MAX_PER_NIGHT)
 WEEKLY_RETRY = 3600.0  # after a failed weekly check, wait this long before trying again
@@ -1314,9 +1315,9 @@ def load_deps(cfg: Config, short_lived: bool = False) -> Deps:
     def stat_both(path):
         return importlib.import_module(f"{__package__}.wiring").clients().stat_primary.whole_on_each(path)
 
-    def seams(db, id):
+    def seams(db, id, room):
         from . import substitute
-        return substitute.add_seams(db, id, reader, cfg.manifests)
+        return substitute.add_seams(db, id, reader, cfg.manifests, room)
 
     def stat_ids(ids):
         qmod, provs = _providers()
@@ -1560,6 +1561,7 @@ class Runner:
         self.flagged: set = set()  # ids a weekly_flag event asked to promote
         self.replacing: set = set()  # ids a background replace is working on
         self.short_running = False  # the night's short starts are being made
+        self.ends_next = 0.0  # no cue-aligned ends are fetched before this: there was no room for them
         self.first_mass: set = set()  # files that lacked a first minute in a night with too many of them (_first_minutes)
         self.night_swaps: set = set()  # ids a check swaps for a backup (running or waiting for a viewer): no promote meanwhile
         # id -> {lr, info, why, until, next, pause, busy}: a page-open swap that waits for the viewer to leave (kv page_wait:<id>)
@@ -1819,6 +1821,7 @@ class Runner:
                 night["tried"] = [str(x) for x in d["tried"]]
             if isinstance(d.get("short"), dict):
                 night["short"] = {str(k): v is True for k, v in d["short"].items()}
+            night["ends"] = int(d.get("ends") or 0)
             if isinstance(d.get("worn"), list):
                 night["worn"] = [str(x) for x in d["worn"]]
             if isinstance(d.get("prelink"), dict):
@@ -2565,8 +2568,8 @@ class Runner:
                     rd, db = self._redl, self._open()
                     if rd is not None and (ok or not self._replace_due(db, id)):  # due: it was only put off
                         rd.restore_result(db, id, ok, "" if ok else "no backup could be swapped in", now=self.clock())
-                    elif rd is not None and (self._kv_get(db, f"substitute_defer:{id}") or {}).get("reason") == READS_SPENT:
-                        rd._pend_set(db, id, needs=int(row.get("size") or 0))  # the day is full: as one the arr would fetch
+                    elif rd is not None and (no := self._kv_get(db, f"substitute_defer:{id}") or {}).get("reason") == READS_SPENT:
+                        rd.no_room_for_swap(db, id, int(no.get("bytes") or row.get("size") or 0))
                 except Exception as e:  # noqa: BLE001
                     log.error("restore result of %s not noted: %s", id, type(e).__name__)
         try:
@@ -6206,7 +6209,7 @@ class Runner:
                 self.demote_cv.notify_all()  # a waiting worker sees the new queue now
             self._spawn_demote_worker()
             if not block:
-                self._spawn_short(rows)
+                self._spawn_short(db, rows)
 
         self.counts = {"promotes_planned": len(pjobs), "promotes_running": len(self.promote_running),
                        "demotes_planned": len(todo), "demote_blocked": block,
@@ -6310,14 +6313,35 @@ class Runner:
             return 0
         return int(row["head_len"] - row["size"] * ops.head_share(ms, self.cfg.short_start_s))
 
-    def _spawn_short(self, rows):
+    def _ends_room(self, db, n) -> bool:
+        """Book one file's cue-aligned ends: at most ENDS_NIGHT a night, in the day's limit for new copies, behind the lost
+        files that wait for room there. No room: none is asked for an hour."""
+        from . import substitute as sub
+        now = self.clock()
+        night = self._tonight(now)
+        if night.get("ends", 0) + n > ENDS_NIGHT or not sub.copy_room(
+                db, n, sub.day_bytes(os.environ) - waiting(db), now, True):
+            self.ends_next = now + 3600
+            return False
+        with self.mu:
+            night["ends"] = night.get("ends", 0) + n
+            self._save_night()
+        return True
+
+    def _spawn_short(self, db, rows):
         """The night's small work on offloaded rows: first the cue-aligned ends of those that came in without them, movies
-        before TV (a few MB each; a row is asked once a night), then the short starts, or with TIERING_FULLY_REMOTE every
-        file that may give its local start up, movies before TV."""
-        done = self._tonight(self.clock()).get("short") or {}
+        before TV (a few MB each, `_ends_room`; a row is asked once a night), then the short starts, or with
+        TIERING_FULLY_REMOTE every file that may give its local start up, movies before TV. That needs the ends too."""
+        now = self.clock()
+        night = self._tonight(now)
+        done = night.get("short") or {}
         todo = [] if self.deps.seams is None else sorted(
             (r for r in rows if r["id"] not in done and r["state"] == "offloaded" and r.get("punch_lo") is None),
             key=lambda r: r.get("kind") != "movie")
+        # the swap queue leaves this free
+        self._kv_set(db, "ends_wait", [now, max(0, ENDS_NIGHT - night.get("ends", 0)) if todo else 0])
+        if now < self.ends_next:
+            todo = []
         if self.cfg.fully_remote or self.cfg.short_start_s and sum(done.values()) < self.cfg.short_per_night:
             todo += sorted((r for r in rows if r["id"] not in done and self._short_gain(r) > ops.CHUNK_SIZE),
                            key=lambda r: (r.get("kind") != "movie", -self._short_gain(r)))
@@ -6340,6 +6364,8 @@ class Runner:
                 id = r["id"]
                 if remote and r.get("punch_lo") is not None and len(shortstart.others(db, r)) < shortstart.COPIES - 1:
                     continue  # not asked about tonight's articles, and not marked: its proof may come later tonight
+                if r.get("punch_lo") is None and self.clock() < self.ends_next:
+                    continue
                 self._yield_to_watched()
                 now = self.clock()
                 why = "the service stops" if self.stop.is_set() else self._demote_block(now, key=self._demote_key(r["stub_path"]))
@@ -6356,11 +6382,14 @@ class Runner:
                     self._save_night()
                     self.demote_running.add(id)  # a want meanwhile starts no promote; it is asked again below
                 try:
-                    res = self.deps.seams(db, id) if ends else self._shorten(
+                    res = self.deps.seams(db, id, lambda n: self._ends_room(db, n)) if ends else self._shorten(
                         db, id, True, 0.0 if remote else self.cfg.short_start_s)
                 finally:
                     with self.mu:
                         self.demote_running.discard(id)
+                        if ends and self.clock() < self.ends_next:
+                            done.pop(id, None)  # asked again when there is room
+                            self._save_night()
                 log.info("%s %s: %s", "cue-aligned ends" if ends else "shorten", id, res.reason)
                 if res.ok and not ends:
                     with self.mu:

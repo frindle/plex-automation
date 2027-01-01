@@ -135,6 +135,14 @@ def w(tmp_path, monkeypatch):
     return W(tmp_path, monkeypatch)
 
 
+@pytest.mark.parametrize("age, swaps", [(3600, 2), (86401, 3)])
+def test_the_cue_aligned_ends_of_files_on_disk_go_before_a_better_copy(w, age, swaps):
+    """What the runner last said the night still needs; not for good when it says nothing any more."""
+    w.st.kv_set(w.db, "ends_wait", [w.t[0] - age, 10 * GB + 1])
+    w.drain(w.queue())
+    assert len(w.live.runs) == swaps and w.booked() == swaps * 30 * GB
+
+
 def test_a_lost_film_that_waits_for_room_goes_before_a_better_copy(w):
     """30 GB a swap, 100 GB a day, 60 GB wanted by a lost film: one swap, not three. One the arr cannot have holds nothing."""
     w.st.kv_set(w.db, "lost_pending", {"x": {"needs": 50 * GB}, "big": {"too_big": 200 * GB}})

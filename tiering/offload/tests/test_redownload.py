@@ -725,6 +725,18 @@ def test_a_backup_is_swapped_in_also_on_a_day_with_no_room(radarr):
     assert started == ["a"] and radarr.deleted == []
 
 
+def test_a_release_that_is_gone_again_keeps_no_room(radarr, monkeypatch):
+    from tiering.offload import state as st
+    day, w = _day(radarr)
+    monkeypatch.setattr(st, "kv_get", lambda db, k, d=None: w.kv.get(k, d))
+    day.rows = [90]
+    w.process(LOST_A)
+    assert rd.waiting(None) == 40
+    day.rows, radarr.releases = [], []
+    w.process([], now=NOW + 3601)
+    assert rd.waiting(None) == 0 and not rd.held(w.rd.pending(None)["a"])
+
+
 @pytest.mark.parametrize("ago", [3500, 3700])
 def test_a_file_opened_within_the_hour_is_not_held_up_by_the_days_limit(radarr, ago):
     day, w = _day(radarr, cap=50)

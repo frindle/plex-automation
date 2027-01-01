@@ -594,6 +594,10 @@ class Redownload:
         return self._defer(db, id, now, DAY if ent.get("too_big") else 3600.0,
                            f"no room for {n / 1e9:.1f} GB in the day's limit for new copies")
 
+    def no_room_for_swap(self, db, id, n) -> None:
+        """The swap of a lost row to its backup, `n` bytes, found no room: it waits as one the arr would fetch for."""
+        self._no_room(db, id, {}, n, self.clock())
+
     def _tracked(self, db) -> dict:
         return dict(self.kv_get(db, "redownloads", {}) or {})
 
@@ -1022,6 +1026,7 @@ class Redownload:
         except ArrError as e:
             return self._arr_failed(db, id, f"arr release lookup: {e}", now)
         if found < 1:
+            self._pend_set(db, id, needs=None, too_big=None)  # nothing to keep room for
             self._once(db, "lost_no_way_back", id,
                        reason="no restore path and no acceptable replacement release; nothing deleted")
             return self._wait_not_delete(db, id, now,

@@ -791,8 +791,17 @@ def old(tmp_path, monkeypatch):
     w.new = _new(w)
     assert w.new["punch_lo"] is None
     w.reader.reads.clear()
-    w.add = lambda: substitute.add_seams(w.db, w.new["id"], w.reader, str(tmp_path / "man"))
+    w.add = lambda room=None: substitute.add_seams(w.db, w.new["id"], w.reader, str(tmp_path / "man"), room)
     return w
+
+
+def test_its_ends_are_booked_before_they_are_fetched(old):
+    asked = []
+    assert not old.add(lambda n: asked.append(n)).ok and _new(old)["punch_lo"] is None
+    assert not [x for x in old.reader.reads if x[0] == REMOTE]
+    assert old.add(lambda n: asked.append(n) or True).ok
+    row = _new(old)
+    assert asked == [row["size"] - row["head_len"] - row["tail_len"] - (row["punch_hi"] - row["punch_lo"])] * 2
 
 
 def test_a_row_without_them_gets_them_without_its_middle(old):
@@ -849,4 +858,4 @@ def test_the_service_passes_its_reader_and_manifests(tmp_path, monkeypatch):
     monkeypatch.setattr(altmount, "WebDavReader", lambda: "reader")
     monkeypatch.setattr(substitute, "add_seams", lambda *a: a)
     deps = runner.load_deps(runner.Config(db=str(tmp_path / "t.db"), manifests="man", gate_path_map=[("/a", "/b")]))
-    assert deps.seams("db", "i") == ("db", "i", "reader", "man")
+    assert deps.seams("db", "i", "room") == ("db", "i", "reader", "man", "room")
