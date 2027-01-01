@@ -435,6 +435,7 @@ def test_a_taken_row_queued_again_is_not_taken_twice(tmp_path, monkeypatch):
 def test_a_promote_holds_its_own_disk_and_a_viewers_holds_every_disk(tmp_path, monkeypatch, case):
     r = Rig(tmp_path, monkeypatch, ["a", "a", "b"], demote_concurrency=2, qualify_full_read=case == "full read")
     r.w.state.rows["m0"]["state"] = "promoting"
+    r.w.delay = 1.0  # still running when the demotes are planned: a viewer's finished one holds its own disk only
     if case == "viewer":
         r.w.runner.watched["m0"] = r.w.clock()
     r.w.run()
