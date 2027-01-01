@@ -4788,3 +4788,9 @@ def test_a_live_rebuilds_sound_encodes_run_at_a_higher_priority_only_while_its_p
     st.plan(A(5), {}, "")
     st.plan(A(None), {}, "")
     assert seen == [st.LIVE_AUDIO_NICE, 19] and st.audio_nice() == 19
+
+
+def test_a_live_rebuilds_sound_is_made_in_blocks_at_any_width():
+    live, whole = type("A", (), {"at": 5})(), type("A", (), {"at": None})()
+    assert st.sound_by_blocks(live, ()) and st.sound_by_blocks(live, st.LIVE_RAMP_S)
+    assert st.sound_by_blocks(whole, st.LIVE_RAMP_S) and not st.sound_by_blocks(whole, ())

@@ -6181,6 +6181,12 @@ def ramp_start(ivs, at):
     return next((n for n, iv in enumerate(ivs) if at is not None and iv["end_pos"] > at), 0)
 
 
+def sound_by_blocks(a, ramp) -> bool:
+    """a live rebuild's sound is made block by block with short first blocks, at any width and whether or not the viewer
+    has reached the stretch yet (a page open starts the plan first: 42 s of whole-gap sound made a viewer wait, 5695g-88f1)"""
+    return bool(ramp) or getattr(a, "at", None) is not None
+
+
 def live_ramp(a, vt):
     # a viewer waiting inside the stretch gets the short first piece at any width
     return LIVE_RAMP_S if getattr(a, "at", None) is not None and (
@@ -8083,7 +8089,7 @@ def _plan(a, rep, work, beside, due):
     # a short gap with a viewer waiting on a ramp: its plain sound and text are made as blocks too, as a long gap's are
     # (copies, frames, HE-AAC, MP3 and text of another format stay whole: bit depth, edges and reservoir differ between blocks;
     # TrueHD goes to blocks as a long gap's does, but a gap of under three probes is encoded whole)
-    fast = bool(ramp) and not long_gap and strat[vtn]["strategy"] != "copy" and sum(x["type"] == 1 for x in otr) == 1
+    fast = sound_by_blocks(a, ramp) and not long_gap and strat[vtn]["strategy"] != "copy" and sum(x["type"] == 1 for x in otr) == 1
     est_bps = 0  # bytes per second the 1 s trials of the block tracks made
     for t in otr:
         n, s = t["number"], strat[t["number"]]
@@ -8370,7 +8376,7 @@ def _plan(a, rep, work, beside, due):
     if blocks:
         cd = [secs(ivs[ch["i1"] - 1]["end_t"] - ivs[ch["i0"]]["t"]) for ch in chunks]
         aux_blocks = [(chunks[c0]["i0"], chunks[c1 - 1]["i1"], c0, c1)
-                      for c0, c1 in aux_ranges(chunks, cd, ramp_start(ivs, getattr(a, "ramp_at", None)) if ramp else None)]
+                      for c0, c1 in aux_ranges(chunks, cd, ramp_start(ivs, getattr(a, "ramp_at", None)) if sound_by_blocks(a, ramp) else None)]
         aux_of = [b for b, x in enumerate(aux_blocks) for _c in range(x[2], x[3])]
     lap("rest")
     rep["video_target"]["chunks"] = len(chunks)
