@@ -542,6 +542,7 @@ def test_the_twins_and_the_top_ups_share_one_day_limit(tmp_path):
     assert st.kv_get(db, wbk.GRABBED) == [1000.0, 500]
     st.kv_set(db, wbk.GRABBED, [1000.0, 0])
     assert wbk.grabs_left(db, now=1000.0 + 86400) == 500
+    st.kv_set(db, wbk.GRABBED, [1000.0, 0])  # that question began a new day; back to the one that runs
     st.upsert(db, {"id": "a", "state": "offloaded", "sha256": "s", "nzb_path": "n"})
     st.kv_set(db, wbk.BY_TWINS + "a", "s")
     got = [0]
