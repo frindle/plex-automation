@@ -20,6 +20,7 @@ import re
 import tempfile
 import time
 
+from . import nntp_stat
 from . import state as st
 
 log = logging.getLogger(__name__)
@@ -145,7 +146,8 @@ class Live:
         born.log.addHandler(h)  # born.py:94 gives the reason only in its log (at INFO)
         born.log.setLevel(logging.INFO)
         try:
-            rc = born.main(args + ["--dry-run"], deps=self.deps(i, row=None), radarrs=self.radarrs)
+            with nntp_stat.later():  # a check serves a swap later: offloads meet the providers first
+                rc = born.main(args + ["--dry-run"], deps=self.deps(i, row=None), radarrs=self.radarrs)
         finally:
             born.log.removeHandler(h)
             born.log.setLevel(old)

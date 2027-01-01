@@ -40,6 +40,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Callable
 
 from . import alerting, backups, bgreads, classgate, escalate, fmtwatch, hotset, needs, newznab, ops, paths, plex_watch, plexdone, stitch, subkeep, torrent, windows
+from . import nntp_stat
 
 log = logging.getLogger("tiering.runner")
 
@@ -2147,7 +2148,7 @@ class Runner:
                 kw["on_trouble"] = self._check_trouble
             if _accepts(fn, "stop"):
                 kw["stop"] = self.stop.is_set
-            with self.check_mu:
+            with self.check_mu, nntp_stat.later():  # serves later: a demote's STATs come first
                 fn(db, **kw)
             if self.stop.is_set() and summary.get("finished") is False:
                 # a stop is not a night's check: it re-runs at the next start (rows checked go last)
@@ -2500,8 +2501,9 @@ class Runner:
         try:
             now = self.clock()
             rows = [r for r in self.state.list_files(db, "offloaded") if not self._someone_watching(r, now)]
-            backups.prove_some(db, rows, lambda row, path: self.deps.prove_backup(db, row, path),
-                               stop=self.stop.is_set, s=self.state, now=now)
+            with nntp_stat.later():
+                backups.prove_some(db, rows, lambda row, path: self.deps.prove_backup(db, row, path),
+                                   stop=self.stop.is_set, s=self.state, now=now)
         except Exception as e:  # noqa: BLE001  # a proof never fails the night
             log.warning("backup proofs failed: %s", type(e).__name__)
 

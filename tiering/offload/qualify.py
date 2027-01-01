@@ -95,6 +95,7 @@ PAR2_SAMPLES = 8  # chunks besides the first and the last that are read back whe
 PAR2_SAMPLE_CHUNK = 1 << 20  # bytes per read-back sample: the PAR2 already proves the bytes, so each sample
 # only checks AltMount serves them; 1 MiB spans an article or two instead of 16 MiB of download
 STAT_ROUND_S = 1200.0  # one STAT round (all segments of an NZB) ends as "busy" after this: not tonight, the disk goes on
+RESTORE_REUSE_S = 6 * 3600.0  # a stored "every article there" mark of a restore candidate is used this long
 RESTORE_WAIT_S = 600.0  # the restore search that ran beside the read may take this long after the read and hash
 HASH_WORKERS = 4  # range reads in flight during the compare
 # Waits before each late read of a chunk AltMount serves wrong while the upload is L (17.5
@@ -2445,6 +2446,9 @@ def _qualify(row: dict, noted: list, *, laps: list, reader, importer, indexers, 
     dead_providers: dict = {}
 
     def verify(raw: bytes):
+        m = kept_get(_stat_mark(raw, stat_primary)) if kept_get and raw and stat_primary is not None else None
+        if isinstance(m, dict) and m.get("total") and 0 <= clock() - float(m.get("t") or 0) < RESTORE_REUSE_S:
+            return True  # a full STAT found every article of this candidate a few hours ago: stored, not asked again
         return _stat_ok(raw, providers, archive_dir, dead_providers)
 
     early: list = []  # the score of the restore search that ran beside the own-file read

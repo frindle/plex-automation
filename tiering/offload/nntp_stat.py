@@ -245,8 +245,23 @@ class NoConnection(NntpUnavailable):
         super().__init__("busy", detail)
 
 
+@contextlib.contextmanager
+def later():
+    """STATs begun by this thread serve later (spares, the nightly check, top-ups, swap-queue checks): an offload's or a
+    swap's waits for a link go first, and one link in the background share is always left for this lane."""
+    old = getattr(_LIM, "lane", "now")
+    _LIM.lane = "later"
+    try:
+        yield
+    finally:
+        _LIM.lane = old
+
+
 class _Budget:
     def __init__(self):
+        self.q = {"now": [], "later": []}  # first come, first served inside a lane: waiting tokens
+        self.use = {"now": 0, "later": 0}  # background links in use per lane
+        self.lane_of: dict = {}  # id(conn) -> its lane, until given back
         self.used = 0  # open links, idle ones included
         self.nonprio = 0  # background links in use
         self.waitp = 0  # priority takers waiting
@@ -275,8 +290,17 @@ def _expire(b: _Budget, now: float) -> list:  # under _CV: idle links too old to
     return old
 
 
+def _lane_in(b: _Budget, lane, tok, priority, conn=None):  # under _CV: the taker leaves the line and holds a link
+    if priority:
+        return
+    b.q[lane].remove(tok)
+    b.use[lane] += 1
+    if conn is not None:
+        b.lane_of[id(conn)] = lane
+
+
 def take(cfg: ProviderCfg, *, priority: bool = False, deadline: float | None = None, factory=None,
-         fresh: bool = False):
+         fresh: bool = False, lane: str = "now"):
     """An open link to the provider, within ``cfg.conns`` links in the process. ``deadline`` is a
     time.monotonic() value (default: cfg.timeout from now); a slot that is free is taken even
     past it. Background takers (``priority`` False) keep two links for the player and wait behind
@@ -291,9 +315,12 @@ def take(cfg: ProviderCfg, *, priority: bool = False, deadline: float | None = N
     share = max(1, limit - 2)
     close_now: list = []
     waiting = False
+    tok = object()
     try:
         with _CV:
             b = _B.setdefault(_bkey(cfg), _Budget())
+            if not priority:
+                b.q[lane].append(tok)
             while True:
                 now = time.monotonic()
                 old = _expire(b, now)
@@ -306,13 +333,20 @@ def take(cfg: ProviderCfg, *, priority: bool = False, deadline: float | None = N
                         b.used = max(0, b.used - len(old))
                         _CV.notify_all()
                     continue
-                if priority or (b.waitp == 0 and b.nonprio < share):
+                # background: first come first served inside a lane. An offload's lane ("now") leaves one link of
+                # the share to the later lane while that waits with none; the later lane, while an offload waits, holds one.
+                head = priority or b.q[lane][0] is tok
+                turn = priority or (head and (
+                    (not b.q["later"] or b.use["later"] >= 1 or b.use["now"] < share - 1) if lane == "now"
+                    else (not b.q["now"] or b.use["later"] < 1)))
+                if priority or (turn and b.waitp == 0 and b.nonprio < share):
                     pick = None
                     if not fresh:
                         pick = next((e for e in reversed(b.idle) if e[1] is factory), None)
                     if pick:
                         b.idle.remove(pick)
                         b.nonprio += not priority
+                        _lane_in(b, lane, tok, priority, pick[0])
                         return pick[0]
                     victim = None
                     if b.used >= limit:  # room only by closing an idle link that could not serve us
@@ -321,10 +355,12 @@ def take(cfg: ProviderCfg, *, priority: bool = False, deadline: float | None = N
                             b.idle.remove(victim)
                             close_now.append(victim[0])
                             b.nonprio += not priority
+                            _lane_in(b, lane, tok, priority)
                             break
                     if b.used < limit:
                         b.used += 1
                         b.nonprio += not priority
+                        _lane_in(b, lane, tok, priority)
                         break
                 left = deadline - now
                 if left <= 0:
@@ -334,19 +370,25 @@ def take(cfg: ProviderCfg, *, priority: bool = False, deadline: float | None = N
                     waiting = True
                 _CV.wait(min(left, IDLE_MAX_S))
     finally:
-        if waiting:
-            with _CV:
+        with _CV:
+            if tok in b.q[lane]:  # a deadline or an error: leaves the line
+                b.q[lane].remove(tok)
+            if waiting:
                 b.waitp -= 1
-                _CV.notify_all()
+            _CV.notify_all()
         _close_all(close_now)
     try:
         c = factory(cfg)
         c.open()
+        if not priority:
+            with _CV:
+                b.lane_of[id(c)] = lane
         return c
     except BaseException:
         with _CV:
             b.used -= 1
             b.nonprio -= not priority
+            b.use[lane] -= not priority
             _CV.notify_all()
         raise
 
@@ -360,6 +402,9 @@ def give(cfg: ProviderCfg, conn, *, ok: bool, priority: bool = False, network: b
     with _CV:
         b = _B.setdefault(_bkey(cfg), _Budget())
         b.nonprio = max(0, b.nonprio - (not priority))
+        if not priority:
+            ln = b.lane_of.pop(id(conn), "now")
+            b.use[ln] = max(0, b.use[ln] - 1)
         drop = []
         if network:
             drop = [e[0] for e in b.idle]
@@ -392,7 +437,7 @@ class NntpPool:
     def __init__(self, cfg: ProviderCfg):
         self.cfg = cfg
 
-    def stat_batch(self, ids: list[str], retries: int = 2, until: float | None = None) -> list[bool]:
+    def stat_batch(self, ids: list[str], retries: int = 2, until: float | None = None, lane: str = "now") -> list[bool]:
         last: NntpUnavailable | None = None
         fresh = False
         for attempt in range(retries + 1):
@@ -402,7 +447,7 @@ class NntpPool:
                 _sleep(BACKOFF_S * 2 ** (attempt - 1))
             try:
                 wait = time.monotonic() + STAT_WAIT_S
-                conn = take(self.cfg, deadline=wait if until is None else min(wait, until), fresh=fresh)
+                conn = take(self.cfg, deadline=wait if until is None else min(wait, until), fresh=fresh, lane=lane)
             except NntpUnavailable as e:
                 if e.kind != "network":  # busy included: cannot tell, the caller decides
                     raise
@@ -476,6 +521,7 @@ def check_ids(ids, pool: NntpPool, keep: int | None = 100) -> dict:
     """STAT every id. Returns {total, missing, missing_ids[:keep]}."""
     cfg = pool.cfg
     until = getattr(_LIM, "until", None)  # read here: the batches run in other threads
+    lane = getattr(_LIM, "lane", "now")
     total = missing = 0
     missing_ids: list[str] = []
     window = max(2, cfg.conns * 2)
@@ -499,11 +545,11 @@ def check_ids(ids, pool: NntpPool, keep: int | None = 100) -> dict:
         for mid in ids:
             batch.append(mid)
             if len(batch) >= cfg.batch:
-                pending.append((ex.submit(pool.stat_batch, batch, 2, until), batch))
+                pending.append((ex.submit(pool.stat_batch, batch, 2, until, lane), batch))
                 batch = []
                 drain()
         if batch:
-            pending.append((ex.submit(pool.stat_batch, batch, 2, until), batch))
+            pending.append((ex.submit(pool.stat_batch, batch, 2, until, lane), batch))
         drain(block_all=True)
     except BaseException:
         for fut, _ in pending:
