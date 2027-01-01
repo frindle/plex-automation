@@ -49,17 +49,16 @@ ROUND_LIMIT = "round time limit"  # the detail of the "busy" a round that ran ou
 
 class Limit:
     """The time one STAT round may take: `floor` seconds, or more for a big one: `rate` articles a second
-    of what was asked so far (a round of 115,000 articles needs 96 a second to fit 1200 s). `stop()`: the
-    caller gave up, the round ends at its next batch."""
+    of what was asked so far (a round of 115,000 articles needs 96 a second to fit 1200 s)."""
 
-    def __init__(self, floor, rate=None, stop=None):
-        self.t0, self.floor, self.rate, self.stop, self.n = time.monotonic(), floor, rate, stop, 0
+    def __init__(self, floor, rate=None):
+        self.t0, self.floor, self.rate, self.n = time.monotonic(), floor, rate, 0
 
     def at(self) -> float:
         return self.t0 + max(self.floor, self.n / self.rate if self.rate else 0)
 
     def over(self) -> bool:
-        return time.monotonic() >= self.at() or bool(self.stop and self.stop())
+        return time.monotonic() >= self.at()
 
 
 @contextlib.contextmanager
@@ -68,22 +67,11 @@ def round_limit(seconds, rate=None):
     have run this long: a round has no time of its own, and links shared with other work made one
     take an hour. Proves nothing either way, so no check is loosened. None: no limit."""
     old = getattr(_LIM, "lim", None)
-    _LIM.lim = None if seconds is None else Limit(seconds, rate, getattr(_LIM, "stop", None))
+    _LIM.lim = None if seconds is None else Limit(seconds, rate)
     try:
         yield
     finally:
         _LIM.lim = old
-
-
-@contextlib.contextmanager
-def stop_when(fn):
-    """STAT rounds begun by this thread in the block end at their next batch once fn() is true."""
-    old = getattr(_LIM, "stop", None)
-    _LIM.stop = fn
-    try:
-        yield
-    finally:
-        _LIM.stop = old
 
 
 class NntpUnavailable(Exception):

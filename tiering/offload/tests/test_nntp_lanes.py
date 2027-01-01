@@ -191,22 +191,19 @@ def test_the_lane_reaches_the_threads_that_ask_for_the_batches():
     assert seen == ["now", "now", "later", "later"]
 
 
-def test_a_stop_and_a_rate_end_a_round_at_its_next_batch():
+def test_a_rate_scales_the_time_of_a_round():
     class Pool:
         cfg = n.ProviderCfg(host="h", conns=2, batch=1)
-        calls = 0
 
         def stat_batch(self, ids, retries=2, until=None, lane="now"):
-            Pool.calls += 1
             if until is not None and until.over():
                 raise n.NntpUnavailable("busy", n.ROUND_LIMIT)
             return [True] * len(ids)
-    stop = [False]
-    with n.stop_when(lambda: stop[0]), n.round_limit(100, rate=25):
+    with n.round_limit(100, rate=25):
         assert n.check_ids(iter(["a"] * 3), Pool())["total"] == 3
-        stop[0] = True
-        with pytest.raises(n.NntpUnavailable):
-            n.check_ids(iter(["a"] * 3), Pool())
     lim = n.Limit(10, 25)
     lim.n = 1000  # 1000 articles at 25 a second: 40 s, not the floor
     assert lim.at() - lim.t0 == 40
+    with n.round_limit(0, rate=None):
+        with pytest.raises(n.NntpUnavailable):
+            n.check_ids(iter(["a"] * 3), Pool())

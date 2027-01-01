@@ -71,7 +71,7 @@ from .newznab import (BadRelease, GrabBudgetSpent, IndexerDropped, IndexersUnava
                       read_archived, title_matches, edition_of, english_kept, language_tags)
 from .newznab import (_after_title, _clean as _nz_clean, _DATE, fold, base_title, episode_nzb, episode_span,
                       pack_matches)
-from .nntp_stat import ROUND_LIMIT, SOFT as _SOFT, NntpUnavailable, ProviderCfg, iter_nzb_ids, round_limit, stop_when
+from .nntp_stat import ROUND_LIMIT, SOFT as _SOFT, NntpUnavailable, ProviderCfg, iter_nzb_ids, round_limit
 from .usenet_read import CannotTell, UsenetFile
 from . import par2 as par2_mod
 from . import paths
@@ -99,6 +99,7 @@ RESTORE_WAIT_S = 600.0  # the restore search that ran beside the read may take t
 # a round must keep this many articles a second or it is cut: the slowest hour measured on 12-31 ran 181 a second (243, 568 and
 # 1188 in the others), so 25 is a provider that is really stuck; 115,000 articles (~80 GB) get 4600 s instead of 1200
 STAT_RATE = 25.0
+RESTORE_REUSE_S = 6 * 3600.0  # a kept "every article there" mark of a restore candidate counts this long: nothing asks again after the row passes on it
 CUT_NIGHTS = 3  # a row cut this many times in a row is named in the log
 HASH_WORKERS = 4  # range reads in flight during the compare
 # Waits before each late read of a chunk AltMount serves wrong while the upload is L (17.5
@@ -2451,8 +2452,8 @@ def _qualify(row: dict, noted: list, *, laps: list, reader, importer, indexers, 
     def verify(raw: bytes):
         mark = _stat_mark(raw, stat_primary) if kept_get and kept_put and raw and stat_primary is not None else None
         m = kept_get(mark) if mark else None
-        if isinstance(m, dict) and m.get("total") and 0 <= clock() - float(m.get("t") or 0) < STAT_KEEP_S:
-            return True  # a full STAT found every article of this candidate, as long ago as a mark counts elsewhere
+        if isinstance(m, dict) and m.get("total") and 0 <= clock() - float(m.get("t") or 0) < RESTORE_REUSE_S:
+            return True  # a full STAT found every article of this candidate a few hours ago
         ok = _stat_ok(raw, providers, archive_dir, dead_providers)
         if ok and mark:  # kept, so that a cut search tomorrow night need not repeat it
             kept_put(mark, {"t": clock(), "total": len(nzb_segment_ids(raw))})
@@ -2473,6 +2474,7 @@ def _qualify(row: dict, noted: list, *, laps: list, reader, importer, indexers, 
 
     early: list = []  # the score of the restore search that ran beside the own-file read
     cut = [False]  # the search was cut short by quit/stop: its answer is not used
+    cand_n = [0]  # articles of the largest candidate the early search has begun to check
     try:
         if not par2:
             why = "switched off"
@@ -2498,12 +2500,16 @@ def _qualify(row: dict, noted: list, *, laps: list, reader, importer, indexers, 
                 if quit_ev.is_set() or (stop is not None and stop()):
                     cut[0] = True
                     return None
+                try:
+                    cand_n[0] = max(cand_n[0], len(nzb_segment_ids(raw)))  # the wait scales with what it is checking now
+                except ParseError:
+                    pass
                 return verify(raw)
 
             def early_run():
                 t0 = time.monotonic()
                 try:
-                    with (_background(row, indexers) or nullcontext)(), stop_when(quit_ev.is_set):  # the flag is this thread's own
+                    with (_background(row, indexers) or nullcontext)():  # the flag is this thread's own
                         early.append(score_with_packs(row, indexers, nzb_segment_ids(nzb_bytes), stop_at=1,
                                                       found=searched(), verify=early_verify,
                                                       pack_search=pack_searched))
@@ -2600,11 +2606,12 @@ def _qualify(row: dict, noted: list, *, laps: list, reader, importer, indexers, 
     steps["hash"] = {"ok": True, **info}
     lap("hash")
     if bg:  # before step 4: its STATs and the search's share the providers' links
-        n_ids = len(nzb_segment_ids(nzb_bytes))
-        bg[0].join(max(RESTORE_WAIT_S, n_ids / STAT_RATE))
+        t_wait = time.monotonic()
+        while bg[0].is_alive() and time.monotonic() - t_wait < max(RESTORE_WAIT_S, cand_n[0] / STAT_RATE):
+            bg[0].join(0.1)
         if bg[0].is_alive():  # a safety condition stays, but the disk's worker does not wait on it for an hour
-            bg[1].set()
-            cut_note("restore search", n_ids)
+            bg[1].set()  # no next candidate; the one being checked ends by its own round limit and keeps its mark
+            cut_note("restore search", cand_n[0])
             bg.clear()  # not joined again: it ends by itself at its next candidate or round limit (daemon thread)
             lap("restore")
             return fail("restore", "restore_check_unsure", why="restore search slow")

@@ -718,7 +718,7 @@ def _alt_checks(world, monkeypatch, store, mark=None):
     return r, [a for a in asked if a == alt], store.get(key)
 
 
-@pytest.mark.parametrize("age,total,asked", [(3600, 5, 0), (q.STAT_KEEP_S + 60, 5, 1), (3600, 0, 1)])
+@pytest.mark.parametrize("age,total,asked", [(3600, 5, 0), (q.RESTORE_REUSE_S + 3600, 5, 1), (3600, 0, 1)])
 def test_a_fresh_mark_of_a_restore_candidate_spares_its_full_check(world, monkeypatch, kept, age, total, asked):
     """Fresh: not asked again. Older than a mark counts elsewhere, or voided (total 0): asked."""
     r, calls, mark = _alt_checks(world, monkeypatch, kept, (age, total))
@@ -752,3 +752,62 @@ def test_a_row_cut_three_times_is_named_in_the_log_once(world, monkeypatch, kept
     msgs = [m for m in caplog.messages if "cut 3 times" in m]
     assert len(msgs) == 1 and "aaaaaaaa" in msgs[0]
     release.set()
+
+
+def test_a_mark_older_than_six_hours_does_not_carry_a_dead_release(tmp_path, monkeypatch, kept):
+    """The release was there 7 h ago; now its articles are gone. Nothing asks again after the row passes, so no pass on the mark."""
+    import time as _t
+    w = World(tmp_path, alt_live=False)
+    try:
+        alt = w.nz.releases["alt"]["nzb"]
+        kept[q._stat_mark(alt, ns.Checker(w.prim.cfg()))] = {"t": _t.time() - 7 * 3600, "total": 5}
+        r = w.run()
+        assert not r.ok and r.reasons == ["no_restore_path"]
+    finally:
+        w.close()
+
+
+def _slow_big_candidate(world, monkeypatch, seconds):
+    """The restore candidate names 5000 articles and its full check takes `seconds`; the wait floor is 0.2 s, 2500 articles a second."""
+    import time as _t
+    alt = world.nz.releases["alt"]["nzb"]
+    real_ids = q.nzb_segment_ids
+    monkeypatch.setattr(q, "nzb_segment_ids", lambda raw: frozenset(f"big{i}@t" for i in range(5000)) if raw == alt else real_ids(raw))
+    monkeypatch.setattr(q, "RESTORE_WAIT_S", 0.2)
+    monkeypatch.setattr(q, "STAT_RATE", 2500.0)
+    done = []
+
+    def slow(raw, *a, **k):
+        _t.sleep(seconds)
+        done.append(ns._LIM.__dict__.get("stop"))
+        return True
+    monkeypatch.setattr(q, "_stat_ok", slow)
+    return done
+
+
+def test_the_wait_for_the_restore_search_scales_with_the_candidate_being_checked(world, monkeypatch, kept):
+    _beside_read(world, monkeypatch)
+    monkeypatch.setattr(q, "hash_local_par2", lambda path, size, p, stop=None: (sha(world.content), "ok"))
+    done = _slow_big_candidate(world, monkeypatch, 1.0)  # 5000 articles / 2500 = 2 s of wait, not 0.2
+    r = world.run()
+    assert r.ok and done
+
+
+def test_a_cut_search_ends_by_itself_and_keeps_its_mark_while_the_worker_goes_on(world, monkeypatch, kept):
+    import threading
+    import time as _t
+    _beside_read(world, monkeypatch)
+    monkeypatch.setattr(q, "hash_local_par2", lambda path, size, p, stop=None: (sha(world.content), "ok"))
+    done = _slow_big_candidate(world, monkeypatch, 3.0)  # more than the 2 s of wait
+    t0 = _t.monotonic()
+    r = world.run()
+    assert _t.monotonic() - t0 < 2.8 and r.reasons == ["restore_check_unsure"]  # the worker is free at once
+    assert not kept or all(not (isinstance(v, dict) and v.get("total") == 5000) for v in kept.values())  # not yet
+    end = _t.monotonic() + 6
+    while _t.monotonic() < end and not done:
+        _t.sleep(0.05)
+    while _t.monotonic() < end and not any(isinstance(v, dict) and v.get("total") == 5000 for v in kept.values()):
+        _t.sleep(0.05)
+    assert done == [None]  # nothing told the running check to stop
+    assert any(isinstance(v, dict) and v.get("total") == 5000 for v in kept.values())  # finished by itself, mark written
+    assert not [t for t in threading.enumerate() if t.name == "restore-early"]
