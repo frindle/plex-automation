@@ -501,7 +501,7 @@ def test_the_queue_books_what_the_short_start_downloads(tmp_path, monkeypatch, c
 @pytest.mark.parametrize("case", ["small", "not three copies", "watched", "episode"])
 def test_the_queue_books_what_the_smallest_part_downloads(tmp_path, monkeypatch, case):
     """Without three whole copies the movie's next turn is today's swap, with its own booking, and no try is lost."""
-    from offload import born, swapqueue
+    from offload import born
     w = SQ.W(tmp_path, monkeypatch, n=1)
     w.live = Live()
     w.live.quiet = lambda row: case != "watched"
@@ -513,7 +513,7 @@ def test_the_queue_books_what_the_smallest_part_downloads(tmp_path, monkeypatch,
     w.drain(q)
     asked = [args[-1] == "--small" for args in w.live.runs]
     assert asked == {"small": [True], "not three copies": [True, False]}.get(case, [False])
-    small = max(oops.SMALL_START, 40 * GB_ * 22 // 7200 - 70 * 10 ** 6) + swapqueue.SMALL_MORE
+    small = max(oops.SMALL_START, 40 * GB_ * 22 // 7200 - 70 * 10 ** 6) + sub.SMALL_MORE
     assert w.booked() == (small if case == "small" else 30 * GB_)
     assert q.recs["0-1"]["state"] == "done" and q.recs["0-1"]["tries"] == 1
 

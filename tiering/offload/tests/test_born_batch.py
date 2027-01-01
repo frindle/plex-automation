@@ -127,6 +127,19 @@ def test_a_fully_remote_import_starts_small_or_else_as_before(world, first):
     assert ["--small" in a for a in world.calls] == ([True] if first == 0 else [True, False])
 
 
+def test_without_room_in_the_day_the_batch_stops_and_goes_on_later_with_the_same_nzb(world):
+    r = Radarr([movie(1, 5), movie(2, 6)], {1: [rel("a", 9), rel("b", 8)], 2: [rel("c", 9)]})
+    world.row(1)
+    world.row(2)
+    world.rc = {1: bb.born.NO_ROOM_RC}
+    assert world.go(r, "--apply") == 0
+    assert len(world.calls) == len(world.fetched) == 1 and world.st()["r0-m1"]["status"] == "picked" and len(world.st()) == 1
+    world.rc = {}
+    assert world.go(r, "--apply", "--limit", "2") == 0 and world.had_nzb
+    assert r.searched == [1, 2] and len(world.fetched) == 2
+    assert [e["status"] for e in world.st().values()] == ["done", "done"]
+
+
 def test_hdr_need_subset(world):
     r = Radarr([movie(1, 5)], {1: [rel("a", 9, title=MARK + ".Remux"), rel("b", 1, title=MARK + ".DV.HDR10.Remux")]},
                dr="DV HDR10")

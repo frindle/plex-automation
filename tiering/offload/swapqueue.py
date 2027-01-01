@@ -28,7 +28,6 @@ log = logging.getLogger(__name__)
 BASE = "/state/swap-queue"
 KEY = "swap_queue"
 LEDGER = "swap_bytes"
-SMALL_MORE = 150 * 10 ** 6  # beside the small start: header, tail and the proofs of its copies (about 28 MB each)
 V99_PROOF = 300_000_000  # what version 99 booked here for every proof: not a new copy, not counted
 SEARCHED = "swap_searches"  # timestamps of the checks that searched
 HALT = "swap_queue_halt"
@@ -495,9 +494,9 @@ class Queue:
     def need(self, e, r, row, args, others, i, big=False):
         """(bytes of `r` that are downloaded, born's arguments for a start smaller than usual). `big`: it did not have the
         copies to come in with only its smallest part."""
-        from . import ops
+        from . import ops, substitute as sub
         if getattr(self.cfg, "fully_remote", False) and not big and row["kind"] == "movie" and self.live.quiet(row):
-            return ops.small_start(r["size"], row["play_ms"]) + SMALL_MORE, ["--small"]
+            return ops.small_start(r["size"], row["play_ms"]) + sub.SMALL_MORE, ["--small"]
         short = getattr(self.cfg, "short_start_s", 0)
         if short and row["kind"] == "movie" and (spare := self.live.spare(i, row, args, others)):
             return int(r["size"] * ops.head_share(row["play_ms"], short)) + ops.TAIL_BASE + 2 * ops.MIB, ["--backup-nzb", spare]
@@ -549,9 +548,8 @@ class Queue:
         if key is None or not gate_ok():
             return None
         e = movies[key]
-        from .redownload import waiting
-        at, ends = st.kv_get(self.db, "ends_wait") or (0, 0)  # Runner._spawn_short
-        cap -= waiting(self.db) + (ends if self.clock() - at < 86400 else 0)  # both go before a better copy
+        from .substitute import first
+        cap -= first(self.db, self.clock())
         if self.spent() + int(self.recs[key]["gb"] * GB + 0.5) > cap:
             return None  # not a smaller one out of order
         if sum(t > self.clock() - 86400 for t in st.kv_get(self.db, self.SEARCHED, []) or []) >= 2 * SEARCHES:

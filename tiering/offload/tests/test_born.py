@@ -877,7 +877,7 @@ def _small(tmp_path, monkeypatch, others=3, **sc):
     w.store, w.proved, w.indexers = {}, [], type("Ix", (), {"grabs": 7})()
     w.deps.archive = lambda raw, title: w.store.setdefault(f"/arch/{len(w.store)}", raw) and list(w.store)[-1]
     w.deps.read_nzb = lambda p: w.store[p]
-    w.deps.indexers, w.deps.small = w.indexers, True
+    w.deps.indexers, w.deps.small, w.deps.swap_day_bytes = w.indexers, True, 10 ** 12
     w.deps.probe = lambda head: facts(width=3840, height=2160)
 
     def score(row, ix, own, stop_at=None, verify=None, fit=None):
@@ -908,6 +908,8 @@ def test_an_import_with_three_whole_copies_downloads_only_its_smallest_part(tmp_
     _ends_right(w, row, w.cues)
     assert row["head_len"] <= w.cues[0] + ops.SMALL_START + 2 * ops.MIB and ops.is_small(w.deps.manifest_dir, row["id"])
     es = backups.load(w.db, row)
+    from offload.substitute import SMALL_MORE
+    assert [n for _, n in w.st.kv_get(w.db, "swap_bytes")] == [row["head_len"] + row["tail_len"] + SMALL_MORE]
     assert len(es) == 3 and w.proved == [e["nzb"] for e in es][:2] and row["nzb_path2"] == es[0]["nzb"]
     assert w.st.kv_get(w.db, backups.GRABBED)[1] == 3 + 5
     got = sum(n for remote, _off, n in w.reader.reads if remote == REMOTE)
@@ -930,11 +932,53 @@ def test_without_three_whole_copies_an_import_does_not_start_small(tmp_path, mon
     r = run(w)
     assert not r.ok and (substitute.NOT_SMALL in r.reason) is (case not in ("no search", "no grabs left", "a hole"))
     nothing_left(w)
+    assert not w.st.kv_get(w.db, "swap_bytes")  # the room is free again
     assert w.db.execute("SELECT count(*) FROM files").fetchone()[0] == 1
     assert not w.db.execute("SELECT count(*) FROM kv WHERE key LIKE 'backups:%' AND key!='backups:aaaaaaaaaaaaaaaa'").fetchone()[0]
 
 
-@pytest.mark.parametrize("case", ["watched", "off", "not small"])
+@pytest.mark.parametrize("case", ["imported", "fails", "killed", "a spent day", "a lost film waits", "ends wait", "the queue's"])
+def test_a_new_copy_is_booked_before_its_download_and_given_back_when_it_fails(tmp_path, monkeypatch, case):
+    from offload import substitute
+    w = born_world(tmp_path, monkeypatch)
+    cap, now = 10 ** 9, w.deps.clock()
+    w.deps.swap_day_bytes = None if case == "the queue's" else cap  # the queue booked it before it called born
+    if case == "a spent day":
+        w.st.kv_set(w.db, "swap_bytes", [[now, cap - 1]])
+    if case == "a lost film waits":
+        w.st.kv_set(w.db, "lost_pending", {"x": {"needs": cap - 1}})
+    if case == "ends wait":
+        w.st.kv_set(w.db, "ends_wait", [now, cap - 1])
+    booked = lambda: [n for _, n in w.st.kv_get(w.db, "swap_bytes", None) or []]  # noqa: E731
+    before, seen, real = booked(), [], substitute._write_region
+
+    def write(*a):
+        seen.append(booked())
+        if case == "killed":
+            raise KeyboardInterrupt
+        if case == "fails":
+            raise OSError("gone")
+        return real(*a)
+    monkeypatch.setattr(substitute, "_write_region", write)
+    if case == "killed":
+        with pytest.raises(KeyboardInterrupt):
+            run(w)
+        assert booked() == seen[0] and substitute.recover_swaps(w.db, w.deps)["back"] == 1  # the runner's next pass
+    else:
+        r = run(w)
+        assert r.ok is (case in ("imported", "the queue's"))
+    if case == "imported":
+        assert seen[0] == booked() == [_new(w)["head_len"] + _new(w)["tail_len"]]
+    elif case in ("fails", "killed"):
+        assert seen[0] and booked() == []
+    elif case == "the queue's":
+        assert seen and booked() == []
+    else:
+        assert r.reason == substitute.NO_ROOM and not seen and booked() == before
+        nothing_left(w)
+
+
+@pytest.mark.parametrize("case", ["watched", "off", "not small", "no room"])
 def test_the_command_says_when_a_movie_cannot_start_small(tmp_path, monkeypatch, case):
     import types
     from offload import born, shortstart, substitute
@@ -944,10 +988,11 @@ def test_the_command_says_when_a_movie_cannot_start_small(tmp_path, monkeypatch,
     monkeypatch.setattr(shortstart, "unquiet", lambda *a: "watched" if case == "watched" else "")
     asked = []
     monkeypatch.setattr(born, "born_import", lambda db, raw, title, movie, pairs, d, apply: asked.append(d.small)
-                        or substitute.ops.Result(False, None, 0, f"{substitute.NOT_SMALL}: 2 of 3 copies are whole"))
+                        or substitute.ops.Result(False, None, 0, substitute.NO_ROOM if case == "no room" else
+                                                 f"{substitute.NOT_SMALL}: 2 of 3 copies are whole"))
     (tmp_path / "Movie.nzb").write_bytes(GOOD)
     movie = {**MOVIE, "path": "/movies", "hasFile": True}
     r = types.SimpleNamespace(get=lambda path, **kw: movie)
     assert born.main(["--nzb", str(tmp_path / "Movie.nzb"), "--movie-id", "7", "--small"], env=h.env, deps=w.deps,
-                     radarrs=[r]) == born.NOT_SMALL_RC
-    assert asked == ([True] if case == "not small" else [])
+                     radarrs=[r]) == (born.NO_ROOM_RC if case == "no room" else born.NOT_SMALL_RC)
+    assert asked == ([True] if case in ("not small", "no room") else [])

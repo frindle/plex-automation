@@ -144,6 +144,8 @@ class Deps:
 
 NOT_SMALL = "cannot start with its smallest part"  # born answers it with rc NOT_SMALL_RC; the normal head is the way then
 LOCAL_OPEN = "the local file is open; deferred"  # not a failure: the runner keeps no cooldown for it
+NO_ROOM = "no room in the day's limit for new copies"  # born answers it with rc NO_ROOM_RC
+SMALL_MORE = 150 * 10 ** 6  # beside the small start: header, tail and the proofs of its copies (about 28 MB each)
 READS_SPENT = "the cap on whole-file background reads is spent; deferred"
 STOPPED = "the runner is stopping; deferred"
 DEFER_S = 3600.0  # after a deferral nothing is imported or fetched for this row for this long
@@ -922,6 +924,13 @@ def copy_room(db, n, cap, now, take=False) -> bool | None:
     return fits if n <= cap else None
 
 
+def first(db, now) -> int:
+    """Bytes of the day's limit that go before a better copy: lost files that wait, cue-aligned ends (Runner._spawn_short)."""
+    from .redownload import waiting
+    at, ends = st.kv_get(db, "ends_wait") or (0, 0)
+    return waiting(db) + (ends if now - at < 86400 else 0)
+
+
 def copy_unbook(db, n, since) -> None:
     """Give back a booking whose download did not happen (the newest one of that size since then)."""
     def drop(cur):
@@ -1282,7 +1291,12 @@ def _build(db, id, pick, d: Deps, born=None, nohash=False) -> ops.Result:
            "nzb_path": nzb_path, "old_nzb": row.get("nzb_path"),
            "old_nzb2": row.get("nzb_path2"), "old_state": state, "old_note": row.get("restore_note"),
            "dead": dead and os.path.join(os.path.dirname(share), dead), "ts": d.clock(),
-           "watch": _watch_snapshot(d, row)}
+           "watch": _watch_snapshot(d, row),
+           # what born downloads, by hand or for born_batch (the swap queue books its own)
+           "booked": lay.head_len + lay.tail_len + (SMALL_MORE if d.small else 0)
+           if pick["source"] == "born" and d.swap_day_bytes is not None else 0}
+    if rec["booked"] and not copy_room(db, rec["booked"], d.swap_day_bytes - first(db, rec["ts"]), d.clock(), take=True):
+        return fail(NO_ROOM)
     # the journal comes first: a crash from here on is rolled back or forward by recover_swaps
     journal_put(db, rec)
     try:
@@ -1541,6 +1555,8 @@ def _rollback_prepared(db, rec, d: Deps) -> None:
             _unlink_quiet(p)
     with db:
         db.execute("DELETE FROM files WHERE id=? AND lib_path IS NULL", (nid,))
+    if rec.get("booked"):
+        copy_unbook(db, rec["booked"], rec["ts"])
     journal_drop(db, nid)
     _discard_import(db, d, rec.get("remote"))  # recovery has no build to do it; a path a row uses stays
 

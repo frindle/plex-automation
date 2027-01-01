@@ -57,6 +57,7 @@ _EXTRAS = (".nfo", ".srr", ".sfv", ".txt", ".jpg", ".jpeg", ".png", ".url", ".sr
 _SAMPLE = re.compile(r"(?<![a-z0-9])sample(?![a-z0-9])", re.I)
 NOT_SHORT = "no short start"
 NOT_SMALL_RC = 5
+NO_ROOM_RC = 6
 TAG = "2160p"  # the owner sets it on a show in Sonarr: without it no 2160p episode is downloaded
 
 
@@ -295,7 +296,7 @@ def main(argv=None, env=None, deps=None, radarrs=None, sleep=time.sleep, clock=t
         res = born_import(db, raw, title, movie, pairs, d, apply=not args.dry_run)
         log.info("%s%s", "dry run: " if args.dry_run else "", res.reason)
         if not res.ok:
-            return NOT_SMALL_RC if sub.NOT_SMALL in (res.reason or "") else 1
+            return NO_ROOM_RC if res.reason == sub.NO_ROOM else NOT_SMALL_RC if sub.NOT_SMALL in (res.reason or "") else 1
     if args.dry_run:
         return 0
     if rel is None:

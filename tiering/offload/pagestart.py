@@ -38,15 +38,19 @@ class Store:
         try:
             with open(ops.manifest_path(manifest_dir, id)) as f:
                 man = json.load(f)
-            with open(ops.chunks_path(manifest_dir, id), "rb") as f:
-                blob = f.read()
+            blob, pending = b"", man.get("pending") is True
+            if pending:  # a new copy, no chunk list yet: checked as its promote does
+                reader = ops._Unhashed(reader, row)
+            else:
+                with open(ops.chunks_path(manifest_dir, id), "rb") as f:
+                    blob = f.read()
         except FileNotFoundError:
-            return None  # no chunk list yet: nothing could be checked
+            return None
         base, cs, mid_end = man["head_len"], man["chunk_size"], man["size"] - man["tail_len"]
         n = -(-(min(mid_end, int(man["size"] * START_S * 1000 / play_ms)) - base) // cs) if play_ms else 0
-        if n <= 0 or not man.get("small") or blake3.blake3(blob).hexdigest() != man["chunks_b3"]:
+        if n <= 0 or not man.get("small") or not pending and blake3.blake3(blob).hexdigest() != man["chunks_b3"]:
             return None
-        e = self._open(id, man["chunks_b3"], base, cs, n * cs)
+        e = self._open(id, man.get("chunks_b3"), base, cs, n * cs)
         if e is None:
             return None
         copies = [p for p in (row.get("remote_path"), row.get("twin_remote_path")) if p]
@@ -54,7 +58,7 @@ class Store:
         unread: list = []
 
         def one(k):
-            off, want = base + k * cs, blob[32 * k:32 * k + 32]
+            off, want = base + k * cs, blob[32 * k:32 * k + 32] or None
             size = min(cs, mid_end - off)
             for pause in (0.0, *PAUSES):
                 if pause:
@@ -70,7 +74,9 @@ class Store:
                         log.debug("page start of %s: %s", id[:8], type(x).__name__)
                         continue
                     wrong += 1
-                    if blake3.blake3(data).digest() == want:
+                    if pending and not ops._right(data, want):  # real zeros, or an article that is gone: its CRC32 says
+                        data = ops._from_articles(reader, p, off, size)
+                    if ops._right(data, want):
                         self._put(e, k, data)
                         return
             (bad if wrong == len(copies) else unread).append(off)

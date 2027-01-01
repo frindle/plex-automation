@@ -31,7 +31,7 @@ import time
 import urllib.request
 from datetime import datetime, timedelta, timezone
 
-from . import arrgrabs, born, newznab, paths, pickrules, register as reg, wiring
+from . import arrgrabs, born, newznab, paths, pickrules, register as reg, substitute as sub, wiring
 
 log = logging.getLogger(__name__)
 RETRY_AFTER = timedelta(days=14)
@@ -289,6 +289,9 @@ def main(argv=None, env=None, radarrs=None, db=None, fetch=None, run_born=None, 
                     if b == 0:
                         status, why = ("done", "imported") if args.apply else ("picked", "dry run pick")
                         break
+                    if b == born.NO_ROOM_RC:  # the next run goes on with this NZB, no second search or download of it
+                        status, why, kept, stop = "picked", sub.NO_ROOM, True, True
+                        break
                     if b == 3 or owed:  # imported: the next run sets the quality alone, a second import would swap the row again
                         status, why, hard, kept = "quality", "imported, quality not set", True, True
                         break
@@ -319,6 +322,7 @@ def main(argv=None, env=None, radarrs=None, db=None, fetch=None, run_born=None, 
             if fails >= args.max_fails:
                 log.error("born_batch: %d failures in a row, stopping", fails)
                 rc, stop = 1, True
+            if stop:
                 break
     log.info("born_batch: imported=%d picked=%d refused=%d no_remux=%d no_keep=%d failed=%d skipped=%d quality=%d",
              n["imported"], n["picked"], n["refused"], n["no_remux"], n["no_keep"], n["failed"], n["skipped"],
