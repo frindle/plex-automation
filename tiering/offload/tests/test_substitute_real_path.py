@@ -51,10 +51,6 @@ def test_substituted_row_gets_a_sha256_and_promotes_like_any_row(tmp_path, monke
     assert w.sub.substitute_release(w.db, w.row, w.deps).ok
     row = TS.new_row(w)
     assert not row.get("sha256") and TS.man(w, row["id"])["pending"] is True
-    # until the build ends there is nothing to check a fetch against: promote changes nothing
-    r = promote(w, row["id"])
-    assert not r.ok and w.st.get(w.db, row["id"])["state"] == "offloaded"
-    assert os.path.islink(w.lib)
     w.bg[0]()
     row = TS.new_row(w)
     assert row["sha256"] == hashlib.sha256(TS.DATA).hexdigest()
@@ -65,6 +61,18 @@ def test_substituted_row_gets_a_sha256_and_promotes_like_any_row(tmp_path, monke
     assert w.st.get(w.db, row["id"])["state"] == "whole"
     kinds = [e["kind"] for e in w.st.events(w.db, row["id"])]
     assert "substitute_hashed" in kinds and "promote_start" in kinds
+
+
+def test_a_play_before_the_hash_build_promotes_the_substituted_row_too(tmp_path, monkeypatch):
+    w = TS.world(tmp_path, monkeypatch)
+    assert w.sub.substitute_release(w.db, w.row, w.deps).ok
+    row = TS.new_row(w)
+    r = promote(w, row["id"])
+    assert r.ok and r.state == "whole", r.reason
+    assert not os.path.islink(w.lib) and lib_bytes(w) == TS.DATA
+    assert w.st.get(w.db, row["id"])["sha256"] == hashlib.sha256(TS.DATA).hexdigest()
+    w.bg[0]()  # the build comes too late: it leaves the row alone
+    assert w.st.get(w.db, row["id"])["state"] == "whole" and lib_bytes(w) == TS.DATA
 
 
 def test_promote_of_a_substituted_row_refuses_bytes_that_were_not_hashed(tmp_path, monkeypatch):

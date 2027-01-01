@@ -90,9 +90,11 @@ it never waits for a promote and never asks for one.
   The same goes for a player that has waited `TIERFS_NOFILL_S` with no fill file
   at all (no promote started), and, at once, while `TIERFS_RUNNER_PAUSE_FILE` exists
   (checked at most once a second; the want still goes out for a runner that resumes).
-- A pending manifest has no chunk hashes, so a chunk that is all zeros is
-  fetched once more and then served (real media can hold a long zero run);
-  `tierfs_pending_zero_runs_total` counts them.
+- A pending manifest has no chunk hashes, so a chunk with a long zero run is
+  fetched once more and then served (real media can hold one);
+  `tierfs_pending_zero_runs_total` counts them. Beside a running promote a player
+  does not get such a chunk, or one whose edge cuts a zero run, from the remote:
+  the read waits for the promote, which tells a lost segment from real zeros.
 
 ## Settings (environment variables)
 

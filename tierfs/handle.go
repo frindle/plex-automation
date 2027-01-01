@@ -49,7 +49,6 @@ type handle struct {
 	cur2       atomic.Pointer[stream] // mirror of st2
 	st2Timer   *time.Timer            // expires st2; guarded by mu
 	closed     atomic.Bool
-	hashed     atomic.Bool // the row was pending at the open and no longer is: players read as on a new handle
 	local      atomic.Int64
 	remote     atomic.Int64
 	remoteSeen atomic.Bool
@@ -145,11 +144,29 @@ func (h *handle) Read(ctx context.Context, dest []byte, off int64) (fuse.ReadRes
 	}
 	for _, sg := range segs {
 		p := dest[sg.Off-off : sg.Off-off+sg.N]
-		if sg.Kind == Mid && !background && (!m.Pending || h.hashed.Load()) {
+		if sg.Kind == Mid && !background {
+			began := time.Now()
 			viaRemote, err := h.readPlayerMid(ctx, p, sg.Off)
+			// A pending manifest no promote works on (the hash build has the row, its NZB is gone): the remote is
+			// the stream's only copy. A connection gap is waited out for as long as any other player read waits,
+			// not answered as an error after one remote window.
+			for err != nil && m.Pending && kind != readerPlayer && !h.fillFileExists() && ctx.Err() == nil && !h.closed.Load() &&
+				time.Since(began) < h.srv.cfg.WaitTimeout {
+				if errors.Is(err, errSlotTimeout) {
+					h.srv.ev.EmitSlotTimeout(m.ID) // told as before, also when a later try gets through
+				}
+				select {
+				case <-ctx.Done():
+				case <-time.After(failCooldown): // until then readMid answers this region from memory
+					viaRemote, err = h.readPlayerMid(ctx, p, sg.Off)
+				}
+			}
 			if err != nil {
 				if ctx.Err() != nil {
 					return nil, syscall.EINTR
+				}
+				if m.Pending && errors.Is(err, errSlotTimeout) {
+					h.srv.ev.EmitSlotTimeout(m.ID)
 				}
 				log.Printf("read %s: offset %d: %v", m.ID, sg.Off, err)
 				return nil, syscall.EIO
@@ -161,32 +178,7 @@ func (h *handle) Read(ctx context.Context, dest []byte, off int64) (fuse.ReadRes
 				h.srv.m.BytesLocal.Add(sg.N)
 			}
 		} else if sg.Kind == Mid {
-			if kind == readerServer {
-				h.wantNow() // a download or a direct play, no header check reads here; readMid writes no want
-			}
-			began, viaRemote, patient := time.Now(), true, false
-			err := h.readMid(ctx, p, sg.Off, budgeted)
-			// A stream of a pending manifest has no promote to wait on: the remote is its only copy.
-			// A connection gap is waited out for as long as any other player read waits, not
-			// answered as an error after one remote window.
-			for err != nil && (kind == readerStream || kind == readerServer) && m.Pending && !patient && ctx.Err() == nil && !h.closed.Load() &&
-				time.Since(began) < h.srv.cfg.WaitTimeout {
-				if errors.Is(err, errSlotTimeout) {
-					h.srv.ev.EmitSlotTimeout(m.ID) // told as before, also when a later try gets through
-				}
-				select {
-				case <-ctx.Done():
-				case <-time.After(failCooldown): // until then readMid answers this region from memory
-					if e := h.srv.get(m.Name()); e != nil && e.m.Pending {
-						err = h.readMid(ctx, p, sg.Off, budgeted)
-					} else { // a promote has the bytes now, or brings them
-						patient = true
-						h.hashed.Store(true)
-						viaRemote, err = h.readPlayerMid(ctx, p, sg.Off)
-					}
-				}
-			}
-			if err != nil {
+			if err := h.readMid(ctx, p, sg.Off, budgeted); err != nil {
 				if ctx.Err() != nil {
 					return nil, syscall.EINTR
 				}
@@ -204,15 +196,10 @@ func (h *handle) Read(ctx context.Context, dest []byte, off int64) (fuse.ReadRes
 				log.Printf("read %s: offset %d: %v", m.ID, sg.Off, err)
 				return nil, syscall.EIO
 			}
-			if viaRemote {
-				h.countRemote(sg.N)
-			} else {
-				h.local.Add(sg.N)
-				h.srv.m.BytesLocal.Add(sg.N)
-			}
+			h.countRemote(sg.N)
 			if kind == readerOther {
 				h.srv.m.BytesOther.Add(sg.N)
-			} else if background {
+			} else {
 				h.srv.m.BytesBg.Add(sg.N)
 			}
 		} else {

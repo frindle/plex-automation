@@ -186,9 +186,10 @@ func TestServerHeaderReadWritesNoWant(t *testing.T) {
 	}
 }
 
-// A download that goes on in the middle of a file still being hashed marks the row as watched.
+// A download that goes on in the middle of a file that was never hashed marks the row as watched.
 func TestServerMiddleReadOfPendingRowWritesAWant(t *testing.T) {
 	w := bgSetup(t)
+	w.s.cfg.PlayerWaits = false
 	w.s.class = newClassifier(fakeProc(t, map[uint32][2]string{serverPid: {"Plex Media Serv", "1"}}), DefaultBackgroundComms)
 	h := w.open(t)
 	h.m.Pending = true

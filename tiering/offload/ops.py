@@ -38,6 +38,7 @@ import blake3
 
 from . import livestitch, paths, subkeep, supervise, torrent, windows
 from . import state as st
+from .usenet_read import Checked
 
 log = logging.getLogger("tiering.offload")
 
@@ -542,7 +543,8 @@ def _sha256_stitched(stub, row, mpath, cpath, spans, undo, edges, stop=None, pau
     except (OSError, ValueError) as e:
         return _sha256_file(stub, stop, pause), f"manifest or chunk list unreadable: {e}"
     cs = int(man.get("chunk_size") or 0)
-    if cs <= 0 or blake3.blake3(blob).hexdigest() != man.get("chunks_b3"):
+    if cs <= 0 or (len(blob) != 32 * -(-(row["size"] - row["tail_len"] - row["head_len"]) // cs) if man.get("pending")
+                   else blake3.blake3(blob).hexdigest() != man.get("chunks_b3")):
         return _sha256_file(stub, stop, pause), "chunk list does not match the manifest"
     want = []  # the ranges the check asks for: a first walk that takes every one as matching
     _stitch_problem(row, man, cs, blob, spans, edges, lambda lo, hi, *_: want.append((lo, hi)) or True)
@@ -2046,16 +2048,31 @@ def promote(
         if not held:
             return Result(False, None, 0, _BUSY)
         try:
-            if apply and (md := manifest_dir or os.environ.get("TIERFS_MANIFESTS")):
+            md = manifest_dir or os.environ.get("TIERFS_MANIFESTS")
+            if apply and md:
                 settle_shorten(db, id, md, punch=False)
-            return _promote(db, id, reader, apply, chunk, manifest_dir, after_step, path_map, want,
-                            urgent, pause, rescue, torrent, repair, stop=stop)
+            # a hash build reads the same middle and writes the same records
+            with _id_lock(db, f"{id}.hash") if md and _unhashed(md, id) else contextlib.nullcontext(True) as free:
+                if not free:
+                    cur = st.get(db, id) or {}
+                    return Result(False, cur.get("state"), int(cur.get("step") or 0), _BUSY)
+                return _promote(db, id, reader, apply, chunk, manifest_dir, after_step, path_map, want,
+                                urgent, pause, rescue, torrent, repair, stop=stop)
         except _StateMoved as e:  # someone else failed the row mid-promote: leave their mark
             cur = st.get(db, id) or {}
             return Result(False, cur.get("state"), int(cur.get("step") or 0), str(e))
         except Stopping:  # between chunks or in the step-2 read: the fill file keeps what is done
             cur = st.get(db, id) or {}
             return Result(False, cur.get("state"), int(cur.get("step") or 0), STOPPED)
+
+
+def _unhashed(manifest_dir, id) -> bool:
+    """A swapped or born release whose middle was never read: no chunk list and no sha256 yet."""
+    try:
+        with open(manifest_path(manifest_dir, id)) as f:
+            return json.load(f).get("pending") is True
+    except (OSError, ValueError, AttributeError):
+        return False
 
 
 def _short_remote(db, id, offset, step):
@@ -2194,7 +2211,8 @@ def _promote(db, id, reader, apply, chunk, manifest_dir, after_step, path_map=No
         return Result(False, state, step, reason)
     size, head_len, tail_len = row["size"], row["head_len"], row["tail_len"]
     mtime_ns = row["mtime_ns"]
-    if not (lib and stub and row.get("sha256") and size and head_len and tail_len):
+    unhashed = _unhashed(manifest_dir, id)  # this promote makes the chunk list and the sha256 from what it fetches
+    if not (lib and stub and (row.get("sha256") or unhashed) and size and head_len and tail_len):
         return Result(False, state, step, "row is missing facts needed to promote")
     ext = os.path.splitext(lib)[1]
     tmp = lib + TMP_SUFFIX
@@ -2269,16 +2287,18 @@ def _promote(db, id, reader, apply, chunk, manifest_dir, after_step, path_map=No
         try:
             with open(mpath) as f:
                 man = json.load(f)
-            with open(cpath, "rb") as f:
-                blob = f.read()
+            blob = b""
+            if not unhashed:
+                with open(cpath, "rb") as f:
+                    blob = f.read()
         except (OSError, ValueError) as e:
             return Result(False, state, step, f"manifest or chunk list unreadable: {e}")
         chunk_size = int(man.get("chunk_size") or 0)
         mid = size - tail_len - head_len
-        if (chunk_size <= 0 or blake3.blake3(blob).hexdigest() != man.get("chunks_b3")
-                or len(blob) != 32 * -(-mid // chunk_size)):
+        if chunk_size <= 0 or not unhashed and (blake3.blake3(blob).hexdigest() != man.get("chunks_b3")
+                                                or len(blob) != 32 * -(-mid // chunk_size)):
             return Result(False, state, step, "chunk list is missing or does not match the manifest")
-        chunk_digests = [blob[i:i + 32] for i in range(0, len(blob), 32)]
+        chunk_digests = [blob[i:i + 32] for i in range(0, len(blob), 32)] or [None] * -(-mid // chunk_size)
 
     if not apply:
         log.info("dry run: would promote %s: fill [%d, %d) from remote, check chunks and sha256, "
@@ -2367,11 +2387,13 @@ def _promote(db, id, reader, apply, chunk, manifest_dir, after_step, path_map=No
         # a row with a twin: the chunk's bytes may come from either upload, so no PAR2 repair
         rp = repair if repair is not None and not row.get("twin_remote_path") else None
         try:
-            _fill_middle(reader, row, stub, lib, chunk_size, chunk_digests, fpath, want, _retry_budget(),
+            _fill_middle(_Unhashed(reader, row) if unhashed else reader, row, stub, lib, chunk_size, chunk_digests, fpath,
+                         want, _retry_budget(),
                          urgent, pause, rescue, gone_known=_articles_gone(db, id, row) or torrent_row(row), torrent=torrent,
-                         repair=rp, stop=stop)
+                         repair=rp, stop=stop, learn=cpath if unhashed else None)
             if rp is not None and rp.bad:
-                res = _repair_chunks(db, id, rp, row, stub, fpath, chunk_size, chunk_digests, step)
+                res = _repair_chunks(db, id, rp, row, stub, fpath, chunk_size, chunk_digests, step,
+                                     learn=cpath if unhashed else None)
                 if res is not None:
                     return res
         except Stopping:
@@ -2419,12 +2441,14 @@ def _promote(db, id, reader, apply, chunk, manifest_dir, after_step, path_map=No
                 fill_pause()
         if fill_pause is None:
             pause = None
+        first = not row["sha256"]  # no hash to compare with: the ends and every chunk must be what was written
         got, why = (_sha256_stitched(stub, row, mpath, cpath, spans, livestitch.undo(stub, id),
                                      livestitch.edges(stub, id), stop, pause)
-                    if spans else (_sha256_file(stub, stop, pause), ""))
+                    if spans or first else (_sha256_file(stub, stop, pause), ""))
         if got == row["sha256"]:
             spans, why = [], ""
-        if got != row["sha256"] and (not spans or why) and not ends_checked and not swapped:  # a stitch's own end edits are in undo
+        wrong = bool(why) if spans or first else got != row["sha256"]
+        if wrong and not ends_checked and not swapped:  # a stitch's own end edits are in undo
             # the up-front ends check was deferred (a player waited): damaged ends are repaired
             # and the middle filled again, once per call
             try:
@@ -2445,7 +2469,7 @@ def _promote(db, id, reader, apply, chunk, manifest_dir, after_step, path_map=No
                     repair.bad.clear()  # park() counts stale keys against its cap; the refill re-parks what it still lacks
                 return _promote(db, id, reader, apply, chunk, manifest_dir, after_step, path_map, want,
                                 urgent, pause, rescue, torrent, repair, ends_checked=True, stop=stop)
-        if got != row["sha256"] and (not spans or why):
+        if wrong:
             # The listed chunks cannot be trusted: a retry must refetch them, and
             # players waiting on this file must be told at once.
             # Revert first: a fill file reset while the record still says applied would have a
@@ -2473,6 +2497,11 @@ def _promote(db, id, reader, apply, chunk, manifest_dir, after_step, path_map=No
                 raise _StateMoved("row left state promoting before the stitched sha256 was kept")
             st.log_event(db, id, "stitched", {"ranges": spans, "patched": livestitch.patched(stub, id),
                                               "was": row["sha256"], "report": rep})
+            row["sha256"] = got
+        elif first:
+            if not st.update_if(db, id, "promoting", sha256=got):
+                raise _StateMoved("row left state promoting before its first sha256 was kept")
+            st.log_event(db, id, "substitute_hashed", {"by": "promote", "sha256": True})
             row["sha256"] = got
         _record(db, id, 2, "promoting", after_step)
         step = 2
@@ -2530,7 +2559,7 @@ def _promote(db, id, reader, apply, chunk, manifest_dir, after_step, path_map=No
     return Result(True, "whole", 5)
 
 
-def _repair_chunks(db, id, rp, row, stub, fpath, chunk_size, digests, step):
+def _repair_chunks(db, id, rp, row, stub, fpath, chunk_size, digests, step, learn=None):
     """The chunks the fill parked (repair.Hook.park), rebuilt from the release's PAR2 volumes, written
     and listed like fetched ones. None when done, else the Result that ends this call."""
     from . import repair as repair_mod  # lazy: it reaches the Usenet reader
@@ -2549,17 +2578,22 @@ def _repair_chunks(db, id, rp, row, stub, fpath, chunk_size, digests, step):
     try:
         fd = os.open(stub, os.O_WRONLY)
         ffd = os.open(fpath, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644)
+        cfd = os.open(learn or os.devnull, os.O_WRONLY)
         try:
             for off, data in sorted(fixed.items()):
                 view, w = memoryview(data), 0
                 while w < len(data):
                     w += os.pwrite(fd, view[w:], off + w)
                 os.fdatasync(fd)
+                if learn:
+                    _learn(cfd, digests, (off - row["head_len"]) // chunk_size, data)
+                    os.fdatasync(cfd)
                 os.write(ffd, f"{off}\n".encode())
             os.fsync(fd)
         finally:
             os.close(fd)
             os.close(ffd)
+            os.close(cfd)
     except OSError as e:
         return _stall_players(db, id, fpath, row["head_len"], "promote_write_error",
                               f"cannot write the repaired chunks, promote waits: {e}", step)
@@ -2816,6 +2850,42 @@ def _drop_failed_lines(path) -> None:
     _write_atomic(path, keep)
 
 
+class _Unhashed:
+    """The reader of a row with no chunk list yet. What stands in for a chunk's hash: no run of ZERO_RUN zeros
+    touches it, as AltMount answers an article it lacks, or had no time for, with zeros. A chunk with such a run goes
+    the way of a wrong hash: its articles are read (read_articles), and their CRC32 tells real zeros from a lost
+    article. Other wrong bytes from AltMount cannot be told from right ones here: the next offload's compare with
+    the upload finds them."""
+
+    def __init__(self, inner, row):
+        self.inner, self.remote, self.size = inner, row["remote_path"], row["size"]
+
+    def read_range(self, remote, off, n):
+        from .substitute import ZERO_RUN, has_zero_run  # lazy: substitute imports ops
+        b = self.inner.read_range(remote, off, n)
+        if remote != self.remote or len(b) != n:  # another copy's bytes were never compared with this release
+            return b
+        lo = max(0, off - ZERO_RUN + 1) if b[:1] == b"\0" else off  # the chunk's edge may cut an article
+        hi = min(self.size, off + n + ZERO_RUN - 1) if b[-1:] == b"\0" else off + n
+        ends = [self.inner.read_range(remote, x, y - x) if x < y else b"" for x, y in ((lo, off), (off + n, hi))]
+        return b if has_zero_run(ends[0] + b + ends[1]) else Checked(b)
+
+    def __getattr__(self, k):
+        return getattr(self.inner, k)
+
+
+def _right(data, digest) -> bool:
+    """Are these the chunk's bytes? `digest` None: the chunk list is being made, only the reader can tell (_Unhashed)."""
+    return isinstance(data, Checked) if digest is None else blake3.blake3(data).digest() == digest
+
+
+def _learn(cfd, digests, idx, data) -> None:
+    """A chunk's digest goes into the list that is being made, before the fill file lists the chunk. Only the release's
+    own bytes come here: a live rebuild writes its chunks itself, so theirs stay unknown or the release's."""
+    digests[idx] = blake3.blake3(data).digest()
+    os.pwrite(cfd, digests[idx], 32 * idx)
+
+
 class _Aborted(Exception):
     """A parallel fetch whose promote has already stopped (never seen by callers)."""
 
@@ -3051,7 +3121,7 @@ def _fetch_from(reader, remote_path, off, n, digest, retry_s, abort=None,
             _sleep(delay)
             delay = min(delay * 2, RETRY_MAX_DELAY)
             continue
-        if blake3.blake3(data).digest() == digest:
+        if _right(data, digest):
             getattr(quick, "srv", {}).clear()
             return data
         bad += 1
@@ -3094,7 +3164,7 @@ def _fetch_from(reader, remote_path, off, n, digest, retry_s, abort=None,
 
 def _from_its_articles(got, digest, off):
     """The chunk read straight from its articles: right bytes, or ChunkMismatch (no re-read changes that)."""
-    if blake3.blake3(got).digest() == digest:
+    if _right(got, digest):
         log.warning("chunk at %d: not right from the copy, right from its articles", off)
         return got
     log.warning("chunk at %d: its articles hold other bytes (or none) too; no re-reads", off)
@@ -3208,7 +3278,7 @@ def _probe_chunk_read(reader, paths, off, n, digest) -> str:
             continue
         if len(data) != n:
             continue
-        if blake3.blake3(data).digest() == digest:
+        if _right(data, digest):
             return "right"
         wrong = True
     return "wrong" if wrong else "unknown"
@@ -3494,8 +3564,10 @@ def _list_seams_early(stub, fpath, row, start, end, chunk_size, digests):
 
 def _fill_middle(reader, row, stub, lib, chunk_size, digests, fpath, want, retry_s,
                  urgent=None, pause=None, rescue=None, gone_known=False, torrent=None, repair=None,
-                 stop=None):
+                 stop=None, learn=None):
     """`stop()` true: the fill ends at the top of its loop (Stopping); what is written is listed.
+
+    `learn` (a path): the row has no chunk list; it is made there, a digest per chunk written (zeros: not known).
 
     `repair` (repair.Hook): a chunk no copy has, with no rebuild owning it, is parked in `repair.bad`
     and counts as done: the fill goes on, and the promote repairs the parked chunks after it.
@@ -3515,7 +3587,7 @@ def _fill_middle(reader, row, stub, lib, chunk_size, digests, fpath, want, retry
     n_chunks = len(digests)
     done = _read_fill(fpath, start, chunk_size, n_chunks)
     _drop_failed_lines(fpath)
-    fd = ffd = pool = resc = sx = syx = None
+    fd = ffd = cfd = pool = resc = sx = syx = None
     t0 = _mono()
     marks: dict = {}  # "submit", "wrong": when the first fetch went out and the first read came back wrong
     abort = threading.Event()
@@ -3532,6 +3604,14 @@ def _fill_middle(reader, row, stub, lib, chunk_size, digests, fpath, want, retry
             ls = None
         if ls is not None and _same_inode(fs, ls):
             raise OpsError("stub is the same inode as L; refusing to write into the library file")
+        if learn:
+            cfd = os.open(learn, os.O_RDWR | os.O_CREAT, 0o600)
+            os.ftruncate(cfd, 32 * n_chunks)
+            known = os.pread(cfd, 32 * n_chunks, 0)
+            # a listed chunk without a digest is a rebuilt one: the rescue names it again, and with its record
+            # gone the chunk is fetched like any other
+            done = {k for k in done if any(known[32 * k:32 * k + 32])}
+            digests[:] = [known[32 * k:32 * k + 32] if k in done else None for k in range(n_chunks)]
         _list_seam_chunks(stub, lambda b: os.write(ffd, b), row, start, end, chunk_size, digests, done)
         t_prog, n_prog = _mono(), len(done)  # after the listing: seam chunks are not throughput
         src = _Sources([row["remote_path"], row.get("twin_remote_path")])
@@ -3776,6 +3856,11 @@ def _fill_middle(reader, row, stub, lib, chunk_size, digests, fpath, want, retry
                 search.clear()
             return gone_, run_ | {other} if other != idx else run_
 
+        def sync():
+            os.fdatasync(fd)
+            if learn:  # a listed chunk has its digest: one lost in a power cut is fetched again, over a rebuild's patch
+                os.fdatasync(cfd)
+
         def sync_poll(wait=False):
             """Ends the sync that is done (or, with `wait`, the one under way) and starts one for `dirty`."""
             if flight and (wait or flight[0][0].done()):
@@ -3788,7 +3873,7 @@ def _fill_middle(reader, row, stub, lib, chunk_size, digests, fpath, want, retry
                 finally:
                     resc.sync_wait_s = getattr(resc, "sync_wait_s", 0.0) + _mono() - t_w  # the loop's seconds blocked on a sync (logged at "stretch ready")
             if not flight and dirty:
-                flight.append((syx.submit(os.fdatasync, fd), set(dirty)))
+                flight.append((syx.submit(sync), set(dirty)))
                 dirty.clear()
 
         def unsynced() -> set:
@@ -4055,8 +4140,10 @@ def _fill_middle(reader, row, stub, lib, chunk_size, digests, fpath, want, retry
                     w_ = 0
                     while w_ < n:
                         w_ += os.pwrite(fd, view[w_:], off + w_)
+                    if learn:
+                        _learn(cfd, digests, idx, data)
                     if resc is None:
-                        os.fdatasync(fd)
+                        sync()
                         os.write(ffd, f"{off}\n".encode())
                 except OSError as e:  # the local stub or fill file, not the reader
                     raise LocalWriteError(e) from e
@@ -4095,7 +4182,7 @@ def _fill_middle(reader, row, stub, lib, chunk_size, digests, fpath, want, retry
             resc.close()
         if syx is not None:
             syx.shutdown(wait=True)  # a sync under way ends before its fd closes
-        for x in (fd, ffd):
+        for x in (fd, ffd, cfd):
             if x is not None:
                 os.close(x)
 

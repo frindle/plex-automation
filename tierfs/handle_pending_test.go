@@ -1,7 +1,7 @@
 package tierfs
 
-// A stream that reads a pending manifest (a swap linked the new file before its hashes were
-// built) has no promote to wait on: the remote is its only copy.
+// A pending manifest is a swapped or born release that was never hashed. Until a promote runs for it
+// the remote is its only copy; beside one, the zeros of a lost segment are never served.
 
 import (
 	"bytes"
@@ -44,7 +44,7 @@ func TestHandlePendingStreamOutlastsBusySlots(t *testing.T) {
 	for i := 0; i < cap(r.sem); i++ {
 		r.sem <- struct{}{}
 	}
-	time.AfterFunc(time.Second, func() {
+	time.AfterFunc(w.s.cfg.NoFill+time.Second, func() { // past the wait for a promote and the first try after it
 		for i := 0; i < cap(r.sem); i++ {
 			<-r.sem
 		}
@@ -74,14 +74,14 @@ func TestHandlePendingStreamErrorAfterTheWaitLimit(t *testing.T) {
 	}
 }
 
-// A reader the classifier does not call a stream keeps its one try.
+// A reader the classifier does not call a stream keeps its one try, after the wait for a promote to start.
 func TestHandlePendingOtherReaderIsNotHeld(t *testing.T) {
 	w, h, off := pendingEnv(t)
 	t0 := time.Now()
 	if _, errno := w.readAs(ctxPid(playerPid), h, off, 4096); errno != syscall.EIO {
 		t.Fatalf("errno %v, want EIO", errno)
 	}
-	if d := time.Since(t0); d > failCooldown {
+	if d := time.Since(t0); d > w.s.cfg.NoFill+failCooldown {
 		t.Errorf("a listed player's read was held %v", d)
 	}
 }
@@ -113,8 +113,8 @@ func TestHandlePendingStreamCancelledReadEndsAtOnce(t *testing.T) {
 	}
 }
 
-// The row's hash build can end while a handle opened before it still reads the remote. A promote may
-// fill the stub from then on, so a read the remote fails takes the bytes that are on disk.
+// The row's hash build can end while a handle opened before it still reads the remote. What a promote
+// brings is read from the stub.
 func TestHandlePendingStreamTakesWhatAPromoteBrought(t *testing.T) {
 	w, h, off := pendingEnv(t)
 	w.s.cfg.WaitTimeout = 6 * time.Second
@@ -143,5 +143,60 @@ func TestHandlePendingStreamTakesWhatAPromoteBrought(t *testing.T) {
 	}
 	if n := h.remote.Load(); n != 0 {
 		t.Errorf("%d bytes of the stub counted as read from the remote", n)
+	}
+}
+
+// lostEnv: a handle on a pending manifest whose remote answers zeros in [lo, hi), for good.
+func lostEnv(t *testing.T, lo, hi int64) (*wEnv, *handle) {
+	w := wSetup(t)
+	w.s.cfg.PlayerWaits = false
+	w.s.cfg.FillStall = 300 * time.Millisecond
+	w.rs.zero(lo, hi, 1<<40)
+	h := w.open(t)
+	h.m.Pending, h.ck.pending, h.ck.sums = true, true, nil
+	return w, h
+}
+
+// Beside a promote a lost segment's zeros never reach a player: the read waits for the rebuild, past the
+// stall limit too, also when the segment only reaches into the chunk it reads, or the remote was down first.
+func TestHandlePendingLostChunkWaitsForThePromote(t *testing.T) {
+	first := wSetup(t).m
+	at := first.HeadLen + 4*first.ChunkSize
+	for name, c := range map[string]struct {
+		lo, hi, off int64
+		down        int64
+	}{
+		"whole chunk":     {at, at + first.ChunkSize, at + 100, 0},
+		"its last bytes":  {at + first.ChunkSize - 50<<10, at + first.ChunkSize + 500<<10, at + first.ChunkSize - 8192, 0},
+		"its first bytes": {at - 500<<10, at + 50<<10, at + 100, 0},
+		"remote was down": {at, at + first.ChunkSize, at + 100, 1},
+	} {
+		t.Run(name, func(t *testing.T) {
+			w, h := lostEnv(t, c.lo, c.hi)
+			w.promoteChunk(t, w.m.HeadLen) // the promote runs
+			if name == "its first bytes" { // the stream came by the chunk before
+				if _, errno := w.readAs(ctxPid(streamPid), h, at-2*w.m.ChunkSize, 4096); errno != 0 {
+					t.Fatal(errno)
+				}
+			}
+			w.rs.failFirst.Store(c.down)
+			done := make(chan struct{})
+			time.AfterFunc(1500*time.Millisecond, func() { w.promoteChunk(t, at); close(done) })
+			b, errno := w.readAs(ctxPid(streamPid), h, c.off, 4096)
+			if errno != 0 || !bytes.Equal(b, w.data[c.off:c.off+4096]) {
+				t.Errorf("errno %v, zeros %v", errno, bytes.Equal(b, make([]byte, 4096)))
+			}
+			<-done
+		})
+	}
+}
+
+// With no promote there is nothing to wait for: the remote's answer is served, as the zeros may be the file's.
+func TestHandlePendingLostChunkWithoutAPromoteIsServed(t *testing.T) {
+	m := wSetup(t).m
+	w, h := lostEnv(t, m.HeadLen, m.HeadLen+m.ChunkSize)
+	b, errno := w.readAs(ctxPid(streamPid), h, m.HeadLen+100, 4096)
+	if errno != 0 || !bytes.Equal(b, make([]byte, 4096)) {
+		t.Fatalf("errno %v", errno)
 	}
 }

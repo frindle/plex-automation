@@ -1913,10 +1913,10 @@ def _undo_complete(db, rec, d: Deps) -> str | None:
     st.log_event(db, old_id, "substitute_undone", {"substitute": nid})
     st.log_event(db, nid, "substitute_undone", {"restored": old_id})
     # a file with a rebuilt stretch goes back on the follow-up the swap ended (exact repair, plex-sps.list)
-    was = next((e["detail"].get("was") for e in reversed(st.events(db, old_id)) if e["kind"] == "stitched"), None)
-    if was and (st.get(db, old_id) or {}).get("sha256") != was:
+    ev = next((e["detail"] for e in reversed(st.events(db, old_id)) if e["kind"] == "stitched"), None)
+    if ev and (st.get(db, old_id) or {}).get("sha256") != ev.get("was"):
         st.kv_update(db, "stitched_pending",
-                     lambda cur: {**(cur or {}), str(old_id): {"was": was, "since": time.time()}}, {})
+                     lambda cur: {**(cur or {}), str(old_id): {"was": ev.get("was"), "since": time.time()}}, {})
     _del(db, UNDO_KEY, nid)
     _del(db, PLEX_KEY, nid)
     if watch:  # settle_plex looks the restored name up and puts the state on the row that is back

@@ -1463,7 +1463,7 @@ class Runner:
         self.hash_resumed: set = set()  # ids whose pending hash build was resumed (once per process)
         self.hash_fails: dict = {}  # id -> stopped hash builds this process
         self.hash_retry_at: dict = {}  # id -> not before (clock), after a stopped hash build
-        self.hash_waiting: set = set()  # ids whose promote waits for the hash build (logged once)
+        self.hash_waiting: set = set()  # never hashed ids whose promote waits for a viewer (logged once)
         self.switching: set = set()  # ids with an automatic live switch running
         self.grabbing: dict = {}  # id -> switches, substitutes and restores at work on it (no marker meanwhile)
         self.marker_seen: dict = {}  # id -> (terminal, fill file stat) when the marker was last synced
@@ -4994,8 +4994,8 @@ class Runner:
             self.hash_resumed.discard(id)
 
     def _hash_pending(self, id) -> bool:
-        """A substitute whose hash build has not ended: its manifest says `pending`, so there is
-        no chunk list and no sha256 for a promote to check against yet."""
+        """A release that was never hashed (or whose hash build has not ended): its manifest says `pending`,
+        so there is no chunk list and no sha256 yet."""
         if not self.cfg.manifests:
             return False
         try:
@@ -5722,12 +5722,11 @@ class Runner:
         pjobs = [(hotset.Action("promote", r.get("rating_key"),
                                 "flagged" if r["id"] in self.flagged else "resume", 1), r)
                  for r in sorted(extra, key=lambda r: r["id"])] + pjobs
-        # a substitute still being hashed cannot start its promote (a born row's build runs only
-        # when asked for, so maybe never): planned, it would hold every demote until the build ends
+        # a release that was never hashed is fetched whole only for a viewer (_want), not because it is new
         held = {r["id"] for _, r in pjobs if r["state"] == "offloaded" and self._hash_pending(r["id"])}
         for id in held - self.hash_waiting:
             self.hash_waiting.add(id)
-            log.info("promote %s waits for the substitute's hash build", id)
+            log.info("promote %s waits for a viewer: the release was never hashed", id)
         pjobs = [(a, r) for a, r in pjobs if r["id"] not in held]
         pjobs = [(a, r) for a, r in pjobs if not (r["state"] == "offloaded" and _test_hold(r["id"]))]
         keep = {r["id"] for r in rows if r["state"] in ACTIVE_STATES}
@@ -6174,12 +6173,12 @@ class Runner:
             if cur is None or cur["state"] not in (ACTIVE_STATES if not wanted
                                                   else ("offloaded", "promoting")):
                 return
-            if cur["state"] == "offloaded" and self._hash_pending(id):
-                # a substitute still being hashed: tierfs serves its middle from the remote,
-                # and the promote starts once the build has written its records. No failure.
+            if not wanted and cur["state"] == "offloaded" and self._hash_pending(id):
+                # a release that was never hashed: nobody watches, so its middle is not fetched ahead of
+                # need. A viewer's promote makes the chunk list itself (ops._Unhashed).
                 if id not in self.hash_waiting:
                     self.hash_waiting.add(id)
-                    log.info("promote %s waits for the substitute's hash build", id)
+                    log.info("promote %s waits for a viewer: the release was never hashed", id)
                 return
             log.info("promote start %s%s", id, " (wanted)" if wanted else "")
             self.reader_stub[id] = cur.get("stub_path")

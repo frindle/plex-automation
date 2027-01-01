@@ -255,6 +255,19 @@ def test_live_session_then_episodes_after_it_then_watched_then_rest(tmp_path, mo
     assert [o for o in ops if o != "e30"] == ["e20", "e50", "e40", "m99"]
 
 
+def test_a_row_that_was_never_hashed_is_fetched_for_a_viewer_only(tmp_path, monkeypatch):
+    w = World(tmp_path, monkeypatch)
+    w.row("p", 1, w.movie(1), "offloaded")
+    (tmp_path / "p.json").write_text('{"pending": true}')
+    w.deck = [{"ratingKey": "1"}]  # wanted on disk, but nobody watches it
+    w.run()
+    assert w.ops("promote") == []
+    w.clock.t += 120
+    w.sessions = [{"ratingKey": "1"}]
+    w.run()
+    assert w.ops("promote") == ["p"]
+
+
 def test_promote_concurrency_cap(tmp_path, monkeypatch):
     w = World(tmp_path, monkeypatch, promote_concurrency=2)
     w.delay = 0.05
