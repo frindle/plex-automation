@@ -1909,6 +1909,19 @@ class Runner:
             self._settle_doubts(old)
         return night
 
+    def _suspect(self, n, id, upload):
+        """AltMount failed `upload` for the row tonight (`n`), our own checks having passed."""
+        with self.mu:
+            rows = n.setdefault("suspect", [])
+            if id not in rows:
+                rows.append(id)
+            if upload:
+                n.setdefault("doubts", {})[str(id)] = upload
+            count = len(rows)
+            self._save_night()
+        if count >= SUSPECT_ALERT_ROWS:
+            self._once("altmount_suspect", f"night {n['start']}", rows=count)
+
     def _settle_doubts(self, night):
         """A night is over. Each upload AltMount failed to import on it (our own checks having
         passed) gets one doubt (``Deps.doubt``); a doubt on a second night strikes the upload.
@@ -2278,6 +2291,8 @@ class Runner:
                 if "budget_s" in kw:  # one budget for both
                     kw["budget_s"] = max(0.0, end - self.clock())
                 fn(db, **kw)
+            for id, upload in (summary.get("suspect") or {}).items():
+                self._suspect(self._tonight(self.clock()), id, upload)
             if self.stop.is_set() and summary.get("finished") is False:
                 # a stop is not a night's check: it re-runs at the next start (rows checked go last)
                 log.info("nightly check ended by the runner stop; %d rows unchecked, it re-runs at start",
@@ -7595,6 +7610,8 @@ class Runner:
                 # a partial search or a spent budget: not tonight, and nothing is recorded
                 log.info("demote %s not tonight: %s%s", id, ",".join(q.reasons), _struck_words(q))
                 self._retry_unsure(n, id, q, now)
+                if upload := ((getattr(q, "steps", None) or {}).get("copies") or {}).get("upload"):
+                    self._suspect(n, id, upload)  # AltMount failed an identical upload our checks passed
                 hs = (getattr(q, "steps", None) or {}).get("hash")
                 if isinstance(hs, dict) and hs.get("kind") == "read_fault":
                     # the upload is L but AltMount served other bytes: playback would too
@@ -7629,17 +7646,7 @@ class Runner:
                     # and not "unreachable". The upload is doubted when the night is over
                     # (_settle_doubts); the same night on several rows is AltMount in trouble:
                     # one alert, and no doubt for any of them.
-                    upload = str((bad.get("import") or {}).get("upload") or "")
-                    with self.mu:
-                        rows = n.setdefault("suspect", [])
-                        if id not in rows:
-                            rows.append(id)
-                        if upload:
-                            n.setdefault("doubts", {})[str(id)] = upload
-                        count = len(rows)
-                        self._save_night()
-                    if count >= SUSPECT_ALERT_ROWS:
-                        self._once("altmount_suspect", f"night {n['start']}", rows=count)
+                    self._suspect(n, id, str((bad.get("import") or {}).get("upload") or ""))
                 if list(q.reasons) == ["no_restore_path"]:
                     with self.mu:
                         self.restore_miss[str(id)] = now

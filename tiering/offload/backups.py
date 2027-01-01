@@ -394,12 +394,15 @@ def wants_twin(db, row, s=st) -> bool:
 
 
 def clear_stale_twins(db, s=st) -> int:
-    """At a start: a version that knows no second twin may have run meanwhile and left it on a row whose file it replaced."""
+    """At a start: a version that knows no second twin may have run meanwhile. It is cleared on a row whose file was replaced;
+    where only the first was dropped it moves up, and where it was found again as the first it counts once."""
     n = 0
     for id, in db.execute("SELECT id FROM files WHERE twin2_nzb_path IS NOT NULL OR twin2_remote_path IS NOT NULL").fetchall():
         row = s.get(db, id)
-        if not (row.get("twin_remote_path") and by_twins(db, row, s)):
-            n += s.update_if(db, id, row["state"], twin2_nzb_path=None, twin2_remote_path=None)
+        keep = st.twins(row if by_twins(db, row, s) else {**row, "twin2_nzb_path": None, "twin2_remote_path": None})
+        new = st.twin_fields([(r, p) for i, (r, p) in enumerate(keep) if p not in [x for _, x in keep[:i]]])
+        if any(row[k] != v for k, v in new.items()):
+            n += s.update_if(db, id, row["state"], **new)
     return n
 
 
@@ -420,7 +423,8 @@ def fill(db, rows, *, search, archive, stop=None, spent=None, now=None, day=DEFA
     (movies before TV), then the one searched longest ago, then the fewest backups, so a row that cannot be filled does not keep its turn ahead of the others.
     `archive(row, raw, title)` -> path; `search(row, exclude_ids, need, over)` ->
     qualify.score_with_packs' result with its "candidates" (`over()` is true once the night's grab allowance is used: the verify it builds must then answer None).
-    Its "twin" is a second upload of the very same file: it becomes the row's twin, read before every backup.
+    Its "twin" is a second upload of the very same file: it becomes the row's twin, read before every backup;
+    "twin_unsure": there may be another, so the next night asks again when the row still wants one.
     `spent()` -> (grabs, searches) the indexers' client has counted. Rows with no backup at all are
     left to the nightly's own search. `day`: (grabs, searches) the indexers allow in a day (day_budget).
     Returns how many rows were searched."""
@@ -479,7 +483,7 @@ def fill(db, rows, *, search, archive, stop=None, spent=None, now=None, day=DEFA
             s.log_event(db, rid, "twin_found", {})
         # one site's budget is spent and the other still finds, or one NZB has to wait a day: the next file is not held up
         unsure = unsure + 1 if sc.get("unsure") and not fresh and NZB_WAITS not in (sc.get("why") or ()) else 0
-        if sc.get("unsure"):
+        if sc.get("unsure") or sc.get("twin_unsure") and wants_twin(db, s.get(db, rid), s):
             s.kv_set(db, NEXT + rid, now)  # as above: one row that is unsure every time must not stop the rest for ever
         if unsure >= UNSURE_MAX:  # a provider or indexer does not answer: more rows would not fare better
             break

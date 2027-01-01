@@ -624,6 +624,22 @@ def test_an_altmount_incident_night_doubts_no_upload(tmp_path, monkeypatch):
         rig.close()
 
 
+def test_an_identical_upload_altmount_refuses_is_doubted_like_our_own(tmp_path, monkeypatch):
+    res = q.QualifyResult(False, ["copies_unsure"], {}, {"copies": {"ok": False, "why": "altmount_suspect", "upload": "k1"}})
+    rig, id, calls = _rig(tmp_path, monkeypatch, res)
+    doubted = []
+    rig.deps.doubt = lambda keys: doubted.append(list(keys)) or 0
+    try:
+        now = rig.clock()
+        rig.runner._demote_one(rig.db, id, now)
+        rig.deps.weekly = lambda db, summary=None: summary.update(suspect={"other": "k2"})  # one the top-up met
+        rig.runner._weekly_worker()
+        rig.runner._tonight(now + DAY)
+        assert doubted == [["k1", "k2"]]
+    finally:
+        rig.close()
+
+
 def test_a_quiet_night_doubts_its_uploads_when_it_is_over(tmp_path, monkeypatch):
     rig, id, _ = _rig(tmp_path, monkeypatch, None)
     doubted = []

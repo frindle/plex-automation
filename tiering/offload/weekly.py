@@ -591,7 +591,7 @@ def run_weekly(db, *, stat_primary, stat_secondary, indexers, report_path: str,
                 return asked[k]
             if over():
                 return {"unsure": True}
-            ident, twin = identity(row), None
+            ident, twin, unsure = identity(row), None, {}
             found = _search(indexers, ident, _enough_for(row, ident))
             if importer is not None and manifest_dir and row.get("nzb_path") and backups.wants_twin(db, row, state):
                 # first of all the very same file once more: it mends a play piece by piece, without any encoding
@@ -599,14 +599,16 @@ def run_weekly(db, *, stat_primary, stat_secondary, indexers, report_path: str,
                 by, cfgs = backups.by_twins(db, row, state), [x for p in stats for x in getattr(p, "cfgs", ())]
 
                 def same_file(raw):
-                    return None if over() else whole_copy(raw, stats, where) if by else verify(raw) and spot_ok(raw, cfgs)
+                    return None if over() else whole_copy(raw, stats, where) if by else verify(raw) and spot_ok(raw, cfgs, pool=True)
                 twin = find_twin(found, release_name_of(row), exclude, row["stub_path"], indexers=indexers, importer=importer,
-                                 reader=reader, verify=same_file, uses_path=uses_path,
+                                 reader=reader, verify=same_file, uses_path=uses_path, unsure=unsure,
                                  same=lambda path: ops.same_chunks(reader, path, manifest_dir, row["id"]))
             sc = {} if not need or over() else score_with_packs(
                 row, indexers, exclude | (nzb_segment_ids(twin["nzb"]) if twin else frozenset()), stop_at=need,
                 found=found, verify=verify, fit=Fit())  # never worse than ours by its name and size
-            return {**sc, "twin": twin}
+            if summary is not None and "altmount_suspect" in unsure:
+                summary.setdefault("suspect", {})[str(row["id"])] = unsure["altmount_suspect"]
+            return {**sc, "twin": twin, "twin_unsure": bool(unsure or twin)}
 
         try:
             # every offloaded row, not tonight's thirtieth: the sites' budgets (the last 15 % stays for plays) and the

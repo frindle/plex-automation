@@ -199,15 +199,16 @@ def nzb_gap(nzb_bytes: bytes) -> str:
     return ""
 
 
-def spot_check(nzb_bytes: bytes, cfgs, conn_factory=_Conn) -> str:
+def spot_check(nzb_bytes: bytes, cfgs, conn_factory=_Conn, pool: bool = False) -> str:
     """Why this upload is no good, from a few articles each provider is made to send (start, middle, end and three
-    random places of the media), or "": each one's yEnc checksum was right. CannotTell: a provider did not answer."""
+    random places of the media), or "": each one's yEnc checksum was right. CannotTell: a provider did not answer.
+    `pool`: an article any one of them sends right is right, as a play reads them."""
     ids = [i for s, part in sorted(nzb_entries(nzb_bytes), key=lambda e: e[0]) if not PAR2.search(s) for i in part]
     if not ids:
         return "the NZB leaves out parts of a file"
     at = sorted({0, len(ids) // 2, len(ids) - 1, *(secrets.randbelow(len(ids)) for _ in range(3))})
-    for cfg in cfgs:
-        f = UsenetFile(nzb_bytes, cfg, 0, conn_factory)
+    for cfg, *alts in [cfgs] if pool else [[c] for c in cfgs]:
+        f = UsenetFile(nzb_bytes, cfg, 0, conn_factory, alts=alts)
         try:
             for i in at:
                 f.fetch_parts([ids[i]])

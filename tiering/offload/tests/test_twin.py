@@ -219,7 +219,7 @@ def test_a_file_that_needs_two_twins_stays_without_them_and_is_not_read(tw, monk
     assert f"/movies/{REL}-twin/{REL}.mkv" in dropped
 
 
-@pytest.mark.parametrize("trouble", ["stat", "spot", "budget", "wait", "fetch", "altmount", "partial"])
+@pytest.mark.parametrize("trouble", ["stat", "spot", "budget", "limit", "wait", "fetch", "altmount", "suspect", "partial"])
 def test_trouble_while_looking_is_not_too_few_twins(tw, monkeypatch, trouble):
     w, row = tw(), {"need_twins": left}
     real = nz.NewznabClient.fetch_nzb_ids
@@ -232,23 +232,63 @@ def test_trouble_while_looking_is_not_too_few_twins(tw, monkeypatch, trouble):
     if trouble == "stat":
         monkeypatch.setattr(q, "_stat_ok", lambda raw, providers, *a: None if providers[0][0] == "each" else True)
     elif trouble == "spot":
-        monkeypatch.setattr(q, "spot_check", lambda raw, cfgs: 1 / 0)
+        monkeypatch.setattr(q, "spot_check", lambda raw, cfgs, pool=False: 1 / 0)
     elif trouble == "budget":
         row["need_twins"] = lambda used=0: 0
+    elif trouble == "limit":  # one download left, and a second listing behind it
+        add_twin(w, "third")
+        row["need_twins"] = lambda used=0: 1
     elif trouble in ("wait", "fetch"):
         monkeypatch.setattr(nz.NewznabClient, "fetch_nzb_ids", no_nzb)
     elif trouble == "altmount":
         importer = am.ImportClient.import_nzb
         monkeypatch.setattr(am.ImportClient, "import_nzb", lambda self, raw, *a, **k: importer(self, raw, *a, **k)
                             if b"tw0@t" not in raw else (_ for _ in ()).throw(am.AltMountError("down")))
+    elif trouble == "suspect":  # AltMount alone refuses an upload our checks passed
+        importer = am.ImportClient.import_nzb
+        monkeypatch.setattr(am.ImportClient, "import_nzb", lambda self, raw, *a, **k: importer(self, raw, *a, **k)
+                            if b"tw0@t" not in raw else (_ for _ in ()).throw(am.ImportFailed("failed")))
     else:
         monkeypatch.setattr(nz.SearchResult, "partial", True, raising=False)
     r = w.run({**w.row, **row})
     assert r.reasons == ["copies_unsure"], (r.reasons, r.steps.get("copies"))
+    assert bool(r.steps["copies"].get("upload")) == (trouble == "suspect")  # doubted when the night is over, as our own would be
+
+
+def test_an_nzb_the_store_has_costs_nothing_and_a_struck_or_taken_one_is_final(tmp_path, monkeypatch):
+    lib = tmp_path / "a.mkv"
+    lib.write_bytes(b"x")
+    rels = [types.SimpleNamespace(link=str(k), title="a", fallback=False) for k in range(4)]
+    raws = {str(k): make_nzb([f"{k}@t"]) for k in range(4)}
+    struck = []
+    ix = types.SimpleNamespace(grabs=0, is_bad=lambda rel: rel.guid in struck)
+
+    def fetch(rel):
+        if rel.link == "3":
+            raise nz.NzbTaken("taken")
+        ix.grabs += rel.link == "2"  # the first two are stored
+        return frozenset([rel.link + "@t"]), raws[rel.link]
+    ix.fetch_nzb_ids = fetch
+    monkeypatch.setattr(q, "_find_exact", lambda *a: rels)
+    monkeypatch.setattr(q, "nzb_problem", lambda raw, size: "")
+    looked, unsure = [], {}
+
+    def find(grabs):
+        looked.clear()
+        unsure.clear()
+        return q.find_twins(None, "a", frozenset(), str(lib), indexers=ix, importer=None, reader=None, grabs=grabs,
+                            verify=lambda raw: looked.append(raw) or False, unsure=unsure)
+    find(1)
+    assert looked == [raws["0"], raws["1"], raws["2"]] and unsure  # the last one is for the next night
+    find(2)
+    assert len(looked) == 3 and not unsure  # the taken one never comes: a final answer
+    struck.append(q._content_rel(q.content_key(raws["0"])).guid)
+    find(2)
+    assert looked == [raws["1"], raws["2"]]
 
 
 def test_one_provider_alone_cannot_call_a_copy_whole_on_both(tmp_path, monkeypatch):
-    monkeypatch.setattr(q, "spot_check", lambda raw, cfgs: "")
+    monkeypatch.setattr(q, "spot_check", lambda raw, cfgs, pool=False: "")
     one = types.SimpleNamespace(cfgs=("a",), whole_on_each=lambda p: True)
     raw = make_nzb(["a@t", "b@t"])
     assert q.whole_copy(raw, [one], str(tmp_path)) is None and q.whole_copy(raw, [one, one], str(tmp_path)) is True
@@ -257,14 +297,16 @@ def test_one_provider_alone_cannot_call_a_copy_whole_on_both(tmp_path, monkeypat
 def test_a_twin_with_a_damaged_article_is_none(tw, monkeypatch):
     w = tw()
     add_twin(w, "third")
-    monkeypatch.setattr(q, "spot_check", lambda raw, cfgs: "an article is damaged" if b"third0@t" in raw else "")
+    monkeypatch.setattr(q, "spot_check", lambda raw, cfgs, pool=False: "an article is damaged" if b"third0@t" in raw else "")
     used = []
     r = w.run({**w.row, "need_twins": lambda n=0: used.append(n) or 500})
     assert r.reasons == ["few_identical_copies"] and r.steps["copies"]["found"] == 1
     assert used == [0, 2]  # asked for what is left, then told of the two downloads
-    monkeypatch.setattr(q, "spot_check", lambda raw, cfgs: "an article is damaged" if b"tw0@t" in raw or b"third0@t" in raw else "")
+    monkeypatch.setattr(q, "spot_check", lambda raw, cfgs, pool=False: "an article is damaged" if b"tw0@t" in raw or b"third0@t" in raw else "")
     r = w.run()
-    assert r.ok and not st.twins(r.fields)  # any other file's twin is looked at as closely
+    assert r.ok and not st.twins(r.fields)  # any other file's twin is sampled too, its providers as one pool
+    monkeypatch.setattr(q, "spot_check", lambda raw, cfgs, pool=False: "" if pool else "a provider lacks an article it says it has")
+    assert len(st.twins(w.run().fields)) == 1
 
 
 def twin_world(tmp_path, content=None, live=True, same_ids=False):
@@ -283,7 +325,7 @@ def twin_world(tmp_path, content=None, live=True, same_ids=False):
 @pytest.fixture
 def tw(tmp_path, monkeypatch):
     made = []
-    monkeypatch.setattr(q, "spot_check", lambda raw, cfgs: "")  # the fake providers answer STAT alone
+    monkeypatch.setattr(q, "spot_check", lambda raw, cfgs, pool=False: "")  # the fake providers answer STAT alone
 
     def make(**kw):
         made.append(twin_world(tmp_path, **kw))
@@ -482,11 +524,15 @@ def test_an_older_database_gets_the_twin_columns(tmp_path):
 
 def test_a_start_clears_a_second_twin_an_older_version_left_behind(tmp_path):
     db = st.open_db(tmp_path / "t.db")
-    for id, sha, first, mark in (("a", "s1", "/r2", "s1"), ("b", "new", "/r2", "old"), ("c", "s3", None, "s3")):
-        st.upsert(db, {"id": id, "state": "offloaded", "sha256": sha, "twin_remote_path": first, "twin2_remote_path": "/r3"})
+    one, two, again = ("/r2", "n2"), ("/r3", "n3"), ("/r4", "n3")
+    rows = {"good": ("s", [one, two]), "new file": ("old", [one, two]), "first dropped": ("s", [(None, None), two]),
+            "second found again": ("s", [again, two]), "new file, first dropped": ("old", [(None, None), two])}
+    for id, (mark, tw) in rows.items():
+        st.upsert(db, {"id": id, "state": "offloaded", "sha256": "s", **st.twin_fields(tw)})
         st.kv_set(db, wbk.BY_TWINS + id, mark)
-    assert wbk.clear_stale_twins(db) == 2
-    assert [st.get(db, i)["twin2_remote_path"] for i in "abc"] == ["/r3", None, None]
+    assert wbk.clear_stale_twins(db) == 4
+    assert [st.twins(st.get(db, i)) for i in rows] == [[one, two], [one], [two], [again], []]
+    assert wbk.clear_stale_twins(db) == 0
 
 
 def test_the_twins_and_the_top_ups_share_one_day_limit(tmp_path):
