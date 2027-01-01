@@ -6,6 +6,7 @@ package tierfs
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"sync"
 	"syscall"
 	"testing"
@@ -198,5 +199,23 @@ func TestHandlePendingLostChunkWithoutAPromoteIsServed(t *testing.T) {
 	b, errno := w.readAs(ctxPid(streamPid), h, m.HeadLen+100, 4096)
 	if errno != 0 || !bytes.Equal(b, make([]byte, 4096)) {
 		t.Fatalf("errno %v", errno)
+	}
+}
+
+// A promote that failed (no copy has the article, nothing to rebuild it from) leaves a failed line. The remote is
+// then the stream's only copy again: all of it is served, not an error for the whole rest of the film.
+func TestHandlePendingAfterAFailedPromoteIsServed(t *testing.T) {
+	m := wSetup(t).m
+	lost := m.HeadLen + 2*m.ChunkSize
+	w, h := lostEnv(t, lost, lost+m.ChunkSize)
+	w.fillLine(t, fmt.Sprintf("failed %d\n", lost))
+	for _, off := range []int64{m.HeadLen + 100, lost + 100} {
+		want := w.data[off : off+4096]
+		if off > lost {
+			want = make([]byte, 4096)
+		}
+		if b, errno := w.readAs(ctxPid(streamPid), h, off, 4096); errno != 0 || !bytes.Equal(b, want) {
+			t.Errorf("offset %d: errno %v", off, errno)
+		}
 	}
 }

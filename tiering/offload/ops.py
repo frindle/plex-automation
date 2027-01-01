@@ -2854,6 +2854,9 @@ def _drop_failed_lines(path) -> None:
     _write_atomic(path, keep)
 
 
+SHORT_ZERO_RUN = 16 * 1024  # zeros in a chunk without a digest that its articles must explain (_Unhashed)
+
+
 class _Unhashed:
     """The reader of a row with no chunk list yet. What stands in for a chunk's hash: no run of ZERO_RUN zeros
     touches it, as AltMount answers an article it lacks, or had no time for, with zeros. A chunk with such a run goes
@@ -2872,7 +2875,13 @@ class _Unhashed:
         lo = max(0, off - ZERO_RUN + 1) if b[:1] == b"\0" else off  # the chunk's edge may cut an article
         hi = min(self.size, off + n + ZERO_RUN - 1) if b[-1:] == b"\0" else off + n
         ends = [self.inner.read_range(remote, x, y - x) if x < y else b"" for x, y in ((lo, off), (off + n, hi))]
-        return b if has_zero_run(ends[0] + b + ends[1]) else Checked(b)
+        if has_zero_run(ends[0] + b + ends[1]):
+            return b
+        # fewer zeros: the last article of a RAR volume, or one the chunk's edge cuts that AltMount had in time for the
+        # look past the edge. The articles settle it; when they cannot tell, the zeros are taken for the file's.
+        short = has_zero_run(b, SHORT_ZERO_RUN) or not any(b[:16]) or not any(b[-16:])
+        got = _from_articles(self.inner, remote, off, n) if short else None
+        return Checked(b) if got is None else got
 
     def __getattr__(self, k):
         return getattr(self.inner, k)
