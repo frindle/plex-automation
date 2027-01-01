@@ -12,7 +12,7 @@ import test_shorten as SH  # noqa: E402
 import test_shortstart as SS  # noqa: E402
 import test_usenet_read as TU  # noqa: E402
 from test_ops import ID  # noqa: E402
-from tiering.offload import backups, nntp_stat, ops, runner, shortstart, usenet_read  # noqa: E402
+from tiering.offload import backups, nntp_stat, ops, pagestart, runner, shortstart, usenet_read  # noqa: E402
 from tiering.offload import state as st  # noqa: E402
 
 srv, rig = TU.srv, SS.rig
@@ -158,6 +158,184 @@ def test_the_night_takes_movies_first_then_episodes_and_only_files_with_three_co
                         SS.Res(True, "offloaded"))
     w.run()
     assert seen == [("m3", 0.0), ("m2", 0.0), ("m1", 0.0), ("m5", 0.0)]  # no count limit: the window ends it
+
+
+# ---- an opened page, a pressed play, the nightly look at the first minutes
+
+class Remote:
+    """the copies of a file: path -> its bytes, or an exception"""
+
+    def __init__(self, **copies):
+        self.copies, self.asked = copies, []
+
+    def read_range(self, p, off, n):
+        self.asked.append((p, off))
+        if isinstance(self.copies[p], Exception):
+            raise self.copies[p]
+        return self.copies[p][off:off + n]
+
+    def other(self):
+        return "inner"
+
+
+@pytest.fixture
+def page(three, monkeypatch, tmp_path):
+    e = three
+    assert e.r._shorten(e.db, ID, True, 0.0).ok
+    monkeypatch.setattr(pagestart, "PAUSES", (0.0,))
+    monkeypatch.setattr(pagestart.livestitch, "SSD_RESERVE", 0)
+    e.paced = []
+    monkeypatch.setattr(pagestart.pacing, "ask", lambda n, watched: e.paced.append((n, watched)))
+    e.now = [1000.0]
+    e.store = pagestart.Store(str(tmp_path / "ssd"), clock=lambda: e.now[0])
+    e.man = SH.facts(e)[1]
+    e.end = len(e.data) // 10  # 300 s of 3,000
+
+    def fetch(rd, stop=lambda: False, **row):
+        return e.store.fetch({**st.get(e.db, ID), "remote_path": "own", "twin_remote_path": None, **row}, rd,
+                             str(e.root / "manifests"), SH.PLAY_MS, stop)
+    e.fetch = fetch
+    return e
+
+
+def test_an_opened_page_brings_the_first_five_minutes_once_and_the_promote_reads_them_there(page):
+    e, rd = page, Remote(own=page.data)
+    base, cs = e.man["head_len"], e.man["chunk_size"]
+    assert e.fetch(rd) is None
+    want = list(range(base, e.end, cs))
+    assert len(want) > 1 and sorted(o for _, o in rd.asked) == want
+    assert e.paced == [(cs, True)] * len(want)  # at the viewers' speed
+    e.now[0] += pagestart.KEEP_S
+    assert e.fetch(rd) is None and len(rd.asked) == len(want)  # opened again
+    r = pagestart.Reader(rd, e.store, ID)
+    assert r.read_range("own", base, cs) == e.data[base:base + cs] and len(rd.asked) == len(want)
+    assert r.read_range("own", want[-1] + cs, 10) == e.data[want[-1] + cs:][:10] and len(rd.asked) == len(want) + 1
+    assert r.other() == "inner" and st.get(e.db, ID)["state"] == "offloaded"
+    e.now[0] += pagestart.KEEP_S + 1
+    e.store.sweep()
+    assert os.listdir(e.store.folder) == [] and e.store.get(ID, base, cs) is None
+
+
+def test_a_page_start_takes_the_twin_for_a_bad_piece_and_names_one_no_copy_has(page):
+    e = page
+    base, cs = e.man["head_len"], e.man["chunk_size"]
+    hurt = bytearray(e.data)
+    hurt[base + cs:base + cs + 4096] = bytes(4096)
+    assert e.fetch(Remote(own=bytes(hurt), twin=e.data), twin_remote_path="twin") is None
+    e.store._drop(ID)
+    assert e.fetch(Remote(own=bytes(hurt), twin=OSError("x")), twin_remote_path="twin") == base + cs
+    assert e.store.get(ID, base + cs, cs) is None
+
+
+@pytest.mark.parametrize("case", ["stopped", "no room", "no chunk list", "local already"])
+def test_a_page_start_that_does_not_run_reads_nothing(page, monkeypatch, case):
+    e, rd = page, Remote(own=page.data)
+    if case == "no room":
+        monkeypatch.setattr(pagestart.livestitch, "SSD_RESERVE", 1 << 60)
+    if case == "no chunk list":
+        os.unlink(e.chunks)
+    if case == "local already":
+        monkeypatch.setattr(pagestart, "START_S", 1.0)
+    assert e.fetch(rd, stop=lambda: case == "stopped") is None and rd.asked == []
+
+
+def test_page_starts_keep_a_limited_amount_the_oldest_goes(page, monkeypatch):
+    s = page.store
+    monkeypatch.setattr(pagestart, "KEEP_BYTES", 25)
+    for k in range(3):
+        page.now[0] += 1
+        assert s._open(f"r{k}", "key", 0, 5, 10)
+    assert sorted(s.files) == ["r1", "r2"] and sorted(os.listdir(s.folder)) == ["r1", "r2"]
+
+
+def _lines(*urls):
+    import json
+    return [b"data: " + json.dumps({"LogSentNotification": {
+        "message": f"[Req#1] Request: [10.0.0.9:1 (Subnet)] GET {u} (3 live) TLS"}}).encode() for u in urls]
+
+
+def test_plex_says_which_page_was_opened_and_what_is_played(monkeypatch):
+    import contextlib
+    from tiering.offload import plex_watch
+    monkeypatch.setenv("PLEX_URL", "http://plex")
+    monkeypatch.setenv("PLEX_TOKEN", "t")
+    got = _lines("/library/metadata/7?includeExtras=1", "/:/timeline?state=buffering&ratingKey=8&time=0",
+                 "/:/timeline?ratingKey=9&key=%2Flibrary%2Fmetadata%2F9&state=playing", "/:/timeline?ratingKey=9&state=paused",
+                 "/:/timeline?ratingKey=9&state=stopped", "/:/timeline?state=playing")
+    monkeypatch.setattr(plex_watch.urllib.request, "urlopen", lambda *a, **k: contextlib.nullcontext(got))
+    plays = []
+    assert list(plex_watch.page_opens(on_play=plays.append)) == ["7"] and plays == ["8", "9"]
+    assert list(plex_watch.page_opens()) == ["7"]
+
+
+@pytest.fixture
+def live(tmp_path, monkeypatch):
+    w = SS._nights(tmp_path, monkeypatch, n=2, fully_remote=True)
+    for k in (1, 2):  # 2 h each, 300 s of it: 417 MB
+        w.state.rows[f"m{k}"].update(rating_key=str(k), head_len=5 * 2 ** 20, nzb_path=f"/n/{k}.nzb")
+    w.wants, w.r = [], w.runner
+    monkeypatch.setattr(w.r, "_want", lambda ev: w.wants.append((ev["id"], ev.get("page", False))))
+    return w
+
+
+def test_a_pressed_play_asks_for_the_file_once_a_minute(live):
+    for _ in range(3):
+        live.r._play_pressed("2")
+    live.r._play_pressed("77")
+    assert live.wants == [("m2", False)]
+    live.clock.t += 61
+    live.r._play_pressed("2")
+    assert len(live.wants) == 2
+
+
+@pytest.mark.parametrize("case", ["whole", "newer page", "viewer", "wrong piece", "swap"])
+def test_an_opened_page_gives_way_and_asks_for_a_rebuild_only_when_a_piece_is_wrong(live, monkeypatch, case):
+    r, got = live.r, []
+    r.page_top = "1" if case != "newer page" else "2"
+    if case == "viewer":
+        r.promote_running.add("m2")
+        r.watched["m2"] = r.clock()
+    if case == "swap":
+        r.night_swaps.add("m1")
+
+    def start(row, ms, stop):
+        got.append((row["id"], ms, stop()))
+        return 5 if case in ("wrong piece", "swap") else None
+    r.deps = dataclasses.replace(r.deps, page_start=start)
+    heads = []
+    monkeypatch.setattr(r, "_head_start", heads.append)
+    r._page_start("1")
+    assert got == ([] if case in ("newer page", "viewer") else [("m1", 7200_000, False)])
+    assert heads == (["m1"] if case == "wrong piece" else []) and live.wants == []
+
+
+def test_every_night_the_first_minutes_are_asked_for_and_a_file_that_lacks_one_is_checked_at_once(live, monkeypatch):
+    r, asked, full = live.r, [], []
+    from offload import ops as oops
+    monkeypatch.setattr(oops, "_read_restore_nzb", lambda p: TU.nzb_of(
+        ("a.mkv", [f"{p}-{k}" for k in range(1000)], 10 ** 7)))
+
+    def stat_ids(ids):
+        asked.append(len(ids))
+        gone = [i for i in ids if i == "/n/2.nzb-3"]
+        return {"all": {"status": "missing" if gone else "ok", "missing_ids": gone}}
+    r.deps = dataclasses.replace(r.deps, stat_ids=stat_ids, weekly=lambda db, only, lost_hook: full.append(only))
+    r._first_minutes(None)
+    assert full == [{"m2"}] and asked == [94, 47, 47]  # 300 of 7,200 s are 42 of 1,000 articles, and 5 more
+    live.state.rows["m2"]["head_len"] = 2 * 10 ** 9  # today's head holds them
+    full.clear()
+    r._first_minutes(None)
+    assert full == [] and asked[3:] == [47]
+
+
+def test_which_articles_hold_the_first_bytes():
+    parts = [("x.part%d.rar" % k, [f"p{k}-{i}" for i in range(10)], 100) for k in (3, 1, 2)]
+    raw = TU.nzb_of(*parts, ("x.par2", ["par"], 10), ("x.nfo", ["nfo"], 1))
+    assert shortstart.first_ids(raw, 3000, 300) == [f"p1-{i}" for i in range(8)][:3 + 5]
+    assert shortstart.first_ids(raw, 3000, 1500) == [f"p1-{i}" for i in range(10)] + [f"p2-{i}" for i in range(10)]
+    old = TU.nzb_of(("x.r00", ["b"] , 100), ("x.rar", ["a"], 100))
+    assert shortstart.first_ids(old, 200, 1) == ["a", "b"]
+    assert shortstart.first_ids(raw, 1000, 300) == []  # a season pack: three times this file
 
 
 def test_long_checks_end_before_the_movers_start():

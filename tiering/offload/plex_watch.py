@@ -13,7 +13,7 @@ import time
 import urllib.error
 import urllib.request
 import xml.etree.ElementTree as ET
-from urllib.parse import quote, urlencode
+from urllib.parse import parse_qs, quote, urlencode
 
 from .register import _NoRedirect
 
@@ -37,9 +37,22 @@ def page_key(message):
     return m.group(1) if m else None
 
 
-def page_opens(stop=None, timeout=90):
+# A client that plays says so at the press of play and then every few seconds.
+_PLAY_REQ = re.compile(r"\bRequest: \[[^\]]*\] GET /:/timeline\?(\S+)")
+
+
+def play_key(message):
+    """The rating key a Plex log message shows being played (or loading for it) right now, else None."""
+    m = _PLAY_REQ.search(message or "")
+    q = parse_qs(m.group(1)) if m else {}
+    rk = (q.get("ratingKey") or [""])[0]
+    return rk if rk.isdigit() and (q.get("state") or [""])[0] in ("playing", "buffering") else None
+
+
+def page_opens(stop=None, timeout=90, on_play=None):
     """Yield the rating key of each play-screen open, from Plex's log feed (DEBUG lines, on by
-    default). Ends, or raises, when the feed does; the caller reconnects."""
+    default); `on_play(rating key)` for each report of a play. Ends, or raises, when the feed does; the
+    caller reconnects."""
     base = os.environ.get("PLEX_URL", "").rstrip("/")
     token = os.environ.get("PLEX_TOKEN", "")
     if not base or not token:
@@ -60,6 +73,8 @@ def page_opens(stop=None, timeout=90):
             rk = page_key(msg)
             if rk:
                 yield rk
+            elif on_play is not None and (rk := play_key(msg)):
+                on_play(rk)
 
 
 def _get(path, params=None, start=None, size=None, token=None):

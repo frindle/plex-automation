@@ -163,8 +163,22 @@ def nzb_entries(nzb_bytes: bytes) -> list[tuple[str, list[str]]]:
     return [(subj, ids) for _, subj, ids in files]
 
 
-_PAR2 = re.compile(r"\.par2|\.vol\d+[+-]\d+", re.I)
+PAR2 = re.compile(r"\.par2|\.vol\d+[+-]\d+", re.I)
 _PARTS = re.compile(r"\(\d+/(\d+)\)")
+
+
+def _posted_name(subject: str) -> str:
+    q = re.search(r'"([^"]+)"', subject)
+    return q.group(1) if q else subject.strip()
+
+
+def volume_no(subject: str) -> int | None:
+    """Which volume of a RAR set a posted file is, from its name: ".partN.rar" is volume N; the old naming runs ".rar",
+    ".r00", ".r01"..."""
+    from .rar_peek import _BARE, _PART  # lazy: rar_peek imports ydecode from here
+    name = _posted_name(subject)
+    m, r = _PART.search(name), re.search(r"\.r(\d{2})$", name, re.I)
+    return int(m.group(1)) if m else 1 if _BARE.search(name) else 2 + int(r.group(1)) if r else None
 
 
 def nzb_gap(nzb_bytes: bytes) -> str:
@@ -174,8 +188,8 @@ def nzb_gap(nzb_bytes: bytes) -> str:
         files = [el for _, el in iterparse(io.BytesIO(nzb_bytes)) if el.tag.rsplit("}", 1)[-1] == "file"]
     except ParseError:
         return "the NZB cannot be read"
-    media = sum(1 for f in files if not _PAR2.search(f.get("subject") or ""))
-    entries = [(s, ids) for s, ids in nzb_entries(nzb_bytes) if not _PAR2.search(s)]
+    media = sum(1 for f in files if not PAR2.search(f.get("subject") or ""))
+    entries = [(s, ids) for s, ids in nzb_entries(nzb_bytes) if not PAR2.search(s)]
     if not media or len(entries) != media:
         return "the NZB leaves out parts of a file"
     for subject, ids in entries:
@@ -188,7 +202,7 @@ def nzb_gap(nzb_bytes: bytes) -> str:
 def spot_check(nzb_bytes: bytes, cfgs, conn_factory=_Conn) -> str:
     """Why this upload is no good, from a few articles each provider is made to send (start, middle, end and three
     random places of the media), or "": each one's yEnc checksum was right. CannotTell: a provider did not answer."""
-    ids = [i for s, part in sorted(nzb_entries(nzb_bytes), key=lambda e: e[0]) if not _PAR2.search(s) for i in part]
+    ids = [i for s, part in sorted(nzb_entries(nzb_bytes), key=lambda e: e[0]) if not PAR2.search(s) for i in part]
     if not ids:
         return "the NZB leaves out parts of a file"
     at = sorted({0, len(ids) // 2, len(ids) - 1, *(secrets.randbelow(len(ids)) for _ in range(3))})
@@ -496,14 +510,9 @@ class UsenetFile:
 
     def _find_rar(self, entries):
         """The NZB's ``.partN.rar`` files as volumes 1..V; the local file stored in them."""
-        from .rar_peek import _BARE, _PART  # lazy: rar_peek imports ydecode from here
         vols = []
         for subj, ids in entries:
-            q = re.search(r'"([^"]+)"', subj)
-            name = q.group(1) if q else subj.strip()
-            # ".partN.rar" is volume N; the old naming runs ".rar", ".r00", ".r01"...
-            m, r = _PART.search(name), re.search(r"\.r(\d{2})$", name, re.I)
-            n = int(m.group(1)) if m else 1 if _BARE.search(name) else 2 + int(r.group(1)) if r else None
+            name, n = _posted_name(subj), volume_no(subj)
             if n is not None:
                 vols.append((n, ids, re.sub(r"(\.part\d+)?\.r(ar|\d{2})$", "", name, flags=re.I).lower()))
         if sorted(v[0] for v in vols) != list(range(1, len(vols) + 1)):

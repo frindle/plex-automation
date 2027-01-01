@@ -40,7 +40,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Callable
 
 from . import alerting, backups, bgreads, classgate, escalate, fmtwatch, hotset, needs, newznab, ops, paths, plex_watch, plexdone, stitch, subkeep, torrent, windows
-from . import nntp_stat, pacing
+from . import nntp_stat, pacing, pagestart
 
 log = logging.getLogger("tiering.runner")
 
@@ -524,6 +524,8 @@ class Deps:
     # page_opens(stop) yields the rating key of each play-screen open (plex_watch.page_opens);
     # None: no check on a play-screen open
     page_opens: Callable | None = None
+    # the first minutes of a file whose page was opened (pagestart.Store; its fetch bound to our reader). None: no page start.
+    page_start: object | None = None
     # arrs() -> redownload.Arrs (built on first use) and altmount_ok() -> bool; None: no
     # automatic re-download
     arrs: Callable | None = None
@@ -1174,6 +1176,15 @@ def load_deps(cfg: Config, short_lived: bool = False) -> Deps:
 
     reader = altmount.WebDavReader()
     reads = bgreads.ReadCounter(cfg.db, cfg.max_bg_reads)
+    begin = pagestart.Store(os.path.join(os.path.dirname(os.path.abspath(cfg.db)), "page-start")) \
+        if cfg.fully_remote and not short_lived else None
+
+    def page_start(row, play_ms, stop):
+        begin.sweep()
+        if row is None:
+            return None
+        dead = _test_dead(row["id"])
+        return begin.fetch(row, _ZeroRanges(reader, dead) if dead else reader, cfg.manifests, play_ms, stop)
 
     def promote(db, row, apply, want=None, urgent=None, pause=None, stop=None):
         if apply:
@@ -1191,6 +1202,7 @@ def load_deps(cfg: Config, short_lived: bool = False) -> Deps:
                                   row.get("twin_remote_path"): row.get("twin_nzb_path")},
                          int(row.get("size") or 0), ops._read_restore_nzb)
         arts = _Paced(arts, urgent)
+        arts = pagestart.Reader(arts, begin, row["id"]) if begin is not None else arts
         rd = _HeldCopy(arts, row, urgent) if _test_holdcopy(row["id"]) else arts
         rd = _ZeroRanges(rd, dead) if dead else rd  # `dead` stays for this promote, also when the entry goes meanwhile
         if (rh := _repair_hook(db, row, arts, dead, apply)) is not None:
@@ -1418,6 +1430,7 @@ def load_deps(cfg: Config, short_lived: bool = False) -> Deps:
                 id_lock=id_lock, confirm_exact=confirm_exact, doubt=doubt, strike=strike, room=room,
                 stat_ids=stat_ids if confirm_exact is not None else None,
                 page_opens=plex_watch.page_opens if weekly is not None else None,
+                page_start=page_start if begin is not None else None,
                 rebuild_blockers=stitch.rebuild_blockers if cfg.rebuild_gate else None,
                 repair_exact=repair_exact, stat_each=stat_each, stat_both=stat_both, seams=seams)
 
@@ -1587,6 +1600,8 @@ class Runner:
         self.check_mu = threading.Lock()  # one scheduled integrity check at a time (a page open's check runs beside it)
         self.page_q: collections.OrderedDict = collections.OrderedDict()  # rating key -> when it opened
         self.page_wake = threading.Event()
+        self.page_top = self.page_now = None  # the page opened last; the one whose articles are being asked for
+        self.play_told: dict = {}  # rating key -> when its play was last passed on
         self._redl = None  # redownload.Redownload, built on first use
         self._redl_mu = threading.Lock()  # one build, from the main loop or a thread
         self._lost_running = False  # a lost pass (confirming, restoring, acting) is running
@@ -2203,6 +2218,8 @@ class Runner:
             if _accepts(fn, "stop"):
                 kw["stop"] = self.stop.is_set
             with self.check_mu, nntp_stat.later():  # serves later: a demote's STATs come first
+                if self.cfg.fully_remote:
+                    self._first_minutes(db)
                 fn(db, **kw)
             if self.stop.is_set() and summary.get("finished") is False:
                 # a stop is not a night's check: it re-runs at the next start (rows checked go last)
@@ -2245,9 +2262,13 @@ class Runner:
         """Queue each play-screen open Plex reports; the newest replaces an older one of the same title."""
         wait = 30.0
         while not self.stop.is_set():
+            kw = {"on_play": self._play_pressed} if _accepts(self.deps.page_opens, "on_play") else {}
             try:
-                for rk in self.deps.page_opens(self.stop):
+                for rk in self.deps.page_opens(self.stop, **kw):
                     wait = 30.0
+                    self.page_top = rk
+                    if self.deps.page_start is not None:
+                        self._spawn(lambda rk=rk: self._page_start(rk))
                     with self.mu:
                         self.page_q.pop(rk, None)
                         self.page_q[rk] = self.clock()
@@ -2257,6 +2278,47 @@ class Runner:
                 wait = min(wait * 2, 600.0)
             self.stop.wait(wait)
 
+    def _play_pressed(self, rk):
+        """Plex says somebody plays `rk`: an offloaded file of it is fetched from here on, not once its local start is
+        nearly read or the next pass sees the session. Told every few seconds: looked at once a minute."""
+        now = self.clock()
+        if now - self.play_told.get(rk, -1e9) < 60:
+            return
+        self.play_told = {k: t for k, t in self.play_told.items() if now - t < 60} | {rk: now}
+        try:
+            for r in self.state.list_files(self._open(), "offloaded"):
+                if str(r.get("rating_key")) == str(rk):
+                    self._want({"id": r["id"], "ts": now})
+        except Exception as e:  # noqa: BLE001  # tierfs and the next pass ask too
+            log.warning("a pressed play was not passed on: %s", type(e).__name__)
+
+    def _page_start(self, rk):
+        """An opened page: the first minutes of its fully remote file are fetched at once, beside the check of its
+        articles. The page opened last wins, and a viewer's fetch or the file's own ends it. A piece that is there but
+        wrong on every copy gets the head start with the live rebuild, unless the check hands the file on."""
+        try:
+            for r in self.state.list_files(self._open(), "offloaded"):
+                id, ms = r["id"], self.durations.get(r["id"]) or r.get("play_ms")
+                if str(r.get("rating_key")) != str(rk) or not ms:
+                    continue
+
+                def stop(id=id):
+                    return self.page_top != rk or self.stop.is_set() or id in self.promote_running \
+                        or self._watched_running(but=id)
+                t0 = self.clock()
+                bad = None if stop() else self.deps.page_start(r, ms, stop)
+                log.info("play-screen open: the first minutes of %s: %s (%.0f s)", id, "stopped" if stop() else
+                         "a piece is wrong on every copy" if bad is not None else "here", self.clock() - t0)
+                if bad is None or stop():
+                    continue
+                while self.page_now == rk or rk in self.page_q:  # the check: a healthy copy goes before a rebuild
+                    if self.stop.wait(1) or self.clock() - t0 > PAGE_OPEN_TTL:
+                        break
+                if id not in self.night_swaps:
+                    self._head_start(id)
+        except Exception as e:  # noqa: BLE001  # only a head start: a play works without it
+            log.warning("the first minutes of an opened page: %s: %s", type(e).__name__, e)
+
     def _page_check_forever(self):
         db = None
         while not self.stop.is_set():
@@ -2265,6 +2327,8 @@ class Runner:
             try:
                 if db is None:  # opened here: a database that is busy at the start must not end the thread
                     db = self._open()
+                if self.deps.page_start is not None:
+                    self.deps.page_start(None, None, None)  # what was kept long enough goes
                 self._page_swap_retry(db)
             except Exception as e:  # noqa: BLE001
                 log.error("play-screen swap retry failed: %s: %s", type(e).__name__, e)
@@ -2273,11 +2337,13 @@ class Runner:
                     if not self.page_q:
                         break
                     rk, ts = self.page_q.popitem(last=True)  # the newest open first
+                    self.page_now = rk
                 if self.clock() - ts <= PAGE_OPEN_TTL:
                     try:
                         self._page_check(db, rk)
                     except Exception as e:  # noqa: BLE001
                         log.error("play-screen check failed: %s: %s", type(e).__name__, e)
+                self.page_now = None
 
     def _page_check(self, db, rk) -> bool:
         """A play-screen open checks its offloaded rows now (a STAT of every article, as the nightly
@@ -2546,6 +2612,42 @@ class Runner:
             rd.process(db, lost, info, now=self.clock())
         except Exception as e:  # noqa: BLE001
             log.error("re-download pass failed: %s: %s", type(e).__name__, e)
+
+    def _first_minutes(self, db):
+        """Every night: are the articles of the first minutes of each fully remote file still there? A piece that is gone
+        there leaves a player no time. A file that lacks one gets its full check now, as an opened page does, and
+        with it a healthy copy before anybody plays it."""
+        from . import shortstart
+        rows, n, skipped = [], 0, 0
+        for r in self.state.list_files(db, "offloaded"):
+            ms = self.durations.get(r["id"]) or r.get("play_ms")
+            end = min(r["size"], int(r["size"] * pagestart.START_S * 1000 / ms)) if ms else 0
+            if r.get("nzb_path") and end > r["head_len"]:
+                rows.append((r, end))
+
+        def ids_of(r, end):
+            try:
+                return shortstart.first_ids(ops._read_restore_nzb(r["nzb_path"]), r["size"], end)
+            except Exception:  # noqa: BLE001  # unreadable: the full check says so
+                return []
+
+        def gone(ids):
+            per = list(self.deps.stat_ids(ids).values())
+            return bool(per) and all(p["status"] == "missing" for p in per)
+        for at in range(0, len(rows), 50):  # asked for together: most nights nothing is missing
+            if self.stop.is_set():
+                return
+            part = [(r, ids_of(r, end)) for r, end in rows[at:at + 50]]
+            skipped += sum(not ids for _, ids in part)
+            n += sum(len(ids) for _, ids in part)
+            if not gone([i for _, ids in part for i in ids]):
+                continue
+            for r, ids in part:
+                if ids and gone(ids):
+                    log.warning("%s: a piece of its first minutes is gone; full check now", r["id"])
+                    self.deps.weekly(db, only={r["id"]}, lost_hook=lambda lost, info: self._on_lost(
+                        db, lost, info, page=True))
+        log.info("first minutes: %d articles of %d files asked for, %d files left to the monthly check", n, len(rows), skipped)
 
     def _prove_backups(self, db):
         """A few backups a night get the GPU-free proof (backups.prove_some); a failure only moves

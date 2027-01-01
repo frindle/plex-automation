@@ -40,6 +40,19 @@ def spares(db, row) -> list[str]:
         e["nzb"] for e in backups.load(db, row) if backups._tier(e) < 2]
 
 
+def first_ids(raw, size, end) -> list[str]:
+    """The articles of an NZB that hold the first `end` of the file's `size` bytes, and a few more; [] when they cannot be
+    told (a season pack). Articles are taken for equally big, which they are but for a file's last."""
+    from .usenet_read import PAR2, nzb_entries, volume_no
+    if (backups.media_bytes(raw) or 0) > 1.3 * size:
+        return []
+    files = [(volume_no(s), ids) for s, ids in nzb_entries(raw) if not PAR2.search(s)]  # the biggest first
+    if any(n for n, _ in files):
+        files = sorted((f for f in files if f[0]), key=lambda f: f[0])
+    ids = [i for _, part in files for i in part]
+    return ids[:-(-len(ids) * end // size) + 5]
+
+
 def others(db, row) -> list[str]:
     """The uploads beside the row's own that were opened and found right: its byte-identical twin first, then the backups
     whose proof read articles by their checksum (substitute.prove_backup)."""
