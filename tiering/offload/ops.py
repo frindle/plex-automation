@@ -27,6 +27,8 @@ import stat as stat_mod
 import tempfile
 import threading
 import time
+import urllib.parse
+import urllib.request
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor
 from concurrent.futures import wait as _wait_futures
 from dataclasses import dataclass
@@ -34,7 +36,7 @@ from typing import Callable, NamedTuple, Protocol
 
 import blake3
 
-from . import livestitch, paths, subkeep, torrent, windows
+from . import livestitch, paths, subkeep, supervise, torrent, windows
 from . import state as st
 
 log = logging.getLogger("tiering.offload")
@@ -1772,6 +1774,211 @@ def _punch_and_verify(db, id, cur, stub) -> str:
 
 
 # --------------------------------------------------------------------------
+# short start: an offloaded row gives up most of its local head
+
+SHORTEN_KEY = "shorten:"  # kv: what a shorten under way changed, so a crash is taken back or finished
+
+
+def tierfs_head(name) -> int | None:
+    """The head_len tierfs has loaded for the entry `name`; None when it cannot say."""
+    url = supervise.local_url(os.environ.get("TIERFS_HTTP"), "127.0.0.1:9109").removesuffix("healthz")
+    try:
+        with urllib.request.urlopen(f"{url}head?name={urllib.parse.quote(name)}", timeout=5) as r:
+            return int(r.read(32))
+    except (OSError, ValueError):
+        return None
+
+
+def shorten(db, id, manifest_dir, *, play_ms, head_min_s, ok, apply=False, open_check=None, head_of=tierfs_head,
+            wait_s=60.0, stop=None) -> Result:
+    """Cut an offloaded row's local head down to `head_min_s` of play and punch what it gives up. The remote is not
+    read: those bytes are hashed from the stub, whose head is checked first. `ok()` says why the row may not be
+    touched right now, or ""; it is asked before the read and again right before the punch. The row stays offloaded and
+    playable all along; until the punch everything is taken back (_unshorten), and a promote undoes the rest.
+
+    An open tierfs handle keeps the head_len it was opened with and reads below it from the stub unchecked, zeros
+    too. So the punch waits until tierfs has the new manifest (`head_of`) and then until no process, tierfs
+    included, holds the stub: a later handle takes the new head (tierfs openHandle)."""
+    with _id_lock(db, id) as held:
+        if not held:
+            return Result(False, None, 0, _BUSY)
+        try:
+            if apply:
+                settle_shorten(db, id, manifest_dir)
+            return _shorten(db, id, manifest_dir, play_ms, head_min_s, ok, apply,
+                            open_check or (lambda p: scan_open_holders(p, ignore_comm=())), head_of, wait_s, stop)
+        except Stopping:
+            return Result(False, "offloaded", 7, STOPPED)
+        except (OpsError, _StateMoved, OSError, ValueError) as e:
+            cur = st.get(db, id) or {}
+            return Result(False, cur.get("state"), int(cur.get("step") or 0), str(e) or type(e).__name__)
+
+
+def _shorten(db, id, manifest_dir, play_ms, head_min_s, ok, apply, open_check, head_of, wait_s, stop) -> Result:
+    from . import avistitch, mp4stitch, stitch
+
+    def no(why):
+        return Result(False, row["state"] if row else None, int((row or {}).get("step") or 0), why, dry_run=not apply)
+    row = st.get(db, id)
+    if row is None or row["state"] != "offloaded":
+        return no("not an offloaded row")
+    if apply and not (os.environ.get("TIERING_APPLY") == "1" and os.environ.get("TIERING_PROC_CANARY")):
+        return no("TIERING_APPLY=1 or TIERING_PROC_CANARY is not set; refusing to apply")
+    stub, size, head, tail = row["stub_path"], row["size"], row["head_len"], row["tail_len"]
+    lo, hi = row.get("punch_lo"), row.get("punch_hi")
+    try:
+        with open(manifest_path(manifest_dir, id)) as f:
+            man = json.load(f)
+        with open(chunks_path(manifest_dir, id), "rb") as f:
+            blob = f.read()
+    except FileNotFoundError:
+        return no("no manifest or chunk list (a new release that was never hashed)")
+    cs = int(man.get("chunk_size") or 0)
+    if (any(man.get(k) != row[k] for k in ("size", "head_len", "tail_len", "head_b3", "tail_b3", "sha256", "stub_path"))
+            or blake3.blake3(blob).hexdigest() != man.get("chunks_b3") or not row["sha256"]
+            or cs <= 0 or cs % MIB or head % MIB or len(blob) != 32 * -(-(size - tail - head) // cs)):
+        return no("the row, its manifest and its chunk list differ")
+    if lo is None or hi is None:
+        return no("punched without a cue-aligned cut: a lost stretch could not be rebuilt live")
+    if os.path.exists(fill_path(manifest_dir, id)) or livestitch.load_state(stub, id):
+        return no("a promote or a live rebuild left its state")
+    if avistitch.is_avi(stub):  # its sound tables are made from the whole punched range
+        return no("AVI is not supported")
+    if not play_ms or play_ms <= 0:
+        return no("play time unknown")
+    k = (head - plan_layout(stub, size, head_share(play_ms, head_min_s)).head_len) // cs  # the chunk grid stays
+    cut = seam_cut(stub, size, head - k * cs, tail) if k > 0 else None
+    if k <= 0 or cut and cut[0] >= lo:
+        return no("the head is short already")
+    if not cut or cut[1] != hi:
+        return no("no cue-aligned cut at the shorter head")
+    short, lo2 = head - k * cs, cut[0]
+    if not mp4stitch.is_mp4(stub) and os.environ.get("TIERING_REBUILD_GATE", "1").strip() != "0" and (
+            why := stitch.lost_blocker(stub, *cut)):
+        return no(f"mkv: {why}")
+    s = os.lstat(stub)
+    if not stat_mod.S_ISREG(s.st_mode) or (s.st_nlink, s.st_size, s.st_mtime_ns) != (1, size, row["mtime_ns"]):
+        return no("the stub is not the file that was offloaded")
+    if why := ok():
+        return no(why)
+    gain = f"{(lo - lo2) / 1e9:.1f} GB"
+    if not apply:
+        return Result(True, "offloaded", 7, f"would free {gain}", dry_run=True)
+
+    # one read of the local start; nothing the row uses changes here, and a longer kept file is right for both cuts
+    taps = subkeep.low_taps(stub, id, lo2, lo)
+    try:
+        head_b3, digests = _short_facts(stub, row, short, cs, taps.values(), stop)
+        for p, t in taps.items():
+            if "error" in (got := t.commit(row["sha256"])):
+                return no(f"bytes beside the video not kept: {got['error']}")
+            subkeep.join(p, lo2, row["sha256"])
+    finally:
+        for t in taps.values():
+            t.close()
+    _point("shorten.kept")
+    new = b"".join(digests) + blob
+    facts = {"head_len": short, "head_b3": head_b3, "punch_lo": lo2, "dev": s.st_dev, "ino": s.st_ino,
+             "seams_b3": seams_b3(stub, size, short, tail, lo2, hi)}
+    mfacts = {"head_len": short, "head_b3": head_b3, "chunks_b3": blake3.blake3(new).hexdigest()}
+    j = {"k": k, "row": {x: row[x] for x in facts}, "man": {x: man[x] for x in mfacts}}
+    st.kv_set(db, SHORTEN_KEY + id, j)
+    try:
+        _point("shorten.journal")
+        write_chunks(manifest_dir, id, new)
+        _point("shorten.chunks")
+        write_manifest(manifest_dir, {**man, **mfacts})
+        _point("shorten.manifest")
+        if not st.update_if(db, id, "offloaded", **facts):
+            raise _StateMoved("the row left state offloaded")
+        _point("shorten.facts")
+        why = "" if _wait_for(lambda: head_of(os.path.basename(stub)) == short, wait_s) else \
+            "tierfs did not take the shorter head over"
+        why = why or ok()
+        with open(manifest_path(manifest_dir, id)) as f:
+            if json.load(f) != {**man, **mfacts}:  # another writer (a new import path) took the old one back
+                why = why or "the manifest changed meanwhile"
+        if not why and not _wait_for(lambda: not open_check(stub), wait_s, poll=1.0):
+            why = "the stub is held open"
+        if why:
+            raise OpsError(why)
+    except (OpsError, _StateMoved, OSError, ValueError):
+        settle_shorten(db, id, manifest_dir)
+        raise
+    st.kv_set(db, SHORTEN_KEY + id, {**j, "punch": True})  # from here on it is finished, never taken back
+    _point("shorten.punch")
+    if why := settle_shorten(db, id, manifest_dir):
+        return no(f"the head is short, its range was not freed: {why}")
+    st.log_event(db, id, "shortened", {"from": head, "to": short, "freed": lo - lo2})
+    return Result(True, "offloaded", 7, f"{gain} freed")
+
+
+def _short_facts(stub, row, short, cs, taps, stop):
+    """(blake3 of [0, short), the chunk digests of [short, head_len)) from one read of everything local before the
+    punch, which `taps` see too. Refused when the head or the seams are not what the offload recorded."""
+    head, lo = row["head_len"], row["punch_lo"]
+    h, c, head_b3, digests = blake3.blake3(), None, None, []
+    with open(stub, "rb") as f:
+        for off in range(0, lo, MIB):  # short, head and the chunks are whole MiB
+            if stop is not None and stop():
+                raise Stopping()
+            b = f.read(min(MIB, lo - off))
+            if len(b) != min(MIB, lo - off):
+                raise OpsError("short read of the stub")
+            if off == short:
+                head_b3 = h.hexdigest()
+            if off < head:
+                h.update(b)
+            if short <= off < head:
+                c = blake3.blake3() if (off - short) % cs == 0 else c
+                c.update(b)
+                if (off + MIB - short) % cs == 0:
+                    digests.append(c.digest())
+            for t in taps:
+                t.feed(off, b)
+    if h.hexdigest() != row["head_b3"]:
+        raise OpsError("the local head is not what the offload recorded")
+    if row.get("seams_b3") and seams_b3(stub, row["size"], head, row["tail_len"], lo, row["punch_hi"]) != row["seams_b3"]:
+        raise OpsError("the local seams are not what the offload recorded")
+    return head_b3, digests
+
+
+def settle_shorten(db, id, manifest_dir, punch=True) -> str:
+    """Under the row's lock: take back a shorten that stopped before its punch, or finish one that got to it
+    (no handle with the old head is left then, and every new one has the short head). Each step may run again.
+    `punch=False`: a promote fills the range anyway, and a viewer may be waiting for it. Returns why the range
+    was not freed, or ""."""
+    j, why = st.kv_get(db, SHORTEN_KEY + id), ""
+    if not j:
+        return ""
+    row = st.get(db, id)
+    if row is not None and os.path.exists(manifest_path(manifest_dir, id)):  # else the row moved on without it
+        if not j.get("punch"):
+            _unshorten(db, row, j, manifest_dir)
+        elif punch and row["state"] == "offloaded":
+            why = _punch_and_verify(db, id, row, row["stub_path"])
+    st.kv_del(db, SHORTEN_KEY + id)
+    return why
+
+
+def _unshorten(db, row, j, manifest_dir) -> None:
+    id = row["id"]
+    with open(chunks_path(manifest_dir, id), "rb") as f:
+        blob = f.read()
+    if blake3.blake3(blob).hexdigest() != j["man"]["chunks_b3"]:
+        blob = blob[32 * j["k"]:]
+        if blake3.blake3(blob).hexdigest() != j["man"]["chunks_b3"]:
+            raise OpsError("the chunk list is neither the old nor the short one")
+        write_chunks(manifest_dir, id, blob)
+    _point("shorten.back")
+    with open(manifest_path(manifest_dir, id)) as f:
+        man = json.load(f)
+    write_manifest(manifest_dir, {**man, **j["man"]})
+    if not st.update_if(db, id, row["state"], **j["row"]):
+        raise _StateMoved("the row moved on while its shorter head was taken back")
+
+
+# --------------------------------------------------------------------------
 # promote
 
 
@@ -1820,6 +2027,8 @@ def promote(
         if not held:
             return Result(False, None, 0, _BUSY)
         try:
+            if apply and (md := manifest_dir or os.environ.get("TIERFS_MANIFESTS")):
+                settle_shorten(db, id, md, punch=False)
             return _promote(db, id, reader, apply, chunk, manifest_dir, after_step, path_map, want,
                             urgent, pause, rescue, torrent, repair, stop=stop)
         except _StateMoved as e:  # someone else failed the row mid-promote: leave their mark

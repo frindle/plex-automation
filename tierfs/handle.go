@@ -97,6 +97,17 @@ func (h *handle) headTailStub() *os.File {
 func (s *Server) openHandle(e *entry) (*handle, error) {
 	m := e.m
 	f, err := openStub(m)
+	// The offloader moves head_len down in a live manifest and punches the range once no process has the stub
+	// open (ops.shorten). So a handle with the old head must have had its fd before the new entry was visible.
+	for err == nil {
+		now := s.get(m.Name())
+		if now == nil || now.m.HeadLen == m.HeadLen {
+			break
+		}
+		f.Close()
+		e, m = now, now.m
+		f, err = openStub(m)
+	}
 	if err != nil {
 		return nil, err
 	}

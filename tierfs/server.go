@@ -361,6 +361,15 @@ func (s *Server) startHTTP() error {
 		}
 		fmt.Fprintf(w, "ok\nentries %d\n", s.m.Manifests.Load())
 	})
+	// The head_len loaded for an entry: the offloader waits for it before it punches a shortened head.
+	mux.HandleFunc("/head", func(w http.ResponseWriter, r *http.Request) {
+		e := s.get(r.URL.Query().Get("name"))
+		if e == nil {
+			http.NotFound(w, r)
+			return
+		}
+		fmt.Fprintln(w, e.m.HeadLen)
+	})
 	mux.HandleFunc("/metrics", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/plain; version=0.0.4")
 		s.m.WriteProm(w)
