@@ -1177,7 +1177,7 @@ def test_a_repeat_seen_anyway_stops_every_download_from_that_site(tmp_path):
     store = nz.NzbStore(str(tmp_path / "s.json"))
     raw = make_nzb(["a@x"])
     store.fetch("http://h/1", "g", lambda: raw)
-    key, site = store._tl.pend
+    key, site = store._tl.pend[:2]
     store._tl.sent = True  # a second success for the same NZB, as a process without the list would make
     store._outcome("ok")
     assert (tmp_path / "nzb-brake").read_text().startswith(site)
@@ -1217,3 +1217,58 @@ def test_two_processes_asking_together_download_once(tmp_path):
     assert (tmp_path / "marks").read_text().count("x") == 1 and (tmp_path / "marks").read_text().count("refused") == 2
     assert (tmp_path / "nzb-grabbed.log").read_text().count("\tstart\n") == 1
     assert not (tmp_path / "nzb-brake").exists()
+
+
+def test_nzbs_kept_before_the_list_existed_are_put_on_it_at_the_first_start(tmp_path):
+    raw = make_nzb(["a@x"])
+    old = nz.NzbStore(str(tmp_path / "s.json"))
+    old.fetch("http://h/1", "https://site/details/7", lambda: raw)
+    (tmp_path / "nzb-grabbed.log").unlink()  # the store of the time had no list
+    store = nz.NzbStore(str(tmp_path / "s.json"))
+    assert store.fetch("http://h/9", "other", lambda: raw) == raw  # the first start seeds the list
+    for f in (tmp_path / "nzb-cache").glob("*.gz"):
+        f.unlink()
+    with pytest.raises(nz.BadRelease):  # purged since: still not fetched again
+        store.fetch("http://proxy/1", "https://site/details/7", lambda: raw)
+
+
+def test_what_radarr_or_sonarr_took_from_the_site_counts_as_downloaded(tmp_path):
+    store = nz.NzbStore(str(tmp_path / "s.json"))
+    store.arr_taken = lambda: {"https://site/details/7"}
+    box, dl = _calls()
+    with pytest.raises(nz.BadRelease):
+        store.fetch("http://h/1", "https://site/details/7", dl(make_nzb(["a@x"])))
+    assert box == []
+    assert store.fetch("http://h/2", "https://site/details/8", dl(make_nzb(["a@x"])))  # another one goes on
+    store.arr_taken = lambda: 1 / 0  # no answer = go on
+    assert store.fetch("http://h/3", "g3", dl(make_nzb(["a@x"])))
+
+
+def test_the_arr_history_is_read_at_most_once_an_hour(monkeypatch):
+    from tiering.offload import arrgrabs
+    calls = []
+
+    class C:
+        def get(self, path, **kw):
+            calls.append(kw["eventType"])
+            return {"records": [{"data": {"guid": "G1"}}, {"data": {}}]}
+    monkeypatch.setattr(arrgrabs.register, "clients_from_env", lambda e, timeout: ([C()], [C()]))
+    monkeypatch.setitem(arrgrabs._seen, "t", None)
+    assert arrgrabs.taken({}, clock=lambda: 100.0) == {"G1"}
+    assert arrgrabs.taken({}, clock=lambda: 200.0) == {"G1"} and calls == [1, 1]
+    arrgrabs.taken({}, clock=lambda: 100.0 + arrgrabs.EVERY_S + 1)
+    assert len(calls) == 4
+
+
+def test_a_stopped_site_is_alerted_once_until_the_file_is_cleared(tmp_path):
+    from types import SimpleNamespace
+    from tiering.offload import runner
+    (tmp_path / "nzb-brake").write_text("abcd1234\t1\tkey\n")
+    sent = []
+    me = SimpleNamespace(cfg=SimpleNamespace(db=str(tmp_path / "t.db")), _once=lambda kind, id, **d: sent.append((kind, id)))
+    os.environ.pop("TIERING_NEWZNAB_STATE", None)
+    runner.Runner._nzb_brake(me)
+    assert sent == [("nzb_repeat_stopped", "abcd1234")]
+    (tmp_path / "nzb-brake").unlink()
+    runner.Runner._nzb_brake(me)
+    assert len(sent) == 1

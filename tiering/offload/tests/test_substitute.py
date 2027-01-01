@@ -643,3 +643,13 @@ def test_a_torrent_only_row_gets_a_donor_and_a_usenet_row_with_an_unreadable_nzb
     assert res["ok"] and res["source"] == "planned"  # no message-ids of its own to keep clear of
     res = w.sub.choose(w.db, {**w.row, "nzb_path": None, "remote_path": "/r/Movie.mkv"}, w.deps, True)
     assert not res["ok"] and "own NZB" in res["reason"]
+
+
+def test_a_hash_build_reads_under_the_limit_of_what_nobody_watches(tmp_path, monkeypatch):
+    w = world(tmp_path, monkeypatch)
+    assert w.sub.substitute_release(w.db, w.row, w.deps).ok
+    asked = []
+    monkeypatch.setattr(w.sub.pacing, "ask", lambda n, watched=False: asked.append((n, watched)))
+    w.bg[0]()
+    assert asked and all(not wt for _, wt in asked)
+    assert sum(n for n, _ in asked) >= SIZE - new_row(w)["head_len"] - new_row(w)["tail_len"]

@@ -124,7 +124,7 @@ ALERT_EVENTS = ("promote_short_remote", "takeover_orphan", "substitute_hash_fail
                 "parity_repaired", "parity_repair_failed")
 ONCE_KINDS = ALERT_EVENTS + ("l_missing", "l_gone", "promote_stuck", "lost_file",
                              "substitute_hash_gave_up", "orphan_l_incomplete", "lost_l_missing",
-                             "l_shuffle")  # alerted once per id, ever
+                             "l_shuffle", "nzb_repeat_stopped")  # alerted once per id, ever
 REPLACE_COOLDOWN_S = 6 * 3600.0  # a row a background replace was tried for waits this long for the next try
 BACKOFF_MAX = 6 * 3600.0  # promote retry delay: RETRY_DELAY doubling, capped here
 FAIL_ALERT_AFTER = 3  # failures in a row per id before an alert
@@ -5640,10 +5640,25 @@ class Runner:
         if done or skipped:
             log.info("cue_gap backfill: %d written, %d unknown", done, skipped)
 
+    def _nzb_brake(self):
+        """A repeat of one NZB stopped a site's downloads (nzb-brake beside the indexer state): one alert per site until a person
+        deletes that file."""
+        try:
+            e = os.environ
+            state = e.get("TIERING_NEWZNAB_STATE") or os.path.join(os.path.dirname(os.path.abspath(self.cfg.db)), "newznab_state.json")
+            with open(os.path.join(os.path.dirname(os.path.abspath(state)), "nzb-brake")) as f:
+                sites = {ln.split("\t")[0] for ln in f if ln.strip()}
+        except OSError:
+            return
+        for site in sorted(sites):
+            self._once("nzb_repeat_stopped", site, reason="one NZB was downloaded twice from a search site: downloads from it are off "
+                       "until the file nzb-brake beside newznab_state.json is deleted")
+
     def _pass(self, now, wait):
         db = self.db()
         cfg, st = self.cfg, self.state
         self._arr_guard(db)
+        self._nzb_brake()
         self._retry_scans(db)
         self._torrent_janitor(db, now)
         self.refresh_only_paths()

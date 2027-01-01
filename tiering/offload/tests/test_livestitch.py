@@ -4547,3 +4547,16 @@ def test_a_long_tool_error_is_logged_at_both_ends():
     t = ls._why_ends(Exception("[matroska] Could not find codec parameters " + "x" * 900 + " the real cause: bad"))
     assert t.startswith("[matroska] Could not find") and t.endswith("the real cause: bad") and " ... " in t
     assert ls._why_ends(Exception("short")) == "short"
+
+
+def test_a_live_rebuild_reads_the_release_as_a_viewer(tmp_path, monkeypatch):
+    asked = []
+    monkeypatch.setattr(ls.pacing, "ask", lambda n, watched=False: asked.append((n, watched)))
+    data = os.urandom(3 * sx.HttpFile.BLOCK + 12345)
+    s = ls._Serve(BytesReader(data), "/remote/Some Name.mkv", len(data), str(tmp_path))
+    try:
+        with sx.HttpFile(s.url) as f:
+            assert f.read(5000) == data[:5000]
+    finally:
+        s.close()
+    assert asked and all(w is True for _, w in asked)

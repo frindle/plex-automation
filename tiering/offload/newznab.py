@@ -812,6 +812,7 @@ class NzbStore:
             os.path.dirname(os.path.abspath(state_path)), "nzb-cache")
         self.list = state_path and os.path.join(os.path.dirname(self.dir), "nzb-grabbed.log")
         self.brake = state_path and os.path.join(os.path.dirname(self.dir), "nzb-brake")
+        self.arr_taken = None  # callable -> guids Radarr/Sonarr took from the sites (arrgrabs.taken); None = not asked
         self._tl = threading.local()
         self._seen: dict[str, list] = {}  # name -> [starts, oks, last start]
         self._off = 0
@@ -833,7 +834,7 @@ class NzbStore:
                 if raw is None:
                     key = hashlib.sha256(_canonical(link, guid).encode()).hexdigest()
                     site = hashlib.sha256((urllib.parse.urlsplit(link).hostname or "").lower().encode()).hexdigest()[:8]
-                    self._tl.pend, self._tl.sent = (key, site), False
+                    self._tl.pend, self._tl.sent = (key, site, name, guid), False
                     if not gated:
                         self.sending()
                     try:
@@ -854,17 +855,22 @@ class NzbStore:
         self._decide(True)
 
     def _decide(self, write: bool) -> None:
-        key, site = self._tl.pend
+        key, site, name, guid = self._tl.pend
         try:
             fd = os.open(self.list, os.O_RDWR | os.O_CREAT | os.O_APPEND, 0o600)
         except OSError as e:
             raise NzbRefused(f"nzb list not writable ({type(e).__name__}): no downloads") from None
         try:
             fcntl.flock(fd, fcntl.LOCK_EX)
+            if os.fstat(fd).st_size == 0:
+                self._seed(fd)
             if site in self._braked():
                 raise NzbRefused("nzb downloads from this site are stopped (a repeat was seen): delete nzb-brake")
-            ent = self._entry(key)
+            ent = [a + b for a, b in zip(self._entry(key), self._entry(name))] if name != key else self._entry(key)
             now = time.time()
+            if guid and self.arr_taken and guid in self._arr():
+                log.warning("nzb %s: taken by Radarr/Sonarr from the site already: release unusable", key[:10])
+                raise BadRelease("Radarr or Sonarr took this NZB from the site already")
             if ent[1]:
                 log.warning("nzb %s: downloaded before, no longer kept: release unusable", key[:10])
                 raise BadRelease("this NZB was downloaded before and is no longer kept")
@@ -879,6 +885,25 @@ class NzbStore:
             raise NzbRefused(f"nzb list not writable ({type(e).__name__}): no downloads") from None
         finally:
             os.close(fd)
+
+    def _arr(self) -> frozenset:
+        try:
+            return frozenset(self.arr_taken())
+        except Exception as e:  # noqa: BLE001  # no answer = go on
+            log.warning("nzb list: arr grabs not read (%s)", type(e).__name__)
+            return frozenset()
+
+    def _seed(self, fd: int) -> None:
+        """The first start: every NZB already kept counts as downloaded (ok), so one that is purged later is not fetched again.
+        Not seedable: NZBs that were purged before, and the state file's ``bad`` (keyed by indexer name) and ``attempts`` (by row)."""
+        try:
+            with os.scandir(self.dir) as it:
+                rows = [e for e in it if e.name.endswith(".gz") and not e.name.endswith((".json.gz", _SEARCH_END))]
+            os.write(fd, "".join(f"{e.name[:-3]}\tseed\t{int(e.stat().st_mtime)}\tok\n" for e in rows).encode())
+            os.fsync(fd)
+            log.info("nzb list: %d kept NZBs put on the list", len(rows))
+        except OSError as e:
+            log.warning("nzb list: not seeded (%s)", type(e).__name__)
 
     def _braked(self) -> set:
         try:
@@ -911,7 +936,7 @@ class NzbStore:
         pend = getattr(self._tl, "pend", None)
         if not pend or not getattr(self._tl, "sent", False):
             return
-        key, site = pend
+        key, site = pend[:2]
         self._tl.sent = False
         try:
             fd = os.open(self.list, os.O_RDWR | os.O_APPEND)
