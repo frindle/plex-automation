@@ -36,6 +36,14 @@ def bad_chunk_world(tmp_path, monkeypatch, **kw):
     return w
 
 
+def press_play(w, id, monkeypatch):
+    """Somebody pressed play and stopped again: tierfs's want came, and the promote it started has ended."""
+    monkeypatch.setattr(w.runner, "_want_worker", lambda id: w.runner.promote_running.discard(id))
+    w.runner._want({"id": id, "ts": w.runner.clock()})
+    w.runner.join()
+    w.runner.watched.pop(id)  # as every promote's end does
+
+
 def test_flag_is_off_by_default_and_read_from_env():
     base = {"TIERING_DB": "/x/t.db"}
     assert Config.from_env(base).auto_restore is False
@@ -54,6 +62,7 @@ def test_bad_chunk_without_the_flag_restores_nothing(tmp_path, monkeypatch):
 
 def test_bad_chunk_with_the_flag_restores_once(tmp_path, monkeypatch):
     w = bad_chunk_world(tmp_path, monkeypatch, auto_restore=True)
+    press_play(w, "bad", monkeypatch)
     w.run()
     w.runner.join()
     assert w.restored == [("bad", True, True)]
@@ -70,6 +79,7 @@ def test_short_remote_with_the_flag_restores(tmp_path, monkeypatch):
     w.runner.deps.restore = lambda db, row, apply, keep_name=True: (
         w.restored.append(row["id"]), Res(False, "failed", 0, "nope"))[1]
     w.state.evlog.append(("a", "promote_short_remote", {"offset": 5}))
+    press_play(w, "a", monkeypatch)
     w.run()
     w.runner.join()
     assert w.restored == ["a"]
@@ -100,6 +110,7 @@ def test_restore_that_raises_is_alerted_not_fatal(tmp_path, monkeypatch):
     def boom(*a, **k):
         raise RuntimeError("down")
     w.runner.deps.restore = boom
+    press_play(w, "bad", monkeypatch)
     w.run()
     w.runner.join()
     assert any(a["kind"] == "restore_failed" for a in alerts(w))

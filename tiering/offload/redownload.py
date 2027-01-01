@@ -27,6 +27,8 @@ Guards (nothing is deleted, searched or marked if one fails):
 - never on a night when a provider could not be asked, or AltMount did not answer;
 - at most ``TIERING_REDOWNLOAD_MAX_PER_NIGHT`` rows a night; more lost rows than that is
   ``mass_loss``: act on none, alert, log an event (a wiped account looks like this);
+- the replacement's size is booked in the day's limit for new copies before the request (``room``); with no room
+  left the row waits, unless somebody opened or played it (``asked``);
 - a row with a restore path (``nzb_path2`` on disk: its first backup) is swapped to a backup first, inside
   the day's limit for new copies; the whole file is never fetched here, as nobody waits for a picture. A swap
   that is only put off is tried again; one that fails leaves the confirmed row to the arr guards below until its
@@ -427,7 +429,8 @@ class Arrs:
 
     def releases(self, item, row=None) -> int:
         """How many releases the arr offers as a replacement for the item (the fewest over its
-        episodes), before anything is deleted. Only a release the arr does not reject counts, and not
+        episodes), before anything is deleted; ``item["release_size"]`` becomes the size of those the arr takes (the
+        first it lists per episode, 0 unknown). Only a release the arr does not reject counts, and not
         the dead one itself (its guid, or its release name, is the row's). 0 means there is nothing to
         grab. Raises ArrError when the arr cannot answer."""
         c = self._client(item)
@@ -438,7 +441,7 @@ class Arrs:
         row = row or {}
         dead_guid = str(row.get("guid") or "").lower()
         dead_name = str(row.get("release_name") or "").lower()
-        n = None
+        n, sizes = None, {}
         for i in ids:
             got = c.get("/api/v3/release", **{key: i})
             k = 0
@@ -450,7 +453,10 @@ class Arrs:
                 if dead_name and str(r.get("title") or "").lower() == dead_name:
                     continue
                 k += 1
+                if k == 1:
+                    sizes[r.get("guid") or i] = int(r.get("size") or 0)
             n = k if n is None else min(n, k)
+        item["release_size"] = sum(sizes.values()) if all(sizes.values()) else 0
         return n or 0
 
     def search(self, item) -> None:
@@ -487,7 +493,7 @@ class Redownload:
     def __init__(self, *, state, arrs, l_ok, busy, healthy, alert, kv_get, kv_set,
                  enabled=True, max_per_night=3, clock=time.time, detach_l=None, id_lock=None,
                  confirm=None, confirm_delay_s=CONFIRM_DELAY, restore_start=None, has_restore=None,
-                 watching=None, l_missing=None, relink_l=None, reattach=None, l_link=None, l_foreign=None):
+                 watching=None, l_missing=None, relink_l=None, reattach=None, l_link=None, l_foreign=None, room=None):
         self.state, self.arrs = state, arrs
         # detach_l(row) -> restore() or None: remove L (the tierfs symlink) so the arr has no file to
         # move to its recycle bin; restore() puts it back. None: not available.
@@ -505,6 +511,7 @@ class Redownload:
         self.l_missing = l_missing or (lambda row: False)
         self.l_foreign = l_foreign or (lambda row: False)
         self.relink_l, self.reattach, self.l_link = relink_l, reattach, l_link
+        self.room = room or (lambda db, n, take: True)  # does a new copy of n bytes fit in the day's limit? take books it
         # ``_work``: the weekly thread (process) and the runner's lost pass (retry_pending) both reach
         # run_pending; one at a time, so a row is acted on once. It is held across the slow confirm.
         # ``_lock``: only a read-modify-write of kv, never held across a network call or the confirm:
@@ -527,6 +534,20 @@ class Redownload:
             if id in p:
                 p[id] = {**p[id], **fields}
                 self._save_pending(db, p)
+
+    def asked(self, db, id):
+        """Somebody opened or played the lost file: the day's limit for new copies does not hold it up."""
+        if (self.pending(db).get(id) or {}).get("needs"):
+            self._backoff_clear(db, id)
+        self._pend_set(db, id, asked=True)
+
+    def _no_room(self, db, id, n, now, take=False):
+        """A replacement the arr fetches is a new copy like any other. None when it fits (`take` books it) or
+        somebody waits for it; else the row waits, which is no failed try, and nothing is asked until there is room."""
+        if not n or (self.pending(db).get(id) or {}).get("asked") or self.room(db, n, take):
+            return None
+        self._pend_set(db, id, needs=n)
+        return self._defer(db, id, now, 3600.0, f"no room for {n / 1e9:.1f} GB in the day's limit for new copies")
 
     def _tracked(self, db) -> dict:
         return dict(self.kv_get(db, "redownloads", {}) or {})
@@ -855,6 +876,9 @@ class Redownload:
         if not self.l_ok(row) and self.l_foreign(row):
             return self._l_not_ours(db, id, row)  # another file is at L: nothing to confirm, restore or delete
         ent = self.pending(db).get(id) or {}
+        out = self._no_room(db, id, ent.get("needs"), now)
+        if out is not None:
+            return out
         can_restore = may_restore and self._restore_first(db, row, now)
         day = self._day(now)
         # confirming is a full STAT of the NZB on every provider: no more than the guards need.
@@ -1101,6 +1125,9 @@ class Redownload:
             self.state.log_event(db, id, "redownload_skipped",
                                  {"reason": "L or the row changed during the lookup"})
             return "wait"
+        out = self._no_room(db, id, item.get("release_size") or int(row.get("size") or 0), now, take=True)
+        if out is not None:
+            return out
         ent = {**item, "searches": 0, "last_search": None, "requested_ts": now,
                "stalled": False, "deleted": False}
         if item.get("file_id") is None:

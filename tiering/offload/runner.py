@@ -151,6 +151,7 @@ FOLLOW_POLL = 0.25  # the tierfs event file is read this often (a want starts a 
 WANT_SPACING = 60.0  # wanted attempts on one id are at least this far apart
 MARK_CHECK_SPACING = 3.0  # a want inside WANT_SPACING has the row's marker checked at most this often
 READER_CHECK_TTL = 20.0  # the open-reader scan of a promoting file is reused this long
+ASKED_TTL = 3600.0  # somebody who asked for a file this long ago gets it whole when its copy is bad (`_asked_for`)
 WATCHED_TTL = 600.0  # a file counts as watched this long after its last want or live-session sighting
 STUB_OPEN_CAP_S = 3600.0  # a file seen open this long, with no want and no session sighting in that time, holds no swap any more (_open_idle)
 YIELD_POLL = 0.5  # a paused promote or demote looks this often for the watched promotes to end
@@ -1591,6 +1592,7 @@ class Runner:
         self.ahead_slot = threading.Lock()  # one promote nobody watches at a time (the speed limit is shared anyway)
         self.paced: dict = {}  # id -> when a promote last read from a disk someone plays from
         self.watched: dict = {}  # id -> last want or live-session sighting: its promote goes first, wide
+        self.asked: dict = {}  # id -> the same and page opens; a promote's end does not take it away (`_asked_for`)
         self.page_fix: set = set()  # lost files whose play screen was opened: their promote rebuilds with no viewer yet
         self.open_since: dict = {}  # id -> [first seen open, last seen open], until it is seen closed or a want comes (_open_idle)
         self.durations: dict = {}  # id -> play time in ms, from Plex (sets the head)
@@ -2543,7 +2545,8 @@ class Runner:
             ok = False
             try:
                 relinked = self._l_missing(row) and self._relink_l(row)  # the swap replaces the link, so it has to be there
-                ok = self._replace_one(id, "lost")
+                asked = (self._redl.pending(self._open()).get(id) or {}).get("asked") if self._redl else None
+                ok = self._replace_one(id, "lost", PAGE_HEAD_MIN_S if asked else None)  # as for a page open: no day's limit
                 if relinked and not ok:
                     self._detach_l(row)
             finally:
@@ -2579,7 +2582,7 @@ class Runner:
         except Exception as e:  # noqa: BLE001
             log.error("re-download: arr clients not usable: %s", type(e).__name__)
             return None
-        from . import redownload
+        from . import redownload, substitute as sub
         ok = self.deps.altmount_ok or (lambda: True)
         self._redl = redownload.Redownload(
             state=self.state, arrs=arrs, l_ok=self._l_is_symlink_ours,
@@ -2593,7 +2596,8 @@ class Runner:
             restore_start=self._restore_start, has_restore=self._has_restore,
             watching=lambda id: self._is_watched(id) or id in self.want_off,
             l_missing=self._l_missing, relink_l=self._relink_l, reattach=self._reattach,
-            l_link=self._l_link, l_foreign=self._l_foreign)
+            l_link=self._l_link, l_foreign=self._l_foreign,
+            room=lambda db, n, take: sub.copy_room(db, n, sub.day_bytes(os.environ), self.clock(), take))
         return self._redl
 
     def _on_lost(self, db, lost, info, page=False):
@@ -2637,6 +2641,8 @@ class Runner:
             return
         try:
             rd.process(db, lost, info, now=self.clock())
+            for lr in lost if page else ():
+                rd.asked(db, lr["id"])
         except Exception as e:  # noqa: BLE001
             log.error("re-download pass failed: %s: %s", type(e).__name__, e)
 
@@ -5006,23 +5012,28 @@ class Runner:
     def _auto_restore(self, id, why):
         """The exact copy is bad (bad_chunk, or a remote that is permanently short): first the
         background replace (a verified release swapped in with no local copy), and when that
-        does not replace it, `_auto_restore_plain`."""
+        does not replace it, `_auto_restore_plain` for somebody who waits for a picture. With nobody there the lost
+        flow swaps the row to its backup: the whole file is not fetched."""
+        wanted = self._asked_for(id)  # asked before the replace, which may look for long
+
+        def then(in_thread=False):
+            if wanted:
+                self._auto_restore_plain(id, why, in_thread)
+            else:
+                self._lost_after_failed_restore(id, why, "nobody waits for it")
         if not self._replace_on():
-            return self._auto_restore_plain(id, why)
+            return then()
 
         def run():
             if not self._replace_one(id, why):
-                self._auto_restore_plain(id, why, in_thread=True)
+                then(in_thread=True)
         self._spawn(run)
 
     def _auto_restore_plain(self, id, why, in_thread=False):
         """When TIERING_AUTO_RESTORE is on, bring the file back as the restore path's release, in
-        its own thread. Once per id and process: a failed try is not repeated every pass. Only for somebody who
-        waits for a picture: with nobody there the lost flow swaps to the backup."""
+        its own thread. Once per id and process: a failed try is not repeated every pass."""
         if not self.cfg.auto_restore or id in self.restore_tried:
             return
-        if not self._is_watched(id):
-            return self._lost_after_failed_restore(id, why)
         self.restore_tried.add(id)
         if not self.cfg.apply:
             log.error("dry run: would restore %s from the restore path (%s)", id, why)
@@ -5073,7 +5084,7 @@ class Runner:
             self._lost_after_failed_restore(id, why)
         return res
 
-    def _lost_after_failed_restore(self, id, why):
+    def _lost_after_failed_restore(self, id, why, what="restore failed"):
         """A restore that failed leaves the row to the lost flow, which waits, confirms and finds
         another way back; it is never left untracked."""
         if why == "lost":
@@ -5085,7 +5096,7 @@ class Runner:
             db = self._open()
             row = self.state.get(db, id)
             if row is not None and row["state"] in ("offloaded", "failed", "promoting"):
-                rd.mark_lost(db, id, "a", f"restore failed ({why})")
+                rd.mark_lost(db, id, "a", f"{what} ({why})")
         except Exception as e:  # noqa: BLE001
             log.error("restore %s: marking lost failed: %s", id, type(e).__name__)
 
@@ -5276,6 +5287,7 @@ class Runner:
             return
         off = ev.get("offset")
         with self.mu:
+            self.asked[id] = now
             if not ev.get("page"):  # an opened play screen is no viewer yet: it holds nobody else's fetch up
                 self.watched[id] = max(self.watched.get(id, 0.0), now)
                 self.open_since.pop(id, None)  # a player read it: its open counts from here (_open_idle)
@@ -5307,6 +5319,10 @@ class Runner:
                 self.promote_started.pop(id, None)
                 self.want_last.pop(id, None)  # the player still waits: its next want tries at once
             raise
+
+    def _asked_for(self, id) -> bool:
+        """Somebody opened or played this file within the last hour, also when its promote has ended since."""
+        return self.clock() - self.asked.get(id, -ASKED_TTL) < ASKED_TTL
 
     def _is_watched(self, id, now=None) -> bool:
         """Someone is watching this file (call with self.mu held or not: a dict read)."""
@@ -6707,6 +6723,8 @@ class Runner:
             # the lost flow confirms the copy, restores from the restore path when there is
             # one, and deletes the arr's file only for a replacement the arr offers
             rd.mark_lost(db, id, "a", why)
+            if self._asked_for(id):
+                rd.asked(db, id)
         elif (self.cfg.auto_restore and self.deps.restore is not None
                 and id not in self.restore_tried and has_path):
             self._auto_restore(id, "promote " + res.reason)

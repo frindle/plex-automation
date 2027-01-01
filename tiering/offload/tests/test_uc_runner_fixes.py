@@ -12,6 +12,7 @@ sys.path.insert(0, os.path.join(HERE, "..", "..", ".."))
 
 import test_runner as T  # noqa: E402
 from offload.runner import Runner  # noqa: E402
+from test_runner_restore import press_play  # noqa: E402
 
 World, Res = T.World, T.Res
 
@@ -56,9 +57,21 @@ def _lost_world(tmp_path, monkeypatch, nzb2=True, enabled=True, **kw):
     monkeypatch.setattr(w.runner, "redownloader",
                         lambda: type("R", (), {"enabled": enabled,
                                                "mark_lost": lambda s, *a: lost.append(a),
+                                               "asked": lambda s, db, id: w.asked.append(id),
                                                "pending": lambda s, db: {}})())
-    w.restored, w.lost = restored, lost
+    w.restored, w.lost, w.asked = restored, lost, []
     return w
+
+
+def test_a_played_file_that_ends_lost_is_marked_as_one_somebody_asked_for(tmp_path, monkeypatch):
+    """The day's limit for new copies then does not hold its replacement up (redownload.asked)."""
+    w = _lost_world(tmp_path, monkeypatch)
+    for played in (False, True):
+        if played:
+            press_play(w, "a", monkeypatch)
+        w.runner._after(w.runner._open(), "a", "promote", Res(False, "failed", 0, "chunk mismatch"))
+        w.runner.join()
+        assert w.asked == ["a"] * played
 
 
 def test_mismatch_with_the_lost_flow_on_hands_the_row_to_it(tmp_path, monkeypatch):
@@ -70,11 +83,15 @@ def test_mismatch_with_the_lost_flow_on_hands_the_row_to_it(tmp_path, monkeypatc
     assert w.restored == [] and len(w.lost) == 1
 
 
-def test_mismatch_with_a_restore_path_restores_when_the_lost_flow_is_off(tmp_path, monkeypatch):
+@pytest.mark.parametrize("played", [True, False])
+def test_mismatch_with_a_restore_path_restores_when_the_lost_flow_is_off(tmp_path, monkeypatch, played):
+    """The whole file is fetched only for somebody who waits for it; a promote nobody asked for marks the row lost."""
     w = _lost_world(tmp_path, monkeypatch, enabled=False, auto_restore=True)
+    if played:
+        press_play(w, "a", monkeypatch)
     w.runner._after(w.runner._open(), "a", "promote", Res(False, "failed", 0, "chunk mismatch"))
     w.runner.join()
-    assert w.restored == ["a"] and w.lost == []
+    assert (w.restored, len(w.lost)) == ((["a"], 0) if played else ([], 1))
 
 
 def test_mismatch_without_auto_restore_still_marks_lost(tmp_path, monkeypatch):

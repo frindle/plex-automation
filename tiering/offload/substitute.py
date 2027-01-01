@@ -899,13 +899,21 @@ def _swap_room(db, d: Deps, n, take=False) -> bool:
     (a stream, a page open) never asks."""
     if d.swap_day_bytes is None or d.plex_idle is None or d.page_open:  # no plex_idle: a viewer's live switch
         return True
+    return copy_room(db, n, d.swap_day_bytes, d.clock(), take)
+
+
+def day_bytes(e) -> int:
+    """How much all new copies together may download in 24 h."""
+    return int(float(e.get("TIERING_SWAP_GB_PER_DAY") or 100) * 1e9)
+
+
+def copy_room(db, n, cap, now, take=False) -> bool:
     fits = False
 
     def book(cur):
         nonlocal fits
-        now = d.clock()
         rows = [e for e in cur or [] if e[0] > now - 86400 and e[1] != 300_000_000]  # not version 99's proof bookings
-        fits = sum(e[1] for e in rows) + n <= d.swap_day_bytes
+        fits = sum(e[1] for e in rows) + n <= cap
         return rows + [[now, n]] if take and fits else rows
     st.kv_update(db, "swap_bytes", book)
     return fits
