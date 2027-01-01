@@ -2,6 +2,7 @@
 carries it to plex_digest.py (which parses the exact text), for the top of the daily home digest. Counts only: no
 titles, ids or paths. On a thread of its own, so a slow arr never holds up a pass; a fault is one log line and a new
 try at the next look."""
+import contextlib
 import glob
 import json
 import logging
@@ -10,6 +11,7 @@ import re
 import time
 from datetime import datetime, timedelta
 
+from . import newznab
 from . import state as st
 from .swapqueue import LEDGER, V99_PROOF
 
@@ -60,6 +62,8 @@ def run_once(runner, db, now) -> None:
         more = max(0, have - last["back"][label]) if label in last["back"] else ""
         text += f" {label.replace(' ', '_')}={more}/{have}/{want}"
     text += f" back_files={back_files} back_gb={back_bytes / 1e9:.0f}"
+    with contextlib.suppress(Exception):  # files whose NZB an arr took from the site: not fetched again, so they wait
+        text += f" nzb_taken={newznab.NzbStore(runner._nzb_state()).taken_count(*span)}"
     runner._alert("digest_status", day, reason=text)
     st.kv_set(db, KEY, {"day": day, "back": {label: have for label, have, _ in back}})
 

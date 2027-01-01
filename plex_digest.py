@@ -52,7 +52,7 @@ ERROR_KINDS = frozenset({
     'local_file_damaged',
     'lost_file', 'lost_l_missing', 'lost_no_way_back', 'lost_recover_blocked', 'mass_loss',
     'new_format',
-    'nzb_corrupt', 'nzb_repeat_stopped',
+    'nzb_corrupt', 'nzb_list_problem', 'nzb_repeat_stopped',
     'orphan_l_incomplete',
     'parity_repair_failed',
     'promote_disk_full', 'promote_failed', 'promote_gave_up', 'promote_lock_held', 'promote_short_remote', 'promote_stub_unrepairable',
@@ -133,6 +133,7 @@ PHRASES = {
     'runner_crash_loop': "the tiering runner keeps crashing (files with a local head and tail still play)",
     'slot_timeout': "a read of an offloaded file timed out waiting for a download slot",
     'slowpull_refused': "a slow download of a smaller release was refused; the old file stays (needs a look)",
+    'nzb_list_problem': "the list of downloaded NZBs is gone, empty or not writable, so no NZB is downloaded",
     'nzb_repeat_stopped': "one NZB was downloaded twice from a search site, so downloads from it stopped (delete nzb-brake to clear)",
     'slowpull_stuck': "a slow download of a smaller release has waited for hours without going on (needs a look)",
     'substitute_arr_unsettled': "a substitute copy never settled in the arr (runner gave up)",
@@ -167,7 +168,7 @@ _KIND_RE = re.compile(r'[a-z0-9_]{1,64}\Z')
 # exactly what daystatus.py writes, about the day in its id (it is sent just after that day's midnight)
 _STATUS_RE = re.compile(
     r'digest_status id=(\d{4}-\d\d-\d\d) \(movies=(\d{1,9}) episodes=(\d{1,9}) gb=(\d{1,9}) failed=(\d{1,9}) files=(\d{1,9}) '
-    r'freed_gb=(\d{1,9}) swaps=(\d{1,9}) swaps_total=(\d{1,9}) new_gb=(\d{1,9})((?: [A-Za-z_]{1,20}=\d{0,9}/\d{1,9}/\d{1,9}){0,2})(?: back_files=(\d{1,9}) back_gb=(\d{1,9}))?\)\Z',
+    r'freed_gb=(\d{1,9}) swaps=(\d{1,9}) swaps_total=(\d{1,9}) new_gb=(\d{1,9})((?: [A-Za-z_]{1,20}=\d{0,9}/\d{1,9}/\d{1,9}){0,2})(?: back_files=(\d{1,9}) back_gb=(\d{1,9}))?(?: nzb_taken=(\d{1,9}))?\)\Z',
     re.ASCII)
 _MONEY_RE = re.compile(r'\b(?:usd|eur|gbp|dollars?)\b', re.I)  # the queue refuses the whole day for one such word
 
@@ -226,7 +227,8 @@ def status_lines(entries, day):
             out.append(f'{label}: ' + (f'{more} came back yesterday, ' if more != '' else '') + f'{back} of {want} are back')
     back = min(int(m[12] or 0), MAX_COUNT)  # put back on disk for watching: not new copies, so not under the 100 GB a day
     return out + [f'Movie upgrades: {swaps} yesterday, {swapped} in all, {_size(new)} of new copies'
-                  + (f'; {back} files ({_size(min(int(m[13]), MAX_COUNT))}) put back for watching' if back else '')]
+                  + (f'; {back} files ({_size(min(int(m[13]), MAX_COUNT))}) put back for watching' if back else '')
+                  + (f'; {min(int(m[14]), MAX_COUNT)} files wait: Radarr/Sonarr took their NZB from the site' if m[14] and int(m[14]) else '')]
 
 
 def lines_for_day(entries, day, tz=None, naive_tz=None, room=MAX_LINES):

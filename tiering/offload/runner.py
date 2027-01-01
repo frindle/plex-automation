@@ -124,7 +124,7 @@ ALERT_EVENTS = ("promote_short_remote", "takeover_orphan", "substitute_hash_fail
                 "parity_repaired", "parity_repair_failed")
 ONCE_KINDS = ALERT_EVENTS + ("l_missing", "l_gone", "promote_stuck", "lost_file",
                              "substitute_hash_gave_up", "orphan_l_incomplete", "lost_l_missing",
-                             "l_shuffle", "nzb_repeat_stopped")  # alerted once per id, ever
+                             "l_shuffle", "nzb_repeat_stopped", "nzb_list_problem")  # alerted once per id, ever
 REPLACE_COOLDOWN_S = 6 * 3600.0  # a row a background replace was tried for waits this long for the next try
 BACKOFF_MAX = 6 * 3600.0  # promote retry delay: RETRY_DELAY doubling, capped here
 FAIL_ALERT_AFTER = 3  # failures in a row per id before an alert
@@ -5640,19 +5640,27 @@ class Runner:
         if done or skipped:
             log.info("cue_gap backfill: %d written, %d unknown", done, skipped)
 
+    def _nzb_state(self) -> str:
+        return os.environ.get("TIERING_NEWZNAB_STATE") or os.path.join(os.path.dirname(os.path.abspath(self.cfg.db)), "newznab_state.json")
+
     def _nzb_brake(self):
-        """A repeat of one NZB stopped a site's downloads (nzb-brake beside the indexer state): one alert per site until a person
-        deletes that file."""
+        """Two things that stop NZB downloads and need a person, one alert each: a repeat of one NZB stopped a site (nzb-brake
+        beside the indexer state; delete the file to clear it), and the list of downloaded NZBs is gone, empty or not writable."""
+        state = self._nzb_state()
         try:
-            e = os.environ
-            state = e.get("TIERING_NEWZNAB_STATE") or os.path.join(os.path.dirname(os.path.abspath(self.cfg.db)), "newznab_state.json")
             with open(os.path.join(os.path.dirname(os.path.abspath(state)), "nzb-brake")) as f:
                 sites = {ln.split("\t")[0] for ln in f if ln.strip()}
         except OSError:
-            return
+            sites = set()
         for site in sorted(sites):
             self._once("nzb_repeat_stopped", site, reason="one NZB was downloaded twice from a search site: downloads from it are off "
                        "until the file nzb-brake beside newznab_state.json is deleted")
+        try:
+            problem = newznab.NzbStore(state).list_problem()
+        except Exception:  # noqa: BLE001
+            problem = ""
+        if problem:
+            self._once("nzb_list_problem", problem, reason=f"the list of downloaded NZBs is {problem}: no NZB is downloaded until it is restored")
 
     def _pass(self, now, wait):
         db = self.db()
