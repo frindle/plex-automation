@@ -20,7 +20,7 @@ MOVE_S = 30.0  # the stretch's ends move outwards to a common jump point at most
 LOOK_S = 600.0  # jump points this far around the stretch must bear out, to the frame, the offset measured on sound and picture
 EARLY_S = 5.0  # a picture is stored at most this long before its own cue interval
 MAX_BYTES = 1 << 30  # shortcut: the pictures of a stretch are held in memory; a bigger stretch is encoded
-WAIT_BYTES = 16 << 20  # as much is read while a viewer waits in the stretch: an encode starts after the first seconds of the film
+WAIT_BYTES = 16 << 20  # no more than this is still read for one who comes to wait in the stretch meanwhile; for one who waits before, no try is made
 
 
 class MoveEnds(Exception):
@@ -170,7 +170,7 @@ def cues(m):
 
 
 def too_far(left, waits):
-    """why `left` more bytes of the other file are not read before the first piece, or None. waits(): a viewer waits in the stretch"""
+    """why `left` more bytes of the other file are not read before the first piece, or None. waits(): a viewer waits in the stretch now"""
     if left > (WAIT_BYTES if waits and waits() else MAX_BYTES):
         return "%d MB of it would be read before the first piece" % (left >> 20)
 

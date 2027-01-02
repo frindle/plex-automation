@@ -7703,7 +7703,9 @@ def _plan(a, rep, work, beside, due):
     rvs = [s for s in rstreams if s.get("codec_type") == "video"]
     rv = rvs[0] if rvs else {}
     alike = getattr(a, "pictures", False) and rm and all(rv.get(k) == ovs.get(k) for k in ("codec_name", "width", "height", "pix_fmt"))
-    far = copied.too_far(copied.span(rm, cA + off, cB + off), getattr(a, "waits", None)) if alike else None  # known before anything is read for it
+    far, waits = None, getattr(a, "waits", None)  # why its pictures are not tried, known before anything is read for them
+    if alike:
+        far = "a viewer waits in the stretch" if waits and waits() else copied.too_far(copied.span(rm, cA + off, cB + off), None)
     (voff, vmargin), looks, *hs = side_by_side(
         lambda: video_align(src, repl, clear_end(cA), off, big=vt["w"] > GPU_SHRINK_W),
         lambda: copied.looks(src, repl, cA, cB, tail, off, vt["w"] > GPU_SHRINK_W) if alike and not far else ([], []),

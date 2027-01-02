@@ -1182,6 +1182,11 @@ class Rescue:
         except OSError:
             return False
 
+    def _waits_in(self, job) -> bool:
+        """a viewer waits at a chunk of the stretch. What they want is the chunk's start, which lies before A when A is inside it"""
+        w = self._want() if self._want else None
+        return w is not None and (w - self.start) // self.cs in job["chunks"]
+
     def _move(self, job, A, B, why, **kw) -> bool:
         """the stretch gets the ends A and B (B None: there is none), and what kw says; with kw it takes in no other stretch"""
         with self._cv:
@@ -1414,7 +1419,7 @@ class Rescue:
         _reader, remote = self._source()
         lap("source")
         # once a piece is written, only the release it is from may go on with its own pictures
-        pictures = self._pictures() and job.get("encode") != remote and (not job.get("built") or (job.get("built_copy"), job.get("built_by")) == (copied.ENC, remote))
+        pictures = self._pictures() and job.get("encode") != remote and (not (job.get("built") or job.get("resumed")) or (job.get("built_copy"), job.get("built_by")) == (copied.ENC, remote))
         if self._enc:
             (enc, preset), unshared, gpus, no_enc = self._enc, None, (), None
         else:
@@ -1463,7 +1468,7 @@ class Rescue:
                             ramp_at=job.get("ramp_at"), fit_pre=job.get("fit_pre"),
                             pictures=pictures, may_move=None, refused=None,
                             # a viewer waits in the stretch (no matter when no encoder is open: nothing would start sooner)
-                            waits=None if no_enc else lambda: self._want is not None and job["A"] <= (self._want() or -1) < job["B"])
+                            waits=None if no_enc else lambda: self._waits_in(job))
         if pictures and "was" not in job and not job.get("stay") and job["state"] == "planning" and self._quiet():
             a.may_move = max(free[0], self.local_head), min(free[1], self.local_tail)
         os.makedirs(os.path.join(self.work, "work"), exist_ok=True)
@@ -1497,6 +1502,16 @@ class Rescue:
                 if x is not job and x["state"] == "applied" and any(job["A"] <= p < job["B"] for p, _b in x["undo"]):
                     raise RescueError("the stretch covers bytes another stretch patched")
             undo_all = self._undo_all()
+        # settled before the record is written, which a restart goes by
+        if job.get("built_n") != len(S.chunks):  # never expected: the cut of the stretch moved
+            job["built"], job["built_n"] = {}, len(S.chunks)
+        if copied.ENC in (enc, job.get("built_copy")):
+            job["built"] = {}  # its pictures lean on those before them across a piece's end: all of one try, or none
+        if not job["built"]:
+            job["built_copy"] = enc if enc == copied.ENC else getattr(S, "copy_video", False)  # how the pieces this try writes are made (see the plan's video_copy)
+            job["built_by"] = self._src[1]
+        elif job["built_copy"] is False and getattr(S, "copy_video", False):  # never expected: the plan was told to encode
+            raise sx.Refuse("the pieces written are encoded and this release's plan copies the picture")
         t_e = time.monotonic()
         edges = job["edges"] if job["state"] == "building" else self._edges(job, undo_all)
         late = self._late(S, job)
@@ -1546,15 +1561,6 @@ class Rescue:
             # 3. the chunks, the one a viewer waits at first. Pieces an earlier try wrote stay: each lies
             # between two of the original's cues (the same ones whatever the release or encoder), so the
             # rest joins them, and a viewer who read them reads on without a seam
-            if job.get("built_n") != len(S.chunks):  # never expected: the cut of the stretch moved
-                job["built"], job["built_n"] = {}, len(S.chunks)
-            if copied.ENC in (enc, job.get("built_copy")):
-                job["built"] = {}  # its pictures lean on those before them across a piece's end: all of one try, or none
-            if not job["built"]:
-                job["built_copy"] = enc if enc == copied.ENC else getattr(S, "copy_video", False)  # how the pieces this try writes are made (see the plan's video_copy)
-                job["built_by"] = self._src[1]
-            elif job["built_copy"] is False and getattr(S, "copy_video", False):  # never expected: the plan was told to encode
-                raise sx.Refuse("the pieces written are encoded and this release's plan copies the picture")
             built = job["built"]  # piece index -> (position, length) of what an earlier try wrote
             index, written = [], []
             if built:
@@ -2108,11 +2114,14 @@ def _among(j, group) -> bool:
     return any(j is g for g in group)
 
 
+HOW = ("encode", "built_copy", "built_by")  # the release whose pictures were refused; how the written pieces were made, and from which release
+
+
 def _job_record(j) -> dict:
     return {"A": j["A"], "B": j["B"], "nb": list(j["nb"]), "t": list(j["t"]), "state": j["state"],
             "interior": sorted(j["interior"]), "need": sorted(j["need"]), "dead": sorted(j["dead"]),
             "chunks": sorted(j["chunks"]), "late": sorted(j["late"]), "undo": j["undo"], "seq": j["seq"],
-            "edges": j["edges"]}
+            "edges": j["edges"], **{k: j[k] for k in HOW if k in j}}
 
 
 def _job_from(r) -> dict:
@@ -2124,7 +2133,8 @@ def _job_from(r) -> dict:
             "dead": {int(k) for k in r.get("dead") or []}, "chunks": {int(k) for k in r["chunks"]},
             "late": {int(k) for k in r.get("late") or []},
             "undo": [[int(p), int(b)] for p, b in r.get("undo") or []], "seq": int(r.get("seq") or 0),
-            "edges": [[int(p), int(q), str(h)] for p, q, h in r.get("edges") or []]}
+            "edges": [[int(p), int(q), str(h)] for p, q, h in r.get("edges") or []],
+            "resumed": r["state"] == "building", **{k: r[k] for k in HOW if k in r}}  # resumed: pieces may have been written and watched
 
 
 def _first_wins(jobs) -> list:

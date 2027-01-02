@@ -231,12 +231,15 @@ def test_a_viewer_who_waits_waits_no_longer_for_pictures_that_are_not_taken(monk
         except st.OrigRefuse:
             return a.refused
     assert why(None) is None and got == [(12, 14), (14, 20)]
-    assert why(lambda: True, most=1 << 20) is None  # so few bytes that they are here sooner than an encode
-    with monkeypatch.context() as m:  # the index tells: nothing is read or looked at for it
+    with monkeypatch.context() as m:  # nothing is read or looked at for it
         m.setattr(copied, "looks", lambda *a: pytest.fail("a look at its pictures"))
-        assert "before the first piece" in why(lambda: True) and got == []
+        assert "a viewer waits" in why(lambda: True, most=1 << 20) and got == []
+        m.setattr(copied, "MAX_BYTES", 20000)
+        assert "before the first piece" in why(None) and got == []  # the index tells
     came = [False, False, False, False]
     assert "before the first piece" in why(lambda: not came or came.pop(0)) and got  # one who comes while it is read
+    came = [False, False, False, False]
+    assert why(lambda: not came or came.pop(0), most=1 << 20) is None  # the little that is left is here sooner than an encode
     full = _film(tmp_path, "full.mkv", 1)  # ours has no room to spare, and the other one is no smaller
     assert "by its index" in why(None, orig=full) and got == [(12, 14)]
 

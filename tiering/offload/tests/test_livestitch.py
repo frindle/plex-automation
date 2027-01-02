@@ -4680,16 +4680,45 @@ def test_pieces_of_copied_pictures_are_all_made_by_one_try(stub, monkeypatch):
 
 
 def test_the_plan_is_told_who_waits_in_the_stretch(stub, monkeypatch):
+    _half_chunk_cues(monkeypatch)  # the stretch is [4.5, 6.5): a reader waits at the start of a chunk, and the first one starts before it
     told, at = [], [None]
 
     def plan(a, rep, work):
-        for at[0] in (None, 4 * KIB, 5 * KIB, 7 * KIB):
+        for at[0] in (None, 3 * KIB, 4 * KIB, 5 * KIB, 6 * KIB, 7 * KIB):
             told.append(a.waits())
         return _plan(a, rep, work)
     prev = ls.Rescue
     monkeypatch.setattr(ls, "Rescue", lambda *a, **k: prev(*a, want=lambda: at[0], **k))
     _pictures_run(stub, monkeypatch, plan)
-    assert told == [False, False, True, False]
+    assert told == [False, False, True, True, True, False]
+
+
+@pytest.mark.parametrize("how, may", [
+    ({}, False),  # a record from before these were kept: the pieces may be encoded ones
+    ({"built_copy": False, "built_by": "/r/kept.mkv"}, False),
+    ({"built_copy": copied.ENC, "built_by": "/r/gone.mkv"}, False),
+    ({"built_copy": copied.ENC, "built_by": "/r/kept.mkv"}, True),
+    ({"built_copy": copied.ENC, "built_by": "/r/kept.mkv", "encode": "/r/kept.mkv"}, False),  # they did not fit
+])
+def test_after_a_restart_pictures_stand_only_behind_their_own(stub, how, may):
+    rec = {**_record(stub, 5 * KIB, 7 * KIB, "building"), **how}
+    _write_record(stub, "/r/kept.mkv", [rec])
+    assert {k: v for k, v in ls._job_record(ls._job_from(rec)).items() if k in how} == how
+    asked, kept = [], []
+
+    def plan(a, rep, work):
+        asked.append(a.pictures)
+        S = _plan(a, rep, work)
+        S.enc, S.copy_video = (copied.ENC, True) if a.pictures else ("h264_qsv", False)
+        return S
+
+    def build(S, c):  # no piece is written before the record tells how it is made
+        kept.append([j.get("built_copy") for j in json.load(open(os.path.join(ls.work_dir(stub.path, ID), ls.STATE)))["jobs"]])
+        return _build(S, c)
+    r = ls.Rescue(stub.row, stub.path, stub.fpath, KIB, 14, lambda remote=None, skip=(): (BytesReader(os.urandom(SIZE)), remote),
+                  encoder=("libx264", "veryfast"), plan=plan, build=build, pictures=lambda: True)
+    _run(r)
+    assert r.error() is None and asked == [may] and kept[-1] == [copied.ENC if may else False]
 
 
 def _no_chip(monkeypatch):
