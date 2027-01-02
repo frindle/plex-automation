@@ -889,7 +889,7 @@ def prove_backup(db, row, d: Deps, path) -> dict:
     except (OSError, EOFError):
         gap = ""  # choose says what is wrong with it
     if gap:
-        return {"ok": False, "why": gap, "durable": True}
+        return {"ok": False, "why": gap, "durable": gap != usenet_read.SMALLER}
     res = choose(db, row, d, apply=True, only=path)
     if res.get("unchecked"):
         raise OSError(res["reason"])  # a provider that did not answer is no verdict on the backup

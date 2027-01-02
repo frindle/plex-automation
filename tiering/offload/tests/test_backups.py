@@ -113,6 +113,24 @@ def test_a_count_that_does_not_match_waits_for_the_size_that_the_first_import_sh
     assert sizes == ([] if why else [TS.SIZE])
 
 
+def test_film_data_smaller_than_altmounts_size_is_asked_again_a_week_later_from_the_stored_nzb(tmp_path, monkeypatch):
+    """that size is AltMount's reading, which can be wrong: no fact of the two files"""
+    w, d = _prove_world(tmp_path, monkeypatch)
+    from offload import backups as bk
+    w.nzbs["plan.nzb"] = raw = (b'<nzb><file subject="&quot;f.mkv&quot; yEnc (1/2)"><segments><segment number="1" bytes="9">a1</segment>'
+                                b'<segment number="2" bytes="9">a2</segment></segments></file></nzb>')
+    w.stat[raw] = "ok"
+    bk.save(w.db, w.row, [{**bk.new_entry("plan.nzb"), "proven": {"ok": True, "facts": {"size": [1, TS.SIZE]}, "ts": 1.0}}])
+    res = w.sub.prove_backup(w.db, w.row, dataclasses.replace(d, spot_check=lambda raw, size: ""), "plan.nzb")
+    assert "smaller than the film" in res["why"] and not res["durable"]
+    bk.set_proof(w.db, w.row, "plan.nzb", res, now=1000.0)
+    row, asked = w.st.get(w.db, w.row["id"]), []
+    w.st.update_if(w.db, row["id"], row["state"], state="offloaded")
+    for now in (1000.0 + bk.PROVE_RETRY_S - 1, 1000.0 + bk.PROVE_RETRY_S + 1):
+        bk.prove_some(w.db, [w.st.get(w.db, row["id"])], lambda row, path: asked.append((now, path)) or res, now=now)
+    assert asked == [(1000.0 + bk.PROVE_RETRY_S + 1, "plan.nzb")]
+
+
 @pytest.mark.parametrize("why,durable", [("another cut: its run time differs by 9 s", True),
                                           ("fewer subtitle tracks, or lacks a language ours has", False)])
 def test_a_failed_proof_moves_the_entry_down_or_out_and_never_blocks_a_rebuild(tmp_path, monkeypatch, why, durable):
