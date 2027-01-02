@@ -255,9 +255,28 @@ def test_the_sweep_leaves_the_record_of_a_swap_that_is_being_built(tmp_path, mon
 def test_a_release_that_failed_its_proof_never_becomes_the_standing_import(tmp_path, monkeypatch):
     w = _proved(tmp_path, monkeypatch)
     from offload import backups as bk
-    bk.save(w.db, w.row, [{**bk.new_entry("bad.nzb"), "proven": {"ok": False, "why": "another cut", "ts": 1.0}},
-                          bk.new_entry("plan.nzb")])
+    row = {**w.row, "nzb_path2": None}  # the row's own second upload would lead the list
+    bk.save(w.db, row, [{**bk.new_entry("bad.nzb"), "proven": {"ok": False, "why": "another cut", "ts": 1.0}}])
     asked = []
     real = w.sub.choose
     monkeypatch.setattr(w.sub, "choose", lambda *a, **k: asked.append(k.get("only")) or real(*a, **k))
-    assert w.sub.warm(w.db, w.row, w.d, stand=True) and asked == ["plan.nzb"]
+    assert not w.sub.warm(w.db, row, w.d, stand=True) and asked == []  # only the failed one: nothing is imported
+
+
+def test_a_look_does_not_overwrite_or_drop_the_next_one_the_gap_prepared(tmp_path, monkeypatch):
+    w = _proved(tmp_path, monkeypatch)
+    w.sub.prove_backup(w.db, w.row, w.d, "plan.nzb")
+    nxt = {"remote": "next", "path": "n.nzb", "job": "j2", "ts": 1.0, "stand": False}
+
+    def gap(db, row, d, rec):  # the gap takes the standing one and the next one is prepared before the look ends
+        w.sub.take_warm(db, row["id"], d)
+        w.sub._put(db, w.sub.WARM_KEY, row["id"], nxt)
+        return missing[0]
+    missing = [0]
+    monkeypatch.setattr(w.sub, "start_missing", gap)
+    assert w.sub.stand_check(w.db, w.row, w.d) == "" and w.sub._one(w.db, w.sub.WARM_KEY, w.row["id"]) == nxt
+    w.sub.prove_backup(w.db, w.row, w.d, "plan.nzb") if w.sub._one(w.db, w.sub.WARM_KEY, w.row["id"]) is None else None
+    w.sub._put(w.db, w.sub.WARM_KEY, w.row["id"], {"remote": TS.NEW_REMOTE, "path": "plan.nzb", "job": "job1", "ts": 1.0, "stand": True,
+                                                   "nzb_path": w.row.get("nzb_path")})
+    missing[0] = 1  # it is bad, and the gap took it meanwhile
+    assert w.sub.stand_check(w.db, w.row, w.d) == "" and w.sub._one(w.db, w.sub.WARM_KEY, w.row["id"]) == nxt and w.removed == []

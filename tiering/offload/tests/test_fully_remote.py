@@ -827,8 +827,49 @@ def test_a_movie_goes_fully_remote_only_when_its_first_alternative_stands(three)
 def test_two_whole_twins_are_a_standing_alternative_without_an_import(three):
     sub._del(three.db, sub.WARM_KEY, ID)
     assert "no alternative stands" in three.r._short_why(three.db, ID, {}, small=True)
-    row = st.get(three.db, ID)
     three.db.execute("UPDATE files SET twin_nzb_path='/n/twin.nzb', twin_remote_path='/t/x.mkv' WHERE id=?", (ID,))
     three.db.commit()
-    assert sub.stands(three.db, st.get(three.db, ID)) and row["id"] == ID
+    assert not sub.stands(three.db, st.get(three.db, ID))  # one twin and the file are two copies
+    three.db.execute("UPDATE files SET twin2_nzb_path='/n/t2.nzb', twin2_remote_path='/t/y.mkv' WHERE id=?", (ID,))
+    three.db.commit()
+    assert sub.stands(three.db, st.get(three.db, ID))
     assert "no alternative stands" not in three.r._short_why(three.db, ID, {}, small=True)
+
+
+def test_a_twin_altmount_lost_is_no_twin_until_it_is_found_again(three):
+    from types import SimpleNamespace as NS
+    sub._del(three.db, sub.WARM_KEY, ID)
+    three.db.execute("UPDATE files SET twin_nzb_path='/n/twin.nzb', twin_remote_path='/t/x.mkv', twin2_nzb_path='/n/t2.nzb',"
+                     " twin2_remote_path='/t/y.mkv' WHERE id=?", (ID,))
+    three.db.commit()
+    from tiering.offload import altmount as am
+    lost = {"/t/y.mkv"}
+
+    def size(r):
+        if r in lost:
+            raise am.AltMountNotFound("404")
+        return 1
+    d, row = NS(reader=NS(size=size)), st.get(three.db, ID)
+    sub.twin_look(three.db, row, d)
+    assert not sub.stands(three.db, row)
+    d.reader.size = lambda r: (_ for _ in ()).throw(OSError("AltMount is down"))
+    sub.twin_look(three.db, row, d)
+    assert not sub.stands(three.db, row)  # no answer changes nothing
+    lost.clear()
+    d.reader.size = size
+    sub.twin_look(three.db, row, d)
+    assert sub.stands(three.db, row)
+
+
+def test_the_play_start_of_a_file_that_is_not_fully_remote_imports_nothing(three, monkeypatch):
+    spawned = []
+    three.r.deps = dataclasses.replace(three.r.deps, page_start=lambda *a, **k: None)
+    three.r.cfg = dataclasses.replace(three.r.cfg, apply=True)
+    monkeypatch.setattr(three.r, "_spawn", lambda fn: spawned.append(fn))
+    row = st.get(three.db, ID)
+    monkeypatch.setattr(ops, "is_small", lambda m, id: False)
+    three.r._warm_alt(row)
+    assert spawned == []
+    monkeypatch.setattr(ops, "is_small", lambda m, id: True)
+    three.r._warm_alt(row)
+    assert len(spawned) == 1

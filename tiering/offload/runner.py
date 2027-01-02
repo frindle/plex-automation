@@ -2427,6 +2427,8 @@ class Runner:
         a rebuild does not start that work with a viewer waiting. The stored list only: no search, no other NZB download.
         At a page open and at the start of a viewer's promote; dropped when the play ends or after WARM_TTL_S."""
         id = row["id"]
+        if not ops.is_small(self.cfg.manifests, id):
+            return  # only a fully remote file has nothing on disk to read a gap from
         if not self.cfg.apply or self.deps.page_start is None or row.get("state") not in ("offloaded", "promoting") or (_test_donor(id) and not _test_par2(id, os.environ.get("TIERING_TEST_WARM_FILE") or TEST_WARM_FILE)) or id in self.warming or os.environ.get("TIERING_LIVE_STITCH") == "0":
             return
         self.warming.add(id)
@@ -2917,6 +2919,8 @@ class Runner:
             for r in movies:
                 if self.stop.is_set() or self.clock() >= end:
                     return
+                if looks and ops.is_small(self.cfg.manifests, r["id"]):
+                    sub.twin_look(db, r, d)  # a twin AltMount lost is no twin: a standing import is made for the movie
                 have = (sub._one(db, sub.WARM_KEY, r["id"]) or {}).get("stand")
                 tried = float(self.state.kv_get(db, f"stand_tried:{r['id']}") or 0)
                 if bool(have) != looks or self._someone_watching(r, self.clock()) or not have and (

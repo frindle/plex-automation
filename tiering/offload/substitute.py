@@ -737,10 +737,31 @@ def drop_warm(db, id, d: Deps, older_than=0.0) -> None:
         _refuse_import(db, d, rec.get("job"))
 
 
+TWIN_GONE = "twin_gone:"  # per row: the remote paths of its twins AltMount no longer has
+
+
 def stands(db, row) -> bool:
-    """A first alternative is ready for a gap: the standing import, or a twin (an identical upload, imported at its own
-    remote path and read before every backup: no import is waited for)."""
-    return bool((_one(db, WARM_KEY, row["id"]) or {}).get("stand") or any(r and n for r, n in st.twins(row)))
+    """A first alternative is ready for a gap: the standing import, or two whole twins (identical uploads, imported at their
+    own remote paths and read before every backup: no import is waited for; with the file that is three copies). A twin
+    the nightly look found gone (`twin_look`) does not count."""
+    gone = st.kv_get(db, TWIN_GONE + str(row["id"])) or []
+    return bool((_one(db, WARM_KEY, row["id"]) or {}).get("stand")
+                or sum(bool(r and n and r not in gone) for r, n in st.twins(row)) >= 2)
+
+
+def twin_look(db, row, d: Deps) -> None:
+    """The size of each twin's import: a 404 means AltMount lost it (it then does not count for `stands` and a standing
+    alternative is prepared); no answer changes nothing."""
+    gone = list(st.kv_get(db, TWIN_GONE + str(row["id"])) or [])
+    for r, n in st.twins(row):
+        try:
+            d.reader.size(r)
+            gone = [g for g in gone if g != r]
+        except AltMountNotFound:
+            gone += [r] * (r not in gone)
+        except Exception:  # noqa: BLE001
+            pass
+    st.kv_set(db, TWIN_GONE + str(row["id"]), gone)
 
 
 def start_missing(db, row, d: Deps, rec) -> int:
@@ -776,11 +797,17 @@ def stand_check(db, row, d: Deps) -> str:
             except Exception:  # noqa: BLE001  # a provider did not answer: no verdict
                 return ""
             if not lost:
-                with _warm_mu:  # a gap that took it meanwhile is not written back
-                    if _one(db, WARM_KEY, id):
+                with _warm_mu:  # a gap that took it meanwhile (and maybe prepared the next) is not written over
+                    if _one(db, WARM_KEY, id) == rec:
                         _put(db, WARM_KEY, id, {**rec, "ts": d.clock()})
                 return ""
-        drop_warm(db, id, d)
+        with _warm_mu:
+            same = _one(db, WARM_KEY, id) == rec
+            if same:
+                _del(db, WARM_KEY, id)
+        if not same:
+            return ""  # the gap took it meanwhile: the next one is its to prepare
+        _refuse_import(db, d, rec.get("job"))
     elif rec:
         return ""  # a live rebuild's own
     return "moved up" if warm(db, row, d, stand=True) else "none stands"
