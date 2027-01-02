@@ -218,6 +218,8 @@ services:
       - "/mnt/user/data:/srv/data"
       # Glacier wake logger's spin-*.tsv rows, read-only (used only when HOLD_DISK1_UPGRADES is on).
       - "${GLACIER_SPIN_HOST_DIR:-/mnt/cache/appdata/glacier-wake/data}:/glacier-spin:ro"
+      # The scan-data repo update's status file only (the daily Plex digest line); never the folder that holds its key.
+      - "${SCAN_REPO_STATUS_HOST_DIR:-/mnt/cache/appdata/plex-scan-data/status}:/scan-repo:ro"
       # The host's zone file, so the glacier window is read in host local time (the container itself stays on UTC).
       - "/etc/localtime:/glacier-localtime:ro"
 
