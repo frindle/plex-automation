@@ -23,11 +23,12 @@ type part struct {
 }
 
 // burst fetches the chunks from `from` up to `to` or further in the background, in file order, and returns them by
-// offset with the end of the last one. It takes only slots that are free now. With none or one the stream goes on
-// alone, as its own slot idles during a burst, and the next chunk tries again.
+// offset with the end of the last one. It takes at most half of the slots that are free now: the next viewer needs
+// one for his stream. With none or one the stream goes on alone, as its own slot idles during a burst, and the next
+// chunk tries again.
 func (s *stream) burst(from, to int64) (map[int64]*part, int64) {
 	conns := 0
-	for ; conns < burstConns; conns++ {
+	for ; conns < burstConns && cap(s.r.sem)-len(s.r.sem) > conns; conns++ {
 		select {
 		case s.r.sem <- struct{}{}:
 			continue
@@ -39,7 +40,7 @@ func (s *stream) burst(from, to int64) (map[int64]*part, int64) {
 		if conns == 1 {
 			<-s.r.sem
 		}
-		return nil, from + s.ck.size
+		return nil, from
 	}
 	s.conns.Store(int64(conns))
 	type piece struct {

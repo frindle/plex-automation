@@ -560,7 +560,11 @@ func (s *stream) run() {
 		}
 		began := time.Now()
 		if viewer > end && end >= burstEnd && s.ck != nil {
-			parts, burstEnd = s.burst(end, viewer)
+			from := end
+			if body != nil { // the open request brings this chunk: a new one would wait for its first byte again
+				from = min(end+s.ck.size, s.limit)
+			}
+			parts, burstEnd = s.burst(from, viewer)
 		}
 		p := parts[end]
 		if p != nil {

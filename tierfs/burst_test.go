@@ -57,7 +57,7 @@ func wholeIsRight(t *testing.T, ctx context.Context, rs *rangeServer, s *stream)
 	}
 }
 
-// A viewer's jump is fetched over several connections, as many as the cap on open streams has free; any other read
+// A viewer's jump is fetched over several connections, half of what the cap on open streams has free; any other read
 // keeps the stream's own one.
 func TestAJumpIsFetchedOverTheFreeConnections(t *testing.T) {
 	for _, c := range []struct {
@@ -69,8 +69,9 @@ func TestAJumpIsFetchedOverTheFreeConnections(t *testing.T) {
 		reqs       int
 	}{
 		{"jump", jumpCtx(), jumpTo, 16, burstConns, 12},
-		{"jump, two slots free", jumpCtx(), jumpTo, 3, 2, 12},
-		{"jump, one slot free", jumpCtx(), jumpTo, 2, 1, 1}, // 2 MiB requests in a row are slower than the stream's own one
+		{"jump, three slots free", jumpCtx(), jumpTo, 4, 2, 12},
+		{"jump, two slots free", jumpCtx(), jumpTo, 3, 1, 1}, // half of them is one
+		{"jump, one slot free", jumpCtx(), jumpTo, 2, 1, 1},  // 2 MiB requests in a row are slower than the stream's own one
 		{"jump, no slot free", jumpCtx(), jumpTo, 1, 1, 1},
 		{"no jump", context.Background(), 0, 16, 1, 1},
 	} {
@@ -112,8 +113,9 @@ func TestAJumpOnAnOpenStreamIsABurst(t *testing.T) {
 	if err := s.readAt(jumpCtx(), make([]byte, 5000), burstChunk+100); err != nil {
 		t.Fatal(err)
 	}
-	if got := len(rs.startOffsets()) - before; got < burstConns {
-		t.Errorf("%d requests", got)
+	got := rs.startOffsets()[before:]
+	if len(got) < burstConns || slices.Min(got) != 2*burstChunk { // chunk 1 comes with the open request
+		t.Errorf("requests start at %v", got)
 	}
 	wholeIsRight(t, context.Background(), rs, s)
 }
@@ -181,7 +183,7 @@ func TestAPlayersJumpIsABurst(t *testing.T) {
 	defer w.rs.stopAt.Store(0)
 	done := make(chan readRes, 1)
 	go func() { b, e := w.readAs(ctxPid(playerPid), h, off+100, 4096); done <- readRes{b, e} }()
-	most := func() int64 { return int64(min(burstConns, cap(w.s.remote.sem)-1)) }
+	most := func() int64 { return int64(min(burstConns, cap(w.s.remote.sem)/2)) }
 	waitFor(t, 2*time.Second, "several requests", func() bool { return w.rs.live.Load() == most() })
 	w.rs.stopAt.Store(0)
 	if r := <-done; r.err != 0 || !bytes.Equal(r.b, w.data[off+100:off+100+4096]) {
@@ -189,23 +191,24 @@ func TestAPlayersJumpIsABurst(t *testing.T) {
 	}
 }
 
-// Three viewers jump together: the first two take every slot, the third goes on alone and has his burst once they
+// Three viewers jump together and the third finds one slot free: he goes on alone and has his burst once the others
 // are through, not only after his jump.
 func TestTheThirdViewersJumpIsABurstLater(t *testing.T) {
-	rs, r, third := burstSetup(t, 0, func(_ *rangeServer, rc *RemoteConfig, _ *chunkCheck) { rc.ReadAhead = burstChunk })
+	rs, r, third := burstSetup(t, 0, func(_ *rangeServer, rc *RemoteConfig, _ *chunkCheck) { rc.ReadAhead, rc.MaxStreams = burstChunk, 10 })
 	waitFor(t, 2*time.Second, "his stream to idle", func() bool { third.mu.Lock(); defer third.mu.Unlock(); return third.end == burstChunk })
 	rs.stopAt.Store(1)
+	defer rs.stopAt.Store(0) // else a failed test would hang
 	rs.slow.Store(int64(3 * time.Millisecond))
 	others := []*stream{}
-	for _, busy := range []int64{1 + burstConns, 15} { // the second finds 5 slots free
+	for _, conns := range []int64{1 + 4, 1 + 4 + 2} { // his own open request; the first finds 8 slots free, the second 3
 		s := r.startStream("x", testRemote, 0, burstSize, third.ck, false, nil, jumpTo)
 		defer s.Close()
 		others = append(others, s)
-		waitFor(t, 2*time.Second, "his burst", func() bool { return int64(len(r.sem)) > busy })
+		waitFor(t, 2*time.Second, "his burst", func() bool { return rs.live.Load() == conns })
 	}
 	done := make(chan error, 1)
 	go func() { done <- third.readAt(jumpUpTo(burstSize), make([]byte, 5000), burstChunk) }()
-	waitFor(t, 2*time.Second, "the third one's request", func() bool { return rs.live.Load() == burstConns+5+1 })
+	time.Sleep(50 * time.Millisecond) // he asked for a burst and got none
 	rs.stopAt.Store(0)
 	if err := <-done; err != nil {
 		t.Fatal(err)
@@ -215,6 +218,47 @@ func TestTheThirdViewersJumpIsABurstLater(t *testing.T) {
 	}
 	for _, s := range append(others, third) {
 		wholeIsRight(t, context.Background(), rs, s)
+	}
+}
+
+// Five viewers jump together. Nobody waits for a slot, and the slowest is no slower than a viewer without bursts.
+func TestFiveViewersJumpTogether(t *testing.T) {
+	jump := func(viewers, maxStreams int) (slowest time.Duration) {
+		rs, r, first := burstSetup(t, 0, func(rs *rangeServer, rc *RemoteConfig, _ *chunkCheck) {
+			rc.MaxStreams = maxStreams
+			rs.stopAt.Store(1)
+			rs.slow.Store(int64(5 * time.Millisecond))
+		})
+		defer rs.stopAt.Store(0)
+		first.Close()
+		waitFor(t, 2*time.Second, "every slot to be free", func() bool { return len(r.sem) == 0 })
+		rs.stopAt.Store(0)
+		began := time.Now()
+		done := make(chan error, viewers)
+		streams := []*stream{}
+		for range viewers {
+			s := r.startStream("x", testRemote, 0, burstSize, first.ck, false, nil, jumpTo)
+			defer s.Close()
+			streams = append(streams, s)
+			go func() { done <- s.readAt(jumpCtx(), make([]byte, 5000), 0) }()
+		}
+		for range viewers {
+			if err := <-done; err != nil {
+				t.Fatal(err)
+			}
+		}
+		slowest = time.Since(began)
+		for i, s := range streams {
+			if d := time.Unix(0, s.slotAt.Load()).Sub(began); d > 100*time.Millisecond {
+				t.Errorf("viewer %d waited %v for a slot", i, d)
+			}
+		}
+		return slowest
+	}
+	alone, five := jump(1, 1), jump(5, 16)
+	t.Logf("without a burst %v, slowest of five %v", alone, five)
+	if five > alone*11/10 {
+		t.Errorf("the slowest of five took %v, without a burst it is %v", five, alone)
 	}
 }
 
