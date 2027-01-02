@@ -2652,7 +2652,6 @@ def _promote(db, id, reader, apply, chunk, manifest_dir, after_step, path_map=No
     st.set_state(db, id, "whole", step=0, stub_path=None, head_b3=None, tail_b3=None,
                  last_ok_ts=time.time())
     st.log_event(db, id, "promoted", {})
-    soundprint.make_later(lib, (st.get(db, id) or {}).get("sha256"), size)
     _drop_restore_leftovers(db, id, lib)
     if after_step:
         after_step(5)

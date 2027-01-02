@@ -14,7 +14,7 @@ import stat as stat_mod
 import itertools
 import shutil
 import subprocess
-import threading
+import time
 
 log = logging.getLogger("tiering.soundprint")
 DIR = "/state/sound-prints"
@@ -22,7 +22,6 @@ LIMIT_S = 600  # a print nobody reads beside may take this long
 GRACE_S = 60  # beside the hash: this long after the read ended, then it is let go
 counts = {"made": 0, "missing": 0, "failed": 0, "let_go": 0}  # health()["sound_prints"]
 _muxer: list = []  # [bool] after the first look
-_busy = threading.Lock()
 _seq = itertools.count()
 _LOW = ["nice", "-n", "19"] + (["ionice", "-c3"] if shutil.which("ionice") else [])
 
@@ -36,7 +35,7 @@ def _has_muxer() -> bool:
         try:
             _muxer.append(b"chromaprint" in _run(["ffmpeg", "-hide_banner", "-muxers"], 30).stdout)
         except (OSError, subprocess.SubprocessError):
-            _muxer.append(False)
+            return False  # a slow look is asked again at the next offload
         if not _muxer[0]:
             log.info("sound prints: this ffmpeg has no chromaprint muxer; none are made")
     return _muxer[0]
@@ -74,9 +73,9 @@ class Job:
         try:
             if self.proc.poll() is None:
                 self.proc.kill()
-            self.proc.wait()
+            self.proc.wait(10)
             os.unlink(self.tmp)
-        except OSError:
+        except (OSError, subprocess.TimeoutExpired):
             pass
 
     def finish(self, sha256, grace=GRACE_S) -> str:
@@ -88,6 +87,7 @@ class Job:
             try:
                 self.proc.wait(grace)
             except subprocess.TimeoutExpired:
+                self.proc.terminate()
                 counts["let_go"] += 1
                 return "let_go"
             with open(self.tmp, "rb") as fh:
@@ -101,9 +101,9 @@ class Job:
                     "tool": ver}
             os.makedirs(DIR, exist_ok=True)
             for name, data in ((".json", json.dumps(meta).encode()), (".fp.gz", gzip.compress(raw))):
-                with open(out + ".tmp", "wb") as fh:  # the print last: its name says the set is complete
+                with open(self.tmp + ".w", "wb") as fh:  # the print last: its name says the set is complete
                     fh.write(data)
-                os.replace(out + ".tmp", out + name)
+                os.replace(self.tmp + ".w", out + name)
             counts["made"] += 1
             return "made"
         except Exception as e:  # noqa: BLE001  # never stops an offload
@@ -152,12 +152,12 @@ def make(path, sha256, size) -> str:
     return j if isinstance(j, str) else j.finish(sha256, LIMIT_S)
 
 
-def make_later(path, sha256, size) -> None:
-    """For a file that came back whole: one at a time in the background, the others are skipped."""
-    def go():
-        try:
-            make(path, sha256, size)
-        finally:
-            _busy.release()
-    if sha256 and _busy.acquire(blocking=False):
-        threading.Thread(target=go, name="sound-print", daemon=True).start()
+def sweep():
+    """At the service's start: temp files a killed run left are removed after a day. Never raises."""
+    try:
+        for n in os.listdir(DIR):
+            f = os.path.join(DIR, n)
+            if n.startswith(".part-") and time.time() - os.stat(f).st_mtime > 86400:
+                os.unlink(f)
+    except OSError:
+        pass

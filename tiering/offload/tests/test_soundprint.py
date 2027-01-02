@@ -145,3 +145,27 @@ def test_offload_unharmed_when_the_print_blows_up(env, monkeypatch):  # noqa: F8
     monkeypatch.setattr(sp, "_run", lambda *a: (_ for _ in ()).throw(RuntimeError("x")))
     monkeypatch.setattr(sp, "_muxer", [True])
     assert env.offload().ok and sp.counts["failed"] == 1
+
+
+def test_sweep_removes_only_old_part_files(tmp_path):
+    os.makedirs(sp.DIR)
+    old, new, keep = (os.path.join(sp.DIR, n) for n in (".part-1-1", ".part-1-2", SHA + ".fp.gz"))
+    for f in (old, new, keep):
+        open(f, "w").close()
+    os.utime(old, (1, 1))
+    os.utime(keep, (1, 1))
+    sp.sweep()
+    assert sorted(os.listdir(sp.DIR)) == [".part-1-2", SHA + ".fp.gz"]
+
+
+def test_a_slow_muxer_look_is_asked_again(tmp_path, monkeypatch):
+    sp._muxer.clear()
+    monkeypatch.setattr(sp, "_run", lambda *a: (_ for _ in ()).throw(subprocess.TimeoutExpired("x", 1)))
+    assert sp._has_muxer() is False and sp._muxer == []
+
+
+def test_two_offloads_of_one_content_do_not_share_a_temp_name(tmp_path):
+    p, size = mkv(tmp_path / "a.mkv", [(440, "eng", True)])
+    a, b = sp.start(p, size), sp.start(p, size)
+    assert a.tmp != b.tmp and a.finish(SHA) == "made" and b.finish(SHA) == "made"
+    assert sorted(os.listdir(sp.DIR)) == [SHA + ".fp.gz", SHA + ".json"]

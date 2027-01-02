@@ -7789,6 +7789,7 @@ class Runner:
 
     def run_forever(self):
         self.serving = self.cfg.apply
+        soundprint.sweep()
         if self.cfg.apply:
             try:
                 backups.clear_stale_twins(self._open())
