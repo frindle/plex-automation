@@ -122,13 +122,54 @@ def test_a_standing_import_is_not_swept_as_old(tmp_path, monkeypatch):
     assert w.sub._one(w.db, w.sub.WARM_KEY, w.row["id"]) is not None
 
 
-def test_a_standing_import_is_taken_fresh_and_checked_again_when_the_proof_is_old(tmp_path, monkeypatch):
+def test_an_old_standing_import_is_taken_at_the_gap_without_a_new_check(tmp_path, monkeypatch):
     w = _proved(tmp_path, monkeypatch)
     w.sub.prove_backup(w.db, w.row, w.d, "plan.nzb")
-    old = dataclasses.replace(w.d, clock=lambda: w.d.clock() + w.sub.STAND_MAX_S + 1)
-    assert w.sub.take_warm(w.db, w.row["id"], old) is None and w.removed == ["job1"]
+    late = dataclasses.replace(w.d, clock=lambda: w.d.clock() + 90 * 3600)
+    assert w.sub.take_warm(w.db, w.row["id"], late)["stand"] is True and w.removed == []
+
+
+def test_a_page_open_replaces_a_standing_import_that_altmount_lost(tmp_path, monkeypatch):
+    w = _proved(tmp_path, monkeypatch)
     w.sub.prove_backup(w.db, w.row, w.d, "plan.nzb")
-    assert w.sub.take_warm(w.db, w.row["id"], w.d)["stand"] is True and len(w.removed) == 1
+    n = len(w.importer.calls)
+    w.d.reader.size = lambda remote: (_ for _ in ()).throw(OSError("restarted")) if len(w.importer.calls) == n else 1000
+    assert w.sub.warm(w.db, w.row, w.d) and len(w.importer.calls) == n + 1  # not "a record exists": a new import, before the viewer
+
+
+def test_a_standing_import_whose_first_minutes_miss_an_article_is_replaced(tmp_path, monkeypatch):
+    from offload import shortstart
+    w = _proved(tmp_path, monkeypatch)
+    monkeypatch.setattr(shortstart, "first_ids", lambda raw, size, end: ["a", "b"])
+    w.sub.prove_backup(w.db, w.row, w.d, "plan.nzb")
+    asked = []
+    d = dataclasses.replace(w.d, stat_pool=lambda ids: asked.append(list(ids)) or 0)
+    assert w.sub.stand_check(w.db, w.row, d) == "" and asked == [["a", "b"]] and w.removed == []
+    d = dataclasses.replace(w.d, stat_pool=lambda ids: 1)
+    w.sub.stand_check(w.db, w.row, d)
+    assert w.removed[0] == "job1"  # gone everywhere: dropped, the next one prepared
+
+
+def test_the_records_of_rows_that_are_gone_or_not_offloaded_are_swept(tmp_path, monkeypatch):
+    w = _proved(tmp_path, monkeypatch)
+    w.sub.prove_backup(w.db, w.row, w.d, "plan.nzb")
+    assert w.sub.stand_sweep(w.db, w.d) == 0
+    w.st.update_if(w.db, w.row["id"], "offloaded", state="failed")
+    assert w.sub.stand_sweep(w.db, w.d) == 1 and w.removed == ["job1"]
+    assert w.sub._one(w.db, w.sub.WARM_KEY, w.row["id"]) is None
+
+
+def test_a_record_the_nightly_proof_wrote_meanwhile_is_not_overwritten(tmp_path, monkeypatch):
+    w = _proved(tmp_path, monkeypatch)
+    real = w.sub.choose
+
+    def choose(*a, **k):
+        res = real(*a, **k)
+        w.sub._put(w.db, w.sub.WARM_KEY, w.row["id"], {"remote": "other", "path": "x", "job": "j0", "stand": True})
+        return res
+    monkeypatch.setattr(w.sub, "choose", choose)
+    assert w.sub.warm(w.db, w.row, w.d)
+    assert w.sub._one(w.db, w.sub.WARM_KEY, w.row["id"])["remote"] == "other" and w.removed == ["job1"]
 
 
 def test_the_nightly_look_at_a_standing_import_is_one_size_read(tmp_path, monkeypatch):
@@ -138,3 +179,35 @@ def test_the_nightly_look_at_a_standing_import_is_one_size_read(tmp_path, monkey
     n = len(w.importer.calls)
     assert w.sub.stand_check(w.db, w.row, late) == "" and len(w.importer.calls) == n
     assert w.sub._one(w.db, w.sub.WARM_KEY, w.row["id"])["ts"] == late.clock()  # seen tonight: not "old" 30 h later again
+
+
+def _night(monkeypatch, rows, clock, calls, **over):
+    from offload import state as w_state
+    from types import SimpleNamespace as NS
+
+    from offload import backups, ops, runner, wiring
+    db = over.pop("db")
+    monkeypatch.setattr(wiring, "substitute_deps", lambda cfg, live=False: NS())
+    monkeypatch.setattr(ops, "is_small", lambda m, id: id in over.get("small", ()))
+    monkeypatch.setattr("offload.substitute.stand_sweep", lambda db, d: 0)
+    monkeypatch.setattr("offload.substitute.stand_check", lambda db, r, d: calls.append(r["id"]) or "none stands")
+    me = NS(deps=NS(page_start=1), cfg=NS(apply=True, manifests=None), clock=clock, stop=threading.Event(), state=w_state,
+            _someone_watching=lambda r, now: r["id"] in over.get("watched", ()))
+    runner.Runner._stand_night(me, db, rows, over.get("end", 1e9))
+    return backups
+
+
+def test_the_nightly_standing_imports_are_limited_and_ordered(tmp_path, monkeypatch):
+    from offload import runner
+    w = world(tmp_path, monkeypatch)
+    monkeypatch.setattr(runner, "STAND_NEW_NIGHT", 2)
+    rows = [{"id": f"m{i}", "kind": "movie"} for i in range(5)] + [{"id": "e", "kind": "episode"}]
+    calls = []
+    _night(monkeypatch, rows, lambda: 1e7, calls, db=w.db, small=("m3", "m4"), watched=("m3",))
+    assert calls == ["m4", "m0"]  # fully remote first; a watched one and an episode left; two new ones at most
+    again = []
+    _night(monkeypatch, rows, lambda: 1e7 + 1, again, db=w.db, small=("m3", "m4"))
+    assert "m4" not in again and "m0" not in again and "m3" in again  # one that found none waits PROVE_RETRY_S
+    stopped = []
+    _night(monkeypatch, rows, lambda: 1e7 + 2, stopped, db=w.db, end=5.0)
+    assert stopped == []  # past the night's end

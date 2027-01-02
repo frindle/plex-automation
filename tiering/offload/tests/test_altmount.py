@@ -308,3 +308,29 @@ def test_other_failures_are_never_retried():
         assert len(s.uploads) == 1
     finally:
         s.close()
+
+
+def test_the_relabelled_nzb_is_kept_and_imported_first_the_next_time(tmp_path):
+    s, bad, good, c = _retry_rig(None)
+    try:
+        c._fix, c._fixed_dir = (lambda raw: (good, {"changed": True})), str(tmp_path / "fixed")
+        assert c.import_nzb(bad, "n") == "/x.mkv" and len(s.uploads) == 2
+        assert c.import_nzb(bad, "n") == "/x.mkv" and len(s.uploads) == 3  # one upload: the failed first is not made again
+    finally:
+        s.close()
+
+
+def test_the_kept_relabelled_nzbs_are_pruned_after_a_month(tmp_path):
+    import os
+    import time
+    s, bad, good, c = _retry_rig(None)
+    try:
+        d = tmp_path / "fixed"
+        d.mkdir()
+        (d / "old.nzb").write_bytes(b"x")
+        os.utime(d / "old.nzb", (time.time() - 40 * 86400,) * 2)
+        c._fix, c._fixed_dir = (lambda raw: (good, {"changed": True})), str(d)
+        c.import_nzb(bad, "n")
+        assert sorted(p.name.endswith(".nzb") for p in d.iterdir()) == [True] and not (d / "old.nzb").exists()
+    finally:
+        s.close()

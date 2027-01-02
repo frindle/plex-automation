@@ -151,6 +151,7 @@ PAGE_SWAP_RETRY_MAX = 480.0  # ... each further wait twice as long, up to this (
 SWAP_LOOK_AGAIN_S = 60.0  # a loss decided longer ago than this is looked at once more right before its swap
 PAGE_SWAP_WAIT = 6 * 3600.0  # ... and goes to the re-download flow after this long
 WARM_WAIT_S = 120.0  # a rebuild waits this long for the alternative that is being prepared
+STAND_NEW_NIGHT = 100  # new standing imports a night: each an import and the STAT of its NZB (about 40 s), an hour in all
 PAGE_FIX_MAX = 2  # restores of lost files started by a play-screen open at once; a play is never held by it
 PAGE_WAIT_KEY = "page_wait:"  # kv prefix: one parked page-open swap per row
 FOLLOW_POLL = 0.25  # the tierfs event file is read this often (a want starts a promote within 1 s)
@@ -1182,7 +1183,10 @@ class LiveStitch:
             try:
                 db = st.open_existing_db(self.cfg.db)
                 try:
-                    sub.warm(db, row, self._deps(), avoid=frozenset().union(*self.ids.values()))
+                    d = self._deps()
+                    sub.warm(db, row, d, avoid=frozenset().union(*self.ids.values()))
+                    if (rec := sub._one(db, sub.WARM_KEY, self.id)) and rec.get("remote") in self.used:
+                        sub._del(db, sub.WARM_KEY, self.id)  # after a restart the ids of the release in use are unknown: this is it; its import stays
                 finally:
                     db.close()
             except Exception as e:  # noqa: BLE001  # only a head start
@@ -2433,7 +2437,12 @@ class Runner:
                 from . import wiring
                 db = st.open_existing_db(self.cfg.db)
                 try:
-                    sub.warm(db, row, wiring.substitute_deps(self.cfg, live=True))
+                    d = wiring.substitute_deps(self.cfg, live=True)
+                    if (sub._one(db, sub.WARM_KEY, id) or {}).get("stand"):
+                        with nntp_stat.later():  # beside everything else: the look at the start of the standing one
+                            sub.stand_check(db, row, d)
+                    else:
+                        sub.warm(db, row, d)
                 finally:
                     db.close()
             except Exception as e:  # noqa: BLE001  # only a head start
@@ -2860,7 +2869,7 @@ class Runner:
                 backups.prove_some(db, rows, lambda row, path: self.deps.prove_backup(db, row, path),
                                    stop=lambda: self.stop.is_set() or self.clock() >= end, s=self.state, now=now,
                                    remote=self.cfg.fully_remote)
-            self._stand_night(db, rows)
+            self._stand_night(db, rows, end)
             from . import shortstart
             told = self.state.kv_get(db, "no_full_backup") or []
             bare = [r for r in (rows if self.cfg.fully_remote else ()) if r.get("kind") == "movie" and shortstart.no_spare(db, r)]
@@ -2876,20 +2885,39 @@ class Runner:
         except Exception as e:  # noqa: BLE001  # a proof never fails the night
             log.warning("backup proofs failed: %s", type(e).__name__)
 
-    def _stand_night(self, db, rows):
-        """Each movie's standing import (substitute.stand_check): one that went bad is replaced by the next entry."""
+    def _stand_night(self, db, rows, end):
+        """Each movie's standing import (substitute.stand_check) beside the night's proofs: the look at a standing one, and an
+        import for a movie with none, at most STAND_NEW_NIGHT new ones (one is an import and the STAT of its NZB, about 40 s:
+        an hour) and until `end`. Fully remote movies first, then those that could become remote; one that found none waits
+        PROVE_RETRY_S. A row somebody watches now is left alone. The stale ones of rows that are gone go first."""
         from . import substitute as sub, wiring
         if self.deps.page_start is None or not self.cfg.apply:
             return
-        d = wiring.substitute_deps(self.cfg, live=True)
-        for r in rows:
-            if self.stop.is_set():
-                return
+        d, new, now = wiring.substitute_deps(self.cfg, live=True), 0, self.clock()
+        movies = [r for r in rows if r.get("kind") in sub.STAND_KINDS]
+        movies.sort(key=lambda r: not ops.is_small(self.cfg.manifests, r["id"]))
+        with nntp_stat.later():
             try:
-                if done := sub.stand_check(db, r, d):
+                sub.stand_sweep(db, d)
+            except Exception as e:  # noqa: BLE001
+                log.warning("standing imports not swept: %s", type(e).__name__)
+            for r in movies:
+                if self.stop.is_set() or self.clock() >= end:
+                    return
+                have = (sub._one(db, sub.WARM_KEY, r["id"]) or {}).get("stand")
+                tried = float(self.state.kv_get(db, f"stand_tried:{r['id']}") or 0)
+                if self._someone_watching(r, self.clock()) or not have and (new >= STAND_NEW_NIGHT or now - tried < backups.PROVE_RETRY_S):
+                    continue
+                try:
+                    done = sub.stand_check(db, r, d)
+                except Exception as e:  # noqa: BLE001  # the next night tries again
+                    log.warning("standing import of %s not checked: %s", r["id"], type(e).__name__)
+                    continue
+                new += not have or done == "moved up"
+                if done:
                     log.info("standing import of %s: %s", r["id"], done)
-            except Exception as e:  # noqa: BLE001  # the next night tries again
-                log.warning("standing import of %s not checked: %s", r["id"], type(e).__name__)
+                    if done == "none stands":
+                        self.state.kv_set(db, f"stand_tried:{r['id']}", now)
 
     def _unmended(self, db) -> set:
         """The files a check found lost that nothing has mended yet: on the re-download flow's list or being swapped."""
@@ -6445,7 +6473,9 @@ class Runner:
                     return None
             return stats["pool"]
         if small:
-            return shortstart.copies(db, row, ops._read_restore_nzb, whole, self.deps.stat_pool and pool)
+            return shortstart.copies(db, row, ops._read_restore_nzb, whole, self.deps.stat_pool and pool) or (
+                "no alternative stands imported yet (the nightly proof makes it; the file goes fully remote once it does)"
+                if row.get("kind") in sub.STAND_KINDS and not (sub._one(db, sub.WARM_KEY, id) or {}).get("stand") else "")
         if not row.get("nzb_path") or not whole(row["nzb_path"]):
             return "not every article of its own release was found"
         return "" if any(map(whole, spares)) else "no other release has every article"

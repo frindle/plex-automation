@@ -517,9 +517,14 @@ class ImportClient:
         try:
             if p:
                 os.makedirs(self._fixed_dir, exist_ok=True)
-                with open(p + ".tmp", "wb") as f:
+                tmp = f"{p}.{threading.get_ident()}.tmp"  # two imports of one release do not share a name
+                with open(tmp, "wb") as f:
                     f.write(fixed)
-                os.replace(p + ".tmp", p)
+                os.replace(tmp, p)
+                for n in os.listdir(self._fixed_dir):  # a month without use: the set is not imported any more
+                    q = os.path.join(self._fixed_dir, n)
+                    if time.time() - os.path.getmtime(q) > 30 * 86400:
+                        os.unlink(q)
         except OSError as e:  # only a head start for the next import
             logging.getLogger(__name__).warning("altmount: the relabelled NZB was not kept (%s)", type(e).__name__)
 
