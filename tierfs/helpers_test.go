@@ -109,6 +109,9 @@ type rangeServer struct {
 	zeroLo, zeroHi, zeroTimes atomic.Int64
 	// stopAt makes every body pause there while it is over 0, like a provider that is slow.
 	stopAt atomic.Int64
+	// hangAt makes the next request that starts there wait until the client leaves.
+	hangAt atomic.Int64
+	live   atomic.Int64 // requests being answered now
 
 	mu     sync.Mutex
 	starts []int64
@@ -145,11 +148,17 @@ func (rs *rangeServer) handle(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	rs.requests.Add(1)
+	rs.live.Add(1)
+	defer rs.live.Add(-1)
 	rs0, re0, haveRange := parseRange(r.Header.Get("Range"))
 	if haveRange {
 		rs.mu.Lock()
 		rs.starts = append(rs.starts, rs0)
 		rs.mu.Unlock()
+	}
+	if rs0 > 0 && rs.hangAt.CompareAndSwap(rs0, 0) {
+		<-r.Context().Done()
+		return
 	}
 	if rs.failFirst.Add(-1) >= 0 {
 		http.Error(w, "busy", http.StatusServiceUnavailable)

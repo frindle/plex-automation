@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -563,12 +564,13 @@ func TestRemoteFirstTakesTheStubWhenThePromoteIsSooner(t *testing.T) {
 	}
 	// The next chunk is not listed: the remote serves it, from a stream of its own.
 	w.rs.stopAt.Store(0)
+	before := len(w.rs.startOffsets())
 	b, errno := w.readAs(ctxPid(playerPid), h, next+100, 4096)
 	if errno != 0 || !bytes.Equal(b, w.data[next+100:next+100+4096]) {
 		t.Fatalf("errno %v", errno)
 	}
-	if got := w.rs.startOffsets(); got[len(got)-1] != next {
-		t.Errorf("requests start at %v, want the last at %d", got, next)
+	if got := w.rs.startOffsets()[before:]; slices.Min(got) != next {
+		t.Errorf("requests start at %v, want the first at %d", got, next)
 	}
 }
 

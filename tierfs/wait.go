@@ -536,7 +536,7 @@ func (h *handle) cueThrough(first, end int64) (int64, bool) {
 const holdLook = 20 * time.Millisecond
 
 // longWait: a player read that waits this long for the promote is logged (a stall the viewer may see).
-var longWait = 3 * time.Second // tests shorten it
+var longWait = time.Second // tests shorten it
 
 // waitChunks waits until the fill listing has every chunk in [first, last], for reads of f.
 // errStubMoved: the stub path names another file than f, so the listing is no guide to f.

@@ -276,6 +276,7 @@ type stream struct {
 	end    int64 // one past the last fetched byte
 	maxPos int64 // furthest byte the reader has asked for
 	want   int64 // furthest byte a remote-first read needs verified (past the read-ahead)
+	viewer int64 // the same, for those reads alone: what is missing of it comes as a burst
 	err    error
 }
 
@@ -287,19 +288,19 @@ func (r *Remote) newStream(id, remotePath string, start, limit int64) *stream {
 // newVerifiedStream is newStream with every chunk checked against ck before
 // it is made readable. start must be chunk-aligned when ck is set.
 func (r *Remote) newVerifiedStream(id, remotePath string, start, limit int64, ck *chunkCheck) *stream {
-	return r.startStream(id, remotePath, start, limit, ck, false, nil)
+	return r.startStream(id, remotePath, start, limit, ck, false, nil, 0)
 }
 
 // startStream starts the producer. A warm stream (pre-warm, no reader yet) has
-// no slot deadline until its first reader attaches.
-func (r *Remote) startStream(id, remotePath string, start, limit int64, ck *chunkCheck, warm bool, budget *byteBudget) *stream {
+// no slot deadline until its first reader attaches. viewer: how far the remote-first read it is made for needs it.
+func (r *Remote) startStream(id, remotePath string, start, limit int64, ck *chunkCheck, warm bool, budget *byteBudget, viewer int64) *stream {
 	ctx, cancel := context.WithCancel(context.Background())
 	s := &stream{
 		r: r, id: id, url: r.urlFor(remotePath), start: start, limit: limit, ck: ck,
 		ctx: ctx, cancel: cancel,
 		dataSig: make(chan struct{}, 1), roomSig: make(chan struct{}, 1), done: make(chan struct{}),
 		attachSig: make(chan struct{}, 1), warm: warm, budget: budget,
-		low: start, end: start, maxPos: start,
+		low: start, end: start, maxPos: start, viewer: viewer,
 		dead: deadSpans(testDeadPath(), id),
 	}
 	if len(s.dead) > 0 {
@@ -364,7 +365,7 @@ func (s *stream) covers(off int64) bool {
 	return s.err == nil || off < s.end
 }
 
-func (s *stream) open(off int64, deadline time.Time) (io.ReadCloser, context.CancelFunc, error) {
+func (s *stream) open(off, limit int64, deadline time.Time) (io.ReadCloser, context.CancelFunc, error) {
 	rctx, cancel := context.WithCancel(s.ctx)
 	t := time.AfterFunc(time.Until(deadline), cancel)
 	defer t.Stop()
@@ -373,7 +374,7 @@ func (s *stream) open(off int64, deadline time.Time) (io.ReadCloser, context.Can
 		cancel()
 		return nil, nil, errors.New("bad request")
 	}
-	req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", off, s.limit-1))
+	req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", off, limit-1))
 	if s.r.cfg.User != "" || s.r.cfg.Pass != "" {
 		req.SetBasicAuth(s.r.cfg.User, s.r.cfg.Pass)
 	}
@@ -401,8 +402,8 @@ func (s *stream) open(off int64, deadline time.Time) (io.ReadCloser, context.Can
 	if want := "bytes " + strconv.FormatInt(off, 10) + "-"; !strings.HasPrefix(cr, want) {
 		return fail("remote returned the wrong range")
 	}
-	if resp.ContentLength >= 0 && resp.ContentLength != s.limit-off {
-		return fail("remote returned %d bytes, want %d", resp.ContentLength, s.limit-off)
+	if resp.ContentLength >= 0 && resp.ContentLength != limit-off {
+		return fail("remote returned %d bytes, want %d", resp.ContentLength, limit-off)
 	}
 	return resp.Body, cancel, nil
 }
@@ -513,6 +514,8 @@ func (s *stream) run() {
 	var failStart time.Time
 	refetched := int64(-1) // chunk offset that already had its one refetch
 	backoff := 250 * time.Millisecond
+	var parts map[int64]*part // what a burst fetches, up to burstEnd
+	burstEnd := int64(0)
 	// failed handles one error. It returns false when the stream is done.
 	failed := func(err error, began time.Time) bool {
 		if s.ctx.Err() != nil {
@@ -546,13 +549,28 @@ func (s *stream) run() {
 			return
 		}
 		s.mu.Lock()
-		end := s.end
+		end, viewer := s.end, s.viewer
 		s.mu.Unlock()
 		if end >= s.limit {
 			return
 		}
 		began := time.Now()
-		if body == nil {
+		if viewer > end && end >= burstEnd && s.ck != nil {
+			parts, burstEnd = s.burst(end, viewer)
+		}
+		p := parts[end]
+		if p != nil {
+			closeBody() // it stands at another place by now
+			delete(parts, end)
+			p.reqs.Wait() // ends at once when the stream is closed
+			if s.ctx.Err() != nil {
+				return
+			}
+			if p.bad.Load() {
+				p, began = nil, time.Now() // the retries have their whole window
+			}
+		}
+		if body == nil && p == nil {
 			dl := began.Add(window)
 			if !failStart.IsZero() {
 				dl = failStart.Add(window)
@@ -560,7 +578,7 @@ func (s *stream) run() {
 					dl = m
 				}
 			}
-			b, c, err := s.open(end, dl)
+			b, c, err := s.open(end, s.limit, dl)
 			if err != nil {
 				if !failed(err, began) {
 					return
@@ -574,32 +592,16 @@ func (s *stream) run() {
 			unit = s.ck.size
 		}
 		n := int(min(unit, s.limit-end))
-		bp := getBuf(n)
-		// The watchdog times each piece, not the whole chunk: a slow remote
-		// that keeps sending is fine, one that stops is cut off.
-		wd := time.AfterFunc(window, cancelReq)
-		var err error
-		acc := 0 // bytes since the last watchdog reset
-		got := 0
-		for got < n && err == nil {
-			var k int
-			k, err = body.Read((*bp)[got:n])
-			if k > 0 {
-				s.firstAt.CompareAndSwap(0, time.Now().UnixNano())
-				got += k
-				if acc += k; acc >= pieceSize {
-					wd.Reset(window) // a floor of pieceSize per window
-					s.recv.Add(int64(acc))
-					acc = 0
-				}
-			}
-			if err == io.EOF && got < n {
-				err = io.ErrUnexpectedEOF
-			} else if err == io.EOF {
-				err = nil
-			}
+		var bp *[]byte
+		if p != nil {
+			bp = p.buf
+		} else {
+			bp = getBuf(n)
 		}
-		wd.Stop()
+		got, err := n, error(nil)
+		if p == nil {
+			got, err = s.readBody(body, (*bp)[:n], cancelReq)
+		}
 		if s.budget != nil {
 			s.budget.Charge(int64(got)) // what the remote sent, whether or not it is used
 		}
@@ -706,6 +708,9 @@ func (s *stream) readAt(ctx context.Context, p []byte, off int64) error {
 		}
 		if here > s.want {
 			s.want = here
+		}
+		if quick && here > s.viewer {
+			s.viewer = here
 		}
 		if s.end >= here {
 			more := false

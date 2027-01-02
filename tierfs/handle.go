@@ -236,18 +236,19 @@ func (h *handle) countRemote(n int64) {
 	}
 }
 
-func (h *handle) newStream(off int64, budgeted bool) *stream {
-	return h.startStream(off, false, budgeted)
+func (h *handle) newStream(ctx context.Context, off int64, budgeted bool) *stream {
+	viewer, _ := ctx.Value(remoteFirstKey{}).(int64)
+	return h.startStream(off, false, budgeted, viewer)
 }
 
 // startStream starts a remote stream. A budgeted one (opened for a background or
 // unlisted reader) is charged with every byte it receives, the read-ahead included.
-func (h *handle) startStream(off int64, warm, budgeted bool) *stream {
+func (h *handle) startStream(off int64, warm, budgeted bool, viewer int64) *stream {
 	var bud *byteBudget
 	if budgeted {
 		bud = h.srv.bgBudget
 	}
-	s := h.srv.remote.startStream(h.m.ID, h.m.RemotePath, h.ck.alignDown(off), h.m.MidEnd(), h.ck, warm, bud)
+	s := h.srv.remote.startStream(h.m.ID, h.m.RemotePath, h.ck.alignDown(off), h.m.MidEnd(), h.ck, warm, bud, viewer)
 	h.st = s
 	h.cur.Store(s)
 	return s
@@ -341,7 +342,7 @@ func (h *handle) maybeWarm(readEnd int64, budgeted bool) {
 		return
 	}
 	h.demoteStream()
-	h.startStream(h.m.HeadLen, true, budgeted)
+	h.startStream(h.m.HeadLen, true, budgeted, 0)
 }
 
 // readMid reads the middle from the remote. A budgeted read is refused at once, with no
@@ -364,7 +365,7 @@ func (h *handle) readMid(ctx context.Context, p []byte, off int64, budgeted bool
 	for attempt := 0; attempt < 4; attempt++ {
 		if !h.pickStream(off) {
 			h.demoteStream() // keep the old one for a second read position
-			h.newStream(off, budgeted)
+			h.newStream(ctx, off, budgeted)
 		}
 		began := time.Now()
 		err := h.st.readAt(ctx, p, off)
