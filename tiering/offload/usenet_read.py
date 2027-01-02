@@ -230,6 +230,9 @@ def _sizes_prove(files, size) -> bool:
         and max(map(sums.count, sums)) >= len(sums) - 1 and sorted(vols) == list(range(1, len(vols) + 1))
 
 
+SMALLER = "the NZB's film data is smaller than the film"  # by AltMount's reading of an import's size, unless it is our own file
+
+
 def nzb_gap(nzb_bytes: bytes, size: int | None = None, counts: bool = True) -> str:
     """Why the NZB does not name every part of its film data, or "": a file's numbers are not 1..n, all of it is smaller than
     the film (`size`, when it is known), or a subject counts another number of parts and the sizes do not prove that wrong
@@ -243,7 +246,7 @@ def nzb_gap(nzb_bytes: bytes, size: int | None = None, counts: bool = True) -> s
     if holes := sum(not segs or [n for n, *_ in segs] != list(range(1, len(segs) + 1)) or not all(i for *_, i in segs) for _, segs in files):
         return f"the NZB leaves out parts of {holes} of its {len(files)} film data files"
     if size and sum(map(_named, files)) < size:
-        return "the NZB's film data is smaller than the film"
+        return SMALLER
     for subject, segs in files if counts else ():
         said = _PARTS.findall(subject)
         if said and int(said[-1]) not in (0, len(segs)):

@@ -656,6 +656,27 @@ def test_every_night_the_first_minutes_are_asked_for_and_a_file_that_lacks_one_i
     assert asked[4:] == []  # the night is over
 
 
+@pytest.mark.parametrize("twin", ["whole", "lacks it too", "no answer"])
+def test_a_file_whose_twin_has_its_first_minutes_is_not_counted_as_lacking_them(live, monkeypatch, twin):
+    """four of them every night would be a mass loss, and hide the real one"""
+    r, full, told = live.r, [], []
+    _all_lacking(live, monkeypatch, 5)
+    for k in range(2, 6):
+        live.state.rows[f"m{k}"]["twin_nzb_path"] = f"/twin/{k}.nzb"
+    live.state.rows["m6"] = {**live.state.rows["m2"], "id": "m6", "nzb_path": "/n/6.nzb", "twin_nzb_path": None}
+    live.small.add("m6")
+
+    def stat_ids(ids):
+        gone = [i for i in ids if i.startswith("/n/") or twin == "lacks it too"]
+        return {"all": {"status": "missing" if gone else "unchecked" if twin == "no answer" else "ok", "missing_ids": gone}}
+    r.cfg = dataclasses.replace(r.cfg, redownload_max=3)
+    r.deps = dataclasses.replace(r.deps, stat_ids=stat_ids, weekly=lambda db, only, lost_hook: full.append(only))
+    monkeypatch.setattr(r, "_alert", lambda kind, id, **d: told.append(kind))
+    live.state.rows.pop("m1", None)
+    r._first_minutes(None, r.clock() + 3600)
+    assert (full, told) == (([{"m6"}], []) if twin == "whole" else ([], ["first_minutes_mass"]))
+
+
 def _all_lacking(w, monkeypatch, n):
     from offload import ops as oops
     for k in range(3, n + 1):

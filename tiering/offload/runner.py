@@ -2820,15 +2820,20 @@ class Runner:
             if r.get("nzb_path") and ops.is_small(self.cfg.manifests, r["id"]) and end > r["head_len"]:
                 rows.append((r, end))
 
-        def ids_of(r, end):
+        def ids_of(r, end, nzb=None):
             try:
-                return shortstart.first_ids(ops._read_restore_nzb(r["nzb_path"]), r["size"], end)
+                return shortstart.first_ids(ops._read_restore_nzb(nzb or r["nzb_path"]), r["size"], end)
             except Exception:  # noqa: BLE001  # unreadable: the full check says so
                 return []
 
         def gone(ids):
             per = list(self.deps.stat_ids(ids).values())
             return bool(per) and all(p["status"] == "missing" for p in per)
+
+        def on_twin(r):  # a play reads them there
+            return any(ids and any(p["status"] == "ok" for p in self.deps.stat_ids(ids).values())
+                       for ids in (ids_of(r, ends[r["id"]], n) for _, n in twins(r) if n))
+        ends = {r["id"]: end for r, end in rows}
         for at in range(0, len(rows), 50):  # asked for together: most nights nothing is missing
             if self.stop.is_set() or self.clock() >= until:
                 log.info("first minutes: ended after %d of %d files, nothing is handed on", at, len(rows))
@@ -2839,7 +2844,7 @@ class Runner:
             if not gone([i for _, ids in part for i in ids]):
                 continue
             for r, ids in part:
-                if ids and gone(ids):
+                if ids and gone(ids) and not on_twin(r):
                     log.warning("%s: a piece of its first minutes is gone; full check now", r["id"])
                     lacking.add(r["id"])
         log.info("first minutes: %d articles of %d files asked for, %d files left to the monthly check", n, len(rows), skipped)
@@ -3009,6 +3014,9 @@ class Runner:
         try:
             while id in self.swap_first and self._flag_only(id) and not self.stop.is_set():
                 self.stop.wait(0.25)  # its promote ends at the next chunk; a viewer who comes keeps it
+            if id in self.swap_first and (self.state.get(self._open(), id) or {}).get("state") != "offloaded":
+                log.info("%s: no swap, its download went on or is complete", id[:8])
+                return False
             if not self._still_lost(lr):
                 return False  # nothing is lost any more: no swap, and nothing for the re-download flow
             if self._replace_one(id, why, head_min_s=PAGE_HEAD_MIN_S if page else None):
@@ -6418,7 +6426,8 @@ class Runner:
                        "plex_complete": complete, "night_bytes": (n or {}).get("bytes", 0),
                        "slot_timeouts": self.slot_timeouts,
                        "whole_reads_20h": self.reads.used(),
-                       "paths_skipped": len(self.skipped_paths)}
+                       "paths_skipped": len(self.skipped_paths),
+                       "episodes_waiting_for_copies": self._kv_get(db, backups.WAITING, None)}
         if complete:
             self.last_ok = now
         if wait:

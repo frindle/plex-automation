@@ -49,8 +49,8 @@ TRIED = "backups_tried:"  # per row: when its proof last could not be answered
 WHY = "backups_why:"  # per row: {reason: how many} of the releases its last top-up search dropped, no titles
 # what a proof says that stays true as long as neither file changes (substitute.same_cut, qualify.score_restore)
 FACTS = re.compile(r"a noticeably smaller picture|another (cut|resolution|format class)|it has (fewer subtitle|no \w+ track)|it lacks the "
-                   r"|its first sound track |its \w+ in .* is worse than ours|its Dolby Vision has no HDR10|no sound track was found"
-                   r"|the NZB's film data is smaller")
+                   r"|its first sound track |its \w+ in .* is worse than ours|its Dolby Vision has no HDR10|no sound track was found")
+WAITING = "backups_waiting"  # the episodes that were due and did not get their turn in the last night's top-up
 MAX_BACKUPS = 3
 DEAD_MAX = 50  # a search reads each one's NZB to know it again; one past this could be fetched and proven a second time
 # A night's top-up takes at most FILL_SHARE of a day's grabs and searches (the indexers' configured
@@ -598,4 +598,5 @@ def fill(db, rows, *, search, archive, stop=None, counted=None, searches=None, n
             s.kv_set(db, NEXT + rid, now)  # as above: one row that is unsure every time must not stop the rest for ever
         if unsure >= UNSURE_MAX:  # a provider or indexer does not answer: more rows would not fare better
             break
+    s.kv_set(db, WAITING, sum(r.get("kind") != "movie" for *_, r in todo[done:]))
     return done
