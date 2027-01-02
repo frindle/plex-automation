@@ -1004,8 +1004,6 @@ def find_twins(found, name: str, own_ids: frozenset, lib_path: str, *, indexers,
                 continue
             pacing.give_way()
             path = importer.import_nzb(raw, f"{name}.twin-{content_key(raw)[:8]}", want_size=size)  # a path of its own: the same name is the first upload's
-            if uses_path and uses_path(path):
-                continue  # a row holds it already (the same upload, or the row's own path): no second twin there
             if reader.size(path) != size or not (same(path) if same else _same_samples(reader, path, lib_path, size)):
                 _drop_import(importer, path, uses_path)
                 continue  # the same name, other bytes (a repack, say)

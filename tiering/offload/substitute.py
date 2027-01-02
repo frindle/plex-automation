@@ -771,23 +771,28 @@ def twin_on_own_path(row) -> bool:
     return any(r and r == row.get("remote_path") for r, _ in st.twins_raw(row))
 
 
+TWIN_JUDGED = ("twin refused", "twin not imported again (ValueError)")  # judged: not tried for 30 days; a fault or a doubt is tried again
+TWIN_DOUBT_S = 6 * 3600  # a twin that looks wrong is refused only when another night says the same
+
+
 def twin_reimport(db, row, d: Deps) -> str:
     """Import the twin of a row whose twin path is its own again, from the archived NZB (no download), under a name of its
     own, and only when the new file is the right one (its size, its first and last bytes against what is on disk) move the
-    row's twin path to it. "": nothing to do; else what happened. A failed import goes again (only the one made here). A
-    twin that is not this file (another size or other bytes: the shared path had hidden it) is refused for good: it leaves
-    the row's twins and the backup list, and the reason is kept (`twin_refused:<id>`), so it counts as a copy nowhere."""
+    row's twin path to it. "": nothing to do; else what happened (`TWIN_JUDGED`: the night does not try it again for 30 days;
+    a service stop or an AltMount fault is no judgment). A twin that is not this file (the shared path had hidden it) is
+    refused for good, but only when a second try on another night says the same as the first (`twin_doubt:<id>`): it
+    leaves the row's twins and the backup list and the reason is kept (`twin_refused:<id>`), so it counts as a copy nowhere."""
     raw_twins = st.twins_raw(row)
     k = next((i for i, (r, n) in enumerate(raw_twins) if r and r == row.get("remote_path") and n), None)
     if k is None or row.get("state") != "offloaded":
         return ""
-    name = f"{qualify.release_name_of(row)}.twin{k + 1}"
-    path, why = None, None
+    raw, path, why = d.read_nzb(raw_twins[k][1]), None, None
+    name = f"{qualify.release_name_of(row)}.twin-{qualify.content_key(raw)[:8]}"  # one name per upload: rows of one release share no folder
 
     def uses(p):
         return bool(db.execute("SELECT 1 FROM files WHERE ? IN (remote_path, twin_remote_path, twin2_remote_path) LIMIT 1", (p,)).fetchone())
     try:
-        path = d.importer.import_nzb(d.read_nzb(raw_twins[k][1]), name, want_size=int(row["size"]))
+        path = d.importer.import_nzb(raw, name, want_size=int(row["size"]))
         n, size = min(1 << 20, int(row.get("head_len") or 0)), int(row["size"])
         t = min(1 << 20, int(row.get("tail_len") or 0))
         if path == row.get("remote_path") or n <= 0 or not row.get("stub_path"):
@@ -803,15 +808,22 @@ def twin_reimport(db, row, d: Deps) -> str:
         if path and path != row.get("remote_path"):
             qualify._drop_import(d.importer, path, uses)
         return f"twin not imported again ({type(e).__name__})"
+    key = "twin_doubt:" + str(row["id"])
     if why:
         qualify._drop_import(d.importer, path, uses)
+        doubt = st.kv_get(db, key) or {}
+        if not (doubt.get("nzb") == raw_twins[k][1] and d.clock() - float(doubt.get("ts") or 0) >= TWIN_DOUBT_S):
+            st.kv_set(db, key, {"nzb": raw_twins[k][1], "why": why, "ts": d.clock()})  # one bad read is no verdict
+            return "twin looks wrong, asked again another night"
         gone = raw_twins[k][1]
         done = st.update_if(db, row["id"], "offloaded", **st.twin_fields([t2 for i, t2 in enumerate(raw_twins) if i != k]))
         bk.save(db, row, bk.load(db, row), dead_add=[gone])  # never searched or kept as a backup again
         st.kv_set(db, "twin_refused:" + str(row["id"]), (st.kv_get(db, "twin_refused:" + str(row["id"])) or []) + [
             {"nzb": gone, "why": why, "ts": d.clock()}])
+        st.kv_del(db, key)
         st.log_event(db, row["id"], "twin_refused", {"why": why})
         return f"twin refused: {why}" if done else "twin refused, the row changed"
+    st.kv_del(db, key)
     raw_twins[k] = (path, raw_twins[k][1])
     done = st.update_if(db, row["id"], "offloaded", **st.twin_fields(raw_twins))
     return "twin imported again" if done else "twin import left: the row changed"
@@ -846,9 +858,12 @@ def stand_check(db, row, d: Deps) -> str:
             return ""
         if not lost:
             try:
-                lost = bool(start_missing(db, row, d, rec))
+                n = start_missing(db, row, d, rec)
+                lost = bool(n)
             except Exception:  # noqa: BLE001  # a provider did not answer: no verdict
                 return ""
+            if n:  # the plain check that chose it would take it again and import the same NZB: it is refused for this row
+                _mark_bad(db, id, rec["path"])
             if not lost:
                 with _warm_mu:  # a gap that took it meanwhile (and maybe prepared the next) is not written over
                     if _one(db, WARM_KEY, id) == rec:

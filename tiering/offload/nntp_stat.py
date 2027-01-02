@@ -636,6 +636,7 @@ class Checker:
         self.down: dict = {}  # pool -> (asked again from then on, its error): no new login for every file
         self.body_yes = None  # message-id -> when a BODY of it was read (`_body_known`)
         self.body_file = body_file  # where they are kept (None: in memory only)
+        self._body_mu = threading.RLock()
 
     def __call__(self, nzb_path: str, both: bool = False) -> dict:
         return self.check_ids(iter_nzb_ids(nzb_path), both)
@@ -654,20 +655,27 @@ class Checker:
         return bool(ids) and all(not check_ids(iter(ids), pool)["missing"] for pool in self.pools)
 
     def _body_known(self) -> dict:
-        if self.body_yes is None:
-            try:
-                with open(self.body_file) as f:
-                    self.body_yes = {m: float(t) for m, t in json.load(f).items()}
-            except (OSError, ValueError, TypeError, AttributeError):
-                self.body_yes = {}
-        return self.body_yes
+        with self._body_mu:
+            if self.body_yes is None:
+                try:
+                    with open(self.body_file) as f:
+                        self.body_yes = {m: float(t) for m, t in json.load(f).items()}
+                except (OSError, ValueError, TypeError, AttributeError):
+                    self.body_yes = {}
+            return self.body_yes
 
-    def _body_keep(self, known: dict) -> None:
-        if self.body_file:
-            tmp = f"{self.body_file}.{threading.get_ident()}.tmp"
+    def _body_keep(self) -> None:
+        if not self.body_file:
+            return
+        with self._body_mu:  # one writer; a copy is dumped (another thread may add meanwhile); what is over 35 days goes
+            old = time.time() - BODY_KEEP_S
+            for m in [m for m, t in self.body_yes.items() if t < old]:
+                del self.body_yes[m]
+            copy = dict(self.body_yes)
+            tmp = f"{self.body_file}.tmp"
             try:
                 with open(tmp, "w") as f:
-                    json.dump(known, f)
+                    json.dump(copy, f)
                 os.replace(tmp, self.body_file)
             except OSError as e:  # only a saving of BODY reads
                 log.warning("BODY answers not saved: %s", type(e).__name__)
@@ -682,27 +690,38 @@ class Checker:
         try:
             for pool, m in todo[:BODY_CAP]:
                 if pool.has_body(m):
-                    known[m] = now
+                    with self._body_mu:
+                        known[m] = now
                     read += 1
                 else:
                     gone.append(m)
         finally:
             if read:
-                self._body_keep(known)
+                self._body_keep()
         return gone, max(0, len(todo) - BODY_CAP)
 
     def _check_both(self, ids) -> dict:
         """`check_ids(both=True)`, for a copy judged for full offloading: every provider is asked for every id. An article on
         none is missing at once; a provider that does not answer means "later"; one only ONE provider claims is fetched by
         BODY from it (`confirm`), BODY_CAP a call; more than BODY_MAX such: not a whole copy (said in "why")."""
-        ids, res, failed = list(ids), [], []
-        for pool in self.pools:
+        ids, res, failed, new = list(ids), [], [], {}
+        now = time.monotonic()
+        away = {p: e for p, (until, e) in list(self.down.items()) if now < until}
+        for n, pool in enumerate(self.pools, 1):
+            if pool in away:  # one that did not answer lately is not asked for every file again
+                failed.append(away[pool])
+                continue
             try:
                 r = check_ids(iter(ids), pool, keep=None)
             except NntpUnavailable as e:
                 failed.append(e)
+                if len(self.pools) > 1 and e.kind in DOWN_S:
+                    new[pool] = (time.monotonic() + DOWN_S[e.kind], e)
+                    log.warning("provider %d of %d could not be asked: %s", n, len(self.pools), e.kind)
                 continue
+            self.down.pop(pool, None)
             res.append((pool, set(r["missing_ids"]), r["total"]))
+        self.down.update(new)
         if not res:
             raise next((e for e in failed if e.kind not in SOFT), failed[0]).with_traceback(None)
         if failed:  # the one that did not answer may have what the others lack, or lack what they claim

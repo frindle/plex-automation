@@ -247,8 +247,9 @@ def run_weekly(db, *, stat_primary, stat_secondary, indexers, report_path: str,
             return "dead", ids2
         return stat_restore(n2), ids2
 
-    def confirm_gone(ids) -> set:
-        """STAT the ids once more on every provider; those missing on all of them."""
+    def confirm_gone(ids, small=False) -> set:
+        """STAT the ids once more on every provider; those missing on all of them. A fully remote row is asked as it was (both
+        providers, BODY of what one claims): the plain chain would trust the STAT that was just found wrong."""
         nonlocal trouble
         still = set(sorted(ids)[:GONE_ASK_MAX])
         for label, fn in providers:
@@ -256,7 +257,7 @@ def run_weekly(db, *, stat_primary, stat_secondary, indexers, report_path: str,
             if chk is None or label in dead:
                 return set()
             try:
-                out = chk(sorted(still))
+                out = chk(sorted(still), both=True) if small else chk(sorted(still))
             except NntpUnavailable as e:
                 if e.kind != "busy":  # busy: no slot free, cannot tell
                     trouble = True
@@ -321,6 +322,12 @@ def run_weekly(db, *, stat_primary, stat_secondary, indexers, report_path: str,
                     continue
                 r["stat_done"] += 1
                 answered.add(label)
+                if small:  # too many articles only one provider claims: checked, but not a copy to keep the file by
+                    if out.get("why"):
+                        state.kv_set(db, f"unfit_full:{rid}", {"why": out["why"], "ts": now})
+                        out = {**out, "missing": 0, "missing_ids": []}
+                    else:
+                        state.kv_del(db, f"unfit_full:{rid}")
                 if out["missing"]:
                     r["miss"][label] = set(out.get("missing_ids") or ())
                 if out["missing"] and not small and not flag(r, f"missing_segments_{label}"):
@@ -367,7 +374,7 @@ def run_weekly(db, *, stat_primary, stat_secondary, indexers, report_path: str,
         # lost: an article of nzb_path is gone on EVERY provider (a real "no such article")
         # and there is no live twin. Confirmed by STATing those ids once more.
         if cand:
-            sure = confirm_gone(cand) if not rlive else set()
+            sure = confirm_gone(cand, small) if not rlive else set()
             if not sure and (small or only is not None):
                 log.warning("%s: %d articles are on no provider, but no swap: %s", rid[:8], len(cand),
                             "its identical second upload has them" if rlive else "the second look did not confirm it")

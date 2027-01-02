@@ -153,6 +153,7 @@ def test_a_standing_import_whose_first_minutes_miss_an_article_is_replaced(tmp_p
     d = dataclasses.replace(w.d, stat_pool=lambda ids: 1)
     w.sub.stand_check(w.db, w.row, d)
     assert w.removed[0] == "job1"  # gone everywhere: dropped, the next one prepared
+    assert "plan.nzb" in w.sub.bad_releases(w.db, w.row["id"])  # and the plain choice does not take it again
 
 
 def test_the_records_of_rows_that_are_gone_or_not_offloaded_are_swept(tmp_path, monkeypatch):

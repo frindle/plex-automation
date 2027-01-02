@@ -444,3 +444,37 @@ def test_an_article_only_the_first_provider_claims_is_found_out_when_both_are_as
     assert c(nzb)["missing"] == 0
     assert c(nzb, both=True) == {"total": 53, "missing": 1, "missing_ids": [IDS[40]]}
     assert b.stats == 53  # the chain never asked the second; that mode asked it for every article
+
+
+def test_a_provider_that_failed_is_not_asked_again_for_every_file_when_both_are_asked(nzb, two):
+    c, a, b = two(IDS, IDS)
+    a.refuse_auth = True
+    with pytest.raises(ns.NntpUnavailable):
+        c(nzb, both=True)
+    n = a.connections
+    with pytest.raises(ns.NntpUnavailable):
+        c(nzb, both=True)
+    assert a.connections == n and c.down  # left alone for a while, as the chain does
+
+
+def test_two_threads_saving_their_yes_at_once_leave_a_whole_file_and_old_entries_go(tmp_path):
+    import json
+    import os
+    import threading
+    import time
+    f = str(tmp_path / "b.json")
+    srv = FakeNntp([])
+    c = ns.Checker(srv.cfg(), body_file=f)
+    c.body_yes = {f"old{i}": time.time() - ns.BODY_KEEP_S - 5 for i in range(3)}
+
+    def add(k):
+        for i in range(300):
+            with c._body_mu:
+                c._body_known()[f"{k}{i}"] = time.time()
+            c._body_keep()
+    ts = [threading.Thread(target=add, args=(k,)) for k in "abcd"]
+    [t.start() for t in ts]
+    [t.join() for t in ts]
+    data = json.load(open(f))
+    assert len(data) == 1200 and not any(k.startswith("old") for k in data) and os.listdir(tmp_path) == ["b.json"]
+    srv.close()

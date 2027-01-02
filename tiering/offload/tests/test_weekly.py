@@ -426,3 +426,49 @@ def test_a_twin_on_the_own_path_does_not_hide_a_loss_of_a_fully_remote_row(tmp_p
     lost.clear()
     e.run(lost_hook=lambda rows, info: lost.extend(rows))
     assert lost == [] and ns2 is ns
+
+
+def test_the_second_look_at_a_lost_article_of_a_fully_remote_row_asks_both_providers_and_over_500_is_kept_on_the_row(tmp_path):
+    """confirm_gone with the plain chain would take the STAT "have it" that the first look found wrong."""
+    import json
+
+    from tiering.offload import ops
+    e = Env(tmp_path, ["Alpha"])
+    a = sorted(e.state.rows)[0]
+    asked = []
+
+    class Spy(ns.Checker):
+        def check_ids(self, ids, both=False):
+            asked.append(both)
+            return super().check_ids(ids, both=both)
+    pool = Spy(e.prim.cfg(), e.sec.cfg())
+    e.checkers = lambda: (pool, None)
+    man = tmp_path / "manifests"
+    man.mkdir()
+    with open(ops.manifest_path(str(man), a), "w") as f:
+        json.dump({"small": True}, f)
+    gone = ids_for("Alpha")[0]
+    e.prim.ids.discard(gone)
+    e.sec.ids.discard(gone)
+    e.run(manifest_dir=str(man))
+    assert asked[:2] == [True, True]  # the look and the second look; what follows is the alternative's plain check
+
+
+def test_a_fully_remote_row_with_over_the_cap_of_sole_claims_is_kept_as_not_fit_and_not_lost(tmp_path, monkeypatch):
+    import json
+
+    from tiering.offload import ops
+    monkeypatch.setattr(ns, "BODY_MAX", 3)
+    e = Env(tmp_path, ["Alpha"])
+    a = sorted(e.state.rows)[0]
+    man = tmp_path / "manifests"
+    man.mkdir()
+    with open(ops.manifest_path(str(man), a), "w") as f:
+        json.dump({"small": True}, f)
+    for m in ids_for("Alpha")[:5]:
+        e.prim.ids.discard(m)  # the second provider alone claims them; it has no body for them
+    e.checkers = lambda: (ns.Checker(e.prim.cfg(), e.sec.cfg()), None)
+    lost = []
+    e.run(manifest_dir=str(man), lost_hook=lambda rows, info: lost.extend(rows))
+    assert lost == [] and "only one provider claims" in e.state.kv[f"unfit_full:{a}"]["why"]
+    assert e.state.rows[a].get("last_check_ts")  # checked

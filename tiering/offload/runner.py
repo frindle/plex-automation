@@ -43,7 +43,7 @@ from typing import Callable
 from . import alerting, backups, bgreads, classgate, copied, escalate, fmtwatch, hotset, needs, newznab, ops, paths, plex_watch, plexdone, stitch, subkeep, torrent, windows
 from . import nntp_stat, pacing, pagestart, soundprint
 from .redownload import ASKED_TTL, held, still_asked, waiting
-from .state import twin_pairs, twins
+from .state import twin_pairs, twins, twins_raw
 
 log = logging.getLogger("tiering.runner")
 
@@ -2929,11 +2929,11 @@ class Runner:
                 done = sub.twin_reimport(db, r, d)
             except Exception as e:  # noqa: BLE001  # the next night tries again
                 log.warning("twin of %s not imported again: %s", r["id"], type(e).__name__)
-                done = "error"
+                done = ""
             if done:
                 log.info("twin of %s: %s", r["id"], done)
-            if done and done != "twin imported again":
-                self.state.kv_set(db, f"twin_tried:{r['id']}", now)  # not again for 30 days; the rows behind it get their turn
+            if done.startswith(sub.TWIN_JUDGED):
+                self.state.kv_set(db, f"twin_tried:{r['id']}", now)  # judged: not again for 30 days, the rows behind it get their turn
 
     def _stand_night(self, db, rows, end, looks=False):
         """Each movie's standing import (substitute.stand_check) beside the night's proofs: the look at a standing one, and an
@@ -7919,7 +7919,7 @@ class Runner:
             if short and not (row.get("nzb_path") and (row.get("nzb_path2") or row.get("twin_nzb_path"))):
                 head_frac = self._head_frac(row)[0]  # no other release could fill a lost stretch: today's head
             block = self._demote_block(self.clock(), own=id, others=False, req=id in self.req_active, key=self._demote_key(disk))  # qualify takes a while
-            if block or self._wanted(row) or not self._may_demote(row) or self._needs_twins(row) and len(twin_pairs(row)) < 2:
+            if block or self._wanted(row) or not self._may_demote(row) or self._needs_twins(row) and len(twins_raw(row)) < 2:
                 log.info("demote %s dropped after qualify: %s", id, block or "wanted again, or not allowed any more")
                 return
             # qualify read the whole file and takes minutes: a torrent may have started
