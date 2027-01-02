@@ -46,6 +46,7 @@ LATE = "backups_late"  # see Late
 LATE_S = 3 * 86400.0
 GONE = "backups_gone:"  # per row: [since when, the uploads its searches found gone]: not asked for again for FILL_RETRY_S
 TRIED = "backups_tried:"  # per row: when its proof last could not be answered
+WHY = "backups_why:"  # per row: {reason: how many} of the releases its last top-up search dropped, no titles
 # what a proof says that stays true as long as neither file changes (substitute.same_cut, qualify.score_restore)
 FACTS = re.compile(r"a noticeably smaller picture|another (cut|resolution|format class)|it has (fewer subtitle|no \w+ track)|it lacks the "
                    r"|its first sound track |its \w+ in .* is worse than ours|its Dolby Vision has no HDR10|no sound track was found"
@@ -119,7 +120,7 @@ def _rec(db, row, s=st) -> dict:
 
 def forget(db, id, s=st) -> None:
     """Drop a row's record and its marks: the row has no file any more (the orphan cleanup)."""
-    for k in (KEY, NEXT, TRIED, BY_TWINS, GONE):
+    for k in (KEY, NEXT, TRIED, BY_TWINS, GONE, WHY):
         s.kv_del(db, k + str(id))
 
 
@@ -575,6 +576,8 @@ def fill(db, rows, *, search, archive, stop=None, counted=None, searches=None, n
         except Exception as e:  # noqa: BLE001
             log.warning("backup top-up %s: %s after %d NZBs, %.0f s", rid[:8], type(e).__name__, mine, clock() - t0)
             continue
+        if "why" in sc:
+            s.kv_set(db, WHY + rid, sc["why"])
         fresh = [new_entry(archive(row, c["nzb"], c["title"]), c["nzb"],
                            {"title": c["title"], "resolution": c["resolution"],
                             "source_resolution": source_resolution(row)}, seen=now)

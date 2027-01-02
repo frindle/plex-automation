@@ -357,6 +357,7 @@ def test_a_refused_release_holds_none_of_the_three_places_and_is_not_taken_or_pr
     assert asked == [(3, True)]
     assert [e["nzb"] for e in bk.load(w.db, row)][:3] == ["n0.nzb", "n1.nzb", "n2.nzb"]
     assert {e["nzb"] for e in bk.load(w.db, row)[3:]} == {"r0.nzb", "r1.nzb", "r2.nzb"}  # remembered, and a rebuild's last resort
+    assert w.st.kv_get(w.db, bk.WHY + "m") == {"articles gone": 2, "another cut by its name": 1}
     bk.fill(w.db, [row], now=2000.0, **kw)
     assert len(asked) == 1  # three to prove: nothing to search for, and no refusal since
     proved, later = [], 900.0 + bk.PROVE_RETRY_S
