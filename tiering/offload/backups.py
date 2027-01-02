@@ -510,8 +510,8 @@ class Late:
 
 def fill(db, rows, *, search, archive, stop=None, counted=None, searches=None, now=None, day=DEFAULT_DAY, s=st,
          clock=time.monotonic) -> int:
-    """Top short lists up, a few rows a night: files with fewer than three copies first, of them those never searched
-    (movies before TV), then the one searched longest ago, then the fewest backups, so a row that cannot be filled does not keep its turn ahead of the others.
+    """Top short lists up, a few rows a night: movies before TV, files with fewer than three copies first, of them those never
+    searched, then the one searched longest ago, then the fewest backups, so a row that cannot be filled does not keep its turn ahead of the others.
     `archive(row, raw, title)` -> path; `search(row, exclude_ids, need, over)` ->
     qualify.score_with_packs' result with its "candidates" (`over()` is true once the night's grab allowance is used: the verify it builds must then answer None).
     Its "twin" is a second upload of the very same file: it becomes the row's twin, read before every backup;
@@ -542,7 +542,7 @@ def fill(db, rows, *, search, archive, stop=None, counted=None, searches=None, n
         want, by = row.get("nzb_path") and wants_twin(db, row, s), by_twins(db, row, s)
         first = want and str(row["id"]) in late  # its import goes on
         if (es or by) and (nxt <= now or first) and (n < MAX_BACKUPS or want):
-            todo.append((not first, n + len(st.twins(row)) >= 2 and not (want and by), nxt > 0, row.get("kind") != "movie", nxt,
+            todo.append((not first, row.get("kind") != "movie", n + len(st.twins(row)) >= 2 and not (want and by), nxt > 0, nxt,
                          os.path.dirname(row.get("lib_path") or ""), n, str(row["id"]), row))  # a season together: one pack can serve it
     todo.sort(key=lambda t: t[:8])
     s0, t0, mine = searches(), 0.0, 0

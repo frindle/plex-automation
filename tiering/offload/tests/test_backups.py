@@ -301,7 +301,7 @@ def _offloaded(w, bk, *specs):
     return rows
 
 
-def test_the_top_up_takes_files_below_three_copies_first_movies_before_tv_and_a_season_together(tmp_path, monkeypatch):
+def test_the_top_up_takes_movies_first_of_them_those_below_three_copies_and_a_season_together(tmp_path, monkeypatch):
     w = TS.world(tmp_path, monkeypatch)
     from offload import backups as bk
     rows = _offloaded(w, bk, ("a", "episode", 1, {"lib_path": "/tv/S2/a"}), ("b", "episode", 1, {"lib_path": "/tv/S1/b"}),
@@ -311,7 +311,7 @@ def test_the_top_up_takes_files_below_three_copies_first_movies_before_tv_and_a_
     seen = []
     kw = dict(archive=None, now=1000.0, day=(100, 1000))
     bk.fill(w.db, rows, search=lambda row, *a: seen.append(row["id"]) or {}, **kw)
-    assert seen == ["m1", "b", "a", "c", "tried", "twin", "full"]
+    assert seen == ["m1", "tried", "twin", "full", "b", "a", "c"]
     seen.clear()  # no answer for some rows in a row: the night ends; for one, the next gets its turn
     kw["now"] += bk.FILL_RETRY_S
     bk.fill(w.db, rows, search=lambda row, *a: seen.append(row["id"]) or {"unsure": len(seen) != 2}, **kw)
