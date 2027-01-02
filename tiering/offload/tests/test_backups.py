@@ -370,6 +370,19 @@ def test_a_refused_release_holds_none_of_the_three_places_and_is_not_taken_or_pr
     assert asked[1:] == [(2, True)]
 
 
+def test_releases_of_another_cut_are_all_remembered(tmp_path, monkeypatch):
+    w = TS.world(tmp_path, monkeypatch)
+    from offload import backups as bk
+    row, = _offloaded(w, bk, ("m", "movie", 1, {}))
+    for k in range(12):
+        bk.add(w.db, row, [bk.new_entry(f"cut{k}.nzb", b"c%d" % k)])
+        bk.set_proof(w.db, row, f"cut{k}.nzb", {"ok": False, "why": "another cut: its run time differs by 600 s", "durable": True})
+    asked = []
+    monkeypatch.setattr(bk, "_ids", lambda paths: frozenset(paths))
+    bk.fill(w.db, [row], search=lambda row, exclude, need, over: asked.append((need, exclude)) or {}, archive=None, now=1000.0, day=(100, 1000))
+    assert asked[0][0] == 2 and {f"cut{k}.nzb" for k in range(12)} <= asked[0][1]
+
+
 def test_a_refused_release_is_not_imported_again_by_a_swap_but_still_helps_a_viewer(tmp_path, monkeypatch):
     w, d = _prove_world(tmp_path, monkeypatch, same_cut="a noticeably smaller picture: 1.00 GB hevc against our 9.00 GB hevc")
     from offload import backups as bk

@@ -52,7 +52,7 @@ FACTS = re.compile(r"a noticeably smaller picture|another (cut|resolution|format
                    r"|its first sound track |its \w+ in .* is worse than ours|its Dolby Vision has no HDR10|no sound track was found"
                    r"|the NZB's film data is smaller")
 MAX_BACKUPS = 3
-DEAD_MAX = 8
+DEAD_MAX = 50  # a search reads each one's NZB to know it again; one past this could be fetched and proven a second time
 # A night's top-up takes at most FILL_SHARE of a day's grabs and searches (the indexers' configured
 # budgets, summed), so the rest is left for offloads, a viewer's live search and swaps. A file
 # takes about 2 grabs (candidates are verified by grab) and 4 searches (a search reads up to 3 pages).
