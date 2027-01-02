@@ -90,7 +90,7 @@ def _small(w):
         json.dump({**was, "small": True}, f)
 
 
-@pytest.mark.parametrize("who", ["flag", "viewer", "viewer comes", "not fully remote"])
+@pytest.mark.parametrize("who", ["flag", "viewer", "viewer comes", "ends whole", "not fully remote"])
 def test_a_promote_that_runs_for_a_flag_gives_way_to_the_swap_and_a_viewers_does_not(tmp_path, monkeypatch, who):
     w, h, lost = _page(tmp_path, monkeypatch)
     if who != "not fully remote":
@@ -104,7 +104,7 @@ def test_a_promote_that_runs_for_a_flag_gives_way_to_the_swap_and_a_viewers_does
             if stop() or end.wait(0.01):
                 break
         ended.append(stop())
-        if ended[0]:
+        if ended[0] and who != "ends whole":  # its last chunk was written before it looked
             return R.ops.Result(False, "promoting", 1, R.STOPPED)
         w.st.update_if(db, OLD, "promoting", state="whole")
         return R.ops.Result(True, "whole", 9, "")
@@ -126,8 +126,8 @@ def test_a_promote_that_runs_for_a_flag_gives_way_to_the_swap_and_a_viewers_does
         end.set()
     h.run.join()
     t.join(5)
-    assert ended == [who == "flag"] and h.run.swap_first == set()
-    assert (TR.owner_id(w) != OLD) == (who == "flag")
+    assert ended == [who in ("flag", "ends whole")] and h.run.swap_first == set() == h.run.night_swaps
+    assert (TR.owner_id(w) != OLD) == (who == "flag") and bool(h.seen) == (who == "flag")
 
 
 @pytest.mark.parametrize("state", ["offloaded", "promoting"])

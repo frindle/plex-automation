@@ -2890,6 +2890,9 @@ class Runner:
         try:
             while id in self.swap_first and self._flag_only(id) and not self.stop.is_set():
                 self.stop.wait(0.25)  # its promote ends at the next chunk; a viewer who comes keeps it
+            if id in self.swap_first and (self.state.get(self._open(), id) or {}).get("state") != "offloaded":
+                log.info("%s: no swap, its download went on or is complete", id[:8])
+                return False
             if not self._still_lost(lr):
                 return False  # nothing is lost any more: no swap, and nothing for the re-download flow
             if self._replace_one(id, why, head_min_s=PAGE_HEAD_MIN_S if page else None):
