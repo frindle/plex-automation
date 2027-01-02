@@ -577,7 +577,9 @@ def run_weekly(db, *, stat_primary, stat_secondary, indexers, report_path: str,
     # short backup lists are topped up last, a few rows a night: the files' own check is done and the
     # lost rows are handed on, so no search can hold either up
     if only is None and not stopped and not (stop is not None and stop()):
-        asked: dict = {}  # upload -> whole or not: a season pack is asked for once, not for each of its episodes
+        asked: dict = {}  # upload -> ok, missing or "par2" (only that lacks articles): a season pack is asked for once, not for each of its episodes
+        film = [(label, getattr(p, "film", p)) for label, p in providers]
+        late, came = backups.Late(db, now, state), set()
 
         def search_more(row, exclude, need, over):
             def verify(raw: bytes):
@@ -590,30 +592,44 @@ def run_weekly(db, *, stat_primary, stat_secondary, indexers, report_path: str,
                     v = stat_nzb_bytes(raw, providers, _archive_dir(row, archive_dir), dead)
                     if v not in ("ok", "missing"):
                         return None
-                    asked[k] = v == "ok"
-                if not asked[k]:
+                    asked[k] = "par2" if v == "missing" and stat_nzb_bytes(raw, film, _archive_dir(row, archive_dir), dead) != v else v
+                if asked[k] == "missing":
                     gone.append(k)
                     state.kv_set(db, backups.GONE + row["id"], [since, gone])
-                return asked[k]
+                return asked[k] == "ok"
             if over():
                 return {"unsure": True}
+            late.rid = str(row["id"])
+            twins = importer is not None and manifest_dir and row.get("nzb_path") and backups.wants_twin(db, row, state)
+            slow = twins and late.slow(late.rid)
+            if slow and not need:
+                return {"twin_unsure": True}  # nothing else is wanted: another night
             since, gone = state.kv_get(db, backups.GONE + row["id"]) or (now, [])
             if now - since >= backups.FILL_RETRY_S:
                 since, gone = now, []
             ident, twin, unsure = identity(row), None, {}
             found = _search(indexers, ident, _enough_for(row, ident))
-            if importer is not None and manifest_dir and row.get("nzb_path") and backups.wants_twin(db, row, state):
+            if slow:
+                unsure["AltMount is slow"] = ""
+            elif twins:
                 # first of all the very same file once more: it mends a play piece by piece, without any encoding
                 stats, where = [p for _, p in providers], _archive_dir(row, archive_dir)
-                by, cfgs = backups.by_twins(db, row, state), [x for p in stats for x in getattr(p, "cfgs", ())]
+                by, cfgs, last = backups.by_twins(db, row, state), [x for p in stats for x in getattr(p, "cfgs", ())], [b""]
 
                 def same_file(raw):
-                    return None if over() else whole_copy(raw, stats, where, row.get("size")) if by else \
+                    if over() or late.slow(late.rid):
+                        return None
+                    last[0] = raw
+                    return whole_copy(raw, stats, where, row.get("size")) if by else \
                         verify(raw) and spot_ok(raw, cfgs, pool=True, size=row.get("size"))
-                quick = importer.within(TOPUP_IMPORT_S, over) if hasattr(importer, "within") else importer
+                quick = importer.within(TOPUP_IMPORT_S, over, late) if hasattr(importer, "within") else importer
                 twin = find_twin(found, release_name_of(row), exclude, row["stub_path"], indexers=indexers, importer=quick,
                                  reader=reader, verify=same_file, uses_path=uses_path, unsure=unsure,
                                  same=lambda path: ops.same_chunks(reader, path, manifest_dir, row["id"]))
+                if late.job(last[0]):
+                    exclude = exclude | nzb_segment_ids(last[0])  # no backup: its import goes on, for the twin
+            if not unsure:
+                came.add(late.rid)
             sc = {} if not need or over() else score_with_packs(
                 row, indexers, exclude | (nzb_segment_ids(twin["nzb"]) if twin else frozenset()), stop_at=need,
                 found=found, verify=verify, fit=Fit(kept_first=True))  # never worse than ours by its name and size
@@ -631,6 +647,7 @@ def run_weekly(db, *, stat_primary, stat_secondary, indexers, report_path: str,
                                  budget_s is not None and clock() - t0 >= budget_s),
                              now=now, s=state, day=backups.day_budget(indexers),
                              counted=getattr(indexers, "counted", None), searches=lambda: getattr(indexers, "searches", 0))
+                late.clear(importer, uses_path, came)
         except Exception as e:  # noqa: BLE001  # a top-up never fails the night
             log.warning("backup top-up failed: %s", type(e).__name__)
 

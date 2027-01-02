@@ -377,7 +377,7 @@ class ImportClient:
         self._sleep = sleep
         self._clock = clock
         self._fix = fix_nzb  # raw -> (raw, info): the retry of a RAR set AltMount cannot read
-        self._stop = None  # see within()
+        self._stop = self._late = None  # see within()
         self._jobs: dict = {}  # path an import returned -> the job id this client made for it
         self._jobs_mu = threading.Lock()
 
@@ -386,11 +386,12 @@ class ImportClient:
         with self._jobs_mu:
             return self._jobs.get(remote_path)
 
-    def within(self, seconds: float, stop) -> "ImportClient":
+    def within(self, seconds: float, stop=None, late=None) -> "ImportClient":
         """This client for work that can wait for another night: an import is waited for `seconds` at most, and no longer
-        once `stop()`."""
+        once `stop()`. It goes on in AltMount meanwhile, so `late` (backups.Late) keeps its job id: the same NZB then waits
+        for that import and makes no second one."""
         c = copy.copy(self)
-        c._timeout, c._stop = seconds, stop
+        c._timeout, c._stop, c._late = seconds, stop, late
         return c
 
     def remove(self, job_id: str) -> bool:
@@ -494,8 +495,26 @@ class ImportClient:
             return self._import_once(fixed, release_name, want_size)
 
     def _import_once(self, nzb_bytes: bytes, release_name: str, want_size: int | None = None) -> str:
-        job_id = uuid.uuid4().hex
-        self._add(nzb_bytes, release_name, job_id)
+        late = self._late
+        taken = late.job(nzb_bytes) if late else None
+        job_id = taken or uuid.uuid4().hex
+        if late:
+            late.begin(nzb_bytes, job_id)  # before the request: a kill leaves no import that nobody knows
+        try:
+            if not taken:
+                self._add(nzb_bytes, release_name, job_id)
+                taken = job_id
+            path = self.finish(job_id, (release_name, os.path.splitext(release_name)[0], *nzb_file_names(nzb_bytes)), want_size)
+        except AltMountError as e:
+            if late and (not taken or isinstance(e, ImportFailed)):  # nothing of it goes on in AltMount
+                late.end(nzb_bytes)
+            raise
+        if late:
+            late.end(nzb_bytes)
+        return path
+
+    def finish(self, job_id: str, names=(), want_size: int | None = None) -> str:
+        """Waits for an import and returns its path, as `import_nzb` says."""
         deadline = self._clock() + self._timeout
         bad = 0
         while True:
@@ -524,9 +543,7 @@ class ImportClient:
                         self._jobs[path] = job_id
                     return path
                 if st == "failed":
-                    word = classify_fail(slot.get("fail_message"),
-                                         (release_name, os.path.splitext(release_name)[0],
-                                          *nzb_file_names(nzb_bytes)))
+                    word = classify_fail(slot.get("fail_message"), names)
                     self._drop_failed(job_id)  # else the Failed slot stays in AltMount's history
                     if word is None:
                         raise AltMountError("altmount trouble while importing")

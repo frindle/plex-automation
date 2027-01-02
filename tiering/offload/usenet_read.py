@@ -220,14 +220,14 @@ def _sizes_prove(files, size) -> bool:
     posters write random counts). Parts that are all exactly equal, but for each file's last, are named with their
     decoded sizes (encoded ones vary, and run 2 to 3 % higher): then a part left out makes the sum smaller than the film,
     unless the RARs' own headers, recovery data or subtitles in them make up for it. So all files but one must be equally
-    big, as a set's volumes are (the last one's end is for spot_check to see), no volume may come twice, and a sum one part
+    big, as a set's volumes are (the last one's end is for spot_check to see), no volume may be left out or come twice, and a sum one part
     or more above the film proves nothing."""
     parts = [[b for _, b, _ in segs] for _, segs in files]
     full = {b for p in parts for b in p[:-1]}
     sums = [sum(p) for p in parts]
     vols = [v for s, _ in files if (v := volume_no(s)) is not None]
     return len(full) == 1 and max(p[-1] for p in parts) <= min(full) and 0 <= sum(sums) - size < min(full) \
-        and max(map(sums.count, sums)) >= len(sums) - 1 and len(set(vols)) == len(vols)
+        and max(map(sums.count, sums)) >= len(sums) - 1 and sorted(vols) == list(range(1, len(vols) + 1))
 
 
 def nzb_gap(nzb_bytes: bytes, size: int | None = None, counts: bool = True) -> str:

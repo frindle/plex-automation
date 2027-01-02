@@ -24,6 +24,7 @@ and a rebuild may still try it.
 """
 from __future__ import annotations
 
+import hashlib
 import logging
 import os
 import time
@@ -35,6 +36,8 @@ log = logging.getLogger(__name__)
 KEY = "backups:"
 BY_TWINS = "by_twins:"  # per row: the sha256 of the file that was offloaded only because two identical uploads stand behind its own (classgate "twins")
 NEXT = "backups_next:"  # per row: no top-up search before this time
+LATE = "backups_late"  # see Late
+LATE_S = 3 * 86400.0
 GONE = "backups_gone:"  # per row: [since when, the uploads its searches found gone]: not asked for again for FILL_RETRY_S
 TRIED = "backups_tried:"  # per row: when its proof last could not be answered
 MAX_BACKUPS = 3
@@ -436,6 +439,54 @@ def grabs_left(db, used=0, s=st, now=None) -> int:
     return NIGHT_GRABS - grabbed(db, time.time() if now is None else now, used, s)
 
 
+class Late:
+    """The top-up's imports that AltMount had not finished, by their NZB: [job id, the film, begun, last waited for]. Such a
+    film comes first the next night and goes on with its import; one that nobody goes on with is removed (`clear`)."""
+    def __init__(self, db, now, s=st):
+        self.db, self.now, self.s, self.rid = db, now, s, None
+
+    def all(self) -> dict:
+        return self.s.kv_get(self.db, LATE) or {}
+
+    def _put(self, key, v):
+        self.s.kv_update(self.db, LATE, lambda d: {k: x for k, x in {**(d or {}), key: v}.items() if x})
+
+    def job(self, raw):
+        return (self.all().get(hashlib.sha256(raw).hexdigest()) or [None])[0]
+
+    def begin(self, raw, job):
+        key = hashlib.sha256(raw).hexdigest()
+        self._put(key, [job, self.rid, (self.all().get(key) or [0, 0, self.now])[2], self.now])
+
+    def end(self, raw):
+        self._put(hashlib.sha256(raw).hexdigest(), None)
+
+    def slow(self, rid) -> bool:
+        """Did an import take too long this night? Then no other one is begun, or each film would leave one more behind."""
+        return any(self.now - asked < 43200 and (r != rid or asked == self.now) for _, r, _, asked in self.all().values())
+
+    def clear(self, importer, uses_path, came):
+        """Removes an import whose film had its whole turn (`came`) without going on with it, or that is LATE_S old. Only
+        once AltMount has finished it: asked before that it says it removed it, and the import goes on."""
+        from .altmount import ImportFailed, ImportTimeout
+        for key, (job, rid, begun, _) in self.all().items():
+            old = self.now - begun >= LATE_S
+            if uses_path is None or not old and rid not in came:
+                continue
+            try:
+                if not uses_path(importer.within(0).finish(job)):
+                    importer.remove(job)
+            except ImportFailed:
+                pass  # finish removed it
+            except ImportTimeout:
+                if not old:
+                    continue  # else AltMount does not know it any more
+            except Exception as e:  # noqa: BLE001
+                log.warning("backup top-up: an import could not be removed (%s)", type(e).__name__)
+                continue
+            self._put(key, None)
+
+
 def fill(db, rows, *, search, archive, stop=None, counted=None, searches=None, now=None, day=DEFAULT_DAY, s=st,
          clock=time.monotonic) -> int:
     """Top short lists up, a few rows a night: files with fewer than three copies first, of them those never searched
@@ -457,7 +508,7 @@ def fill(db, rows, *, search, archive, stop=None, counted=None, searches=None, n
     max_files, max_grabs, max_searches = fill_caps(day)
     now = time.time() if now is None else now
     counted, searches = counted or (lambda _count: nullcontext()), searches or (lambda: 0)
-    todo = []
+    todo, late = [], {v[1] for v in Late(db, now, s).all().values()}
     for r in rows:
         row = s.get(db, r["id"])
         if row is None or row["state"] != "offloaded" or not (row.get("nzb_path") or row.get("nzb_path2")):
@@ -465,10 +516,11 @@ def fill(db, rows, *, search, archive, stop=None, counted=None, searches=None, n
         n = len(load(db, row, s))
         nxt = float(s.kv_get(db, NEXT + str(row["id"])) or 0)  # when it is due again; 0: never searched
         want, by = row.get("nzb_path") and wants_twin(db, row, s), by_twins(db, row, s)
-        if (n or by) and nxt <= now and (n < MAX_BACKUPS or want):
-            todo.append((n + len(st.twins(row)) >= 2 and not (want and by), nxt > 0, row.get("kind") != "movie", nxt,
+        first = want and str(row["id"]) in late  # its import goes on
+        if (n or by) and (nxt <= now or first) and (n < MAX_BACKUPS or want):
+            todo.append((not first, n + len(st.twins(row)) >= 2 and not (want and by), nxt > 0, row.get("kind") != "movie", nxt,
                          os.path.dirname(row.get("lib_path") or ""), n, str(row["id"]), row))  # a season together: one pack can serve it
-    todo.sort(key=lambda t: t[:7])
+    todo.sort(key=lambda t: t[:8])
     s0, t0, mine = searches(), 0.0, 0
     done = unsure = 0
 

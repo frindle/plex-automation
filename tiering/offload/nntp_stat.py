@@ -607,10 +607,17 @@ class Checker:
     def __call__(self, nzb_path: str) -> dict:
         return self.check_ids(iter_nzb_ids(nzb_path))
 
+    def film(self, nzb_path: str) -> dict:
+        """The answer for the film data alone: what only PAR2 lacks is not counted."""
+        return self.check_ids(self._film_ids(nzb_path))
+
+    def _film_ids(self, nzb_path):
+        from .usenet_read import film_data
+        return iter_nzb_ids(nzb_path, lambda s: not film_data(s))
+
     def whole_on_each(self, nzb_path: str) -> bool:
         """Every film-data article is on every provider, not only on some. NntpUnavailable: one could not be asked."""
-        from .usenet_read import film_data
-        ids = list(iter_nzb_ids(nzb_path, lambda s: not film_data(s)))
+        ids = list(self._film_ids(nzb_path))
         return bool(ids) and all(not check_ids(iter(ids), pool)["missing"] for pool in self.pools)
 
     def check_ids(self, ids) -> dict:

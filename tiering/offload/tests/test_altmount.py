@@ -164,6 +164,27 @@ def test_work_that_can_wait_waits_for_an_import_no_longer_than_it_says_or_until_
         s.close()
 
 
+@pytest.mark.parametrize("ends", ["timeout", "kill", "not taken"])
+def test_an_import_that_was_left_behind_is_gone_on_with_and_made_only_once(tmp_path, ends):
+    from tiering.offload import backups, state as st
+    s, db = FakeAltMount("/mnt/am/x.mkv", pending_polls=3), st.open_db(tmp_path / "t.db")
+    raw, late = make_nzb(["a@x"]), backups.Late(db, 1000.0)
+    late.rid = "r"
+
+    def sleep(_s):
+        raise KeyboardInterrupt
+    try:
+        with pytest.raises((am.AltMountError, KeyboardInterrupt)):
+            am.ImportClient(s.url, APIKEY if ends != "not taken" else "wrong", mount_path="/mnt/am",
+                            sleep=sleep).within(0 if ends != "kill" else 9, late=late).import_nzb(raw, "n")
+        assert [v[1:] for v in late.all().values()] == ([["r", 1000.0, 1000.0]] if ends != "not taken" else [])
+        c = am.ImportClient(s.url, APIKEY, mount_path="/mnt/am", poll_interval=0, sleep=lambda x: None)
+        path = c.within(9, late=backups.Late(db, 2000.0)).import_nzb(raw, "n")
+        assert path == "/x.mkv" and len(s.uploads) == len(s.jobs) == 1 and c.job_of(path) in s.jobs and late.all() == {}
+    finally:
+        s.close()
+
+
 def test_wrong_key_does_not_leak_key():
     s = FakeAltMount("x")
     try:

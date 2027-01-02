@@ -456,6 +456,86 @@ def test_a_release_found_gone_is_not_asked_for_again_the_next_night_and_kept_nzb
         e.close()
 
 
+@pytest.mark.parametrize("then", ["goes on", "is not listed any more"])
+def test_an_import_that_takes_too_long_is_the_only_one_of_the_night_and_ends_well(tmp_path, monkeypatch, then):
+    from fakes_intake import APIKEY, FakeAltMount
+    from tiering.offload import altmount
+    e, am = Env(tmp_path, ["Alpha", "Bravo"], alts=[]), FakeAltMount("/mnt/am/x.mkv", pending_polls=10 ** 9)
+    try:
+        ids, t, order = [f"{k:016x}" for k in range(2)], [0.0], []
+        (tmp_path / "stub").write_bytes(bytes(1000))
+        for rid, n in zip(ids, e.names):
+            _set(e, rid, [[f"b-{n}@t"]], tmp_path)
+            e.state.rows[rid]["stub_path"] = str(tmp_path / "stub")
+            e.nz.releases[f"same-{n}"] = {"title": f"{n}.2020.1080p.BluRay-GRP", "nzb": make_nzb([f"same-{n}@t"], seg_bytes=1000)}
+            for srv in (e.prim, e.sec):
+                srv.ids |= {f"b-{n}@t", f"same-{n}@t"}
+        e.nz.releases["more-Alpha"] = {"title": "Alpha.2020.1080p.BluRay-GRP", "nzb": make_nzb(["more-Alpha@t"], seg_bytes=1000)}
+        for srv in (e.prim, e.sec):
+            srv.ids.add("more-Alpha@t")
+        monkeypatch.setattr(wbk, "fill_caps", lambda day: (20, 500, 900))
+        monkeypatch.setattr(weekly, "spot_ok", lambda *a, **k: True)
+        monkeypatch.setattr(weekly.ops, "same_chunks", lambda *a: True)
+        real = weekly._search
+        monkeypatch.setattr(weekly, "_search", lambda ix, ident, n: order.append(ident["title"]) or real(ix, ident, n))
+        c = altmount.ImportClient(am.url, APIKEY, mount_path="/mnt/am", poll_interval=5, clock=lambda: t[0], sleep=lambda s: t.__setitem__(0, t[0] + s))
+
+        def night(k):
+            e.indexers = nz.NewznabClient([nz.Indexer("one", e.nz.url, "nzkey")])
+            order.clear()
+            e.run(importer=c, manifest_dir="/man", reader=type("R", (), {"size": lambda self, p: 1000})(), now=DAY15 + k * 86400,
+                  uses_path=lambda p: any(p == r.get("twin_remote_path") for r in e.state.rows.values()))
+        late = wbk.Late(None, 0, e.state)
+        for srv in (e.prim, e.sec):
+            srv.ids |= {"f1@t", "f2@t", "f3@t"}
+        _set(e, ids[1], [["f1@t"], ["f2@t"], ["f3@t"]], tmp_path)  # wants nothing but a twin
+        night(0)
+        (job, rid, _, _), = late.all().values()
+        assert order == ["Alpha"] and len(am.jobs) == 1 and rid == ids[0] and t[0] == weekly.TOPUP_IMPORT_S
+        assert weekly.content_key(am.uploads[0][1]) not in [b["hash"] for b in wbk.load(None, e.state.rows[rid], e.state)]  # it is no backup
+        assert e.state.kv[wbk.NEXT + ids[1]] == DAY15  # due again the next night
+        _set(e, ids[1], [["b-Bravo@t"]], tmp_path)
+        e.state.kv[wbk.NEXT + ids[1]] = 0  # never searched: still behind the one whose import goes on
+        if then == "goes on":
+            am.pending_polls = 0
+            night(1)
+            assert order == ["Alpha", "Bravo"] and len(am.uploads) == 2 and am.deleted == []
+            assert e.state.rows[rid]["twin_remote_path"] == "/x.mkv" and late.all() == {}
+            return
+        e.nz.releases.clear()
+        night(1)
+        assert am.deleted == [] and [v[0] for v in late.all().values()] == [job]  # not finished: it could not be removed
+        am.pending_polls = 0
+        night(2)
+        assert am.deleted == [job] and late.all() == {} and len(am.jobs) == 1
+        late.now, late.rid = DAY15, rid
+        late.begin(b"one that altmount forgot", "0" * 32)
+        night(2)
+        assert late.all()
+        night(3)
+        assert late.all() == {} and am.deleted == [job]
+    finally:
+        am.close()
+        e.close()
+
+
+def test_an_upload_that_lacks_only_par2_is_not_gone_for_a_month(tmp_path, monkeypatch):
+    import test_usenet_read as TU
+    e = Env(tmp_path, ["Alpha"], alts=[])
+    try:
+        rid = f"{0:016x}"
+        _set(e, rid, [["b0-Alpha@t"]], tmp_path)
+        for srv in (e.prim, e.sec):
+            srv.ids |= {"b0-Alpha@t", "a@t", "p1@t"}
+        up = {"PAR2": TU.nzb_of(("&quot;f.mkv&quot;", ["a@t"], 100), ("&quot;f.vol0+1.par2&quot;", ["p0@t"], 9)),
+              "FILM": TU.nzb_of(("&quot;f.mkv&quot;", ["b@t"], 100), ("&quot;f.vol0+1.par2&quot;", ["p1@t"], 9))}
+        e.nz.releases.update({k: {"title": f"Alpha.2020.1080p.WEB-DL-{k}", "nzb": raw} for k, raw in up.items()})
+        e.run()
+        assert e.state.kv[wbk.GONE + rid][1] == [weekly.content_key(up["FILM"])]
+    finally:
+        e.close()
+
+
 def test_the_top_ups_of_a_day_download_500_nzbs_at_most(tmp_path, monkeypatch):
     w = TS.world(tmp_path, monkeypatch)
     from offload import backups as bk, newznab

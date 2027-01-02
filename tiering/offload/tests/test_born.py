@@ -1,6 +1,7 @@
 """Born-offloaded import (offload.born): the NZB checks, the import with no old row, the deferred
 hash and the rollback of a failed probe. The substitute's fakes (test_substitute.world) stand in
 for AltMount and the providers; the stub, manifest, row and library link are real."""
+import contextlib
 import os
 import sys
 
@@ -866,8 +867,9 @@ def test_the_service_passes_its_reader_and_manifests(tmp_path, monkeypatch):
 def _small(tmp_path, monkeypatch, others=3, **sc):
     """A missing movie whose search finds `others` more uploads; each proof says right, the grabs are counted."""
     import test_usenet_read as TU
-    from offload import substitute
+    from offload import backups, substitute
     from test_substitute_swap import facts
+    monkeypatch.setattr(backups, "DEFAULT_DAY", (100, 300))
     w = born_world(tmp_path, monkeypatch)
     w.cues = _cued(w, tmp_path)
     half = -(-len(w.reader.files[REMOTE]) // 2)  # an article each: the proof compares the sizes
@@ -877,6 +879,8 @@ def _small(tmp_path, monkeypatch, others=3, **sc):
     w.up, w.both = up, {}  # both: what a provider that lacks an article of it makes of an upload
     w.deps.stat_both = lambda raw: w.both.get(raw, "ok")
     w.store, w.proved, w.indexers = {}, [], type("Ix", (), {"grabs": 7})()
+    counts = []
+    w.indexers.counted = lambda count: counts.append(count) or contextlib.nullcontext()
     w.deps.archive = lambda raw, title: w.store.setdefault(f"/arch/{len(w.store)}", raw) and list(w.store)[-1]
     w.deps.read_nzb = lambda p: w.store[p]
     w.deps.indexers, w.deps.small, w.deps.swap_day_bytes = w.indexers, True, 10 ** 12
@@ -885,10 +889,13 @@ def _small(tmp_path, monkeypatch, others=3, **sc):
     def score(row, ix, own, stop_at=None, verify=None, fit=None):
         from offload import backups
         from offload.qualify import source_resolution
-        backups.grabbed(w.db, w.deps.clock(), 5)  # the nightly top-up runs beside it
+        backups.grabbed(w.db, w.deps.clock(), 5)  # the nightly top-up runs beside it, with the same client
+        ix.grabs += 5
         assert own == w.deps.ids_of(w.raw) and os.path.getsize(row["stub_path"]) == row["size"]
         assert source_resolution(row) == 2160  # what is asked for is as good as the new release, by its own name
-        ix.grabs += others
+        for _ in range(others):
+            counts[-1](False)
+            counts[-1](True)
         return {"candidates": [{"nzb": u, "title": f"T{k}", "resolution": 2160} for k, u in enumerate(up) if verify(u)], **sc}
     w.deps.score = score
     real = substitute.prove_backup

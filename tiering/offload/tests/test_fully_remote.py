@@ -54,6 +54,12 @@ def test_only_film_data_decides_whether_an_upload_names_every_part():
     assert "leaves out parts of 1 of its 3 film data files" in usenet_read.nzb_gap(hole, 50)
 
 
+def test_a_whole_volume_left_out_does_not_hide_behind_encoded_sizes():
+    vols = [(f"&quot;f.part{k:02}.rar&quot; yEnc (1/99)", [f"{k}-{i}" for i in range(20)], 1026) for k in range(1, 41)]
+    assert "of a file's 99 parts" in usenet_read.nzb_gap(TU.nzb_of(*vols[:6], *vols[7:]), 800_000)
+    assert usenet_read.nzb_gap(TU.nzb_of(*vols), 820_000) == ""
+
+
 PART = 768_000
 
 
@@ -78,7 +84,7 @@ def _random_counts(case="", tag="v"):
         vols[1][3] = ""
     if case == "encoded sizes that are all equal":
         vols = [[int(b * 1.03) for b in v] for v in vols]
-    files = [*(("&quot;f.r{:02}&quot; yEnc (1/{})".format(names[k], len(v) + 3 + k), v) for k, v in enumerate(vols)), ("&quot;f.par2&quot; yEnc (1/12)", [900])]
+    files = [*(("&quot;f.part{:02}.rar&quot; yEnc (1/{})".format(names[k] + 1, len(v) + 3 + k), v) for k, v in enumerate(vols)), ("&quot;f.par2&quot; yEnc (1/12)", [900])]
     return ('<?xml version="1.0"?><nzb xmlns="http://www.newzbin.com/DTD/2003/nzb">' + "".join(
         f'<file subject="{n}"><segments>' + "".join(f'<segment bytes="{b}" number="{i + 1}">{tag}{k}-{i}</segment>' for i, b in enumerate(v))
         + "</segments></file>" for k, (n, v) in enumerate(files)) + "</nzb>").encode(), size

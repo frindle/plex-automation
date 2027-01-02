@@ -70,14 +70,20 @@ def gather(db, row, d) -> str:
     COPIES whole uploads, or ""."""
     from contextlib import nullcontext
 
+    from .newznab import GrabBudgetSpent
     from .qualify import Fit, source_resolution
     from .substitute import LOCAL_OPEN, prove_backup
     ix, now = d.indexers, d.clock()
-    had = backups.grabbed(db, now)
-    g0, most = getattr(ix, "grabs", 0), min(backups.NIGHT_GRABS, int(backups.day_budget(ix)[0] * backups.FILL_SHARE))
+    most = min(backups.NIGHT_GRABS, int(backups.day_budget(ix)[0] * backups.FILL_SHARE))
 
-    def spent():
-        return had + getattr(ix, "grabs", 0) - g0
+    def left():
+        return backups.grabbed(db, now) < most
+
+    def count(sent):  # each booked as it is requested, as the top-up that may run beside it does
+        if sent:
+            backups.grabbed(db, now, 1)
+        elif not left():
+            raise GrabBudgetSpent("the day's NZB downloads are used up")
 
     came = False
 
@@ -89,14 +95,11 @@ def gather(db, row, d) -> str:
 
     def whole(raw):
         return None if busy() else {"ok": True, "missing": False}.get(d.stat_both(raw))
-    if spent() >= most:
+    if not left():
         raise OSError("the day's NZB downloads are used up")
-    try:
-        with getattr(ix, "background", nullcontext)():
-            sc = d.score(row, ix, d.ids_of(d.read_nzb(row["nzb_path"])), stop_at=COPIES, fit=Fit(),
-                         verify=lambda raw: whole(raw) if spent() < most else None)
-    finally:
-        backups.grabbed(db, now, spent() - had)
+    with getattr(ix, "background", nullcontext)(), ix.counted(count):
+        sc = d.score(row, ix, d.ids_of(d.read_nzb(row["nzb_path"])), stop_at=COPIES, fit=Fit(),
+                     verify=lambda raw: whole(raw) if left() else None)
     backups.add(db, row, [backups.new_entry(d.archive(c["nzb"], c["title"]), c["nzb"], {
         "title": c["title"], "resolution": c["resolution"], "source_resolution": source_resolution(row)}, seen=now)
         for c in sc.get("candidates") or []])
