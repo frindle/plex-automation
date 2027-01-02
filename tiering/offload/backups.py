@@ -438,7 +438,7 @@ def by_twins(db, row, s=st) -> bool:
 
 def wants_twin(db, row, s=st) -> bool:
     """Is an identical upload still to be found for the row: one, or two when it went by them?"""
-    return len(st.twins(row)) < (2 if by_twins(db, row, s) else 1)
+    return len(st.twins_raw(row)) < (2 if by_twins(db, row, s) else 1)  # a twin on the own path is imported again, not searched for
 
 
 def clear_stale_twins(db, s=st) -> int:
@@ -447,7 +447,7 @@ def clear_stale_twins(db, s=st) -> int:
     n = 0
     for id, in db.execute("SELECT id FROM files WHERE twin2_nzb_path IS NOT NULL OR twin2_remote_path IS NOT NULL").fetchall():
         row = s.get(db, id)
-        keep = st.twins(row if by_twins(db, row, s) else {**row, "twin2_nzb_path": None, "twin2_remote_path": None})
+        keep = st.twins_raw(row if by_twins(db, row, s) else {**row, "twin2_nzb_path": None, "twin2_remote_path": None})
         new = st.twin_fields([(r, p) for i, (r, p) in enumerate(keep) if p not in [x for _, x in keep[:i]]])
         if any(row[k] != v for k, v in new.items()):
             n += s.update_if(db, id, row["state"], **new)
@@ -542,7 +542,7 @@ def fill(db, rows, *, search, archive, stop=None, counted=None, searches=None, n
         want, by = row.get("nzb_path") and wants_twin(db, row, s), by_twins(db, row, s)
         first = want and str(row["id"]) in late  # its import goes on
         if (es or by) and (nxt <= now or first) and (n < MAX_BACKUPS or want):
-            todo.append((not first, row.get("kind") != "movie", n + len(st.twins(row)) >= 2 and not (want and by), nxt > 0, nxt,
+            todo.append((not first, row.get("kind") != "movie", n + len(st.twin_pairs(row)) >= 2 and not (want and by), nxt > 0, nxt,
                          os.path.dirname(row.get("lib_path") or ""), n, str(row["id"]), row))  # a season together: one pack can serve it
     todo.sort(key=lambda t: t[:8])
     s0, t0, mine = searches(), 0.0, 0
@@ -587,7 +587,7 @@ def fill(db, rows, *, search, archive, stop=None, counted=None, searches=None, n
             sync(db, row, add(db, row, fresh, s), s)
             s.log_event(db, rid, "backup_added", {"count": len(fresh), "list": len(es) + len(fresh)})
         if (t := sc.get("twin")) and s.update_if(db, rid, "offloaded", **st.twin_fields(
-                [*st.twins(row)[:1], (t["remote_path"], archive(row, t["nzb"], t["title"]))])):
+                [*st.twins_raw(row)[:1], (t["remote_path"], archive(row, t["nzb"], t["title"]))])):
             s.log_event(db, rid, "twin_found", {})
         # one site's budget is spent and the other still finds, or one NZB has to wait a day: the next file is not held up
         cut = sc.get("unsure") and (mine >= ROW_GRABS or clock() - t0 >= ROW_S)

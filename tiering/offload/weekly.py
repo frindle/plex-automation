@@ -77,7 +77,7 @@ from .nntp_stat import NntpUnavailable
 from . import backups, lostlog, ops
 from .qualify import (_SOFT, HASH_FAULT_PAUSES, Fit, _enough_for, _search, content_key, find_twin, identity, present,
                       release_name_of, score_with_packs, spot_ok, stat_nzb_bytes, stat_status, whole_copy)
-from .state import twin_fields, twins as twins_of
+from .state import twin_fields, twins_raw as twins_of  # the stored columns: a write back must not lose a path
 from .substitute import BAD_KEY
 
 log = logging.getLogger(__name__)
@@ -247,8 +247,9 @@ def run_weekly(db, *, stat_primary, stat_secondary, indexers, report_path: str,
             return "dead", ids2
         return stat_restore(n2), ids2
 
-    def confirm_gone(ids) -> set:
-        """STAT the ids once more on every provider; those missing on all of them."""
+    def confirm_gone(ids, small=False) -> set:
+        """STAT the ids once more on every provider; those missing on all of them. A fully remote row is asked as it was (both
+        providers, BODY of what one claims): the plain chain would trust the STAT that was just found wrong."""
         nonlocal trouble
         still = set(sorted(ids)[:GONE_ASK_MAX])
         for label, fn in providers:
@@ -256,7 +257,7 @@ def run_weekly(db, *, stat_primary, stat_secondary, indexers, report_path: str,
             if chk is None or label in dead:
                 return set()
             try:
-                out = chk(sorted(still))
+                out = chk(sorted(still), both=True) if small else chk(sorted(still))
             except NntpUnavailable as e:
                 if e.kind != "busy":  # busy: no slot free, cannot tell
                     trouble = True
@@ -296,7 +297,7 @@ def run_weekly(db, *, stat_primary, stat_secondary, indexers, report_path: str,
                     r["no_answer"] = True
                     continue
                 try:
-                    out = fn(nzb)
+                    out = fn(nzb, both=True) if small and hasattr(fn, "confirm") else fn(nzb)  # fully remote: every provider, every article
                 except NntpUnavailable as e:
                     r["no_answer"] = True
                     if e.kind == "busy":  # no slot free: cannot tell, not a failed check and no streak
@@ -321,6 +322,12 @@ def run_weekly(db, *, stat_primary, stat_secondary, indexers, report_path: str,
                     continue
                 r["stat_done"] += 1
                 answered.add(label)
+                if small:  # too many articles only one provider claims: checked, but not a copy to keep the file by
+                    if out.get("why"):
+                        state.kv_set(db, f"unfit_full:{rid}", {"why": out["why"], "ts": now})
+                        out = {**out, "missing": 0, "missing_ids": []}
+                    else:
+                        state.kv_del(db, f"unfit_full:{rid}")
                 if out["missing"]:
                     r["miss"][label] = set(out.get("missing_ids") or ())
                 if out["missing"] and not small and not flag(r, f"missing_segments_{label}"):
@@ -344,10 +351,14 @@ def run_weekly(db, *, stat_primary, stat_secondary, indexers, report_path: str,
         # copy fails): STATed like the restore NZB, dropped once an article is gone
         tws = [(t, stat_restore(t[1]) if t[1] and os.path.exists(t[1]) else "missing") for t in twins_of(row)]
         live = [t for t, v in tws if v != "missing"]
-        twin_status = "missing" if tws else "none"
-        if live:
-            twin_status = "ok" if any(v == "ok" for _, v in tws) else "unchecked"
-            if any(v == "unchecked" for _, v in tws):
+        # a twin on the row's own path (one AltMount path serves one upload) is not a readable second copy: it neither
+        # hides a loss nor counts as "ok"; its NZB stays on the row as a way back (and for the import it gets again)
+        rtws = [(t, v) for t, v in tws if not (t[0] and t[0] == row.get("remote_path"))]
+        rlive = [t for t, v in rtws if v != "missing"]
+        twin_status = "missing" if rtws else "none"
+        if rlive:
+            twin_status = "ok" if any(v == "ok" for _, v in rtws) else "unchecked"
+            if any(v == "unchecked" for _, v in rtws):
                 trouble = True
                 found("a provider could not be asked")
         if len(live) < len(tws):
@@ -363,10 +374,10 @@ def run_weekly(db, *, stat_primary, stat_secondary, indexers, report_path: str,
         # lost: an article of nzb_path is gone on EVERY provider (a real "no such article")
         # and there is no live twin. Confirmed by STATing those ids once more.
         if cand:
-            sure = confirm_gone(cand) if not live else set()
+            sure = confirm_gone(cand, small) if not rlive else set()
             if not sure and (small or only is not None):
                 log.warning("%s: %d articles are on no provider, but no swap: %s", rid[:8], len(cand),
-                            "its identical second upload has them" if live else "the second look did not confirm it")
+                            "its identical second upload has them" if rlive else "the second look did not confirm it")
             if small and twin_status == "ok":
                 write(r, last_check_ts=now, last_stat_ok_ts=now)
             if sure:

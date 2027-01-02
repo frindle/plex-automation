@@ -60,7 +60,7 @@ def first_ids(raw, size, end) -> list[str]:
 def others(db, row) -> list[str]:
     """The uploads beside the row's own that were opened and found right: its byte-identical twin first, then the backups
     whose proof read articles by their checksum (substitute.prove_backup)."""
-    return [n for _, n in st.twins(row) if n] + [
+    return [n for _, n in st.twin_pairs(row) if n] + [
         e["nzb"] for e in _listed(db, row) if (p := e.get("proven") or {}).get("ok") and p.get("crc")]
 
 
@@ -148,7 +148,7 @@ def copies(db, row, read_nzb, whole, pool=None) -> str:
             continue  # the same upload again
         if not why and not have and pool:
             if gone := pool(film := film_ids(raw, size)):
-                why = f"{gone} of its {len(film)} film-data articles are on no provider"
+                why = gone if isinstance(gone, str) else f"{gone} of its {len(film)} film-data articles are on no provider"
             elif gone is None:
                 why = "a provider did not answer"
         elif not why and not whole(p):

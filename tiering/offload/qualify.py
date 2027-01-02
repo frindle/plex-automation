@@ -1003,7 +1003,7 @@ def find_twins(found, name: str, own_ids: frozenset, lib_path: str, *, indexers,
             if not v:
                 continue
             pacing.give_way()
-            path = importer.import_nzb(raw, name, want_size=size)
+            path = importer.import_nzb(raw, f"{name}.twin-{content_key(raw)[:8]}", want_size=size)  # a path of its own: the same name is the first upload's
             if reader.size(path) != size or not (same(path) if same else _same_samples(reader, path, lib_path, size)):
                 _drop_import(importer, path, uses_path)
                 continue  # the same name, other bytes (a repack, say)
@@ -1876,7 +1876,7 @@ def _qualify_row(row: dict, *, reader, importer, indexers, stat_primary, stat_se
             if res.ok:
                 _drop_import(importer, guess, uses_path)
         if not res.ok:  # fields["remote_path"] is only set once our own import succeeded
-            for path in (res.fields.get("remote_path"), *(r for r, _ in twins(res.fields))):
+            for path in (res.fields.get("remote_path"), *(r for r, _ in twins(res.fields) if r)):
                 _drop_import(importer, path, uses_path)
         if not row.get("ahead"):  # the look-ahead logs a count per batch, not a line per file
             _log_timings(row, res, laps, subs)

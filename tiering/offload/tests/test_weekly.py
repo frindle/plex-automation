@@ -283,6 +283,7 @@ def test_a_dead_second_provider_is_reported_and_holds_nothing_up(tmp_path, monke
     pool = ns.Checker(e.prim.cfg(), e.sec.cfg())
     e.checkers = lambda: (pool, None)
     e.prim.ids.discard(ids_for("Alpha")[0])
+    e.sec.bodies = {m: [b"x"] for m in e.sec.ids}  # what only the second claims it also serves (a STAT alone is no proof)
     e.sec.quota = True
     a, b = sorted(e.state.rows)
     try:
@@ -375,3 +376,99 @@ def test_a_torrent_only_row_whose_backups_could_not_be_asked_is_not_checked(env)
     env.run()
     assert row.get("last_check_ts") is None  # first in line again tomorrow, as a Usenet row is
     assert "no complete STAT" in env.text()
+
+
+def test_the_recheck_of_a_fully_remote_row_asks_every_provider_and_any_other_keeps_the_chain(tmp_path):
+    """`weekly.py` asks `fn(nzb, both=True)` of a fully remote row: a STAT "have it" of an article no body backs would never
+    be seen by the chain (it does not ask the second provider for what the first has)."""
+    import json
+
+    from tiering.offload import ops
+    e = Env(tmp_path, ["Alpha"])
+    a = sorted(e.state.rows)[0]
+    asked = []
+
+    class Spy(ns.Checker):
+        def __call__(self, nzb_path, both=False):
+            asked.append(both)
+            return super().__call__(nzb_path, both)
+    pool = Spy(e.prim.cfg(), e.sec.cfg())
+    e.checkers = lambda: (pool, None)
+    man = tmp_path / "manifests"
+    man.mkdir()
+    e.run(manifest_dir=str(man))
+    assert asked and not any(asked)
+    asked.clear()
+    e.state.rows[a].pop("last_check_ts", None)
+    with open(ops.manifest_path(str(man), a), "w") as f:
+        json.dump({"small": True}, f)
+    e.run(manifest_dir=str(man))
+    assert asked and all(asked)
+
+
+def test_a_twin_on_the_own_path_does_not_hide_a_loss_of_a_fully_remote_row(tmp_path):
+    """Its NZB is alive, but one AltMount path serves one upload: the article gone from the own upload is a loss all the same."""
+    from tiering.offload import nntp_stat as ns2
+    e = Env(tmp_path, ["Alpha"])
+    a = sorted(e.state.rows)[0]
+    twin = nz.archive_nzb(make_nzb(["twin-1@t", "twin-2@t"]), str(tmp_path / "arch"), "Alpha.2020.1080p.BluRay-TWN")
+    e.prim.ids |= {"twin-1@t", "twin-2@t"}
+    e.sec.ids |= {"twin-1@t", "twin-2@t"}
+    e.state.rows[a].update(twin_nzb_path=twin, twin_remote_path=e.state.rows[a]["remote_path"])
+    gone = ids_for("Alpha")[0]
+    e.prim.ids.discard(gone)
+    e.sec.ids.discard(gone)
+    lost = []
+    e.run(lost_hook=lambda rows, info: lost.extend(rows))
+    assert [r["id"] for r in lost] == [a]
+    e.state.rows[a]["twin_remote_path"] = "/elsewhere.mkv"  # a twin of its own path does hide it, as before
+    e.state.rows[a].pop("last_check_ts", None)
+    lost.clear()
+    e.run(lost_hook=lambda rows, info: lost.extend(rows))
+    assert lost == [] and ns2 is ns
+
+
+def test_the_second_look_at_a_lost_article_of_a_fully_remote_row_asks_both_providers_and_over_500_is_kept_on_the_row(tmp_path):
+    """confirm_gone with the plain chain would take the STAT "have it" that the first look found wrong."""
+    import json
+
+    from tiering.offload import ops
+    e = Env(tmp_path, ["Alpha"])
+    a = sorted(e.state.rows)[0]
+    asked = []
+
+    class Spy(ns.Checker):
+        def check_ids(self, ids, both=False):
+            asked.append(both)
+            return super().check_ids(ids, both=both)
+    pool = Spy(e.prim.cfg(), e.sec.cfg())
+    e.checkers = lambda: (pool, None)
+    man = tmp_path / "manifests"
+    man.mkdir()
+    with open(ops.manifest_path(str(man), a), "w") as f:
+        json.dump({"small": True}, f)
+    gone = ids_for("Alpha")[0]
+    e.prim.ids.discard(gone)
+    e.sec.ids.discard(gone)
+    e.run(manifest_dir=str(man))
+    assert asked[:2] == [True, True]  # the look and the second look; what follows is the alternative's plain check
+
+
+def test_a_fully_remote_row_with_over_the_cap_of_sole_claims_is_kept_as_not_fit_and_not_lost(tmp_path, monkeypatch):
+    import json
+
+    from tiering.offload import ops
+    monkeypatch.setattr(ns, "BODY_MAX", 3)
+    e = Env(tmp_path, ["Alpha"])
+    a = sorted(e.state.rows)[0]
+    man = tmp_path / "manifests"
+    man.mkdir()
+    with open(ops.manifest_path(str(man), a), "w") as f:
+        json.dump({"small": True}, f)
+    for m in ids_for("Alpha")[:5]:
+        e.prim.ids.discard(m)  # the second provider alone claims them; it has no body for them
+    e.checkers = lambda: (ns.Checker(e.prim.cfg(), e.sec.cfg()), None)
+    lost = []
+    e.run(manifest_dir=str(man), lost_hook=lambda rows, info: lost.extend(rows))
+    assert lost == [] and "only one provider claims" in e.state.kv[f"unfit_full:{a}"]["why"]
+    assert e.state.rows[a].get("last_check_ts")  # checked

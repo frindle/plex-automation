@@ -558,3 +558,19 @@ def test_the_twins_and_the_top_ups_share_one_day_limit(tmp_path):
         return {}
     assert wbk.fill(db, [st.get(db, "a")], search=search, archive=None, counted=lambda count: counts.append(count) or contextlib.nullcontext(), now=2000.0, day=(1000, 1000)) == 1
     assert st.kv_get(db, wbk.GRABBED) == [1000.0, 5]
+
+
+def test_two_twins_of_one_release_get_names_of_their_own_and_a_path_the_row_holds_is_no_reason_to_skip(tmp_path, monkeypatch):
+    """The row's own paths are in `uses_path` too: the same file qualified again must get its twin again."""
+    lib = tmp_path / "lib.mkv"
+    lib.write_bytes(b"x" * 1000)
+    rels = [types.SimpleNamespace(link=str(k), title="a", fallback=False) for k in range(2)]
+    raws = {str(k): make_nzb([f"{k}@t"]) for k in range(2)}
+    ix = types.SimpleNamespace(grabs=0, is_bad=lambda rel: False, fetch_nzb_ids=lambda rel: (frozenset([rel.link + "@t"]), raws[rel.link]))
+    monkeypatch.setattr(q, "_find_exact", lambda *a: rels)
+    monkeypatch.setattr(q, "nzb_problem", lambda raw, size: "")
+    names = []
+    imp = types.SimpleNamespace(import_nzb=lambda raw, name, want_size=None: names.append(name) or f"/p/{name}")
+    got = q.find_twins(None, "Rel", frozenset(), str(lib), indexers=ix, importer=imp, reader=types.SimpleNamespace(size=lambda p: 1000),
+                       grabs=5, verify=lambda raw: True, unsure={}, uses_path=lambda p: True, same=lambda p: True, want=2)
+    assert len(got) == 2 and len(set(names)) == 2 and all(n.startswith("Rel.twin-") for n in names)

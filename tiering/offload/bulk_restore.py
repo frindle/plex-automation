@@ -696,7 +696,7 @@ def _wire_restore(cfg, e) -> dict:
             return reader
         if row["id"] not in made:
             made[row["id"]] = usenet_read.DirectReader(
-                {row.get("remote_path"): row.get("nzb_path"), **dict(state.twins(row))},
+                {row.get("remote_path"): row.get("nzb_path"), **{r: n for r, n in state.twins(row) if r}},
                 int(row.get("size") or 0), ops._read_restore_nzb, cfgs)
         return made[row["id"]]
 

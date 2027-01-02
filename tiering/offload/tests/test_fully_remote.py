@@ -145,6 +145,8 @@ def test_the_films_own_upload_and_its_twin_are_measured_by_our_size(three):
     assert "its own upload: the NZB names" in three.r._short_why(three.db, ID, {}, small=True)  # never read whole
     st.upsert(three.db, {"id": ID, "sha256": "s"})
     assert shortstart.copies(three.db, st.get(three.db, ID), three.nzb.get, lambda p: True) == ""
+    word = shortstart.copies(three.db, st.get(three.db, ID), three.nzb.get, lambda p: True, lambda ids: "600 articles only one provider claims")
+    assert "600 articles only one provider claims" in word and "on no provider" not in word  # the words say what it is
 
 
 @pytest.mark.parametrize("gone, whole", [
@@ -292,7 +294,7 @@ def test_a_film_that_went_by_its_identical_uploads_counts_no_other_release(three
     ("each provider lacks another article of its own", ""),
     ("no provider has two of its own", "its own upload: 2 of its 4 film-data articles are on no provider"),
     ("one provider lacks an article of a backup", "2 of 3 copies"),
-    ("one provider does not answer", "2 of 3 copies|1 of 3 copies"),
+    ("one provider does not answer", "2 of 3 copies|1 of 3 copies|its own upload: a provider did not answer"),  # with both asked, a silent provider is later
     ("one does not answer and the other lacks one", "its own upload: a provider did not answer")])
 def test_the_films_own_upload_is_read_from_all_providers_as_one_pool(three, srv, tmp_path, monkeypatch, case, why):
     from tiering.offload import altmount, wiring
@@ -304,6 +306,7 @@ def test_the_films_own_upload_is_read_from_all_providers_as_one_pool(three, srv,
     lacks = {"each": ({"o1"}, {"o4"}), "no p": ({"o1", "o2"}, {"o1", "o2"}), "one provider l": ({"c1"}, set()), "one does": ({"o1"}, set())}
     a, b = next((v for k, v in lacks.items() if case.startswith(k)), (set(), set()))
     srv.ids, other.ids = everything - a, everything - b
+    srv.bodies, other.bodies = ({m: [b"x"] for m in x.ids} for x in (srv, other))  # what a server claims it serves
     c = nntp_stat.Checker(srv.cfg(), other.cfg())
     monkeypatch.setattr(wiring, "clients", lambda env=None: types.SimpleNamespace(stat_primary=c, stat_secondary=None))
     monkeypatch.setattr(altmount, "WebDavReader", lambda *a, **k: None)
@@ -873,3 +876,22 @@ def test_the_play_start_of_a_file_that_is_not_fully_remote_imports_nothing(three
     monkeypatch.setattr(ops, "is_small", lambda m, id: True)
     three.r._warm_alt(row)
     assert len(spawned) == 1
+
+
+def test_a_page_open_checks_the_start_of_the_standing_import_beside_the_start_in_the_later_lane(three, monkeypatch):
+    """`_warm_alt` only spawns; the look (size read, STAT of the first minutes with every provider, BODY of what one claims)
+    runs in that thread, never before the page's own start."""
+    from types import SimpleNamespace as NS
+    spawned, seen = [], []
+    three.r.deps = dataclasses.replace(three.r.deps, page_start=lambda *a, **k: None)
+    three.r.cfg = dataclasses.replace(three.r.cfg, apply=True)
+    monkeypatch.setattr(three.r, "_spawn", lambda fn: spawned.append(fn))
+    monkeypatch.setattr(ops, "is_small", lambda m, id: True)
+    monkeypatch.setattr("tiering.offload.wiring.substitute_deps", lambda cfg, live=False: NS())
+    monkeypatch.setattr(sub, "stand_check", lambda db, row, d: seen.append(nntp_stat.serves_later()) or "")
+    monkeypatch.setattr(st, "open_existing_db", lambda path: three.db)
+    sub._put(three.db, sub.WARM_KEY, ID, {"remote": "r", "path": "/n/b.nzb", "stand": True})
+    three.r._warm_alt(st.get(three.db, ID))
+    assert seen == [] and len(spawned) == 1  # nothing ran before the caller went on
+    spawned[0]()
+    assert seen == [True]
