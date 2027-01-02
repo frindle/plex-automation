@@ -53,6 +53,7 @@ services:
     environment:
       TZ: "${TIERING_TZ:?set TIERING_TZ in .env}"   # the demote window is local time
       TIERING_DB: "/state/tiering.db"
+      TIERING_SOUND_PRINTS: "${TIERING_SOUND_PRINTS:-1}"   # "0": no sound prints
       # "0" plans and logs only. Set "1" in .env after reading a dry run.
       TIERING_APPLY: "${TIERING_APPLY:-0}"
       TIERING_DEMOTE_WINDOW: "${TIERING_DEMOTE_WINDOW:-02:00-06:00}"
