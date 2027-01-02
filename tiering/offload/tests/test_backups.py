@@ -329,7 +329,11 @@ def test_the_top_up_takes_movies_first_of_them_those_below_three_copies_and_a_se
     seen = []
     kw = dict(archive=None, now=1000.0, day=(100, 1000))
     bk.fill(w.db, rows, search=lambda row, *a: seen.append(row["id"]) or {}, **kw)
-    assert seen == ["m1", "tried", "twin", "full", "b", "a", "c"]
+    assert seen == ["m1", "tried", "twin", "full", "b", "a", "c"] and w.st.kv_get(w.db, bk.WAITING) == 0
+    for r in rows:
+        w.st.kv_del(w.db, bk.NEXT + r["id"])
+    bk.fill(w.db, rows, search=lambda row, *a: seen.append(row["id"]) or {}, stop=lambda: len(seen) >= 12, **kw)
+    assert seen[7:] == ["m1", "tried", "twin", "full", "b"] and w.st.kv_get(w.db, bk.WAITING) == 2
     seen.clear()  # no answer for some rows in a row: the night ends; for one, the next gets its turn
     kw["now"] += bk.FILL_RETRY_S
     bk.fill(w.db, rows, search=lambda row, *a: seen.append(row["id"]) or {"unsure": len(seen) != 2}, **kw)

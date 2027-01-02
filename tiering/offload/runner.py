@@ -6301,7 +6301,8 @@ class Runner:
                        "plex_complete": complete, "night_bytes": (n or {}).get("bytes", 0),
                        "slot_timeouts": self.slot_timeouts,
                        "whole_reads_20h": self.reads.used(),
-                       "paths_skipped": len(self.skipped_paths)}
+                       "paths_skipped": len(self.skipped_paths),
+                       "episodes_waiting_for_copies": self._kv_get(db, backups.WAITING, None)}
         if complete:
             self.last_ok = now
         if wait:
