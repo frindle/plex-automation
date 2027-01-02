@@ -8963,6 +8963,8 @@ def _digest_entries(since_iso=None):
     return entries
 
 PLEX_DIGEST_STATE = os.path.join(os.path.dirname(DIGEST_STATE) or '.', 'plex-digest-posted.json')
+# written by the server's plex-scan-repo-update.sh; the folder is mounted read-only (the repo's key folder is not)
+SCAN_REPO_STATUS = os.environ.get('SCAN_REPO_STATUS', '/scan-repo/status.json')
 
 
 def plex_digest_scheduler():
@@ -8980,7 +8982,7 @@ def plex_digest_scheduler():
             # the queue's day is the host's calendar day (it builds yesterday's email at 05:07 host time and refuses a
             # day after its own today), and this container runs on UTC: count and name days in the host's zone
             host = _glacier_now_dt().tzinfo
-            plex_digest.tick(entries, now, PLEX_DIGEST_STATE, tz=host)
+            plex_digest.tick(entries, now, PLEX_DIGEST_STATE, tz=host, scan_status=SCAN_REPO_STATUS)
         except Exception as e:
             log.warning(f'[plex-digest] tick failed ({type(e).__name__})')
         time.sleep(3600)

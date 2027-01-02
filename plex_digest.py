@@ -20,6 +20,7 @@ import json
 import logging
 import os
 import re
+import time
 import urllib.error
 import urllib.request
 
@@ -272,6 +273,38 @@ def lines_for_day(entries, day, tz=None, naive_tz=None, room=MAX_LINES):
     return out
 
 
+SCAN_STALE_DAYS = 7
+SCAN_WHY = {'private': 'the repo is not confirmed private', 'guard': 'a safety check refused the update',
+            'fetch': 'GitHub not reachable', 'push': 'GitHub refused the push', 'commit': 'commit failed',
+            'remote': 'the repo address is not the expected one', 'setup': 'key or clone missing', 'crash': 'the export stopped'}
+
+
+def scan_repo_lines(path, now_ts=None):
+    """Lines about the private scan-data repo's automatic update, from the status file the server's update script writes
+    ({"ts", "code", "backup", ...}): one when its last run failed (fixed phrase from SCAN_WHY, never the file's own text), one when no run
+    finished for SCAN_STALE_DAYS days. A missing or unreadable file gives nothing (not installed yet)."""
+    try:
+        with open(path) as f:
+            st = json.load(f)
+        ts = float(st['ts'])
+    except (OSError, ValueError, KeyError, TypeError):
+        return []
+    now_ts = time.time() if now_ts is None else now_ts
+    out = []
+    if st.get('code'):
+        out.append(f"Scan data repo: last update failed ({SCAN_WHY.get(st['code'], 'unknown reason')})")
+    days = int((now_ts - ts) // 86400)
+    if days >= SCAN_STALE_DAYS:
+        out.append(f'Scan data repo: no update for {min(days, 99)} days')
+    try:  # the newest Plex backup the script saw: Plex has stopped writing them
+        age = int((now_ts - dt.datetime.strptime(str(st['backup']), '%Y-%m-%d').replace(tzinfo=dt.timezone.utc).timestamp()) // 86400)
+        if age >= SCAN_STALE_DAYS:
+            out.append(f'Scan data repo: newest Plex backup is {min(age, 99)} days old')
+    except (KeyError, ValueError):
+        pass
+    return out
+
+
 def enabled(env=None):
     env = os.environ if env is None else env
     return bool((env.get('DIGEST_QUEUE_URL') or '').strip() and (env.get('DIGEST_QUEUE_TOKEN') or '').strip())
@@ -320,7 +353,7 @@ def save_state(path, state):
         log.warning(f'[plex-digest] state write failed: {type(e).__name__}')
 
 
-def tick(entries, now, state_path, env=None, post_fn=post, tz=None, naive_tz=None):
+def tick(entries, now, state_path, env=None, post_fn=post, tz=None, naive_tz=None, scan_status=None, now_ts=None):
     """One hourly pass: for yesterday and today (now's days in tz), POST the lines when there are some and they differ
     from what was last sent for that day. Returns the days sent. Does nothing unless both env vars are set."""
     env = os.environ if env is None else env
@@ -328,11 +361,13 @@ def tick(entries, now, state_path, env=None, post_fn=post, tz=None, naive_tz=Non
         return []
     now = _in_zone(now, tz, naive_tz)
     state = load_state(state_path)
+    scan = scan_repo_lines(scan_status, now_ts) if scan_status else []
     sent = []
     for back in (1, 0):
         day = (now - dt.timedelta(days=back)).date().isoformat()
         status = status_lines(entries, day)
-        errors = lines_for_day(entries, day, tz, naive_tz, MAX_LINES - len(status))
+        mine = scan if back == 0 else []  # the state of now belongs in today's digest only
+        errors = mine + lines_for_day(entries, day, tz, naive_tz, MAX_LINES - len(status) - len(mine))
         lines = status + errors
         if not lines or state.get(day) == _fingerprint(lines):
             continue
