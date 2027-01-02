@@ -1796,7 +1796,7 @@ def _donor_meta(orig, vt, v, rv, repl, ia, ib, clk, voff, A, B=None, hdrm=None):
             rm.f.close()
 
 
-SEAM_AUDIO_PAD_S, SEAM_AUDIO_MAX_S, SEAM_NEAR_S = 0.25, 5.0, 30.0
+SEAM_AUDIO_PAD_S, SEAM_AUDIO_MAX_S, SEAM_NEAR_S = 0.25, sx.SEAM_AUDIO_MAX_S, 30.0
 
 
 def seam_audio_reach(orig, at, to, tA, tB, clock=None):

@@ -363,7 +363,7 @@ def test_a_fully_remote_row_keeps_its_header_and_a_few_mb(tmp_path, build, monke
     assert_short(e, head)
     lay = stitch.open_layout(e.stub)
     t0, first = min(lay.vcues(), key=lambda c: c[1])
-    need = max(first + ops.SMALL_START, next((p for t, p in lay.vcues() if (t - t0) * lay.scale >= 12 * stitch.NS), 0))  # the MP4 is 5 s
+    need = max(first + ops.SMALL_START, next((p for t, p in lay.vcues() if (t - t0) * lay.scale >= 15 * stitch.NS), 0))  # the MP4 is 5 s
     lay.f.close()
     got = st.get(e.db, ID)["head_len"]
     assert need <= got < need + ops.CHUNK_SIZE
@@ -384,7 +384,7 @@ def test_the_small_start_holds_the_film_a_rebuild_needs_before_the_gap(tmp_path,
     lay = stitch.open_layout(p)
     cues = lay.vcues()
     lay.f.close()
-    assert at == cues[6][1] and ops.seam_cut(p, size, at, 4 * MIB)[0] == at
+    assert at == cues[8][1] and ops.seam_cut(p, size, at, 4 * MIB)[0] == at
     end = cues[-2][1]
     monkeypatch.setattr(stitch, "ffprobe_json", lambda *a: {"streams": [{"r_frame_rate": "1/2"}]})
     assert "before the gap" in stitch.lost_blocker(p, cues[2][1], end)

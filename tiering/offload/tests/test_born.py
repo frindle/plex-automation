@@ -915,7 +915,7 @@ def test_an_import_with_three_whole_copies_downloads_only_its_smallest_part(tmp_
     assert r.ok, r.reason
     row = _new(w)
     _ends_right(w, row, w.cues)
-    assert w.cues[6] <= row["head_len"] <= w.cues[6] + 2 * ops.MIB and ops.is_small(w.deps.manifest_dir, row["id"])
+    assert w.cues[8] <= row["head_len"] <= w.cues[8] + 2 * ops.MIB and ops.is_small(w.deps.manifest_dir, row["id"])
     es = backups.load(w.db, row)
     from offload.substitute import SMALL_MORE
     assert [n for _, n in w.st.kv_get(w.db, "swap_bytes")] == [row["head_len"] + row["tail_len"] + SMALL_MORE]

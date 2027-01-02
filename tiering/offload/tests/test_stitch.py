@@ -621,9 +621,10 @@ def test_find_offset_refuses_like_before(monkeypatch):
     with pytest.raises(st.Refuse):
         st.find_offset("o", "r", 600.0, 700.0, 20.0, {})  # other cut: the audio after the gap moved
     with pytest.raises(st.Refuse):
-        st.find_offset("o", "r", st.BEFORE_GAP_S - 0.1, 700.0, 20.0, {})  # under 10 s of audio before the gap
+        st.find_offset("o", "r", st.BEFORE_GAP_S - 0.1, 700.0, 20.0, {}, pre=st.SEAM_AUDIO_MAX_S)  # under 10 s of audio before the gap
     monkeypatch.setattr(st, "align", FakeAlign(short=(1.0, 0.9), full=(1.0, 0.9), after=(1.0, 0.9)))
-    assert st.find_offset("o", "r", st.BEFORE_GAP_S, 700.0, 20.0, {}) == 1.0  # the least a fully remote file keeps
+    for pre in (2.0, st.SEAM_AUDIO_MAX_S):  # an MP4's sound may end that long before the gap
+        assert st.find_offset("o", "r", st.BEFORE_GAP_S, 700.0, 20.0, {}, pre=pre) == 1.0  # the least a fully remote file keeps
 
 
 def test_an_original_window_that_decoded_to_nothing_is_a_read_error_not_a_division(monkeypatch):

@@ -77,8 +77,9 @@ LIVE0_MIN, LIVE0_TARGET, LIVE0_STEP = 0.8, 0.92, 1.8  # a live rebuild's round 0
 COPY_MIN_MATCH = 0.95    # share of the original's packets found again in the replacement
 COPY_MIN_PKTS = {1: 20, 2: 20, 17: 3}
 HASH_WINDOW_S = 60.0
-BEFORE_GAP_S = 12.0      # a live rebuild needs this much of our own file before a gap: find_offset 10 s of sound that
-                         # ends 2 s before it, lost_model 5 s
+SOUND_MIN_S = 10.0       # the least sound before a gap the audio match takes (find_offset) ...
+SEAM_AUDIO_MAX_S = 5.0   # ... and the most seconds beside the gap it is not read in (an MP4's sound stored behind its picture)
+BEFORE_GAP_S = SOUND_MIN_S + SEAM_AUDIO_MAX_S  # so a live rebuild needs this much of our own file before a gap (lost_model: 5 s)
 QUICK_ALIGN_S = 20.0     # the audio match tries this much before the gap first ...
 QUICK_CONF = 0.6         # ... and keeps it only this clear and confirmed after the gap
 AUX_BLOCK_S = 900.0      # a longer gap gets the other tracks' packets and each chunk's rate as its pieces are built
@@ -4550,7 +4551,7 @@ def find_offset(src, repl, cA, cB, tail, rep, pre=2.0, post=0.5, early=None):
     the same files is taken (waited for EARLY_FIT_S at most) in place of a second read."""
     ws = max(0.0, cA - pre - 90)
     wlen = min(90.0, cA - pre - ws)
-    if wlen < 10:
+    if wlen < SOUND_MIN_S:
         raise OrigRefuse("less than 10 s of original audio before the gap")
 
     reads = []  # each alignment read's (file, start, length, wall seconds): where a slow plan's time went
