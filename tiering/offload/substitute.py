@@ -758,6 +758,7 @@ def _choose(db, row, d: Deps, apply=True, avoid=frozenset(), only=None, late=Non
     # the row's backups in order (backups.py; nzb_path2 leads), each proved on the spot, before any search
     entries = bk.load(db, row)
     named = {e["nzb"]: e.get("diff") or {} for e in entries}
+    no_good = {e["nzb"]: bk.refused(e) for e in entries}
     listed = [only] if only else [e["nzb"] for e in entries]
     for i, p2 in enumerate(listed):
         what = "the planned alternative" if i == 0 else f"backup {i + 1}"
@@ -788,6 +789,8 @@ def _choose(db, row, d: Deps, apply=True, avoid=frozenset(), only=None, late=Non
             continue
         if ids & avoid:
             refuse("tried live already", mark=False)  # a live rebuild tried it and gave up on it
+        elif no_good.get(p2) and not only and not d.donor and d.plex_idle is not None:
+            refuse(no_good[p2], mark=False)  # not imported again for a swap nobody waits for
         elif d.probe and not d.donor and _other_res(nzb_named_resolution(raw), qualify.source_resolution(row)):
             # same_cut would refuse it after its import (12-13 L smoke: 11 s while a viewer waited)
             refuse("another resolution by its name", mark=False)

@@ -21,12 +21,18 @@ the release opens, is the same cut with the same tracks and delivers bytes at th
 end. They do not show that the audio, the encode or the bytes a rebuild writes are right; only a
 rebuild shows that. A failed proof moves an entry down (a durable one out); it never touches a file
 and a rebuild may still try it.
+
+An entry that failed its proof holds none of the MAX_BACKUPS places. It stays behind them, so no search takes that
+upload again, a rebuild has it as a last resort and a file with nothing better keeps its way back. Refused on facts of
+the two files (``refused``) it is not proven again while the row has this file; any other failure is asked again after
+PROVE_RETRY_S, for a provider or an import can recover.
 """
 from __future__ import annotations
 
 import hashlib
 import logging
 import os
+import re
 import time
 
 from . import state as st
@@ -40,6 +46,10 @@ LATE = "backups_late"  # see Late
 LATE_S = 3 * 86400.0
 GONE = "backups_gone:"  # per row: [since when, the uploads its searches found gone]: not asked for again for FILL_RETRY_S
 TRIED = "backups_tried:"  # per row: when its proof last could not be answered
+# what a proof says that stays true as long as neither file changes (substitute.same_cut, qualify.score_restore)
+FACTS = re.compile(r"a noticeably smaller picture|another (cut|resolution|format class)|it has (fewer subtitle|no \w+ track)|it lacks the "
+                   r"|its first sound track |its \w+ in .* is worse than ours|its Dolby Vision has no HDR10|no sound track was found"
+                   r"|the NZB's film data is smaller")
 MAX_BACKUPS = 3
 DEAD_MAX = 8
 # A night's top-up takes at most FILL_SHARE of a day's grabs and searches (the indexers' configured
@@ -153,8 +163,18 @@ def _entries(rec, row) -> list[dict]:
 
 
 def load(db, row, s=st) -> list[dict]:
-    """The row's backups, best first. The row's nzb_path2 leads when the list does not hold it."""
-    return _entries(_rec(db, row, s), row)[:MAX_BACKUPS]
+    """The row's backups, best first, those that failed their proof last. The row's nzb_path2 leads when the list does not hold it."""
+    return _cut(_entries(_rec(db, row, s), row))
+
+
+def _cut(es) -> list[dict]:
+    return [e for i, e in enumerate(es) if i < MAX_BACKUPS or _tier(e) == 2]
+
+
+def refused(e) -> str:
+    """Why the release can never stand in for this file, by facts of the two files, or ""."""
+    p = e.get("proven") or {"ok": True}
+    return "" if p.get("ok") or not FACTS.match(why := str(p.get("why"))) else why
 
 
 def paths(db, row, s=st) -> list[str]:
@@ -244,7 +264,7 @@ def closeness(e, own) -> tuple:
 
 
 def _ranked(entries, own) -> list[dict]:
-    return sorted(entries, key=lambda e: (_tier(e), closeness(e, own)))[:MAX_BACKUPS]
+    return _cut(sorted(entries, key=lambda e: (_tier(e), closeness(e, own))))
 
 
 def _write(db, row, fn, s=st):
@@ -269,7 +289,7 @@ def _write(db, row, fn, s=st):
 
 
 def save(db, row, entries, dead_add=(), s=st) -> str | None:
-    """Store the list (proven first, then the closest, failed last, MAX_BACKUPS at most) and return its first
+    """Store the list (proven first, then the closest, MAX_BACKUPS at most, and those that failed) and return its first
     path: what nzb_path2 must be."""
     return _write(db, row, lambda _es, dd: (list(entries), [p for p in dd if p not in dead_add] + list(dead_add)), s)
 
@@ -367,7 +387,7 @@ def par2_ruled_out(db, row, read_nzb, now=None, s=st) -> bool:
 
 def prove_some(db, rows, prove, stop=None, s=st, now=None, remote=False, clock=time.monotonic) -> int:
     """Prove up to PROVE_FILES backups of these rows: the first entry that is unproven (or failed
-    long ago), rows with no proven backup first, and among those a backup never tried before one
+    long ago and not for good: `refused`), rows with no proven backup first, and among those a backup never tried before one
     tried again (else the retries of the first few rows take every night and no later row is
     proven). `prove(row, path)` -> {"ok", "why", "durable", "facts", "spots"}
     (substitute.prove_backup). A proof that could not be answered leaves no verdict, only the time of
@@ -384,7 +404,7 @@ def prove_some(db, rows, prove, stop=None, s=st, now=None, remote=False, clock=t
             continue
         es = load(db, row, s)
         pend = [e for e in es if not e.get("proven")
-                or ((not e["proven"].get("ok") or remote and not e["proven"].get("crc")) and now - float(e["proven"].get("ts") or 0) >= PROVE_RETRY_S)]
+                or (not refused(e) and (not e["proven"].get("ok") or remote and not e["proven"].get("crc")) and now - float(e["proven"].get("ts") or 0) >= PROVE_RETRY_S)]
         if pend:
             new = [e for e in pend if not e.get("proven")]
             tried = float(s.kv_get(db, TRIED + str(row["id"])) or 0)
@@ -513,11 +533,14 @@ def fill(db, rows, *, search, archive, stop=None, counted=None, searches=None, n
         row = s.get(db, r["id"])
         if row is None or row["state"] != "offloaded" or not (row.get("nzb_path") or row.get("nzb_path2")):
             continue
-        n = len(load(db, row, s))
+        es = load(db, row, s)
+        n = sum(_tier(e) < 2 for e in es)
         nxt = float(s.kv_get(db, NEXT + str(row["id"])) or 0)  # when it is due again; 0: never searched
+        if any(refused(e) and float(e["proven"].get("ts") or 0) > nxt - FILL_RETRY_S for e in es):
+            nxt = min(nxt, now)  # refused since that search, which stopped at as many as it needed: the next ones are not a month away
         want, by = row.get("nzb_path") and wants_twin(db, row, s), by_twins(db, row, s)
         first = want and str(row["id"]) in late  # its import goes on
-        if (n or by) and (nxt <= now or first) and (n < MAX_BACKUPS or want):
+        if (es or by) and (nxt <= now or first) and (n < MAX_BACKUPS or want):
             todo.append((not first, n + len(st.twins(row)) >= 2 and not (want and by), nxt > 0, row.get("kind") != "movie", nxt,
                          os.path.dirname(row.get("lib_path") or ""), n, str(row["id"]), row))  # a season together: one pack can serve it
     todo.sort(key=lambda t: t[:8])
@@ -541,10 +564,11 @@ def fill(db, rows, *, search, archive, stop=None, counted=None, searches=None, n
         s.kv_set(db, NEXT + rid, now + FILL_RETRY_S)  # before the search, as substitute does
         done += 1
         es = load(db, row, s)
+        need = MAX_BACKUPS - sum(_tier(e) < 2 for e in es)
         try:
             exclude = _ids([row["nzb_path"], *(t[1] for t in st.twins(row)), *(e["nzb"] for e in es), *dead(db, row, s)])
             with counted(count):
-                sc = search(row, exclude, MAX_BACKUPS - len(es), over)
+                sc = search(row, exclude, need, over)
         except NewznabError:  # every indexer failed or its budget is spent: tomorrow, not in 3 days
             s.kv_set(db, NEXT + rid, now)  # not deleted: it was tried, so it goes behind the rows never searched
             break
@@ -554,7 +578,7 @@ def fill(db, rows, *, search, archive, stop=None, counted=None, searches=None, n
         fresh = [new_entry(archive(row, c["nzb"], c["title"]), c["nzb"],
                            {"title": c["title"], "resolution": c["resolution"],
                             "source_resolution": source_resolution(row)}, seen=now)
-                 for c in (sc.get("candidates") or [])[:MAX_BACKUPS - len(es)]
+                 for c in (sc.get("candidates") or [])[:need]
                  if not any(e.get("hash") == content_key(c["nzb"]) for e in es)]
         if fresh:
             sync(db, row, add(db, row, fresh, s), s)

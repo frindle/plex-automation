@@ -392,7 +392,7 @@ def run_weekly(db, *, stat_primary, stat_secondary, indexers, report_path: str,
                 fresh = now - BACKUP_DAYS * 86400 if only is None and not tor and not any(
                     lr["id"] == rid for lr in lost_rows) else now  # a file that lost a piece needs to know tonight
                 for e in backups.load(db, row, state):
-                    if float(e.get("seen") or 0) > fresh and e.get("hash") and os.path.exists(e["nzb"]):
+                    if float(e.get("seen") or 0) > fresh and e.get("hash") and os.path.exists(e["nzb"]) or ok_n and backups.refused(e):
                         ok_n += 1
                         keep.append(e)
                         continue

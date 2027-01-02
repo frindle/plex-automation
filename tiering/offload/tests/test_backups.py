@@ -328,6 +328,77 @@ def test_the_top_up_takes_files_below_three_copies_first_movies_before_tv_and_a_
     assert len(seen) == 7
 
 
+SMALLER, NO_DV = "a noticeably smaller picture than ours by its size", "it lacks the Dolby Vision ours has"
+
+
+def _refusals(w, bk, ts=900.0):
+    """a movie whose three backups all failed their proof: two on facts that stay, one on an import"""
+    row, = _offloaded(w, bk, ("m", "movie", 0, {}))
+    es = [bk.new_entry(f"r{k}.nzb", b"%d" % k) for k in range(3)]
+    for e, why in zip(es, (SMALLER, NO_DV, "it cannot be imported or read (ImportFailed: missing_articles)")):
+        e["proven"] = {"ok": False, "why": why, "durable": False, "ts": ts}
+    w.st.kv_set(w.db, bk.KEY + "m", {"list": es, "dead": [], "size": 1000})  # as the versions before wrote it
+    return row
+
+
+def test_a_refused_release_holds_none_of_the_three_places_and_is_not_taken_or_proved_again(tmp_path, monkeypatch):
+    w = TS.world(tmp_path, monkeypatch)
+    from offload import backups as bk
+    row, asked = _refusals(w, bk), []
+    w.st.kv_set(w.db, bk.NEXT + "m", 800.0 + bk.FILL_RETRY_S)  # searched, then refused: its next releases are not a month away
+    monkeypatch.setattr(bk, "_ids", lambda paths: frozenset(paths))
+
+    def search(row, exclude, need, over):
+        asked.append((need, {"r0.nzb", "r1.nzb", "r2.nzb"} <= exclude))
+        return {"why": {"articles gone": 2, "another cut by its name": 1},
+                "candidates": [{"nzb": make_nzb([f"n{k}@t"]), "title": f"n{k}", "resolution": 1080} for k in range(need)]}
+    kw = dict(search=search, archive=lambda r, n, t: t + ".nzb", day=(100, 1000))
+    bk.fill(w.db, [row], now=1000.0, **kw)
+    assert asked == [(3, True)]
+    assert [e["nzb"] for e in bk.load(w.db, row)][:3] == ["n0.nzb", "n1.nzb", "n2.nzb"]
+    assert {e["nzb"] for e in bk.load(w.db, row)[3:]} == {"r0.nzb", "r1.nzb", "r2.nzb"}  # remembered, and a rebuild's last resort
+    bk.fill(w.db, [row], now=2000.0, **kw)
+    assert len(asked) == 1  # three to prove: nothing to search for, and no refusal since
+    proved, later = [], 900.0 + bk.PROVE_RETRY_S
+    said = {"n0.nzb": {"ok": False, "why": SMALLER}, "n1.nzb": {"ok": True, "crc": True}}
+    for _ in range(6):
+        bk.prove_some(w.db, [row], lambda row, p: proved.append(p) or said.get(p, {"ok": False, "why": "a stretch cannot be read (OSError)"}),
+                      now=later)
+    assert sorted(proved) == ["n0.nzb", "n1.nzb", "n2.nzb", "r2.nzb"]  # what can change is asked again, the refused never
+    bk.fill(w.db, [row], now=later + 1, **kw)
+    assert asked[1:] == [(2, True)]
+
+
+def test_a_refused_release_is_not_imported_again_by_a_swap_but_still_helps_a_viewer(tmp_path, monkeypatch):
+    w, d = _prove_world(tmp_path, monkeypatch, same_cut="a noticeably smaller picture: 1.00 GB hevc against our 9.00 GB hevc")
+    from offload import backups as bk
+    bk.save(w.db, w.row, [bk.new_entry("plan.nzb")])
+    swap = dataclasses.replace(d, plex_idle=lambda: True)
+    bk.set_proof(w.db, w.row, "plan.nzb", w.sub.prove_backup(w.db, w.row, swap, "plan.nzb"))
+    row, n = w.st.get(w.db, w.row["id"]), len(w.importer.calls)
+    assert row["nzb_path2"] == "plan.nzb"  # still the way back for a file whose own upload dies
+    assert not w.sub.choose(w.db, row, swap, True)["ok"] and len(w.importer.calls) == n
+    monkeypatch.setattr(w.sub, "same_cut", lambda own, new, d, **k: None)
+    assert w.sub.choose(w.db, row, d, True)["path"] == "plan.nzb"
+
+
+def test_the_nightly_check_leaves_a_refused_release_alone_while_another_stands_ready(tmp_path, monkeypatch):
+    e = Env(tmp_path, ["Alpha"])
+    try:
+        rid = f"{0:016x}"
+        monkeypatch.setattr(wbk, "fill", lambda db, rows, **k: None)
+        es = _set(e, rid, [["alt-Alpha@t"], ["gone-Alpha@t"]], tmp_path)
+        es[1]["proven"] = {"ok": False, "why": NO_DV, "ts": 1.0}
+        e.run()
+        assert [x["nzb"] for x in e.state.kv[f"backups:{rid}"]["list"]] == [x["nzb"] for x in es]
+        es[0]["proven"] = es[1]["proven"]  # alone it is still the way back: looked at, and no alarm
+        e.state.kv[f"backups:{rid}"] = {"list": es[:1], "dead": []}
+        e.state.rows[rid]["last_check_ts"] = None
+        assert e.run() == []
+    finally:
+        e.close()
+
+
 def test_an_nzb_that_has_to_wait_a_day_is_named_so_and_the_other_listings_are_still_tried(tmp_path, monkeypatch):
     from tiering.offload import qualify as q
     e = Env(tmp_path, ["Alpha"], alts=[])
