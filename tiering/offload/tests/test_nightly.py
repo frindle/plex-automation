@@ -140,8 +140,8 @@ def test_a_fully_remote_file_is_fetched_whole_only_for_a_sure_loss_and_with_no_o
     else:
         _gone_everywhere(env, "Bravo")
     if how == "back":  # the second look asks for a list, the first for a whole NZB
-        monkeypatch.setattr(ns.Checker, "check_ids", lambda self, ids, real=ns.Checker.check_ids: {
-            "total": len(ids), "missing": 0, "missing_ids": []} if isinstance(ids, list) else real(self, ids))
+        monkeypatch.setattr(ns.Checker, "check_ids", lambda self, ids, real=ns.Checker.check_ids, **kw: {
+            "total": len(ids), "missing": 0, "missing_ids": []} if isinstance(ids, list) else real(self, ids, **kw))
     if how == "twin":
         row["twin_nzb_path"] = nz.archive_nzb(make_nzb(["alt-Alpha@t"]), str(env.tmp / "arch"), "Bravo.twin")
     _set(env, rid, [["alt-Bravo@t"]], env.tmp)
