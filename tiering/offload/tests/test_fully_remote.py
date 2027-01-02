@@ -367,9 +367,16 @@ class Remote:
 
 
 @pytest.fixture
-def page(three, monkeypatch, tmp_path):
+def long_film(monkeypatch):
+    """the 110 MB film of the rig runs the 3,000 s its row says, not 220: 1,500 clusters of 2 s"""
+    monkeypatch.setattr(SH.SK, "make_mkv", lambda _p, real=SH.SK.make_mkv: real([73_000] * 1500))
+
+
+@pytest.fixture
+def page(request, three, monkeypatch, tmp_path):
     e = three
-    monkeypatch.setattr(stitch, "BEFORE_GAP_S", 0.0)  # the film is 220 s where its row says 3,000: the page's part is small too
+    if "long_film" not in request.fixturenames:
+        monkeypatch.setattr(stitch, "BEFORE_GAP_S", 0.0)  # the film is 220 s where its row says 3,000: the page's part is small too
     assert e.r._shorten(e.db, ID, True, 0.0).ok
     monkeypatch.setattr(pagestart, "PAUSES", (0.0,))
     monkeypatch.setattr(pagestart.livestitch, "SSD_RESERVE", 0)
@@ -392,6 +399,17 @@ def test_a_small_file_is_worth_no_other_cut(three):
     assert r._short_gain(st.get(three.db, ID)) > ops.CHUNK_SIZE
     assert r._shorten(three.db, ID, True, 0.0).ok
     assert r._short_gain(st.get(three.db, ID)) == 0
+
+
+def test_the_page_of_a_film_as_long_as_its_row_says_brings_its_first_five_minutes(long_film, page):
+    e, rd = page, Remote(own=page.data)
+    base, cs = e.man["head_len"], e.man["chunk_size"]
+    lay = stitch.open_layout(e.stub)
+    at = [(t * lay.scale / stitch.NS, p) for t, p in lay.vcues()]
+    lay.f.close()
+    assert next(p for t, p in at if t >= stitch.BEFORE_GAP_S) <= base
+    assert e.fetch(rd) is None and sorted(o for _, o in rd.asked) == list(range(base, e.end, cs))
+    assert next(p for t, p in at if t >= 290) < max(o for _, o in rd.asked) + cs  # the first five minutes by the film's own clock
 
 
 def test_an_opened_page_brings_the_first_five_minutes_once_and_the_promote_reads_them_there(page):
