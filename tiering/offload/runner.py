@@ -2733,15 +2733,20 @@ class Runner:
             if r.get("nzb_path") and ops.is_small(self.cfg.manifests, r["id"]) and end > r["head_len"]:
                 rows.append((r, end))
 
-        def ids_of(r, end):
+        def ids_of(r, end, nzb=None):
             try:
-                return shortstart.first_ids(ops._read_restore_nzb(r["nzb_path"]), r["size"], end)
+                return shortstart.first_ids(ops._read_restore_nzb(nzb or r["nzb_path"]), r["size"], end)
             except Exception:  # noqa: BLE001  # unreadable: the full check says so
                 return []
 
         def gone(ids):
             per = list(self.deps.stat_ids(ids).values())
             return bool(per) and all(p["status"] == "missing" for p in per)
+
+        def on_twin(r):  # a play reads them there
+            return any(ids and any(p["status"] == "ok" for p in self.deps.stat_ids(ids).values())
+                       for ids in (ids_of(r, ends[r["id"]], n) for _, n in twins(r) if n))
+        ends = {r["id"]: end for r, end in rows}
         for at in range(0, len(rows), 50):  # asked for together: most nights nothing is missing
             if self.stop.is_set() or self.clock() >= until:
                 log.info("first minutes: ended after %d of %d files, nothing is handed on", at, len(rows))
@@ -2752,7 +2757,7 @@ class Runner:
             if not gone([i for _, ids in part for i in ids]):
                 continue
             for r, ids in part:
-                if ids and gone(ids):
+                if ids and gone(ids) and not on_twin(r):
                     log.warning("%s: a piece of its first minutes is gone; full check now", r["id"])
                     lacking.add(r["id"])
         log.info("first minutes: %d articles of %d files asked for, %d files left to the monthly check", n, len(rows), skipped)
