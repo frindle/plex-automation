@@ -115,7 +115,7 @@ def test_no_language_is_assumed_beside_two_labelled_ones(tmp_path, monkeypatch):
     assert "not labelled" in w.sub.same_cut(unl, two, w.deps)
     # a labelled track in another language is still another language
     deu = facts(audio=["deu"], audio_tracks=tracks(("deu", "ac3", 6, False)))
-    assert "another language" in w.sub.same_cut(facts(), deu, w.deps)
+    assert w.sub.same_cut(facts(), deu, w.deps) == "its first sound track is in another language"
     # partly labelled (a main track has a language): nothing is assumed either
     part = facts(audio=[None, "eng"], audio_tracks=tracks((None, "ac3", 6, False), ("eng", "ac3", 6, False)))
     assert "not labelled" in w.sub.same_cut(facts(), part, w.deps)

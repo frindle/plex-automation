@@ -436,8 +436,8 @@ def same_cut(own: dict, new: dict, d: Deps, donor: bool = False, subs_kept: bool
         first, own = english_bar(own), english_bar(own, keep)
     else:
         first = own
-    if _first(first.get("audio")) != _first(new.get("audio")):
-        return "its first sound track is in another language, or one of the two is not labelled"
+    if (a := _first(first.get("audio"))) != (b := _first(new.get("audio"))):
+        return "its first sound track " + ("is in another language" if a and b else "or ours is not labelled, so the same language is not proved")
     bad = audio_covered(_tracks(own), _tracks(new))  # every language and commentary of ours
     if bad:
         return bad
