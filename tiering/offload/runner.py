@@ -150,6 +150,7 @@ PAGE_SWAP_RETRY = 120.0  # a page-open swap that waited for a viewer is tried ag
 PAGE_SWAP_RETRY_MAX = 480.0  # ... each further wait twice as long, up to this (below WATCHED_TTL: _open_idle takes looks further apart for a new open)
 SWAP_LOOK_AGAIN_S = 60.0  # a loss decided longer ago than this is looked at once more right before its swap
 PAGE_SWAP_WAIT = 6 * 3600.0  # ... and goes to the re-download flow after this long
+WARM_WAIT_S = 120.0  # a rebuild waits this long for the alternative that is being prepared
 PAGE_FIX_MAX = 2  # restores of lost files started by a play-screen open at once; a play is never held by it
 PAGE_WAIT_KEY = "page_wait:"  # kv prefix: one parked page-open swap per row
 FOLLOW_POLL = 0.25  # the tierfs event file is read this often (a want starts a promote within 1 s)
@@ -1120,6 +1121,17 @@ class LiveStitch:
         db = st.open_existing_db(self.cfg.db)
         try:
             row = st.get(db, self.id) or self.row
+            w = sub.take_warm(db, self.id, d, skip=skip, wait=WARM_WAIT_S)  # one prepared at the page open or the play start
+            if w:
+                log.info("live stitch of %s: the prepared release %s is taken (%.0f s)", self.id[:8], w.get("title") or "?",
+                         time.monotonic() - t0)
+                try:
+                    self.ids[w["remote"]] = frozenset(d.ids_of(d.read_nzb(w["path"])))
+                except Exception:  # noqa: BLE001  # unreadable: a later pick cannot skip it by its articles
+                    log.warning("live stitch of %s: the prepared release's message-ids are unreadable", self.id[:8])
+                self.used.append(w["remote"])
+                self._warm_next(row)
+                return d.reader, w["remote"]
             log.info("live stitch of %s: picking a release to rebuild from%s%s", self.id[:8],
                      " (the backup list first)" if row.get("nzb_path2") else "",
                      f" (not the {len(skip)} that failed)" if skip else "")
@@ -1156,7 +1168,24 @@ class LiveStitch:
             self.ids[res["remote"]] = frozenset(d.ids_of(res["nzb"]))
         except Exception:  # noqa: BLE001  # unreadable: a later pick cannot skip it by its articles
             log.warning("live stitch of %s: the picked release's message-ids are unreadable", self.id[:8])
+        self._warm_next(row)
         return d.reader, res["remote"]
+
+    def _warm_next(self, row):
+        """The next backup is prepared while this release is in use: when it turns out bad the next pick finds one ready."""
+        from . import state as st
+        from . import substitute as sub
+
+        def run():
+            try:
+                db = st.open_existing_db(self.cfg.db)
+                try:
+                    sub.warm(db, row, self._deps(), avoid=frozenset().union(*self.ids.values()))
+                finally:
+                    db.close()
+            except Exception as e:  # noqa: BLE001  # only a head start
+                log.warning("live stitch of %s: the next release was not prepared (%s)", self.id[:8], type(e).__name__)
+        threading.Thread(target=run, daemon=True).start()
 
     def started(self):
         """The first stretch is taken (the first sign, minutes before the viewer reaches it). Not
@@ -1184,9 +1213,13 @@ class LiveStitch:
         return r
 
     def release(self, db):
+        from . import substitute as sub
+        try:
+            sub.drop_warm(db, self.id, self._deps())  # the prepared next release, if it was not needed
+        except Exception as e:  # noqa: BLE001  # the ttl sweep drops it
+            log.warning("live stitch: a prepared release was not dropped (%s)", type(e).__name__)
         if not self.used:
             return
-        from . import substitute as sub
         try:
             for job, rec in list(sub._imports(db).items()):
                 if rec.get("remote") in self.used:
@@ -1630,6 +1663,7 @@ class Runner:
         self.paced: dict = {}  # id -> when a promote last read from a disk someone plays from
         self.watched: dict = {}  # id -> last want or live-session sighting: its promote goes first, wide
         self.asked: dict = {}  # id -> the same and page opens; a promote's end does not take it away (`_asked_for`)
+        self.warming: set = set()  # rows whose alternative is being prepared (substitute.warm)
         self.page_fix: set = set()  # lost files whose play screen was opened: their promote rebuilds with no viewer yet
         self.open_since: dict = {}  # id -> [first seen open, last seen open], until it is seen closed or a want comes (_open_idle)
         self.durations: dict = {}  # id -> play time in ms, from Plex (sets the head)
@@ -2381,6 +2415,46 @@ class Runner:
         except Exception as e:  # noqa: BLE001  # tierfs and the next pass ask too
             log.warning("a pressed play was not passed on: %s", type(e).__name__)
 
+    def _warm_alt(self, row):
+        """Prepare the first good backup of a fully remote file (import, articles, first bytes) beside its own download, so
+        a rebuild does not start that work with a viewer waiting. The stored list only: no search, no other NZB download.
+        At a page open and at the start of a viewer's promote; dropped when the play ends or after WARM_TTL_S."""
+        id = row["id"]
+        if not self.cfg.apply or self.deps.page_start is None or row.get("state") not in ("offloaded", "promoting") or _test_donor(id) or id in self.warming or os.environ.get("TIERING_LIVE_STITCH") == "0":
+            return
+        self.warming.add(id)
+
+        def run():
+            try:
+                from . import state as st
+                from . import substitute as sub
+                from . import wiring
+                db = st.open_existing_db(self.cfg.db)
+                try:
+                    sub.warm(db, row, wiring.substitute_deps(self.cfg, live=True))
+                finally:
+                    db.close()
+            except Exception as e:  # noqa: BLE001  # only a head start
+                log.warning("the alternative of %s was not prepared: %s", id[:8], type(e).__name__)
+            finally:
+                self.warming.discard(id)
+        self._spawn(run)
+
+    def _warm_sweep(self, db):
+        """Prepared alternatives nobody took (the page was opened, nothing played) go after WARM_TTL_S."""
+        if self.deps.page_start is None:
+            return
+        try:
+            from . import substitute as sub
+            old = [k for k, v in sub._all(db, sub.WARM_KEY).items() if self.clock() - float(v.get("ts") or 0) >= sub.WARM_TTL_S]
+            if old:
+                from . import wiring
+                d = wiring.substitute_deps(self.cfg, live=True)
+                for k in old:
+                    sub.drop_warm(db, k, d)
+        except Exception as e:  # noqa: BLE001  # the next pass tries again
+            log.warning("prepared alternatives were not swept: %s", type(e).__name__)
+
     def _page_start(self, rk):
         """An opened page: the first minutes of its fully remote file are fetched at once, beside the check of its
         articles. The page opened last wins, and a viewer's fetch or the file's own ends it. A piece that is there but
@@ -2395,6 +2469,8 @@ class Runner:
                     return self.page_top != rk or self.stop.is_set() or id in self.promote_running \
                         or self._watched_running(but=id)
                 t0 = self.clock()
+                if not stop():
+                    self._warm_alt(r)
                 bad = None if stop() else self.deps.page_start(r, ms, stop)
                 log.info("play-screen open: the first minutes of %s: %s (%.0f s)", id, "stopped" if stop() else
                          "a piece is wrong on every copy" if bad is not None else "here", self.clock() - t0)
@@ -4781,6 +4857,7 @@ class Runner:
         gone, or its sha256 is back to `was`. When nothing qualifies the stitched file stays,
         one alert is raised, and the next try is after the cooldown. The exact original was
         already sought before the stitch (every copy and twin the promote could read)."""
+        self._warm_sweep(db)
         pend = self._kv_get(db, "stitched_pending", {}) or {}
         self._plex_list(db, pend)
         self._prune_held(db)
@@ -6646,6 +6723,8 @@ class Runner:
                 with self.mu:
                     self.promote_started[id] = self.clock()  # the wait for the slot is not "stuck"
             log.info("promote start %s%s", id, " (wanted)" if wanted else "")
+            if wanted:
+                self._warm_alt(cur)
             self.reader_stub[id] = cur.get("stub_path")
             self.promote_dev[id] = self._dev(cur)
             # a test that ends mid-promote drops its marks: the promote's failure is still the test's

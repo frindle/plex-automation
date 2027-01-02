@@ -51,6 +51,7 @@ import subprocess
 import threading
 import time
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from types import SimpleNamespace
 from typing import Callable
@@ -652,6 +653,64 @@ def choose(db, row, d: Deps, apply=True, avoid=frozenset(), only=None) -> dict:
     return res
 
 
+WARM_KEY = "alt_ready"
+WARM_TTL_S = 2 * 3600  # a prepared alternative nobody needed is dropped after this
+_warm_mu = threading.Lock()
+_warm_live: dict = {}  # row id -> Event, set when its warm pick ended
+
+
+def warm(db, row, d: Deps, avoid=frozenset()) -> bool:
+    """Import and probe the first good backup of a file with no copy, before a live rebuild needs it (the rebuild's
+    pick takes it with `take_warm`). Only the stored backup list: no search and no other NZB download. One per row.
+    True when one is ready."""
+    id = row["id"]
+    with _warm_mu:
+        if id in _warm_live or _one(db, WARM_KEY, id):
+            return False
+        ev = _warm_live[id] = threading.Event()
+    try:
+        for p in bk.paths(db, row):
+            res = choose(db, row, d, apply=True, avoid=avoid, only=p)
+            if res.get("ok") and res.get("remote"):
+                _put(db, WARM_KEY, id, {"remote": res["remote"], "path": p, "job": res.get("job"), "ts": d.clock(),
+                                        "title": res.get("name") or res.get("title") or ""})
+                return True
+        return False
+    finally:
+        with _warm_mu:
+            _warm_live.pop(id, None)
+        ev.set()
+
+
+def take_warm(db, id, d: Deps, skip=(), wait=0.0):
+    """The prepared alternative of row `id` ({remote, path, ...}) or None; it is the caller's from now on. A warm pick that
+    is still running is waited for, up to `wait` s (it is the work the caller would start again)."""
+    with _warm_mu:
+        ev = _warm_live.get(id)
+    if ev is not None and wait:
+        ev.wait(wait)
+    rec = _one(db, WARM_KEY, id)
+    if not rec:
+        return None
+    _del(db, WARM_KEY, id)
+    if rec.get("remote") in skip:
+        _refuse_import(db, d, rec.get("job"))
+        return None
+    try:
+        d.reader.size(rec["remote"])
+    except Exception:  # noqa: BLE001  # gone from AltMount: the pick goes on its own way
+        return None
+    return rec
+
+
+def drop_warm(db, id, d: Deps, older_than=0.0) -> None:
+    """A prepared alternative nobody took: its import goes (the play ended, or it is older than `older_than` s)."""
+    rec = _one(db, WARM_KEY, id)
+    if rec and d.clock() - float(rec.get("ts") or 0) >= older_than:
+        _del(db, WARM_KEY, id)
+        _refuse_import(db, d, rec.get("job"))
+
+
 def _choose(db, row, d: Deps, apply=True, avoid=frozenset(), only=None, late=None, keep=()) -> dict:
     """The release to switch to. {"ok": True, "source": "planned"|"unplanned", "nzb", "title",
     "path" (planned only), "dead_planned": bool, "remote" (when it was imported for the probe),
@@ -701,10 +760,12 @@ def _choose(db, row, d: Deps, apply=True, avoid=frozenset(), only=None, late=Non
 
     def _accept(title, raw):
         remote = job = None
+        t0 = time.monotonic()
         if nntp_stat.serves_later():  # a proof or a check for the queue; a swap for somebody who waits is not
             pacing.give_way()
         try:
             remote = d.importer.import_nzb(raw, title)
+            t_imp = time.monotonic()
             job = _note_import(db, d, remote, id)
             no = name_change(row, remote, d)
             if no:
@@ -712,7 +773,10 @@ def _choose(db, row, d: Deps, apply=True, avoid=frozenset(), only=None, late=Non
                 return no
             size = int(d.reader.size(remote))
             head = _read_region(d.reader, remote, 0, min(d.probe_len, size), "start")
+            t_read = time.monotonic()
             new = {**_probe(d, head), "size": size}
+            log.info("substitute %s: %s: import %.0f s, first bytes %.0f s, probe %.0f s", id[:8], title, t_imp - t0,
+                     t_read - t_imp, time.monotonic() - t_read)
         except Exception as e:  # noqa: BLE001  # import, read or probe fault, missing segments
             _refuse_import(db, d, job)
             if isinstance(e, _Unprobeable):
@@ -796,8 +860,19 @@ def _choose(db, row, d: Deps, apply=True, avoid=frozenset(), only=None, late=Non
                 size=named.get(p2, {}).get("bytes") or bk.media_bytes(raw)), row) is False:
             refuse("a noticeably smaller picture than ours by its size", mark=False)  # only a waiting viewer gets it
         else:
-            v = stat(raw, what)
-            no = accept(None, raw) if v == "ok" and d.probe else None
+            if d.donor and d.probe and apply:  # a viewer waits: the articles are checked while the import runs
+                with ThreadPoolExecutor(1) as ex:
+                    fut = ex.submit(stat, raw, what)
+                    no = accept(None, raw)
+                v = fut.result()
+                if v != "ok":  # imported for nothing: its articles are gone or unchecked
+                    if taken:
+                        _refuse_import(db, d, taken.get("job"))
+                        taken.clear()
+                    no = None
+            else:
+                v = stat(raw, what)
+                no = accept(None, raw) if v == "ok" and d.probe else None
             if v == "ok" and no is None:
                 return {"ok": True, "source": "planned", "nzb": raw, "path": p2,
                         "title": row.get("release_name") or "", "dead_planned": False,
