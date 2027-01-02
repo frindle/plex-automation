@@ -178,6 +178,7 @@ def test_runner_hands_the_prescan_to_qualify_and_drops_it_when_qualify_refuses(t
     w.row("a" * 20, 1, w.movie(1), "whole")
     seen = []
     ps = object.__new__(rops.PreScan)
+    ps.sp = None
     ps.tap = FakeTap(str(tmp_path / f"{ID}.mkv"))
     rops._PRESCANS["a" * 20] = ps
     monkeypatch.setattr(rops, "prescan_open", lambda *a, **k: ps)
