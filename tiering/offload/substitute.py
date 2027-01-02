@@ -772,7 +772,8 @@ def twin_on_own_path(row) -> bool:
 
 
 TWIN_JUDGED = ("twin refused", "twin not imported again (ValueError)")  # judged: not tried for 30 days; a fault or a doubt is tried again
-TWIN_DOUBT_S = 6 * 3600  # a twin that looks wrong is refused only when another night says the same
+TWIN_FAILED = ("twin not imported again (FileNotFoundError)", "twin not imported again (ImportFailed)")  # set aside for 7 days
+TWIN_DOUBT_S, TWIN_DOUBT_MAX = 6 * 3600, 14 * 86400  # a twin that looks wrong is refused only when another night says the same
 
 
 def twin_reimport(db, row, d: Deps) -> str:
@@ -812,7 +813,7 @@ def twin_reimport(db, row, d: Deps) -> str:
     if why:
         qualify._drop_import(d.importer, path, uses)
         doubt = st.kv_get(db, key) or {}
-        if not (doubt.get("nzb") == raw_twins[k][1] and d.clock() - float(doubt.get("ts") or 0) >= TWIN_DOUBT_S):
+        if not (doubt.get("nzb") == raw_twins[k][1] and TWIN_DOUBT_S <= d.clock() - float(doubt.get("ts") or 0) <= TWIN_DOUBT_MAX):
             st.kv_set(db, key, {"nzb": raw_twins[k][1], "why": why, "ts": d.clock()})  # one bad read is no verdict
             return "twin looks wrong, asked again another night"
         gone = raw_twins[k][1]
@@ -834,7 +835,8 @@ def start_missing(db, row, d: Deps, rec) -> int:
     from .shortstart import first_ids
     size, pms = int(d.reader.size(rec["remote"])), row.get("play_ms")
     ids = first_ids(d.read_nzb(rec["path"]), size, min(size, size * START_S * 1000 // pms) if pms else size // 20)
-    return int(d.stat_pool(ids)) if ids and d.stat_pool else 0
+    n = d.stat_pool(ids) if ids and d.stat_pool else 0
+    return 0 if isinstance(n, str) else int(n)  # a word: too many articles only one provider claims, none gone, it stays
 
 
 def stand_check(db, row, d: Deps) -> str:

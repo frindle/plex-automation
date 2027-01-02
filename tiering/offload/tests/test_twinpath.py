@@ -116,6 +116,9 @@ def test_the_nightly_twin_imports_are_limited_movies_first_and_spare_a_watched_r
     monkeypatch.setattr(sub, "twin_reimport", lambda db, r, d: calls.append(r["id"]) or "twin not imported again (ImportTimeout)")
     runner.Runner._twin_night(me, None, rows, 1e9)  # an outage is no judgment: nobody is marked
     assert calls and not [k for k in kv if k not in ("twin_tried:m1",)]
+    monkeypatch.setattr(sub, "twin_reimport", lambda db, r, d: calls.append(r["id"]) or "twin not imported again (ImportFailed)")
+    runner.Runner._twin_night(me, None, rows, 1e9)  # a failed try sets the row aside for 7 days, not 30
+    assert kv[f"twin_tried:{calls[-1]}"] == 1e8 - 23 * 86400
     calls.clear()
     runner.Runner._twin_night(me, None, rows, 1e8 + 1700)
     assert calls == []  # half an hour before the end nothing is started
@@ -141,7 +144,7 @@ def test_a_twin_that_is_not_this_file_is_refused_for_good_and_counts_nowhere(tmp
     monkeypatch.setattr(st, "kv_set", lambda db, k, v: (kv2.update({k: v}), kv.update({k: v})))
     monkeypatch.setattr(st, "kv_del", lambda db, k: kv2.pop(k, None))
     assert "asked again" in sub.twin_reimport(db, r, d) and written == [] and imp.removed == ["j"]  # one bad read is no verdict
-    kv2["twin_doubt:r1"]["ts"] = -9e9
+    kv2["twin_doubt:r1"]["ts"] = -86400.0
     out = sub.twin_reimport(db, r, d)
     assert out.startswith("twin refused") and imp.removed == ["j", "j"]
     assert written[0]["twin_nzb_path"] is None and written[0]["twin_remote_path"] is None  # it leaves the row's twins
@@ -170,3 +173,14 @@ def test_a_row_with_an_own_path_twin_is_not_searched_for_another_twin(tmp_path):
     db = st.open_db(str(tmp_path / "w.db"))
     r = {"id": "r1", "remote_path": "/own/x.mkv", "twin_nzb_path": "t.nzb", "twin_remote_path": "/own/x.mkv", "nzb_path": "n"}
     assert not backups.wants_twin(db, r) and backups.wants_twin(db, {**r, "twin_nzb_path": None, "twin_remote_path": None})
+
+
+def test_a_doubt_older_than_14_days_counts_as_none(tmp_path, monkeypatch):
+    db, r, d, imp, _ = world(tmp_path, data=b"\1" * len(BODY))
+    kv = {"twin_doubt:r1": {"nzb": "twin.nzb", "why": "x", "ts": 0.0}}
+    monkeypatch.setattr(st, "kv_get", lambda db, k: kv.get(k))
+    monkeypatch.setattr(st, "kv_set", lambda db, k, v: kv.update({k: v}))
+    monkeypatch.setattr(qualify, "_drop_import", lambda *a: None)
+    monkeypatch.setattr(st, "update_if", lambda *a, **k: (_ for _ in ()).throw(AssertionError("refused on a stale doubt")))
+    d.clock = lambda: 15 * 86400.0
+    assert "asked again" in sub.twin_reimport(db, r, d)

@@ -240,7 +240,7 @@ def substitute_deps(cfg, env=None, short_lived=False, live=False):
     return sub.Deps(
         indexers=c.indexers, importer=c.importer, reader=c.reader, stat_raw=stat_raw,
         stat_both=lambda raw: qualify.stat_nzb_bytes(raw, [("each", on_each)], c.archive, {}),
-        stat_pool=lambda ids: c.stat_primary.check_ids(ids, both=True)["missing"],  # a fully remote file: every provider for every article
+        stat_pool=lambda ids: (r := c.stat_primary.check_ids(ids, both=True)).get("why") or r["missing"],  # a fully remote file: every provider for every article
         read_nzb=ops._read_restore_nzb,
         archive=lambda raw, title: nz.archive_nzb(raw, c.archive, title),
         ids_of=nz.nzb_segment_ids, score=qualify.score_restore,

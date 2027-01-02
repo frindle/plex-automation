@@ -1380,7 +1380,8 @@ def load_deps(cfg: Config, short_lived: bool = False) -> Deps:
         return importlib.import_module(f"{__package__}.wiring").clients().stat_primary.whole_on_each(path)
 
     def stat_pool(ids):
-        return importlib.import_module(f"{__package__}.wiring").clients().stat_primary.check_ids(ids, both=True)["missing"]
+        r = importlib.import_module(f"{__package__}.wiring").clients().stat_primary.check_ids(ids, both=True)
+        return r.get("why") or r["missing"]  # a word when too many articles only one provider claims
 
     def seams(db, id, room):
         from . import substitute
@@ -2934,6 +2935,8 @@ class Runner:
                 log.info("twin of %s: %s", r["id"], done)
             if done.startswith(sub.TWIN_JUDGED):
                 self.state.kv_set(db, f"twin_tried:{r['id']}", now)  # judged: not again for 30 days, the rows behind it get their turn
+            elif done in sub.TWIN_FAILED:  # a failed try: 7 days aside, so the good rows get their turn; no answer at all is no try
+                self.state.kv_set(db, f"twin_tried:{r['id']}", now - 23 * 86400)
 
     def _stand_night(self, db, rows, end, looks=False):
         """Each movie's standing import (substitute.stand_check) beside the night's proofs: the look at a standing one, and an

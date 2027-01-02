@@ -145,6 +145,8 @@ def test_the_films_own_upload_and_its_twin_are_measured_by_our_size(three):
     assert "its own upload: the NZB names" in three.r._short_why(three.db, ID, {}, small=True)  # never read whole
     st.upsert(three.db, {"id": ID, "sha256": "s"})
     assert shortstart.copies(three.db, st.get(three.db, ID), three.nzb.get, lambda p: True) == ""
+    word = shortstart.copies(three.db, st.get(three.db, ID), three.nzb.get, lambda p: True, lambda ids: "600 articles only one provider claims")
+    assert "600 articles only one provider claims" in word and "on no provider" not in word  # the words say what it is
 
 
 @pytest.mark.parametrize("gone, whole", [

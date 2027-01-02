@@ -148,7 +148,7 @@ def copies(db, row, read_nzb, whole, pool=None) -> str:
             continue  # the same upload again
         if not why and not have and pool:
             if gone := pool(film := film_ids(raw, size)):
-                why = f"{gone} of its {len(film)} film-data articles are on no provider"
+                why = gone if isinstance(gone, str) else f"{gone} of its {len(film)} film-data articles are on no provider"
             elif gone is None:
                 why = "a provider did not answer"
         elif not why and not whole(p):

@@ -156,6 +156,16 @@ def test_a_standing_import_whose_first_minutes_miss_an_article_is_replaced(tmp_p
     assert "plan.nzb" in w.sub.bad_releases(w.db, w.row["id"])  # and the plain choice does not take it again
 
 
+def test_a_standing_import_with_too_many_one_provider_articles_in_its_first_minutes_stays(tmp_path, monkeypatch):
+    from offload import shortstart
+    w = _proved(tmp_path, monkeypatch)
+    monkeypatch.setattr(shortstart, "first_ids", lambda raw, size, end: ["a", "b"])
+    w.sub.prove_backup(w.db, w.row, w.d, "plan.nzb")
+    d = dataclasses.replace(w.d, stat_pool=lambda ids: "600 articles only one provider claims")
+    w.sub.stand_check(w.db, w.row, d)
+    assert w.removed == [] and "plan.nzb" not in w.sub.bad_releases(w.db, w.row["id"])
+
+
 def test_the_records_of_rows_that_are_gone_or_not_offloaded_are_swept(tmp_path, monkeypatch):
     w = _proved(tmp_path, monkeypatch)
     w.sub.prove_backup(w.db, w.row, w.d, "plan.nzb")
