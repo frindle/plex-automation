@@ -45,6 +45,8 @@ log = logging.getLogger("tiering.offload")
 
 MIB = 1024 * 1024
 TAIL_BASE = 32 * MIB
+# a film that opens without sound keeps a longer start, up to this: a silent logo is over by then, and it stays 1 % of a 15 GB film
+QUIET_S, QUIET_BYTES = 60.0, 150 * 10 ** 6
 SMALL_START = 4 * MIB  # a fully remote file keeps its container's header and this much after it, or `small_start`
 CHUNK = 8 * MIB
 CHUNK_SIZE = 4 * MIB  # granularity of the chunk list
@@ -229,6 +231,19 @@ def small_head(path, play_ms=None) -> int:
         return max(far, first + small_start(getattr(path, "size", None) or os.path.getsize(path), play_ms))
     finally:
         lay.f.close()
+
+
+def heard_head(path, head, end) -> int | None:
+    """`head` (small_head), or, when the film opens too quietly to line up a live rebuild of the gap behind it, the next
+    jump point before `end` with sound enough. None: there is none within QUIET_S of film and QUIET_BYTES more."""
+    from . import stitch
+    lay = stitch.open_layout(path)
+    try:
+        at = [(t * lay.scale / stitch.NS, p) for t, p in lay.vcues() if head <= p < min(end, head + QUIET_BYTES)]
+    finally:
+        lay.f.close()
+    p = stitch.heard_from(path, [c for c in at if c[0] - at[0][0] <= QUIET_S]) if at else None
+    return head if at and p == at[0][1] else p
 
 
 def is_small(manifest_dir, id) -> bool:
@@ -1936,6 +1951,8 @@ def _shorten(db, id, manifest_dir, play_ms, head_min_s, ok, apply, open_check, h
     if not play_ms or play_ms <= 0:
         return no("play time unknown")
     want = plan_layout(stub, size, head_share(play_ms, head_min_s)).head_len if head_min_s else small_head(stub, play_ms)
+    if not head_min_s and head - want >= cs and (want := heard_head(stub, want, lo)) is None:
+        return no("no sound near its start to line up a live rebuild by")
     k = (head - want) // cs  # the chunk grid stays
     cut = seam_cut(stub, size, head - k * cs, tail) if k > 0 else None
     if k <= 0 or cut and cut[0] >= lo:

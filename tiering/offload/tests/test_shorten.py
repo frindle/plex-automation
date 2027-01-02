@@ -18,10 +18,11 @@ import test_hdrkeep as HK  # noqa: E402
 import test_subkeep as SK  # noqa: E402
 from test_offload_avi_shapes import make_mp4  # noqa: E402
 from test_ops import ID, MIB, MTIME_NS, Crash, Env, FakeReader, _punch_supported, assert_whole  # noqa: E402
-from tiering.offload import livestitch, lostcheck, ops, subkeep  # noqa: E402
+from tiering.offload import livestitch, lostcheck, ops, stitch as sx, subkeep  # noqa: E402
 from tiering.offload import state as st  # noqa: E402
 
 pytestmark = pytest.mark.skipif(not _punch_supported(), reason="filesystem does not support PUNCH_HOLE")
+HEARD_FROM = sx.heard_from  # the suite's films have no sound that decodes: conftest takes it out
 PLAY_MS = 3_000_000  # 300 s of it: a tenth of the file
 FACTS = ("head_len", "head_b3", "tail_b3", "punch_lo", "punch_hi", "seams_b3", "mtime_ns", "sha256", "state")
 
@@ -389,6 +390,46 @@ def test_the_small_start_holds_the_film_a_rebuild_needs_before_the_gap(tmp_path,
     monkeypatch.setattr(stitch, "ffprobe_json", lambda *a: {"streams": [{"r_frame_rate": "1/2"}]})
     assert "before the gap" in stitch.lost_blocker(p, cues[2][1], end)
     assert stitch.lost_blocker(p, at, end) is None
+
+
+@pytest.mark.parametrize("loud", [0, 20, 90])
+def test_a_film_that_opens_quietly_keeps_more_of_its_start(env, monkeypatch, loud):
+    """`loud`: the second its sound begins"""
+    from tiering.offload import stitch
+    monkeypatch.setattr(stitch, "heard_from", HEARD_FROM)
+    asked = []
+    monkeypatch.setattr(stitch, "envelope", lambda p, start, dur: asked.append(dur) or [
+        0 if i < loud * 1000 else 500 + i % 7 * 100 for i in range(int(dur * 1000))])
+    before = facts(env)
+    r = shorten(env, head_min_s=0)
+    assert max(asked) <= 16 + 60
+    if loud == 90:
+        assert not r.ok and "no sound" in r.reason and facts(env) == before
+        return
+    lay = stitch.open_layout(env.stub)
+    secs = {p: t * lay.scale / stitch.NS for t, p in lay.vcues()}
+    lay.f.close()
+    lo = secs[st.get(env.db, ID)["punch_lo"]]
+    assert r.ok and (26 if loud else 16) <= lo <= (26 if loud else 16) + 10  # + the chunk grid
+
+
+def test_a_start_that_passes_for_heard_is_matched_in_another_encode(tmp_path):
+    """20 s of silence, then a faint noise: real sound through two encoders"""
+    from tiering.offload import stitch
+    files = []
+    for name, codec in (("ours", "ac3"), ("theirs", "aac")):
+        files.append(str(tmp_path / f"{name}.mka"))
+        subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-f", "lavfi", "-i",
+                        "anoisesrc=d=50:c=pink:r=48000:seed=7,volume='0.002*gte(t,20)*(0.05+0.95*lt(mod(t*t,3),1))':eval=frame",
+                        "-ac", "2", "-c:a", codec, "-b:a", "192k", files[-1]], check=True)
+    cues = [(float(t), t) for t in range(15, 41)]
+    got = HEARD_FROM(files[0], cues)
+    assert 25 < got < 35
+    assert stitch.align(*files, 0.0, 13.0)[1] == 0.0  # the start it would have had
+    assert stitch.align(*files, 0.0, got - 2.0)[1] >= stitch.QUICK_CONF and stitch.align(*files, 0.0, got - 5.0)[1] >= stitch.QUICK_CONF
+    assert HEARD_FROM(files[0], cues[:10]) is None
+    mkv(tmp_path / "mute.mkv")
+    assert HEARD_FROM(str(tmp_path / "mute.mkv"), cues) is None  # its sound does not decode
 
 
 @pytest.mark.parametrize("build", [mkv, mp4])

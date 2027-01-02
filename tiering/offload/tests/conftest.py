@@ -160,6 +160,7 @@ def _lost_gate_off(monkeypatch, request):
     small Matroska files of the offload tests do not have; its own tests ask for it with real_lost_gate"""
     if "real_lost_gate" not in request.keywords:
         monkeypatch.setattr(stitch, "lost_blocker", lambda path, A, B: None)
+        monkeypatch.setattr(stitch, "heard_from", lambda path, cues: cues[0][1])  # nor sound that decodes
 
 
 @pytest.fixture(autouse=True)

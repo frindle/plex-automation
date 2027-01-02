@@ -80,6 +80,7 @@ HASH_WINDOW_S = 60.0
 SOUND_MIN_S = 10.0       # the least sound before a gap the audio match takes (find_offset) ...
 SEAM_AUDIO_MAX_S = 5.0   # ... and the most seconds beside the gap it is not read in (an MP4's sound stored behind its picture)
 BEFORE_GAP_S = SOUND_MIN_S + SEAM_AUDIO_MAX_S  # so a live rebuild needs this much of our own file before a gap (lost_model: 5 s)
+ALIGN_S = 90.0           # the audio match's whole window before the gap
 QUICK_ALIGN_S = 20.0     # the audio match tries this much before the gap first ...
 QUICK_CONF = 0.6         # ... and keeps it only this clear and confirmed after the gap
 AUX_BLOCK_S = 900.0      # a longer gap gets the other tracks' packets and each chunk's rate as its pieces are built
@@ -4535,6 +4536,25 @@ def lineup_elsewhere(src, repl, cA, cB, tail, rep, pre, post, reads):
     return lineup_by_picture(src, repl, cA, cB, tail, rep, post, reads)
 
 
+QUIET_STEP = 4            # -78 dB. AC-3 against AAC of the same noise (24 levels, 01-02) matched at a tenth of what passes here
+
+
+def heard_from(path, cues):
+    """The first of `cues` [(seconds, position)] at which a live rebuild of a gap right behind it could be lined up by
+    sound, or None. It hears what find_offset would, the ALIGN_S that end SEAM_AUDIO_MAX_S before the gap, and asks the same match: is it still clear with all under QUIET_STEP gone? Nothing of the replacement is read,
+    so a sound that repeats itself, or one that differs in the other release, passes."""
+    try:
+        own = envelope(path, 0.0, cues[-1][0] - SEAM_AUDIO_MAX_S)
+    except ToolError:  # no sound track, or none that decodes
+        return None
+    for t, p in cues:
+        end = int((t - SEAM_AUDIO_MAX_S) * 1000)
+        o = own[max(0, end - int(ALIGN_S * 1000)):end]
+        if o and best_lag(o, [x // QUIET_STEP * QUIET_STEP for x in o], 0)[1] >= QUICK_CONF:
+            return p
+    return None
+
+
 def find_offset(src, repl, cA, cB, tail, rep, pre=2.0, post=0.5, early=None):
     """replacement time - original time from the audio before the gap, confirmed after it.
 
@@ -4549,8 +4569,8 @@ def find_offset(src, repl, cA, cB, tail, rep, pre=2.0, post=0.5, early=None):
     pre / post: how far before cA and after cB the original's audio is read (audio stored beside the lost stretch
     reads as zeros inside them: mp4stitch widens them). early: the future of stitch.early_fit, whose quick alignment of
     the same files is taken (waited for EARLY_FIT_S at most) in place of a second read."""
-    ws = max(0.0, cA - pre - 90)
-    wlen = min(90.0, cA - pre - ws)
+    ws = max(0.0, cA - pre - ALIGN_S)
+    wlen = min(ALIGN_S, cA - pre - ws)
     if wlen < SOUND_MIN_S:
         raise OrigRefuse("less than 10 s of original audio before the gap")
 
