@@ -331,13 +331,14 @@ def _fixed(at, ln, old, new):
     return [(at + i, b) for i, b in enumerate(new.to_bytes(ln, "big"))]
 
 
-def cue_patches(refs, seg, A, B, index, video=None):
+def cue_patches(refs, seg, A, B, index, video=None, keys=None):
     """(byte patches, report) that point every cue whose cluster lies in [A, B) at the rebuilt block of its
     track and time. A cue whose block is not in the rebuilt range (a subtitle the replacement lacks) points at
     the first block of the last rebuilt cluster that starts at or before its time. A cue of the video track
     whose cluster opens with a picture earlier than the cue (the rebuilt keyframe sits at the first leading
     picture's slot) names that keyframe, with its time: a seek lands on the cue, and the demuxer drops every
-    block before the cue's time, the keyframe among them."""
+    block before the cue's time, the keyframe among them. keys: the sorted times of the stretch's key frames where they
+    are not at ours (copied.py): a cue of the video track names the last one at or before it in the same way."""
     by, firsts, first_of, first_v = {}, [], {}, {}
     for cp, dp, ep, tr, t in index:
         by.setdefault((tr, t), (cp, dp, ep))
@@ -365,7 +366,12 @@ def cue_patches(refs, seg, A, B, index, video=None):
             hit = next((f[:3] for f in reversed(firsts) if f[3] <= r["t"]), firsts[0][:3])
         cp, dp, ep = hit
         one = []
-        fv = first_v.get(cp) if r["track"] == video else None
+        if keys and r["track"] == video and r["t"] not in keys and r.get("t_at") is not None:
+            t_ = keys[max(bisect.bisect_right(keys, r["t"]) - 1, 0)]
+            cp, dp, ep = by[(video, t_)]
+            one += _fixed(r["t_at"], r["t_len"], r["t"], t_)
+            rep["to_lead_key"] += 1
+        fv = first_v.get(cp) if r["track"] == video and not keys else None
         if fv and fv[3] < r["t"] and r.get("t_at") is not None and r["t"] == first_t[(r["track"], r["pos"])]:
             cp, dp, ep = fv[:3]
             one += _fixed(r["t_at"], r["t_len"], r["t"], fv[3])
@@ -7298,11 +7304,11 @@ def aux_drop(S, b):
     S.aux_have.remove(b)
 
 
-def cue_index(refs, video, index):
+def cue_index(refs, video, index, keys=()):
     """the entries of a block index (in file order) that cue_patches reads: the blocks at a time a cue
     names, and each cluster's first block and first picture. The rest of a long gap's index is millions
     of entries nobody reads."""
-    want = {(r["track"], r["t"]) for r in refs}
+    want = {(r["track"], r["t"]) for r in refs} | {(video, t) for t in keys}
     out, last, last_v = [], None, None
     for e in index:
         cp, tr = e[0], e[3]
@@ -7569,6 +7575,7 @@ def plan(a, rep, work):
 def _plan(a, rep, work, beside, due):
     """plan() for a Matroska original. beside(f, *args) starts f in a thread and returns its future: a step that only
     waits for ffmpegs of its own runs beside the rest, since a viewer waits. due: see plan()."""
+    from . import copied
     orig = open_layout(a.orig)
     sc = orig.scale
     tk = lambda s: round(s * NS / sc)  # noqa: E731
@@ -7693,19 +7700,26 @@ def _plan(a, rep, work, beside, due):
     lap("audio_offset")
     log.info("align reads (s): %s", " ".join("%.1f" % r[3] for r in (rep.get("align") or {}).get("reads", [])))
     # the packet hashes need only `off`: they run beside video_align (ffmpeg, by path; each layout handle has one reader)
-    (voff, vmargin), *hs = side_by_side(
+    rvs = [s for s in rstreams if s.get("codec_type") == "video"]
+    rv = rvs[0] if rvs else {}
+    alike = getattr(a, "pictures", False) and rm and all(rv.get(k) == ovs.get(k) for k in ("codec_name", "width", "height", "pix_fmt"))
+    far, waits = None, getattr(a, "waits", None)  # why its pictures are not tried, known before anything is read for them
+    if alike:
+        far = "a viewer waits in the stretch" if waits and waits() else copied.too_far(copied.span(rm, cA + off, cB + off), None)
+    (voff, vmargin), looks, *hs = side_by_side(
         lambda: video_align(src, repl, clear_end(cA), off, big=vt["w"] > GPU_SHRINK_W),
+        lambda: copied.looks(src, repl, cA, cB, tail, off, vt["w"] > GPU_SHRINK_W) if alike and not far else ([], []),
         *([lambda: window_packets(orig, cA - HASH_WINDOW_S, cA, hashed=True),
            lambda: window_packets(rm, cA - HASH_WINDOW_S + off - 3, cA + off + 3, hashed=True)] if rm else []))
     ohash, rhash = hs or ({}, {})
     lap("video_align")
     rep["video_align"] = {"offset_s": None if voff is None else round(voff, 4), "margin": round(vmargin, 3),
                           "audio_minus_video_ms": None if voff is None else round((off - voff) * 1000, 1)}
-    if voff is None or abs(voff - off) > 0.25:
+    if copied.clear(voff, vmargin, off):
+        looks[0].append(voff)
+    if not (voff is not None and abs(voff - off) <= 0.25):  # else the offset was measured on the pictures themselves
         rep.setdefault("warnings", []).append("video alignment unusable; using the audio offset for video")
         voff = off
-    rvs = [s for s in rstreams if s.get("codec_type") == "video"]
-    rv = rvs[0] if rvs else {}
     fit = fit_beside(a, beside, (repl, A, round(voff, 3), (vt["w"], vt["h"])),
                      (src, repl, cA, voff, (vt["w"], vt["h"]), ovs, rv, rep))
     # off and voff pair the files' times as ffmpeg's -ss counts them, from each file's start; the original's own (block)
@@ -7832,7 +7846,21 @@ def _plan(a, rep, work, beside, due):
     if kept_lead and not why_b and min(kept_lead) < target[-1]:
         why_b = "leading pictures after the gap display between rebuilt ones"
     N = len(target)
-    if strat[vtn]["strategy"] != "copy":  # the video is encoded for certain: a refusal that needs no encode comes now, not after the sound's (13 s a try)
+    pics = None  # the other release's own pictures, when they can fill the stretch without an encode (copied.py)
+    if strat[vtn]["strategy"] == "encode" and getattr(a, "pictures", False) and rm and not long_gap:
+        try:
+            if far:
+                raise Refuse(far)
+            pics = copied.choose(a, orig, rm, vt, pv, ovs, rv, hdr, looks, _mkv_start(rm) - so, ivs, A, B, target, not why_b and not og_i,
+                                 sum(x[0] for tr, x in stats.items() if tr != vtn) / gap_s)
+            strat[vtn]["strategy"] = copied.ENC
+        except copied.MoveEnds:
+            raise
+        except Exception as e:  # noqa: BLE001  # whatever it stumbles on: the stretch is encoded as without it
+            a.refused = str(e)[:200]
+            strat[vtn]["notes"].append("its pictures not taken as they are: %s" % a.refused)
+        lap("pictures")
+    if strat[vtn]["strategy"] == "encode":  # the video is encoded for certain: a refusal that needs no encode comes now, not after the sound's (13 s a try)
         if why_b:
             raise JoinRefuse(why_b)
         if og_i and (why_og := og_open_why(h264c["sps"], og_i, N, kidx[-1])[2]):
@@ -7840,10 +7868,12 @@ def _plan(a, rep, work, beside, due):
     rep["video_target"] = {"frames": N, "lead_at_A": sum(1 for t in ovid if t < ivt[0]), "rasl_dropped_at_B": len(dropped),
                            "radl_kept_at_B": len(kept_lead)}
     enc, av1, mp2, vp9 = a.video_encoder, vt["codec"] == "V_AV1", vt["codec"] == "V_MPEG2", vt["codec"] == "V_VP9"
-    if enc == "auto" and (not cpu_encode() or mp2 or vp9):  # the GPU encoder of the codec's family that opened, if any
+    if pics:
+        enc = copied.ENC
+    elif enc == "auto" and (not cpu_encode() or mp2 or vp9):  # the GPU encoder of the codec's family that opened, if any
         fam = "av1" if av1 else "mpeg2" if mp2 else "vp9" if vp9 else "h264" if vt["codec"] == "V_MPEG4/ISO/AVC" else "hevc"
         enc = next((g for g in getattr(a, "video_gpus", None) or () if g.startswith(fam + "_")), "")
-    if is_cpu_enc(enc) and not cpu_encode() and enc != "auto":
+    if is_cpu_enc(enc) and not cpu_encode() and enc != "auto" and not pics:
         raise OrigRefuse(CPU_OFF + (": no GPU encoder is open" if not enc else ""))
     if vp9 and enc not in VP9_ENCS:
         raise OrigRefuse("no GPU encoder for VP9 is open (a VP9 rebuild has no CPU encoder)")
@@ -7851,7 +7881,7 @@ def _plan(a, rep, work, beside, due):
         enc = "libsvtav1" if av1 else "libx264" if vt["codec"] == "V_MPEG4/ISO/AVC" else "libx265"
     if mp2 != (enc == "mpeg2_qsv"):  # shortcut: no software MPEG-2 encode (CPU video rule), no mpeg2_vaapi path
         raise Refuse("encoder %s does not match %s" % (enc, vt["codec"]))
-    if (vt["codec"] == "V_MPEG4/ISO/AVC") != (enc in ("libx264", "h264_qsv")) and not mp2 or av1 != (enc in AV1_ENCS) or vp9 != (enc in VP9_ENCS):
+    if not pics and (vt["codec"] == "V_MPEG4/ISO/AVC") != (enc in ("libx264", "h264_qsv")) and not mp2 or av1 != (enc in AV1_ENCS) or vp9 != (enc in VP9_ENCS):
         raise Refuse("encoder %s does not match %s" % (enc, vt["codec"]))
     if enc == "h264_qsv" and fake_il_order(h264_sps_info(next((n for n in pv["nals"] if n and n[0] & 0x1F == 7), b"\0\0\0\0")),
                                            ovs.get("field_order")) is not None:
@@ -8302,7 +8332,7 @@ def _plan(a, rep, work, beside, due):
     # a short gap with a viewer waiting on a ramp: its plain sound and text are made as blocks too, as a long gap's are
     # (copies, frames, HE-AAC, MP3 and text of another format stay whole: bit depth, edges and reservoir differ between blocks;
     # TrueHD goes to blocks as a long gap's does, but a gap of under three probes is encoded whole)
-    fast = sound_by_blocks(a, ramp) and not long_gap and strat[vtn]["strategy"] != "copy" and sum(x["type"] == 1 for x in otr) == 1
+    fast = sound_by_blocks(a, ramp) and not long_gap and strat[vtn]["strategy"] == "encode" and sum(x["type"] == 1 for x in otr) == 1
     est_bps = 0  # bytes per second the 1 s trials of the block tracks made
     for t in otr:
         n, s = t["number"], strat[t["number"]]
@@ -8403,6 +8433,11 @@ def _plan(a, rep, work, beside, due):
             strat[vtn]["notes"].append("copy not used: interval %d of the copied picture is %d bytes over its room" % over)
     if strat[vtn]["strategy"] == "copy":
         vpk = copy_pk[vt["number"]]
+    elif pics:
+        vpk = copied.spread(ivs, vtn, pics, lambda i: sum(len(ax_block(ivs[i]["t"], x)) for x in aux_by[i]) + 32, sc)
+        if vpk is None:
+            raise copied.NotCopied("its pictures and the sound do not fit")
+    if vpk is not None:
         chunks = [dict(i0=i0, i1=i1) for i0, i1 in chunk_ranges([secs(iv["end_t"] - iv["t"]) for iv in ivs], CHUNK_S)]
     else:
         strat[vt["number"]]["strategy"] = "encode"
@@ -8611,7 +8646,7 @@ def _plan(a, rep, work, beside, due):
         enc=enc, bpatch=bpatch, tmp=tmp, timed=timed, clock=clock, ps_identical=ps_identical, sps_id=sps_id,
         aud_drop=aud_drop, head_drop=head_drop, drop_lead=dropped if vt["codec"] in ("V_MPEG4/ISO/AVC", "V_MPEG2") else [],  # HEVC RASL stay: the BLA at B skips them
         sps_shared=sps_shared, tvoids=tvoids, meta=meta, fb=fb, rpus=rpus, cc=cc, xpatch=xpatch, xkey=xkey,
-        copy_video=strat[vtn]["strategy"] == "copy",
+        copy_video=vpk is not None, vkeys=sorted(t for p in vpk for t, k, _d in p if k) if pics else None,
         # a long gap, or a short one with a live ramp: what aux_block and build_chunk make the other tracks' packets and the rates from
         dts_reset=dts_reset, live=getattr(a, "at", None) is not None, aux_blocks=aux_blocks, aux_of=aux_of, aux_have=[], aux_done=set(), aux_made=set(), aux_enc=aux_enc, thd_edges={},
         ahash=getattr(a, "ahash", None), otracks=orig.tracks, aux_cmd=aux_cmd, aux_make=aux_make, lay=lay, tol=tol, edge=edge, rm=rm, rmap=rmap, toffs=toffs, off=off, kept_by=kept_by, ps_est=ps_est)
@@ -9584,17 +9619,22 @@ def drop_voids(S, head=True):
     return out
 
 
+def same_encode(S) -> bool:
+    """the stretch's pictures are the original's own (a copy of the same encode): the picture at B goes on from them as it is"""
+    return S.copy_video and not getattr(S, "vkeys", None)
+
+
 def b_patches(S):
     """the byte patches at the original's picture at B: made a broken link if leading pictures after it referred into the
     gap. They depend on the plan alone, so they can go in before the first chunk is built"""
-    patches = []
-    if not S.copy_video and S.bpatch:
+    patches, same = [], same_encode(S)
+    if not same and S.bpatch:
         buf = S.orig._read(S.nxt[0], S.nxt[1] - S.nxt[0])
         k = buf.find(S.after_v[0][1])
         if k < 0:
             raise ToolError("the picture at B was not found in its cluster")
         patches = [(S.nxt[0] + k + o_, nb) for o_, nb in S.bpatch]
-    if not S.copy_video and getattr(S, "drop_lead", None):
+    if not same and getattr(S, "drop_lead", None):
         patches += lead_voids(S.orig._read(S.nxt[0], S.nxt[1] - S.nxt[0]), S.nxt[0], S.vtn, S.drop_lead)
     for d0, bp in getattr(S, "xpatch", ()):  # a further video track's CRA at B, marked BLA as the first track's is
         buf = S.orig._read(S.nxt[0], S.nxt[1] - S.nxt[0])
@@ -9610,7 +9650,7 @@ def end_patches(S, index):
     inside the gap pointed at the rebuilt blocks. index: block_index of the whole rebuilt range"""
     patches = b_patches(S) + drop_voids(S)
     patches += getattr(S, "tvoids", [])
-    cpatch, cue_rep = cue_patches(S.orig.cue_refs, S.orig.seg, S.A, S.B, index, S.vtn)
+    cpatch, cue_rep = cue_patches(S.orig.cue_refs, S.orig.seg, S.A, S.B, index, S.vtn, getattr(S, "vkeys", None))
     return patches, cpatch, cue_rep
 
 
@@ -9686,12 +9726,12 @@ def prove(a, rep):
     for n, s in strat.items():
         s.setdefault("loses", [])
     rep.update({
-        "strategy": list(strat.values()), "encoder": enc if strat[vtn]["strategy"] == "encode" else "copy",
+        "strategy": list(strat.values()), "encoder": "copy" if strat[vtn]["strategy"] == "copy" else enc,
         "rate": S.rate_info, "intervals": per, "encode_wall_s": round(S.clock["enc_wall"], 2),
         "x_realtime": round(gap_s / S.clock["enc_wall"], 2) if S.clock["enc_wall"] else None, "total_s": round(time.time() - t_wall, 1),
         "encode_phase_s": round(enc_total, 1), "orig_nal_type_at_B": t_b, "orig_nal_class_at_B": nal_class(vt["codec"], t_b),
-        "bla_patched_bytes": len(S.bpatch) if strat[vtn]["strategy"] == "encode" else 0, "copy_exact": exact,
-        "lead_voided": len(S.drop_lead) if strat[vtn]["strategy"] == "encode" else 0,
+        "bla_patched_bytes": 0 if same_encode(S) else len(S.bpatch), "copy_exact": exact,
+        "lead_voided": 0 if same_encode(S) else len(S.drop_lead),
         "cues": dict(cue_rep, patched_bytes=len(cpatch)),
         "params": {"sps_pps_identical": S.ps_identical, "sps_id": S.sps_id, "keyframe_orig_sets_bytes": len(S.keep_ps),
                    "ps_ids": S.pid, "sps_shared": getattr(S, "sps_shared", None)},

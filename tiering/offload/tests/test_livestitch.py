@@ -18,6 +18,7 @@ from types import SimpleNamespace
 import blake3
 import pytest
 
+from tiering.offload import copied
 from tiering.offload import livestitch as ls
 from tiering.offload import ops
 from tiering.offload import state as st
@@ -4608,3 +4609,197 @@ def test_a_live_rebuild_reads_the_release_as_a_viewer(tmp_path, monkeypatch):
     finally:
         s.close()
     assert asked and all(w is True for _, w in asked)
+
+
+# ---- a stretch filled with the other release's own pictures (copied.py)
+
+def _pictures_run(stub, monkeypatch, plan, alone=lambda: True, build=_build, encoder=("libx264", "veryfast"), on="1"):
+    """(rescue, what each plan was asked: (A, B in KiB, may the release's pictures be taken, may the ends move)) of a run"""
+    monkeypatch.setenv("TIERING_COPY_PICTURES", on)
+    asked = []
+
+    def planned(a, rep, work):
+        asked.append((a.at // KIB, a.to // KIB, a.pictures, a.may_move is not None))
+        S = plan(a, rep, work)
+        S.enc, S.copy_video = (copied.ENC, True) if a.pictures and getattr(S, "enc", 1) else ("h264_qsv", False)
+        return S
+    r = ls.Rescue(stub.row, stub.path, stub.fpath, KIB, 14, _picker([]), encoder=encoder, plan=planned, build=build, alone=alone)
+    with open(stub.fpath, "w") as f:
+        f.writelines("%d\n" % _off(k) for k in range(14) if k != 4)
+    _run(r)
+    assert r.error() is None and _net(stub.fpath)[1] == set()
+    return r, asked
+
+
+def _further_out(a, rep, work):
+    if a.may_move:
+        assert a.may_move == (KIB, 15 * KIB)
+        raise copied.MoveEnds(3 * KIB, 9 * KIB)
+    return _plan(a, rep, work)
+
+
+def test_the_ends_move_out_to_where_both_files_have_a_jump_point_while_nobody_reads(stub, monkeypatch):
+    r, asked = _pictures_run(stub, monkeypatch, _further_out)
+    assert asked == [(5, 7, True, True), (3, 9, True, False)]
+    assert ls.applied(stub.path, ID) == [(3 * KIB, 9 * KIB)] and r.report[0]["encoder"] == "copied pictures"
+
+
+@pytest.mark.parametrize("answers", [[False], [True, False]])  # a reader from the start, one who came during the plan
+def test_the_ends_stay_while_somebody_has_the_file_open(stub, monkeypatch, answers):
+    left = list(answers)
+    r, asked = _pictures_run(stub, monkeypatch, _further_out, alone=lambda: left.pop(0) if left else False)
+    assert asked == [(5, 7, True, x) for x in answers if x] + [(5, 7, True, False)]
+    assert ls.applied(stub.path, ID) == [(5 * KIB, 7 * KIB)]
+
+
+def test_ends_moved_for_pictures_go_back_for_one_who_comes_then(stub, monkeypatch):
+    left = [True, True]  # at the first plan and at the move; then somebody opens the file
+    _r, asked = _pictures_run(stub, monkeypatch, _further_out, alone=lambda: left.pop(0) if left else False)
+    assert asked == [(5, 7, True, True), (5, 7, False, False)]  # no plan of the longer stretch
+    assert ls.applied(stub.path, ID) == [(5 * KIB, 7 * KIB)]
+
+
+def test_ends_moved_for_pictures_that_do_not_fit_go_back(stub, monkeypatch):
+    def plan(a, rep, work):
+        S = _further_out(a, rep, work)
+        S.enc = None  # an encode after all
+        return S
+    _r, asked = _pictures_run(stub, monkeypatch, plan)
+    assert [x[:2] for x in asked] == [(5, 7), (3, 9), (5, 7)] and asked[2][3] is False
+    assert ls.applied(stub.path, ID) == [(5 * KIB, 7 * KIB)]
+    got = open(stub.path, "rb").read()
+    assert got[3 * KIB:5 * KIB] == stub.data[3 * KIB:5 * KIB] and got[7 * KIB:9 * KIB] == stub.data[7 * KIB:9 * KIB]
+
+
+def test_pictures_that_do_not_fit_beside_the_sound_give_way_to_an_encode(stub, monkeypatch):
+    def plan(a, rep, work):
+        if a.pictures:
+            raise copied.NotCopied("its pictures and the sound do not fit")
+        return _plan(a, rep, work)
+    r, asked = _pictures_run(stub, monkeypatch, plan)
+    assert [x[2] for x in asked] == [True, False] and r.report[0]["encoder"] == "h264_qsv" and not r.failures
+
+
+def test_refused_pictures_are_not_read_again_by_a_retry(stub, monkeypatch):
+    def plan(a, rep, work):
+        if a.pictures:
+            a.refused = "they take more room"
+            raise OSError("a read that may pass")
+        return _plan(a, rep, work)
+    monkeypatch.setattr(ls, "RETRY_PAUSES", (0.0,))
+    _r, asked = _pictures_run(stub, monkeypatch, plan)
+    assert [x[2] for x in asked] == [True, False]
+
+
+def test_pieces_of_copied_pictures_are_all_made_by_one_try(stub, monkeypatch):
+    calls = []
+    r, asked = _pictures_run(stub, monkeypatch, _plan, build=_fails_second_piece(calls))
+    assert calls == [0, 1, 0, 1]
+    # the next release's own pictures never stand behind those of the first, which a viewer may have read
+    assert [x[2] for x in asked] == [True, False] and r.report[0]["encoder"] == "h264_qsv"
+
+
+def test_the_plan_is_told_who_waits_in_the_stretch(stub, monkeypatch):
+    _half_chunk_cues(monkeypatch)  # the stretch is [4.5, 6.5): a reader waits at the start of a chunk, and the first one starts before it
+    told, at = [], [None]
+
+    def plan(a, rep, work):
+        for at[0] in (None, 3 * KIB, 4 * KIB, 5 * KIB, 6 * KIB, 7 * KIB):
+            told.append(a.waits())
+        return _plan(a, rep, work)
+    prev = ls.Rescue
+    monkeypatch.setattr(ls, "Rescue", lambda *a, **k: prev(*a, want=lambda: at[0], **k))
+    _pictures_run(stub, monkeypatch, plan)
+    assert told == [False, False, True, True, True, False]
+
+
+@pytest.mark.parametrize("how, may", [
+    ({}, False),  # a record from before these were kept: the pieces may be encoded ones
+    ({"built_copy": False, "built_by": "/r/kept.mkv"}, False),
+    ({"built_copy": copied.ENC, "built_by": "/r/gone.mkv"}, False),
+    ({"built_copy": copied.ENC, "built_by": "/r/kept.mkv"}, True),
+    ({"built_copy": copied.ENC, "built_by": "/r/kept.mkv", "encode": "/r/kept.mkv"}, False),  # they did not fit
+])
+def test_after_a_restart_pictures_stand_only_behind_their_own(stub, how, may):
+    rec = {**_record(stub, 5 * KIB, 7 * KIB, "building"), **how}
+    _write_record(stub, "/r/kept.mkv", [rec])
+    assert {k: v for k, v in ls._job_record(ls._job_from(rec)).items() if k in how} == how
+    asked, kept = [], []
+
+    def plan(a, rep, work):
+        asked.append(a.pictures)
+        S = _plan(a, rep, work)
+        S.enc, S.copy_video = (copied.ENC, True) if a.pictures else ("h264_qsv", False)
+        return S
+
+    def build(S, c):  # no piece is written before the record tells how it is made
+        kept.append([j.get("built_copy") for j in json.load(open(os.path.join(ls.work_dir(stub.path, ID), ls.STATE)))["jobs"]])
+        return _build(S, c)
+    r = ls.Rescue(stub.row, stub.path, stub.fpath, KIB, 14, lambda remote=None, skip=(): (BytesReader(os.urandom(SIZE)), remote),
+                  encoder=("libx264", "veryfast"), plan=plan, build=build, pictures=lambda: True)
+    _run(r)
+    assert r.error() is None and asked == [may] and kept[-1] == [copied.ENC if may else False]
+
+
+def _no_chip(monkeypatch):
+    prev = sx.open_layout
+
+    def lay(path):
+        m = prev(path)
+        m.tracks, m.vtrack, m.f = {1: {"codec": "V_MPEG4/ISO/AVC"}}, 1, SimpleNamespace(close=lambda: None)
+        return m
+
+    def none(codec):
+        raise ls._NoChip("no video rebuild is possible")
+    monkeypatch.setattr(sx, "open_layout", lay)
+    monkeypatch.setattr(ls, "pick_encoder", none)
+
+
+def test_copied_pictures_need_no_chip(stub, monkeypatch):
+    _no_chip(monkeypatch)
+    r, asked = _pictures_run(stub, monkeypatch, _plan, encoder=None)
+    assert len(asked) == 1 and r.report[0]["encoder"] == "copied pictures"
+
+
+def test_refused_pictures_without_a_chip_leave_the_hosts_fault_standing(stub, monkeypatch):
+    _no_chip(monkeypatch)
+    monkeypatch.setenv("TIERING_COPY_PICTURES", "1")
+    asked = []
+
+    def refused(a, rep, work):
+        asked.append(a.waits)  # None: no viewer's encode is held up, so the whole stretch may be read
+        a.refused = "they take more room"
+        raise sx.OrigRefuse("no GPU encoder is open")
+    r = ls.Rescue(stub.row, stub.path, stub.fpath, KIB, 14, _picker([]), plan=refused, build=_build)
+    _run(r)
+    assert isinstance(r.error(), ls._NoChip) and asked == [None]
+
+
+def test_copied_pictures_are_off_unless_asked_for(stub, monkeypatch):
+    _r, asked = _pictures_run(stub, monkeypatch, _further_out, on="0")
+    assert asked == [(5, 7, False, False)]
+
+
+def test_a_films_rebuild_asks_the_setting_or_its_own_test_entry_and_who_has_it_open(stub, monkeypatch, tmp_path):
+    from tiering.offload import runner as R
+    monkeypatch.delenv("TIERING_COPY_PICTURES", raising=False)
+    monkeypatch.setattr(R, "TEST_COPY_FILE", str(tmp_path / "copy.json"))
+    holders, asked = [[]], []
+    monkeypatch.setattr(ops, "scan_open_holders", lambda p, ignore_comm: asked.append((p, ignore_comm)) or holders[0])
+    r = R.LiveStitch(SimpleNamespace(db="unused", alerts="", alert_channel=None)).make(stub.row, stub.path, stub.fpath, KIB, 14, None)
+    try:
+        assert not r._pictures() and r._quiet()
+        assert asked == [(stub.path, ("ffmpeg", "ffprobe"))]  # a player's reads hold it through tierfs: counted
+        holders[0] = [4711]
+        assert not r._quiet()
+        (tmp_path / "copy.json").write_text(json.dumps({ID: True}))
+        assert r._pictures()
+        (tmp_path / "copy.json").write_text("{}")
+        monkeypatch.setenv("TIERING_COPY_PICTURES", "1")
+        assert r._pictures()
+        monkeypatch.setattr(R, "_test_holdcopy", lambda id: id == ID)
+        assert not r._pictures()  # a class test's row: the encode is what it proves
+        (tmp_path / "copy.json").write_text(json.dumps({ID: True}))
+        assert r._pictures()
+    finally:
+        r.close()

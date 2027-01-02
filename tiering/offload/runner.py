@@ -40,7 +40,7 @@ from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Callable
 
-from . import alerting, backups, bgreads, classgate, escalate, fmtwatch, hotset, needs, newznab, ops, paths, plex_watch, plexdone, stitch, subkeep, torrent, windows
+from . import alerting, backups, bgreads, classgate, copied, escalate, fmtwatch, hotset, needs, newznab, ops, paths, plex_watch, plexdone, stitch, subkeep, torrent, windows
 from . import nntp_stat, pacing, pagestart
 from .redownload import ASKED_TTL, held, still_asked, waiting
 from .state import twins
@@ -868,6 +868,9 @@ class _Unreadable:
 
 TEST_DONOR_FILE = "/state/test-donor.json"
 
+# Test only: a row whose lost stretch may take the other release's own pictures while TIERING_COPY_PICTURES is off. {"<row id>": true}
+TEST_COPY_FILE = "/state/test-copypics.json"
+
 
 def _test_donor(id, path=None):
     """The local file TEST_DONOR_FILE (or TIERING_TEST_DONOR_FILE) names for row `id`:
@@ -1168,6 +1171,10 @@ class LiveStitch:
         box = []  # the rescue, for its error alert (it may fail before the name below is bound)
         r = livestitch.Rescue(row, stub, fpath, chunk_size, n_chunks, self.pick, want,
                               on_take=self.started,
+                              # the ffmpegs that hold it are the rebuild's own: a player's reads come through tierfs
+                              # a class test proves the encode: its rows take no copied pictures, unless the test is about them
+                              pictures=lambda: copied.on() and not _test_row(row["id"]) or _test_hold(row["id"], TEST_COPY_FILE),
+                              alone=lambda: not ops.scan_open_holders(stub, ignore_comm=("ffmpeg", "ffprobe")),
                               on_hold=lambda why: self._alert("live_rebuild_held", reason=livestitch._why(why, 500)),
                               on_error=lambda e: self._alert(
                                   "live_rebuild_failed", reason=livestitch._why(f"{type(e).__name__}: {e}", 500),
