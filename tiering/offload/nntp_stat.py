@@ -493,6 +493,21 @@ class NntpPool:
             return res
         raise last or NntpUnavailable("network")
 
+    def has_body(self, mid: str) -> bool:
+        """The article's BODY is there (it is read and thrown away): STAT alone can claim an article the body of which is
+        on no server. No answer raises NntpUnavailable."""
+        conn = take(self.cfg, deadline=time.monotonic() + STAT_WAIT_S, lane=getattr(_LIM, "lane", "now"))
+        try:
+            got = conn.body(mid) is not None
+        except NntpUnavailable as e:
+            give(self.cfg, conn, ok=False, network=e.kind == "network")
+            raise
+        except BaseException:
+            give(self.cfg, conn, ok=False)
+            raise
+        give(self.cfg, conn, ok=True)
+        return got
+
     def close(self):
         """Nothing of its own to close: idle links belong to the shared budget, which ages them out."""
 
@@ -600,6 +615,10 @@ def check_nzb(nzb_path: str, provider_cfg: ProviderCfg, pool: NntpPool | None = 
             pool.close()
 
 
+BODY_CAP = 25  # articles one check fetches by BODY (about 20 MB): more, and the file is judged later
+BODY_KEEP_S = 3 * 86400.0  # a BODY read stays known this long
+
+
 class Checker:
     """Callable ``checker(nzb_path) -> dict`` that keeps its connections open. Several providers
     count as one: an article is missing only when every one of them says so."""
@@ -608,6 +627,7 @@ class Checker:
         self.cfg, self.cfgs = cfg, (cfg, *more)
         self.pools = [NntpPool(c) for c in self.cfgs]
         self.down: dict = {}  # pool -> (asked again from then on, its error): no new login for every file
+        self.body_yes: dict = {}  # message-id -> when a BODY of it was last read (confirm)
 
     def __call__(self, nzb_path: str) -> dict:
         return self.check_ids(iter_nzb_ids(nzb_path))
@@ -625,9 +645,31 @@ class Checker:
         ids = list(self._film_ids(nzb_path))
         return bool(ids) and all(not check_ids(iter(ids), pool)["missing"] for pool in self.pools)
 
+    def confirm(self, pool, ids) -> list[str]:
+        """Of the articles only `pool` claims (the providers before it said no), those whose BODY it does not give: a STAT
+        answer of "have it" is no proof. Remembered as there for BODY_KEEP_S; no answer counts as not there. More than
+        BODY_CAP not yet remembered: NntpUnavailable "busy" (the file is judged later, never waved through)."""
+        now, gone = time.monotonic(), []
+        todo = [m for m in ids if now - self.body_yes.get(m, -BODY_KEEP_S) >= BODY_KEEP_S]
+        if len(todo) > BODY_CAP:
+            raise NntpUnavailable("busy", f"{len(todo)} articles only one provider claims")
+        for m in todo:
+            try:
+                ok = pool.has_body(m)
+            except NntpUnavailable:
+                ok = False
+            if ok:
+                if len(self.body_yes) > 50_000:
+                    self.body_yes.clear()
+                self.body_yes[m] = now
+            else:
+                gone.append(m)
+        return gone
+
     def check_ids(self, ids) -> dict:
-        """STAT these message-ids; each provider is asked only for what the ones before it lack."""
-        left, total, failed, new = list(ids), None, [], {}
+        """STAT these message-ids; each provider is asked only for what the ones before it lack. What only a provider after
+        the first claims is fetched by BODY from it (`confirm`): a STAT can say "have it" of an article no server serves."""
+        left, total, failed, new, claims = list(ids), None, [], {}, []
         now = time.monotonic()
         away = {p: e for p, (until, e) in list(self.down.items()) if now < until}
         for n, pool in sorted(enumerate(self.pools, 1), key=lambda x: x[1] in away):
@@ -643,6 +685,8 @@ class Checker:
                     log.warning("provider %d of %d could not be asked: %s", n, len(self.pools), e.kind)
                 continue
             self.down.pop(pool, None)
+            if total is not None and r["missing_ids"] != left:
+                claims.append((pool, [m for m in left if m not in set(r["missing_ids"])]))
             total = r["total"] if total is None else total
             left = r["missing_ids"]
             if not left:
@@ -657,6 +701,8 @@ class Checker:
             e = NntpUnavailable("busy", f"another provider: {failed[0].kind}")
             e.cause = next((x.kind for x in failed if x.kind != "busy"), "")
             raise e
+        for pool, found in claims:
+            left = left + self.confirm(pool, found)
         return {"total": total, "missing": len(left), "missing_ids": left[:100]}
 
     def silent(self) -> dict:

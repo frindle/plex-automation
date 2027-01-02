@@ -151,6 +151,7 @@ PAGE_SWAP_RETRY_MAX = 480.0  # ... each further wait twice as long, up to this (
 SWAP_LOOK_AGAIN_S = 60.0  # a loss decided longer ago than this is looked at once more right before its swap
 PAGE_SWAP_WAIT = 6 * 3600.0  # ... and goes to the re-download flow after this long
 WARM_WAIT_S = 120.0  # a rebuild waits this long for the alternative that is being prepared
+TWIN_FIX_NIGHT = 20  # twins imported again a night, from the archived NZB: 10 to 30 s each
 STAND_NEW_NIGHT = 100  # new standing imports a night: each an import and the STAT of its NZB (about 40 s), an hour in all
 PAGE_FIX_MAX = 2  # restores of lost files started by a play-screen open at once; a play is never held by it
 PAGE_WAIT_KEY = "page_wait:"  # kv prefix: one parked page-open swap per row
@@ -1247,7 +1248,7 @@ def load_deps(cfg: Config, short_lived: bool = False) -> Deps:
         if not short_lived else None
 
     def articles(row):
-        return _Articles(reader, {row.get("remote_path"): row.get("nzb_path"), **dict(twins(row))},
+        return _Articles(reader, {row.get("remote_path"): row.get("nzb_path"), **{r: n for r, n in twins(row) if r}},
                          int(row.get("size") or 0), ops._read_restore_nzb)
 
     def page_start(row, play_ms, stop):
@@ -2880,6 +2881,7 @@ class Runner:
             rows = [r for r in self.state.list_files(db, "offloaded") if not self._someone_watching(r, now)]
             end = now + until_movers(now)
             self._stand_night(db, rows, end, looks=True)
+            self._twin_night(db, rows, end)
             with nntp_stat.later():
                 backups.prove_some(db, rows, lambda row, path: self.deps.prove_backup(db, row, path),
                                    stop=lambda: self.stop.is_set() or self.clock() >= end, s=self.state, now=now,
@@ -2899,6 +2901,27 @@ class Runner:
                 self.state.kv_set(db, "no_full_backup", told + [r["id"] for r in new])
         except Exception as e:  # noqa: BLE001  # a proof never fails the night
             log.warning("backup proofs failed: %s", type(e).__name__)
+
+    def _twin_night(self, db, rows, end):
+        """Rows whose twin path is their own get the twin imported again from the archived NZB (substitute.twin_reimport): at
+        most TWIN_FIX_NIGHT a night (an import is 10 to 30 s), movies first, and none of a row somebody watches."""
+        from . import substitute as sub, wiring
+        if self.deps.page_start is None or not self.cfg.apply:
+            return
+        todo = sorted((r for r in rows if sub.twin_on_own_path(r)), key=lambda r: r.get("kind") != "movie")[:TWIN_FIX_NIGHT]
+        if not todo:
+            return
+        d = wiring.substitute_deps(self.cfg, live=True)
+        for r in todo:
+            if self.stop.is_set() or self.clock() >= end:
+                return
+            if self._someone_watching(r, self.clock()):
+                continue
+            try:
+                if done := sub.twin_reimport(db, r, d):
+                    log.info("twin of %s: %s", r["id"], done)
+            except Exception as e:  # noqa: BLE001  # the next night tries again
+                log.warning("twin of %s not imported again: %s", r["id"], type(e).__name__)
 
     def _stand_night(self, db, rows, end, looks=False):
         """Each movie's standing import (substitute.stand_check) beside the night's proofs: the look at a standing one, and an

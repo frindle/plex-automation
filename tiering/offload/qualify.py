@@ -479,7 +479,31 @@ def stat_detail(path: str, providers, dead: dict | None = None) -> dict:
                           "missing": int(r["missing"])}
         else:
             out[label] = {"status": "ok", "missing_ids": [], "missing": 0}
+    _confirm_sole(providers, out)
     return out
+
+
+def _confirm_sole(providers, out) -> None:
+    """An article that only one provider says it has is read by BODY from it (`Checker.confirm`: a STAT "have it" proves
+    nothing); one that does not come is added to that provider's lacking list, so no caller counts it as found. More than a
+    few such articles: that provider is "unchecked", the file is judged later."""
+    asked = [(lb, fn) for lb, fn in providers if out.get(lb, {}).get("status") in ("ok", "missing") and hasattr(fn, "confirm")
+             and out[lb].get("missing_ids") is not None and out[lb].get("missing", 0) <= len(out[lb]["missing_ids"])]
+    if len(asked) != len(providers) or len(asked) < 2:
+        return
+    lacks = {lb: set(out[lb]["missing_ids"]) for lb, _ in asked}
+    for lb, fn in asked:
+        sole = [m for m in set().union(*lacks.values()) if m not in lacks[lb] and all(m in lacks[o] for o, _ in asked if o != lb)]
+        if not sole:
+            continue
+        try:
+            gone = fn.confirm(fn.pools[0], sole)
+        except NntpUnavailable:
+            out[lb] = {"status": "unchecked", "missing_ids": None}
+            continue
+        if gone:
+            out[lb] = {"status": "missing", "missing_ids": list(out[lb]["missing_ids"]) + gone,
+                       "missing": int(out[lb].get("missing", 0)) + len(gone)}
 
 
 def stat_ids(ids, providers) -> dict:
@@ -1003,7 +1027,7 @@ def find_twins(found, name: str, own_ids: frozenset, lib_path: str, *, indexers,
             if not v:
                 continue
             pacing.give_way()
-            path = importer.import_nzb(raw, name, want_size=size)
+            path = importer.import_nzb(raw, f"{name}.twin{len(got) + 1}", want_size=size)  # a path of its own: the same name would be the first upload's
             if reader.size(path) != size or not (same(path) if same else _same_samples(reader, path, lib_path, size)):
                 _drop_import(importer, path, uses_path)
                 continue  # the same name, other bytes (a repack, say)
@@ -1876,7 +1900,7 @@ def _qualify_row(row: dict, *, reader, importer, indexers, stat_primary, stat_se
             if res.ok:
                 _drop_import(importer, guess, uses_path)
         if not res.ok:  # fields["remote_path"] is only set once our own import succeeded
-            for path in (res.fields.get("remote_path"), *(r for r, _ in twins(res.fields))):
+            for path in (res.fields.get("remote_path"), *(r for r, _ in twins(res.fields) if r)):
                 _drop_import(importer, path, uses_path)
         if not row.get("ahead"):  # the look-ahead logs a count per batch, not a line per file
             _log_timings(row, res, laps, subs)

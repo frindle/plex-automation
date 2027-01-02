@@ -3765,7 +3765,7 @@ def _fill_middle(reader, row, stub, lib, chunk_size, digests, fpath, want, retry
         for k in done - filled if learn else ():
             os.pwrite(cfd, digests[k], 32 * k)
         t_prog, n_prog = _mono(), len(done)  # after the listing: seam chunks are not throughput
-        src = _Sources([row["remote_path"], *(r for r, _ in st.twins(row))], row["id"][:8])
+        src = _Sources([row["remote_path"], *(r for r, _ in st.twins(row) if r)], row["id"][:8])
         hedge_s = _env_s("TIERING_PROMOTE_HEDGE_S", DEFAULT_HEDGE_S) if len(src) > 1 else 0.0
         wide = _stream_fetches()
         need_w = max(wide, _need_fetches()) if rescue is not None else wide  # a pool cannot grow later

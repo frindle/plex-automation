@@ -754,6 +754,8 @@ def twin_look(db, row, d: Deps) -> None:
     alternative is prepared); no answer changes nothing."""
     gone = list(st.kv_get(db, TWIN_GONE + str(row["id"])) or [])
     for r, n in st.twins(row):
+        if not r:
+            continue
         try:
             d.reader.size(r)
             gone = [g for g in gone if g != r]
@@ -762,6 +764,44 @@ def twin_look(db, row, d: Deps) -> None:
         except Exception:  # noqa: BLE001
             pass
     st.kv_set(db, TWIN_GONE + str(row["id"]), gone)
+
+
+def twin_on_own_path(row) -> bool:
+    """A twin whose remote path is the row's own: one AltMount path serves one upload, so it reads the same articles."""
+    return any(r and r == row.get("remote_path") for r, _ in st.twins_raw(row))
+
+
+def twin_reimport(db, row, d: Deps) -> str:
+    """Import the twin of a row whose twin path is its own again, from the archived NZB (no download), under a name of its
+    own, and only when the new file is the right one (its size, its first and last bytes against what is on disk) move the
+    row's twin path to it. "": nothing to do; else what happened. A failed import goes again (only the one made here)."""
+    raw_twins = st.twins_raw(row)
+    k = next((i for i, (r, n) in enumerate(raw_twins) if r and r == row.get("remote_path") and n), None)
+    if k is None or row.get("state") != "offloaded":
+        return ""
+    name = f"{qualify.release_name_of(row)}.twin{k + 1}"
+    path = None
+
+    def uses(p):
+        return bool(db.execute("SELECT 1 FROM files WHERE ? IN (remote_path, twin_remote_path, twin2_remote_path) LIMIT 1", (p,)).fetchone())
+    try:
+        path = d.importer.import_nzb(d.read_nzb(raw_twins[k][1]), name, want_size=int(row["size"]))
+        n, size = min(1 << 20, int(row.get("head_len") or 0)), int(row["size"])
+        t = min(1 << 20, int(row.get("tail_len") or 0))
+        if path == row.get("remote_path") or int(d.reader.size(path)) != size or n <= 0 or not row.get("stub_path"):
+            raise ValueError("not a file of its own or of another size")
+        with open(row["stub_path"], "rb") as f:
+            same = d.reader.read_range(path, 0, n) == os.pread(f.fileno(), n, 0) and (
+                not t or d.reader.read_range(path, size - t, t) == os.pread(f.fileno(), t, size - t))
+        if not same:
+            raise ValueError("other bytes than the file's")
+    except Exception as e:  # noqa: BLE001  # tried again another night
+        if path and path != row.get("remote_path"):
+            qualify._drop_import(d.importer, path, uses)
+        return f"twin not imported again ({type(e).__name__})"
+    raw_twins[k] = (path, raw_twins[k][1])
+    done = st.update_if(db, row["id"], "offloaded", **st.twin_fields(raw_twins))
+    return "twin imported again" if done else "twin import left: the row changed"
 
 
 def start_missing(db, row, d: Deps, rec) -> int:

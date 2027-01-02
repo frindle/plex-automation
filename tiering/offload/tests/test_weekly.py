@@ -283,6 +283,7 @@ def test_a_dead_second_provider_is_reported_and_holds_nothing_up(tmp_path, monke
     pool = ns.Checker(e.prim.cfg(), e.sec.cfg())
     e.checkers = lambda: (pool, None)
     e.prim.ids.discard(ids_for("Alpha")[0])
+    e.sec.bodies = {m: [b"x"] for m in e.sec.ids}  # what only the second claims it also serves (a STAT alone is no proof)
     e.sec.quota = True
     a, b = sorted(e.state.rows)
     try:

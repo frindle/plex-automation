@@ -213,6 +213,7 @@ def two():
 
     def make(first, second):
         a, b = FakeNntp(first), FakeNntp(second)
+        a.bodies, b.bodies = ({m: [b"x"] for m in x} for x in (first, second))  # what a server claims it also serves
         c = ns.Checker(a.cfg(), b.cfg())
         made.extend((c, a, b))
         return c, a, b
@@ -234,7 +235,8 @@ def test_an_article_is_missing_only_when_both_lack_it(nzb, two):
     assert c(nzb) == {"total": 53, "missing": 2, "missing_ids": IDS[40:42]}
 
 
-def test_the_second_provider_is_asked_for_more_than_100(tmp_path, two):
+def test_the_second_provider_is_asked_for_more_than_100(tmp_path, two, monkeypatch):
+    monkeypatch.setattr(ns, "BODY_CAP", 1000)  # the 150 it claims are read by body here
     ids = [f"m{i}@t" for i in range(300)]
     p = tmp_path / "m.nzb"
     p.write_bytes(make_nzb(ids))
@@ -353,3 +355,38 @@ def test_silent_names_the_providers_that_do_not_answer(two):
     c, a, b = two(IDS, [])
     a.close()
     assert c.silent() == {1: "network"}
+
+
+def test_an_article_only_the_second_provider_claims_is_fetched_by_body(nzb, two):
+    """STAT says "have it", the body is on no server (measured: 1 of 12,365): the article is missing."""
+    c, a, b = two(IDS[:40] + IDS[41:], IDS)
+    b.bodies.pop(IDS[40])
+    assert c(nzb) == {"total": 53, "missing": 1, "missing_ids": [IDS[40]]}
+    b.bodies[IDS[40]] = [b"x"]  # it comes back: remembered the other way round, only a yes is kept
+    assert c(nzb)["missing"] == 0 and b.bodies_served == 1  # the one fetched again, none of the others
+
+
+def test_a_body_that_was_read_is_not_fetched_again_for_a_while(nzb, two):
+    c, a, b = two(IDS[:40], IDS[30:])
+    assert c(nzb)["missing"] == 0 and b.bodies_served == 13
+    assert c(nzb)["missing"] == 0 and b.bodies_served == 13
+
+
+def test_many_articles_only_one_provider_claims_are_judged_later_never_waved_through(nzb, two):
+    c, a, b = two(IDS[:10], IDS)
+    with pytest.raises(ns.NntpUnavailable) as e:
+        c(nzb)
+    assert e.value.kind == "busy" and b.bodies_served == 0
+
+
+def test_stat_detail_counts_an_article_no_body_backs_as_lacking(nzb):
+    from tiering.offload import qualify
+    a, b = FakeNntp(IDS[:40] + IDS[41:]), FakeNntp(IDS)
+    a.bodies, b.bodies = {m: [b"x"] for m in a.ids}, {m: [b"x"] for m in IDS if m != IDS[40]}
+    cs = [("a", ns.Checker(a.cfg())), ("b", ns.Checker(b.cfg()))]
+    try:
+        r = qualify.stat_detail(nzb, cs)
+    finally:
+        for _, c in cs:
+            c.close()
+    assert r["b"]["status"] == "missing" and r["b"]["missing_ids"] == [IDS[40]] and r["a"]["missing_ids"] == [IDS[40]]

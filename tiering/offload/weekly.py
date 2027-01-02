@@ -77,7 +77,7 @@ from .nntp_stat import NntpUnavailable
 from . import backups, lostlog, ops
 from .qualify import (_SOFT, HASH_FAULT_PAUSES, Fit, _enough_for, _search, content_key, find_twin, identity, present,
                       release_name_of, score_with_packs, spot_ok, stat_nzb_bytes, stat_status, whole_copy)
-from .state import twin_fields, twins as twins_of
+from .state import twin_fields, twins_raw as twins_of  # the stored columns: a write back must not lose a path
 from .substitute import BAD_KEY
 
 log = logging.getLogger(__name__)

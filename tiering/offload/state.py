@@ -133,9 +133,22 @@ _ADDED = ("title", "year", "imdb_id", "tvdb_id", "season", "episode",
 TWIN_COLUMNS = ("twin_nzb_path", "twin_remote_path", "twin2_nzb_path", "twin2_remote_path")
 
 
-def twins(row) -> list[tuple]:
-    """The row's byte-identical second uploads, [(remote path, NZB)]. The second is only set beside the first."""
+def twins_raw(row) -> list[tuple]:
+    """The twin columns as stored, [(remote path, NZB)]: the maintenance of them reads this."""
     return [(row.get(r), row.get(n)) for n, r in zip(TWIN_COLUMNS[::2], TWIN_COLUMNS[1::2]) if row.get(n) or row.get(r)]
+
+
+def twins(row) -> list[tuple]:
+    """The row's byte-identical second uploads, [(remote path, NZB)]. The second is only set beside the first. A twin on the
+    row's own path (two uploads of one release name went into one AltMount path, which serves the first: the twin reads the
+    same articles again) has no readable path: (None, its NZB), so no one counts or reads it as a second copy."""
+    own = row.get("remote_path")
+    return [(None if r and r == own else r, n) for r, n in twins_raw(row)]
+
+
+def twin_pairs(row) -> list[tuple]:
+    """The twins that count as a second copy: those not on the row's own path (`twins`)."""
+    return [(r, n) for r, n in twins_raw(row) if not (r and r == row.get("remote_path"))]
 
 
 def twin_fields(twins) -> dict:

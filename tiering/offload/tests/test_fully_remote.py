@@ -304,6 +304,7 @@ def test_the_films_own_upload_is_read_from_all_providers_as_one_pool(three, srv,
     lacks = {"each": ({"o1"}, {"o4"}), "no p": ({"o1", "o2"}, {"o1", "o2"}), "one provider l": ({"c1"}, set()), "one does": ({"o1"}, set())}
     a, b = next((v for k, v in lacks.items() if case.startswith(k)), (set(), set()))
     srv.ids, other.ids = everything - a, everything - b
+    srv.bodies, other.bodies = ({m: [b"x"] for m in x.ids} for x in (srv, other))  # what a server claims it serves
     c = nntp_stat.Checker(srv.cfg(), other.cfg())
     monkeypatch.setattr(wiring, "clients", lambda env=None: types.SimpleNamespace(stat_primary=c, stat_secondary=None))
     monkeypatch.setattr(altmount, "WebDavReader", lambda *a, **k: None)
