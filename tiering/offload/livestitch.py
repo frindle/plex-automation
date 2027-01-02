@@ -81,7 +81,7 @@ from urllib.parse import quote
 
 import blake3
 
-from . import pacing
+from . import copied, pacing
 from . import stitch as sx
 from . import subkeep
 
@@ -652,7 +652,7 @@ class Rescue:
     are made one, so none waits for a chunk only a later one writes."""
 
     def __init__(self, row, stub, fpath, chunk_size, n_chunks, pick, want=None, encoder=None,
-                 plan=None, build=None, on_error=None, on_take=None, on_hold=None):
+                 plan=None, build=None, on_error=None, on_take=None, on_hold=None, alone=None, pictures=copied.on):
         self.id, self.stub, self.fpath = row["id"], stub, fpath
         self.cs, self.n = chunk_size, n_chunks
         self.start, self.end = row["head_len"], row["size"] - row["tail_len"]
@@ -663,6 +663,8 @@ class Rescue:
         self._pick, self._want, self._enc = pick, want, encoder
         self._on_error = on_error  # told why when the rebuild gives up (an alert), never raises into it
         self._on_take = on_take  # told once, in a thread of its own, when the first stretch is taken (an alert)
+        self._alone = alone  # () -> nobody has the file open: a stretch may then take in whole bytes beside it (_move_out)
+        self._pictures = pictures  # () -> may the release's own pictures be taken, without an encode (copied.py)
         self._on_hold = on_hold  # told at a stretch's first hold, once until it moves again (an alert)
         self._bad_enc: set = set()  # GPU encoders that failed this file: another of the family is tried
         self._told = False
@@ -1143,30 +1145,68 @@ class Rescue:
         most WIDEN_S on (its extra frames are rebuilt too), the stretch waits for the chunks around it
         again, and a stretch it now touches joins it. False: none is left, the refusal stands."""
         nxt = self._next_end(job)
+        return self._move(job, job["A"], nxt and nxt[0], "the picture at its end cannot be joined")
+
+    def _move_out(self, job, A, B):
+        """The release's own pictures would fill a stretch with these ends, further out (copied.MoveEnds): it takes them when
+        nobody has the file open. Its chunks are held first: one who came meanwhile may have read whole bytes beside
+        the stretch, and reads on in them."""
+        with self._writing():
+            new = self._job_at(A, B)["chunks"] - self._held
+            self._hold(new)
+        if self._quiet() and self._move(job, A, B, "both files have a jump point there", was=(job["A"], job["B"])):
+            return
+        self._let_go(new)
+        job["stay"] = True
+        self._again_state(job)
+
+    def _move_back(self, job) -> bool:
+        """Its moved ends were for the release's own pictures, and those do not fit after all: what is whole beside the
+        stretch stays as it is, and the stretch is planned with the ends it had."""
+        if not self._move(job, *job["was"], "its pictures do not fit", stay=True):
+            return False
+        self._let_go(job["chunks"])
+        return True
+
+    def _let_go(self, ks):
+        """open the chunks that no stretch still holds"""
+        with self._writing():
+            with self._cv:
+                kept = {k for j in self._jobs if j["state"] != "applied" for k in j["chunks"] | j["late"]}
+            self._open(set(ks) - kept)
+
+    def _quiet(self) -> bool:
+        """nobody watches the file or has it open; not sure counts as open"""
+        try:
+            return self._alone is not None and not (self._want and self._want() is not None) and bool(self._alone())
+        except OSError:
+            return False
+
+    def _move(self, job, A, B, why, **kw) -> bool:
+        """the stretch gets the ends A and B (B None: there is none), and what kw says; with kw it takes in no other stretch"""
         with self._cv:
             if job["state"] != "planning" or job.get("built") or self._stop.is_set():
                 return False
             # B may move into the local tail: its bytes are on disk, and the patch at B already lands there
             # when B is the tail seam (a whole-loss stretch of an open-GOP file ends at a non-IDR there)
-            if nxt is None:
+            if B is None:
                 return False
-            A, B, dead, group = job["A"], nxt[0], set(job["dead"]), []
+            dead, group = set(job["dead"]), []
             while True:
                 new = self._job_at(A, B)
                 more = [j for j in self._jobs if j is not job and not _among(j, group) and self._tied(new, j)]
                 if not more:
                     break
-                if any(j["state"] != "wait" for j in more):
+                if kw or any(j["state"] != "wait" for j in more):
                     return False
                 group += more
                 A, B = min([A] + [j["A"] for j in more]), max([B] + [j["B"] for j in more])
                 for j in more:
                     dead |= j["dead"]
-            new["dead"], new["tb0"] = dead, job.get("tb0", job["t"][1])
+            new.update(kw, dead=dead, tb0=job.get("tb0", job["t"][1]))
             _carry_fit(new, [job])
             self._jobs = [j for j in self._jobs if j is not job and not _among(j, group)] + [new]
-            log.info("live stitch of %s: the picture at %d cannot be joined; the stretch ends at %d", self.id[:8],
-                     job["B"], new["B"])
+            log.info("live stitch of %s: %s; the stretch %d-%d is now %d-%d", self.id[:8], why, job["A"], job["B"], new["A"], new["B"])
             self._cv.notify_all()
         try:
             with self._wlock:
@@ -1320,6 +1360,12 @@ class Rescue:
                 except sx.JoinRefuse as e:
                     if not self._widen(job):
                         self._again(job, e)
+                except copied.MoveEnds as e:
+                    self._move_out(job, e.A, e.B)
+                except copied.NotCopied as e:
+                    log.info("live stitch of %s: %s: planned again for an encode", self.id[:8], e)
+                    job["encode"] = self._src[1]
+                    self._again_state(job)
                 except Exception as e:  # noqa: BLE001  # the next thing to try, or the error stands
                     if self._stop.is_set():
                         raise _Stopped() from None
@@ -1365,14 +1411,19 @@ class Rescue:
             pre[k], t_pre = pre.get(k, 0.0) + now - t_pre, now
         _reader, remote = self._source()
         lap("source")
+        pictures = self._pictures() and job.get("encode") != remote
         if self._enc:
-            (enc, preset), unshared, gpus = self._enc, None, ()
+            (enc, preset), unshared, gpus, no_enc = self._enc, None, (), None
         else:
             m = sx.open_layout(self.stub)
             try:
-                vt = m.tracks[m.vtrack]
+                vt, no_enc = m.tracks[m.vtrack], None
                 enc, preset, unshared = live_encoder(vt["codec"], vt.get("w"), vt.get("h"))
                 gpus = open_gpus(vt["codec"])
+            except (_NoGpu, _NoChip) as e:
+                if not pictures:
+                    raise
+                enc, preset, unshared, gpus, no_enc = "", None, None, (), e  # the release's own pictures need none: the plan says if they fit
             finally:
                 m.f.close()
             lap("enc")
@@ -1406,11 +1457,21 @@ class Rescue:
                             # pieces an earlier try encoded stay: the rest is encoded as well (a copied
                             # rest leaves the picture at B unpatched beside an encoded piece)
                             video_copy=not (job.get("built") and job.get("built_copy") is False),
-                            ramp_at=job.get("ramp_at"), fit_pre=job.get("fit_pre"))
+                            ramp_at=job.get("ramp_at"), fit_pre=job.get("fit_pre"),
+                            pictures=pictures and not (job.get("built") and job.get("built_copy") is False), may_move=None)
+        if pictures and "was" not in job and not job.get("stay") and job["state"] == "planning" and self._quiet():
+            a.may_move = max(free[0], self.local_head), min(free[1], self.local_tail)
         os.makedirs(os.path.join(self.work, "work"), exist_ok=True)
         t0, prep = time.monotonic(), {}
-        S = self._plan(a, prep, os.path.join(self.work, "work"))  # may refuse: nothing written yet
+        try:
+            S = self._plan(a, prep, os.path.join(self.work, "work"))  # may refuse: nothing written yet
+        except sx.OrigRefuse:
+            if no_enc:
+                raise no_enc from None
+            raise
         self._S = S
+        if "was" in job and getattr(S, "enc", None) != copied.ENC and self._move_back(job):
+            return
         S.placed_v = []
         enc = getattr(S, "enc", None) or enc  # the plan hands a stretch that cannot keep the SPS to the GPU
         al = prep.get("align") or {}
@@ -1479,8 +1540,10 @@ class Rescue:
             # rest joins them, and a viewer who read them reads on without a seam
             if job.get("built_n") != len(S.chunks):  # never expected: the cut of the stretch moved
                 job["built"], job["built_n"] = {}, len(S.chunks)
+            if copied.ENC in (enc, job.get("built_copy")):
+                job["built"] = {}  # its pictures lean on those before them across a piece's end: all of one try, or none
             if not job["built"]:
-                job["built_copy"] = getattr(S, "copy_video", False)  # how the pieces this try writes are made (see the plan's video_copy)
+                job["built_copy"] = enc if enc == copied.ENC else getattr(S, "copy_video", False)  # how the pieces this try writes are made (see the plan's video_copy)
             elif job["built_copy"] is False and getattr(S, "copy_video", False):  # never expected: the plan was told to encode
                 raise sx.Refuse("the pieces written are encoded and this release's plan copies the picture")
             built = job["built"]  # piece index -> (position, length) of what an earlier try wrote
@@ -1746,7 +1809,7 @@ class Rescue:
         the CRC over them). They stay held until the patches are written."""
         pos, crc = [], None
         try:
-            if not S.copy_video and S.bpatch:
+            if not sx.same_encode(S) and S.bpatch:
                 buf = S.orig._read(S.nxt[0], S.nxt[1] - S.nxt[0])
                 k = buf.find(S.after_v[0][1])
                 if k >= 0:
@@ -1754,7 +1817,7 @@ class Rescue:
             pos += [p for p, _nb in getattr(S, "tvoids", [])]  # a frame copy's voided units, either side of the stretch
             refs = [r for r in S.orig.cue_refs if job["A"] <= S.orig.seg + r["pos"] < job["B"]]
             for r in refs:
-                for at, ln in ((r["pos_at"], r["pos_len"]), (r["rel_at"], r["rel_len"])):
+                for at, ln in ((r["pos_at"], r["pos_len"]), (r["rel_at"], r["rel_len"]), (r.get("t_at"), r.get("t_len"))):
                     if at is not None:
                         pos += [at, at + ln - 1]
             crc = S.orig.cues_crc if refs else None
@@ -2089,7 +2152,7 @@ def _index(S, blob, pos) -> list:
     if getattr(S, "mp4", False) or getattr(S, "avi", False):  # an MP4 or AVI has no cues to patch
         return []
     ix = sx.block_index(blob, pos)
-    return sx.cue_index(S.orig.cue_refs, S.vtn, ix) if ix else ix
+    return sx.cue_index(S.orig.cue_refs, S.vtn, ix, getattr(S, "vkeys", None) or ()) if ix else ix
 
 
 def _merged(spans) -> list:
