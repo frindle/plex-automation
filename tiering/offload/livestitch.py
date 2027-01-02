@@ -1163,7 +1163,7 @@ class Rescue:
     def _move_back(self, job) -> bool:
         """Its moved ends were for the release's own pictures, and those do not fit after all: what is whole beside the
         stretch stays as it is, and the stretch is planned with the ends it had."""
-        if not self._move(job, *job["was"], "its pictures do not fit", stay=True):
+        if not self._move(job, *job["was"], "its pictures do not fit, or somebody came", stay=True, encode=self._src and self._src[1]):
             return False
         self._let_go(job["chunks"])
         return True
@@ -1409,9 +1409,12 @@ class Rescue:
             nonlocal t_pre
             now = time.monotonic()
             pre[k], t_pre = pre.get(k, 0.0) + now - t_pre, now
+        if "was" in job and not self._quiet() and self._move_back(job):  # somebody came after the move: they wait for no longer stretch
+            return
         _reader, remote = self._source()
         lap("source")
-        pictures = self._pictures() and job.get("encode") != remote
+        # once a piece is written, only the release it is from may go on with its own pictures
+        pictures = self._pictures() and job.get("encode") != remote and (not job.get("built") or (job.get("built_copy"), job.get("built_by")) == (copied.ENC, remote))
         if self._enc:
             (enc, preset), unshared, gpus, no_enc = self._enc, None, (), None
         else:
@@ -1458,7 +1461,9 @@ class Rescue:
                             # rest leaves the picture at B unpatched beside an encoded piece)
                             video_copy=not (job.get("built") and job.get("built_copy") is False),
                             ramp_at=job.get("ramp_at"), fit_pre=job.get("fit_pre"),
-                            pictures=pictures and not (job.get("built") and job.get("built_copy") is False), may_move=None)
+                            pictures=pictures, may_move=None, refused=None,
+                            # a viewer waits in the stretch (no matter when no encoder is open: nothing would start sooner)
+                            waits=None if no_enc else lambda: self._want is not None and job["A"] <= (self._want() or -1) < job["B"])
         if pictures and "was" not in job and not job.get("stay") and job["state"] == "planning" and self._quiet():
             a.may_move = max(free[0], self.local_head), min(free[1], self.local_tail)
         os.makedirs(os.path.join(self.work, "work"), exist_ok=True)
@@ -1469,6 +1474,9 @@ class Rescue:
             if no_enc:
                 raise no_enc from None
             raise
+        finally:
+            if a.refused:  # a retry does not read its pictures again
+                job["encode"] = remote
         self._S = S
         if "was" in job and getattr(S, "enc", None) != copied.ENC and self._move_back(job):
             return
@@ -1544,6 +1552,7 @@ class Rescue:
                 job["built"] = {}  # its pictures lean on those before them across a piece's end: all of one try, or none
             if not job["built"]:
                 job["built_copy"] = enc if enc == copied.ENC else getattr(S, "copy_video", False)  # how the pieces this try writes are made (see the plan's video_copy)
+                job["built_by"] = self._src[1]
             elif job["built_copy"] is False and getattr(S, "copy_video", False):  # never expected: the plan was told to encode
                 raise sx.Refuse("the pieces written are encoded and this release's plan copies the picture")
             built = job["built"]  # piece index -> (position, length) of what an earlier try wrote

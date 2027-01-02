@@ -1170,7 +1170,8 @@ class LiveStitch:
         r = livestitch.Rescue(row, stub, fpath, chunk_size, n_chunks, self.pick, want,
                               on_take=self.started,
                               # the ffmpegs that hold it are the rebuild's own: a player's reads come through tierfs
-                              pictures=lambda: copied.on() or _test_hold(row["id"], TEST_COPY_FILE),
+                              # a class test proves the encode: its rows take no copied pictures, unless the test is about them
+                              pictures=lambda: copied.on() and not _test_row(row["id"]) or _test_hold(row["id"], TEST_COPY_FILE),
                               alone=lambda: not ops.scan_open_holders(stub, ignore_comm=("ffmpeg", "ffprobe")),
                               on_hold=lambda why: self._alert("live_rebuild_held", reason=livestitch._why(why, 500)),
                               on_error=lambda e: self._alert(

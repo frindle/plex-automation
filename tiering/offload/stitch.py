@@ -7700,20 +7700,24 @@ def _plan(a, rep, work, beside, due):
     lap("audio_offset")
     log.info("align reads (s): %s", " ".join("%.1f" % r[3] for r in (rep.get("align") or {}).get("reads", [])))
     # the packet hashes need only `off`: they run beside video_align (ffmpeg, by path; each layout handle has one reader)
-    (voff, vmargin), *hs = side_by_side(
+    rvs = [s for s in rstreams if s.get("codec_type") == "video"]
+    rv = rvs[0] if rvs else {}
+    alike = getattr(a, "pictures", False) and rm and all(rv.get(k) == ovs.get(k) for k in ("codec_name", "width", "height", "pix_fmt"))
+    far = copied.too_far(copied.span(rm, cA + off, cB + off), getattr(a, "waits", None)) if alike else None  # known before anything is read for it
+    (voff, vmargin), looks, *hs = side_by_side(
         lambda: video_align(src, repl, clear_end(cA), off, big=vt["w"] > GPU_SHRINK_W),
+        lambda: copied.looks(src, repl, cA, cB, tail, off, vt["w"] > GPU_SHRINK_W) if alike and not far else ([], []),
         *([lambda: window_packets(orig, cA - HASH_WINDOW_S, cA, hashed=True),
            lambda: window_packets(rm, cA - HASH_WINDOW_S + off - 3, cA + off + 3, hashed=True)] if rm else []))
     ohash, rhash = hs or ({}, {})
     lap("video_align")
     rep["video_align"] = {"offset_s": None if voff is None else round(voff, 4), "margin": round(vmargin, 3),
                           "audio_minus_video_ms": None if voff is None else round((off - voff) * 1000, 1)}
-    seen = voff is not None and abs(voff - off) <= 0.25  # the offset was measured on the pictures themselves
-    if not seen:
+    if copied.clear(voff, vmargin, off):
+        looks[0].append(voff)
+    if not (voff is not None and abs(voff - off) <= 0.25):  # else the offset was measured on the pictures themselves
         rep.setdefault("warnings", []).append("video alignment unusable; using the audio offset for video")
         voff = off
-    rvs = [s for s in rstreams if s.get("codec_type") == "video"]
-    rv = rvs[0] if rvs else {}
     fit = fit_beside(a, beside, (repl, A, round(voff, 3), (vt["w"], vt["h"])),
                      (src, repl, cA, voff, (vt["w"], vt["h"]), ovs, rv, rep))
     # off and voff pair the files' times as ffmpeg's -ss counts them, from each file's start; the original's own (block)
@@ -7843,15 +7847,16 @@ def _plan(a, rep, work, beside, due):
     pics = None  # the other release's own pictures, when they can fill the stretch without an encode (copied.py)
     if strat[vtn]["strategy"] == "encode" and getattr(a, "pictures", False) and rm and not long_gap:
         try:
-            if not seen:
-                raise Refuse("no offset measured on the pictures")
-            pics = copied.choose(a, orig, rm, vt, pv, ovs, rv, hdr, voff - so + _mkv_start(rm), ivs, A, B, target, not why_b and not og_i,
+            if far:
+                raise Refuse(far)
+            pics = copied.choose(a, orig, rm, vt, pv, ovs, rv, hdr, looks, _mkv_start(rm) - so, ivs, A, B, target, not why_b and not og_i,
                                  sum(x[0] for tr, x in stats.items() if tr != vtn) / gap_s)
             strat[vtn]["strategy"] = copied.ENC
         except copied.MoveEnds:
             raise
         except Exception as e:  # noqa: BLE001  # whatever it stumbles on: the stretch is encoded as without it
-            strat[vtn]["notes"].append("its pictures not taken as they are: %s" % str(e)[:200])
+            a.refused = str(e)[:200]
+            strat[vtn]["notes"].append("its pictures not taken as they are: %s" % a.refused)
         lap("pictures")
     if strat[vtn]["strategy"] == "encode":  # the video is encoded for certain: a refusal that needs no encode comes now, not after the sound's (13 s a try)
         if why_b:

@@ -1,5 +1,6 @@
 """A lost stretch filled with another encode's own pictures (copied.py), with real HEVC clips from ffmpeg."""
 import json
+import random
 import shutil
 import subprocess
 from types import SimpleNamespace
@@ -129,23 +130,38 @@ def test_a_lost_stretch_takes_the_other_encodes_own_pictures(monkeypatch, tmp_pa
     assert ck["bytes_identical_outside_gap"] and all(x["ok"] for x in ck["seek"]) and ck["ffmpeg_errors"]["stitched"]["count"] == 0
 
 
+def _asked(monkeypatch, tmp, orig, donor, a, b):
+    """(the real plan, its arguments for the lost stretch [a, b) seconds, with the other release's pictures allowed and no CPU encode)"""
+    monkeypatch.setenv("TIERING_CPU_ENCODE", "0")
+    plan, got = st.plan, []
+
+    def keep(x, *r):
+        got.append(x)
+        raise st.Refuse("only its arguments")
+    with monkeypatch.context() as m:
+        m.setattr(st, "plan", keep)
+        st.main(["--orig", orig, "--repl", donor, "--t0", str(a - 0.5), "--len", str(b - a), "--out", str(tmp / "x"), "--synth-lost"])
+    (tmp / "w").mkdir()
+    return plan, SimpleNamespace(**vars(got[0]), pictures=True, no_hash_copy=True)
+
+
+def _refused(monkeypatch, tmp, orig, donor, a, b, **more):
+    """why its pictures are not taken; the plan goes on to an encode, as without them"""
+    plan, x = _asked(monkeypatch, tmp, orig, donor, a, b)
+    vars(x).update(more)
+    with pytest.raises(st.OrigRefuse, match="CPU video encodes are off"):
+        plan(x, {}, str(tmp / "w"))
+    return x.refused
+
+
 @NEED_FF
 def test_copies_with_other_jump_points_are_joined_only_where_both_have_one(monkeypatch, tmp_path):
     """The lab joined each file at its own nearest jump point and showed up to 6 s twice. Here ours has one at 14 and 18 s,
     the other copy only at 12, 16, 20 and 24 s, and at 20 s pictures shown before it are stored behind it."""
     gone = [s for s in range(2, CLIP_S * N, 2) if s % 4]
     orig, donor = _film(tmp_path, "o.mkv", 0, room=9000), _film(tmp_path, "d.mkv", 1, late=0.5, no_key=gone)
-    monkeypatch.setenv("TIERING_CPU_ENCODE", "0")
-    plan, a = st.plan, None
-
-    def keep(x, *r):
-        nonlocal a
-        a = x
-        raise st.Refuse("only its arguments")
-    monkeypatch.setattr(st, "plan", keep)
-    st.main(["--orig", orig, "--repl", donor, "--t0", "13.5", "--len", "4", "--out", str(tmp_path / "x"), "--synth-lost"])
-    (tmp_path / "w").mkdir()
-    a = SimpleNamespace(**vars(a), pictures=True, may_move=None)
+    plan, a = _asked(monkeypatch, tmp_path, orig, donor, 14, 18)
+    a.may_move = None
     with pytest.raises(st.OrigRefuse, match="CPU video encodes are off"):  # today's rebuild: an encode
         plan(a, {}, str(tmp_path / "w"))
     a.may_move = 0, 1 << 40
@@ -153,7 +169,6 @@ def test_copies_with_other_jump_points_are_joined_only_where_both_have_one(monke
         plan(a, {}, str(tmp_path / "w"))
     at = {p: round(t / 1000) for t, p in st.MkvLayout(orig).vcues()}
     assert (at[e.value.A], at[e.value.B]) == (12, 24)
-    monkeypatch.setattr(st, "plan", plan)
     rep, out = _rebuild(monkeypatch, tmp_path, orig, donor, 12, 24)
     assert rep["encoder"] == copied.ENC
     _every_moment_once(orig, donor, out, 12, 24, 0.5)
@@ -173,6 +188,76 @@ def test_on_a_fixed_grid_the_offset_comes_from_sound_and_picture_not_from_the_ju
     assert rep["encoder"] == copied.ENC
     _every_moment_once(orig, donor, out, 12, 16, _pictures(donor)[0][0] / 1000 - 2)
     _cues_name_jump_points(out)
+
+
+@NEED_FF
+@pytest.mark.parametrize("ours, theirs, why", [  # the picture (by its number) each film shows as its n-th; every jump point of both agrees on an offset of 0
+    (lambda n: max(n, 288), lambda n: max(n - 5, 288), "before the stretch do not show"),  # nothing moves before it, and the other film runs 0.2 s later
+    (lambda n: n, lambda n: n + (n >= 340), "behind it"),  # one picture less in the stretch: the sound behind it would allow that
+    (lambda n: min(n, 350), lambda n: min(n, 350), "behind the stretch do not show"),
+])
+def test_pictures_that_do_not_show_one_offset_on_both_sides_are_not_taken(monkeypatch, tmp_path, ours, theirs, why):
+    orig, donor = _film(tmp_path, "o.mkv", 1, room=9000), _film(tmp_path, "d.mkv", 0)
+    real = st.grey_frames
+    every = {p: [b for _t, b in real(p, 0, 99)] for p in (orig, donor)}
+
+    def grey(path, *a, **k):
+        b, shown = (every[donor], theirs) if path == donor else (every[orig], ours)
+        grain = lambda t: random.Random("%s %.3f" % (path == donor, t)).choices((0, 1), (4, 1), k=576)  # noqa: E731  # no two encodes give the same picture
+        return [(t, bytes(min(255, x + g) for x, g in zip(b[min(shown(round(t * FPS)), len(b) - 1)], grain(t)))) for t, _b in real(path, *a, **k)]
+    monkeypatch.setattr(st, "grey_frames", grey)
+    assert why in _refused(monkeypatch, tmp_path, orig, donor, 12, 16)
+
+
+def _reads(monkeypatch, then=lambda pk: pk):
+    """the list of what is read of the other file, each (from, to) in seconds; then: what becomes of each read's pictures"""
+    got, real = [], copied.read
+    monkeypatch.setattr(copied, "read", lambda m, x, y, waits=None: got.append((round(x[0]), round(y[0]))) or then(real(m, x, y, waits)))
+    return got
+
+
+@NEED_FF
+def test_a_viewer_who_waits_waits_no_longer_for_pictures_that_are_not_taken(monkeypatch, tmp_path):
+    orig, donor = _film(tmp_path, "o.mkv", 1, room=9000), _film(tmp_path, "d.mkv", 0)
+    plan, a = _asked(monkeypatch, tmp_path, orig, donor, 12, 20)
+    got = _reads(monkeypatch)
+
+    def why(waits, orig=orig, most=20000):
+        got.clear()
+        monkeypatch.setattr(copied, "WAIT_BYTES", most)
+        vars(a).update(orig=orig, waits=waits, refused=None)
+        try:
+            plan(a, {}, str(tmp_path / "w"))
+        except st.OrigRefuse:
+            return a.refused
+    assert why(None) is None and got == [(12, 14), (14, 20)]
+    assert why(lambda: True, most=1 << 20) is None  # so few bytes that they are here sooner than an encode
+    with monkeypatch.context() as m:  # the index tells: nothing is read or looked at for it
+        m.setattr(copied, "looks", lambda *a: pytest.fail("a look at its pictures"))
+        assert "before the first piece" in why(lambda: True) and got == []
+    came = [False, False, False, False]
+    assert "before the first piece" in why(lambda: not came or came.pop(0)) and got  # one who comes while it is read
+    full = _film(tmp_path, "full.mkv", 1)  # ours has no room to spare, and the other one is no smaller
+    assert "by its index" in why(None, orig=full) and got == [(12, 14)]
+
+
+@NEED_FF
+def test_a_copy_that_breaks_off_or_changes_its_headers_gives_way_to_an_encode(monkeypatch, tmp_path):
+    orig, donor = _film(tmp_path, "o.mkv", 1, room=9000), _film(tmp_path, "d.mkv", 0)
+    sets = st.parse_cp(copied.HEVC, st.MkvLayout(donor).tracks[1]["private"])
+    other = bytearray(next(x for x in sets["nals"] if st.nal_type(copied.HEVC, x) == 34))
+    other[-2] ^= 0x10
+    got = _reads(monkeypatch, lambda pk: pk if len(got) == 1 else [(pk[0][0], True, st.length_prefixed([bytes(other)], sets["nal_len"]) + pk[0][2])] + pk[1:])
+    assert "PPS differs" in _refused(monkeypatch, tmp_path, orig, donor, 12, 16)
+    (tmp_path / "w").rmdir() if not any((tmp_path / "w").iterdir()) else shutil.rmtree(tmp_path / "w")
+
+    def gone(pk):
+        if len(got) > 1:
+            raise OSError("the server went away")
+        return pk
+    monkeypatch.undo()
+    got = _reads(monkeypatch, gone)
+    assert "went away" in _refused(monkeypatch, tmp_path, orig, donor, 12, 16)
 
 
 def test_the_offset_is_taken_only_when_no_other_one_fits_as_well():

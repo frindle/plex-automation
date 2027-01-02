@@ -3,8 +3,9 @@
 stitch copies pictures when the other release is the same encode. This is the other case: another encode of the same film,
 of the same picture format. Its pictures are taken as they are, under parameter set ids of their own, into the original's
 bytes. The film's clock is fixed, so they can begin and end only where BOTH files have a jump point at the same moment
-(lab 5105 joined each file at its own nearest one and showed up to 6 s of film twice). Every moment of the stretch is
-checked to get exactly one picture before a byte is written; whatever does not fit is encoded as without this."""
+(lab 5105 joined each file at its own nearest one and showed up to 6 s of film twice). The pictures themselves must show
+the same offset before the stretch and behind it, and every moment of it gets exactly one picture, before a byte is
+written; whatever does not fit is encoded as without this."""
 from __future__ import annotations
 
 import bisect
@@ -19,6 +20,7 @@ MOVE_S = 30.0  # the stretch's ends move outwards to a common jump point at most
 LOOK_S = 600.0  # jump points this far around the stretch must bear out, to the frame, the offset measured on sound and picture
 EARLY_S = 5.0  # a picture is stored at most this long before its own cue interval
 MAX_BYTES = 1 << 30  # shortcut: the pictures of a stretch are held in memory; a bigger stretch is encoded
+WAIT_BYTES = 16 << 20  # as much is read while a viewer waits in the stretch: an encode starts after the first seconds of the film
 
 
 class MoveEnds(Exception):
@@ -94,6 +96,25 @@ def opening(m, pos, tick):
     return cls, False
 
 
+def looks(po, pr, cA, cB, tail, off, big=False):
+    """([how much later the other file's pictures run, before the stretch], [behind it]) at the places where the pictures
+    tell it beyond doubt: a still scene looks the same at any offset. tail: seconds of ours behind the stretch. Before it
+    stitch's own look (video_align) is one more place."""
+    def one(end):
+        try:
+            v, margin = sx.video_align(po, pr, end, off, big=big)
+        except Exception:  # noqa: BLE001  # what cannot be read tells nothing
+            return None
+        return v if clear(v, margin, off) else None
+    ends = [sx.clear_end(cA) - 10.0, *(cB + x for x in (3.5, 13.5) if x <= tail)]
+    got = sx.side_by_side(*(lambda e=e: one(e) if e >= 3.0 else None for e in ends))
+    return [v for v in got[:1] if v is not None], [v for v in got[1:] if v is not None]
+
+
+def clear(v, margin, off):
+    return v is not None and margin >= sx.PIC_MARGIN and abs(v - off) <= 0.25
+
+
 def common(ours, theirs, later, period):
     """([(our jump point, its)] at the same moment, how much later the other file runs, to the frame). ours, theirs:
     [(seconds, position, ticks)]; later: the offset measured on the pictures, right to half a frame"""
@@ -148,21 +169,32 @@ def cues(m):
     return [(t * m.scale / sx.NS, p, t) for t, p in m.vcues()]
 
 
-def read(m, first, last):
+def too_far(left, waits):
+    """why `left` more bytes of the other file are not read before the first piece, or None. waits(): a viewer waits in the stretch"""
+    if left > (WAIT_BYTES if waits and waits() else MAX_BYTES):
+        return "%d MB of it would be read before the first piece" % (left >> 20)
+
+
+def span(m, lo, hi):
+    """bytes between its jump points from lo to hi seconds, by its index"""
+    at = [p for t, p, _k in cues(m) if lo <= t <= hi]
+    return at[-1] - at[0] if at else 0
+
+
+def read(m, first, last, waits=None):
     """[(ticks, is a jump point, data)] of m's pictures from the jump point `first` up to `last`, in decode order"""
-    out, n, near = [], 0, sx.NS * 0.002 / m.scale
+    out, near = [], sx.NS * 0.002 / m.scale
     for p, _e, _ts, bl in m.clusters(first[1], m.end, strict=False):
         if p > last[1]:
             break
+        if why := too_far(last[1] - p, waits):
+            raise sx.Refuse(why)
         for tr, t, k, d, _du in bl:
             if tr != m.vtrack or not out and abs(t - first[2]) > near:
                 continue
             if out and abs(t - last[2]) <= near:
                 return out
             out.append((t, k, d))
-            n += len(d)
-            if n > MAX_BYTES:
-                raise sx.Refuse("its pictures take more than %d MB" % (MAX_BYTES >> 20))
     raise sx.Refuse("its index names a jump point it does not have")
 
 
@@ -228,23 +260,54 @@ def spread(ivs, vtn, pics, other, scale):
     return out
 
 
-def choose(a, orig, rm, vt, pv, ovs, rv, hdr, later, ivs, A, B, target, end_ours, other):
+def offset(before, behind, period):
+    """how much later the other file runs, when the pictures on both sides of the stretch show the same: one picture more or
+    less inside it, or another cut, shifts those behind it"""
+    if not before or not behind:
+        raise sx.Refuse("the pictures %s the stretch do not show the offset beyond doubt" % ("behind" if before else "before"))
+    if max(before + behind) - min(before + behind) > 0.5 * period:
+        raise sx.Refuse("its pictures run %.0f ms later before the stretch and %.0f ms behind it" % (1000 * before[0], 1000 * behind[0]))
+    return statistics.median(before + behind)
+
+
+def room(rm, at, pk, later, ivs, vtn, target, other, scale):
+    """Refuse when the index already says that its pictures do not fit. at: its jump points of the stretch; pk: its pictures
+    between the first two, which tell how much of its bytes is sound. Each picture counts as the mean of its group."""
+    rest = (at[1][1] - at[0][1] - sum(len(x[2]) for x in pk)) / (at[1][0] - at[0][0])
+    guess, when = [], [s * scale / sx.NS + later + 0.01 for s in target]
+    for x, y in zip(at, at[1:]):
+        mine = target[bisect.bisect_left(when, x[0]):bisect.bisect_left(when, y[0])]
+        guess += [(s, False, range(int(max(0, y[1] - x[1] - rest * (y[0] - x[0])) / len(mine)))) for s in mine]
+    if spread(ivs, vtn, guess, other, scale) is None:
+        raise sx.Refuse("its pictures take more room than ours did, by its index")
+
+
+def choose(a, orig, rm, vt, pv, ovs, rv, hdr, seen, base, ivs, A, B, target, end_ours, other):
     """[(slot, is a jump point, data)]: the other file's pictures for the whole stretch [A, B), one for each of `target`.
-    Refuse says why not; MoveEnds names the ends with which it would do. later: how much later it runs, by the pictures;
-    end_ours: ours can go on at B; other: the bytes a second the other tracks take (an estimate: spread has the last word)."""
+    Refuse says why not; MoveEnds names the ends with which it would do. seen: how much later it runs, as looks() tells;
+    base: what turns that into the files' own times; end_ours: ours can go on at B; other: the bytes a second the other
+    tracks take (an estimate: the last word is spread's, with the sound as it is)."""
     rt, sec = rm.tracks.get(rm.vtrack), lambda t: t * orig.scale / sx.NS
     if rt is None or not orig.vcues() or not rm.vcues():
         raise sx.Refuse("no index")
     if sum(x["type"] == 1 for x in orig.tracks.values()) > 1:
         raise sx.Refuse("a further video track, which needs an encode")
+    tA, tB, period, waits = sec(ivs[0]["t"]), sec(ivs[-1]["end_t"]), sx.mean_period(target, orig.scale) / sx.NS, getattr(a, "waits", None)
+    if len(target) != round((tB - tA) * sx.rate_of(ovs.get("avg_frame_rate"))):
+        raise sx.Refuse("%d pictures are missing, which is not what the film's clock needs" % len(target))
+    later = offset(*seen, period) + base
+    lo, hi = tA - LOOK_S, tB + LOOK_S
+    both, later = common([x for x in cues(orig) if lo <= x[0] <= hi], [x for x in cues(rm) if lo <= x[0] - later <= hi], later, period)
     if why := blocker(vt, rt, ovs, rv, hdr, lambda: sx.hdr_meta(a.repl)):
         raise sx.Refuse(why)
-    lo, hi, period = sec(ivs[0]["t"]) - LOOK_S, sec(ivs[-1]["end_t"]) + LOOK_S, sx.mean_period(target, orig.scale) / sx.NS
-    both, later = common([x for x in cues(orig) if lo <= x[0] <= hi], [x for x in cues(rm) if lo <= x[0] - later <= hi], later, period)
     first, last = ends(orig, rm, both, A, B, target[0] >= ivs[0]["t"], end_ours, getattr(a, "may_move", None))
-    if last[1][1] - first[1][1] > 1.5 * (B - A) + (8 << 20):  # with its sound: nothing of it can fit
-        raise sx.Refuse("it takes %d MB for a stretch of %d" % (last[1][1] - first[1][1] >> 20, B - A >> 20))
-    pics = pictures(rm, read(rm, first[1], last[1]), later, orig.scale, target, period, pv, hdr)
-    if spread(ivs, orig.vtrack, pics, lambda i: int(other * sec(ivs[i]["end_t"] - ivs[i]["t"])), orig.scale) is None:
+    beside = lambda i: int(1.05 * other * sec(ivs[i]["end_t"] - ivs[i]["t"]))  # noqa: E731
+    at = [x for x in cues(rm) if first[1][0] <= x[0] <= last[1][0]]
+    pk = read(rm, at[0], at[1], waits)
+    room(rm, at, pk, later, ivs, orig.vtrack, target, beside, orig.scale)
+    if len(at) > 2:
+        pk += read(rm, at[1], last[1], waits)
+    pics = pictures(rm, pk, later, orig.scale, target, period, pv, hdr)
+    if spread(ivs, orig.vtrack, pics, beside, orig.scale) is None:
         raise sx.Refuse("its pictures take more room than ours did")
     return pics

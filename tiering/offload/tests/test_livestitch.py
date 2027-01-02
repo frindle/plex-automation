@@ -4632,6 +4632,13 @@ def test_the_ends_stay_while_somebody_has_the_file_open(stub, monkeypatch, answe
     assert ls.applied(stub.path, ID) == [(5 * KIB, 7 * KIB)]
 
 
+def test_ends_moved_for_pictures_go_back_for_one_who_comes_then(stub, monkeypatch):
+    left = [True, True]  # at the first plan and at the move; then somebody opens the file
+    _r, asked = _pictures_run(stub, monkeypatch, _further_out, alone=lambda: left.pop(0) if left else False)
+    assert asked == [(5, 7, True, True), (5, 7, False, False)]  # no plan of the longer stretch
+    assert ls.applied(stub.path, ID) == [(5 * KIB, 7 * KIB)]
+
+
 def test_ends_moved_for_pictures_that_do_not_fit_go_back(stub, monkeypatch):
     def plan(a, rep, work):
         S = _further_out(a, rep, work)
@@ -4653,13 +4660,39 @@ def test_pictures_that_do_not_fit_beside_the_sound_give_way_to_an_encode(stub, m
     assert [x[2] for x in asked] == [True, False] and r.report[0]["encoder"] == "h264_qsv" and not r.failures
 
 
+def test_refused_pictures_are_not_read_again_by_a_retry(stub, monkeypatch):
+    def plan(a, rep, work):
+        if a.pictures:
+            a.refused = "they take more room"
+            raise OSError("a read that may pass")
+        return _plan(a, rep, work)
+    monkeypatch.setattr(ls, "RETRY_PAUSES", (0.0,))
+    _r, asked = _pictures_run(stub, monkeypatch, plan)
+    assert [x[2] for x in asked] == [True, False]
+
+
 def test_pieces_of_copied_pictures_are_all_made_by_one_try(stub, monkeypatch):
     calls = []
-    _pictures_run(stub, monkeypatch, _plan, build=_fails_second_piece(calls))
+    r, asked = _pictures_run(stub, monkeypatch, _plan, build=_fails_second_piece(calls))
     assert calls == [0, 1, 0, 1]
+    # the next release's own pictures never stand behind those of the first, which a viewer may have read
+    assert [x[2] for x in asked] == [True, False] and r.report[0]["encoder"] == "h264_qsv"
 
 
-def test_copied_pictures_need_no_chip(stub, monkeypatch):
+def test_the_plan_is_told_who_waits_in_the_stretch(stub, monkeypatch):
+    told, at = [], [None]
+
+    def plan(a, rep, work):
+        for at[0] in (None, 4 * KIB, 5 * KIB, 7 * KIB):
+            told.append(a.waits())
+        return _plan(a, rep, work)
+    prev = ls.Rescue
+    monkeypatch.setattr(ls, "Rescue", lambda *a, **k: prev(*a, want=lambda: at[0], **k))
+    _pictures_run(stub, monkeypatch, plan)
+    assert told == [False, False, True, False]
+
+
+def _no_chip(monkeypatch):
     prev = sx.open_layout
 
     def lay(path):
@@ -4671,8 +4704,26 @@ def test_copied_pictures_need_no_chip(stub, monkeypatch):
         raise ls._NoChip("no video rebuild is possible")
     monkeypatch.setattr(sx, "open_layout", lay)
     monkeypatch.setattr(ls, "pick_encoder", none)
+
+
+def test_copied_pictures_need_no_chip(stub, monkeypatch):
+    _no_chip(monkeypatch)
     r, asked = _pictures_run(stub, monkeypatch, _plan, encoder=None)
     assert len(asked) == 1 and r.report[0]["encoder"] == "copied pictures"
+
+
+def test_refused_pictures_without_a_chip_leave_the_hosts_fault_standing(stub, monkeypatch):
+    _no_chip(monkeypatch)
+    monkeypatch.setenv("TIERING_COPY_PICTURES", "1")
+    asked = []
+
+    def refused(a, rep, work):
+        asked.append(a.waits)  # None: no viewer's encode is held up, so the whole stretch may be read
+        a.refused = "they take more room"
+        raise sx.OrigRefuse("no GPU encoder is open")
+    r = ls.Rescue(stub.row, stub.path, stub.fpath, KIB, 14, _picker([]), plan=refused, build=_build)
+    _run(r)
+    assert isinstance(r.error(), ls._NoChip) and asked == [None]
 
 
 def test_copied_pictures_are_off_unless_asked_for(stub, monkeypatch):
@@ -4696,6 +4747,10 @@ def test_a_films_rebuild_asks_the_setting_or_its_own_test_entry_and_who_has_it_o
         assert r._pictures()
         (tmp_path / "copy.json").write_text("{}")
         monkeypatch.setenv("TIERING_COPY_PICTURES", "1")
+        assert r._pictures()
+        monkeypatch.setattr(R, "_test_holdcopy", lambda id: id == ID)
+        assert not r._pictures()  # a class test's row: the encode is what it proves
+        (tmp_path / "copy.json").write_text(json.dumps({ID: True}))
         assert r._pictures()
     finally:
         r.close()
