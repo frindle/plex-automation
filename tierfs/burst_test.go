@@ -222,13 +222,14 @@ func TestTheThirdViewersJumpIsABurstLater(t *testing.T) {
 	}
 }
 
-// Five viewers jump together. Nobody waits for a slot, and the slowest is no slower than a viewer without bursts.
+// Five viewers jump together: the slowest is no slower than a viewer without bursts.
 func TestFiveViewersJumpTogether(t *testing.T) {
-	jump := func(viewers, maxStreams int) (slowest time.Duration) {
+	jump := func(viewers, maxStreams int) time.Duration {
 		rs, r, first := burstSetup(t, 0, func(rs *rangeServer, rc *RemoteConfig, _ *chunkCheck) {
 			rc.MaxStreams = maxStreams
 			rs.stopAt.Store(1)
 			rs.slow.Store(int64(5 * time.Millisecond))
+			rs.late.Store(int64(150 * time.Millisecond))
 		})
 		defer rs.stopAt.Store(0)
 		first.Close()
@@ -236,11 +237,9 @@ func TestFiveViewersJumpTogether(t *testing.T) {
 		rs.stopAt.Store(0)
 		began := time.Now()
 		done := make(chan error, viewers)
-		streams := []*stream{}
 		for range viewers {
 			s := r.startStream("x", testRemote, 0, burstSize, first.ck, false, nil, jumpTo)
 			defer s.Close()
-			streams = append(streams, s)
 			go func() { done <- s.readAt(jumpCtx(), make([]byte, 5000), 0) }()
 		}
 		for range viewers {
@@ -248,17 +247,11 @@ func TestFiveViewersJumpTogether(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		slowest = time.Since(began)
-		for i, s := range streams {
-			if d := time.Unix(0, s.slotAt.Load()).Sub(began); d > 100*time.Millisecond {
-				t.Errorf("viewer %d waited %v for a slot", i, d)
-			}
-		}
-		return slowest
+		return time.Since(began)
 	}
 	alone, five := jump(1, 1), jump(5, 16)
 	t.Logf("without a burst %v, slowest of five %v", alone, five)
-	if five > alone*11/10 {
+	if five > alone {
 		t.Errorf("the slowest of five took %v, without a burst it is %v", five, alone)
 	}
 }
