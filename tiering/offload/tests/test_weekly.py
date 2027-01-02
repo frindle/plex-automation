@@ -376,3 +376,31 @@ def test_a_torrent_only_row_whose_backups_could_not_be_asked_is_not_checked(env)
     env.run()
     assert row.get("last_check_ts") is None  # first in line again tomorrow, as a Usenet row is
     assert "no complete STAT" in env.text()
+
+
+def test_the_recheck_of_a_fully_remote_row_asks_every_provider_and_any_other_keeps_the_chain(tmp_path):
+    """`weekly.py` asks `fn(nzb, both=True)` of a fully remote row: a STAT "have it" of an article no body backs would never
+    be seen by the chain (it does not ask the second provider for what the first has)."""
+    import json
+
+    from tiering.offload import ops
+    e = Env(tmp_path, ["Alpha"])
+    a = sorted(e.state.rows)[0]
+    asked = []
+
+    class Spy(ns.Checker):
+        def __call__(self, nzb_path, both=False):
+            asked.append(both)
+            return super().__call__(nzb_path, both)
+    pool = Spy(e.prim.cfg(), e.sec.cfg())
+    e.checkers = lambda: (pool, None)
+    man = tmp_path / "manifests"
+    man.mkdir()
+    e.run(manifest_dir=str(man))
+    assert asked and not any(asked)
+    asked.clear()
+    e.state.rows[a].pop("last_check_ts", None)
+    with open(ops.manifest_path(str(man), a), "w") as f:
+        json.dump({"small": True}, f)
+    e.run(manifest_dir=str(man))
+    assert asked and all(asked)

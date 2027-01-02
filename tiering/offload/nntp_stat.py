@@ -629,8 +629,8 @@ class Checker:
         self.down: dict = {}  # pool -> (asked again from then on, its error): no new login for every file
         self.body_yes: dict = {}  # message-id -> when a BODY of it was last read (confirm)
 
-    def __call__(self, nzb_path: str) -> dict:
-        return self.check_ids(iter_nzb_ids(nzb_path))
+    def __call__(self, nzb_path: str, both: bool = False) -> dict:
+        return self.check_ids(iter_nzb_ids(nzb_path), both)
 
     def film(self, nzb_path: str) -> dict:
         """The answer for the film data alone: what only PAR2 lacks is not counted."""
@@ -666,9 +666,35 @@ class Checker:
                 gone.append(m)
         return gone
 
-    def check_ids(self, ids) -> dict:
-        """STAT these message-ids; each provider is asked only for what the ones before it lack. What only a provider after
-        the first claims is fetched by BODY from it (`confirm`): a STAT can say "have it" of an article no server serves."""
+    def _check_both(self, ids) -> dict:
+        """`check_ids(both=True)`: every provider is asked for every id, so an article only ONE of them claims is known
+        whichever it is, and is fetched by BODY from that one (`confirm`). For a file that keeps little on disk."""
+        ids, res, failed = list(ids), [], []
+        for pool in self.pools:
+            try:
+                r = check_ids(iter(ids), pool, keep=None)
+            except NntpUnavailable as e:
+                failed.append(e)
+                continue
+            res.append((pool, set(r["missing_ids"]), r["total"]))
+        if not res:
+            raise next((e for e in failed if e.kind not in SOFT), failed[0]).with_traceback(None)
+        left = [m for m in ids if all(m in miss for _, miss, _ in res)]
+        if failed and left:  # the one that did not answer may have them
+            e = NntpUnavailable("busy", f"another provider: {failed[0].kind}")
+            e.cause = next((x.kind for x in failed if x.kind != "busy"), "")
+            raise e
+        if len(res) > 1 and not failed:
+            for pool, miss, _ in res:
+                left += self.confirm(pool, [m for m in ids if m not in miss and all(m in o for p2, o, _ in res if p2 is not pool)])
+        return {"total": res[0][2], "missing": len(left), "missing_ids": left[:100]}
+
+    def check_ids(self, ids, both: bool = False) -> dict:
+        """STAT these message-ids; each provider is asked only for what the ones before it lack (`both`: every provider for
+        every id, `_check_both`). What only a provider after the first claims is fetched by BODY from it (`confirm`): a STAT
+        can say "have it" of an article no server serves."""
+        if both and len(self.pools) > 1:
+            return self._check_both(ids)
         left, total, failed, new, claims = list(ids), None, [], {}, []
         now = time.monotonic()
         away = {p: e for p, (until, e) in list(self.down.items()) if now < until}

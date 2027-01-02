@@ -296,7 +296,7 @@ def run_weekly(db, *, stat_primary, stat_secondary, indexers, report_path: str,
                     r["no_answer"] = True
                     continue
                 try:
-                    out = fn(nzb)
+                    out = fn(nzb, both=True) if small and hasattr(fn, "confirm") else fn(nzb)  # fully remote: every provider, every article
                 except NntpUnavailable as e:
                     r["no_answer"] = True
                     if e.kind == "busy":  # no slot free: cannot tell, not a failed check and no streak

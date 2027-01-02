@@ -1379,7 +1379,7 @@ def load_deps(cfg: Config, short_lived: bool = False) -> Deps:
         return importlib.import_module(f"{__package__}.wiring").clients().stat_primary.whole_on_each(path)
 
     def stat_pool(ids):
-        return importlib.import_module(f"{__package__}.wiring").clients().stat_primary.check_ids(ids)["missing"]
+        return importlib.import_module(f"{__package__}.wiring").clients().stat_primary.check_ids(ids, both=True)["missing"]
 
     def seams(db, id, room):
         from . import substitute

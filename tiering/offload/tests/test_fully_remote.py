@@ -874,3 +874,22 @@ def test_the_play_start_of_a_file_that_is_not_fully_remote_imports_nothing(three
     monkeypatch.setattr(ops, "is_small", lambda m, id: True)
     three.r._warm_alt(row)
     assert len(spawned) == 1
+
+
+def test_a_page_open_checks_the_start_of_the_standing_import_beside_the_start_in_the_later_lane(three, monkeypatch):
+    """`_warm_alt` only spawns; the look (size read, STAT of the first minutes with every provider, BODY of what one claims)
+    runs in that thread, never before the page's own start."""
+    from types import SimpleNamespace as NS
+    spawned, seen = [], []
+    three.r.deps = dataclasses.replace(three.r.deps, page_start=lambda *a, **k: None)
+    three.r.cfg = dataclasses.replace(three.r.cfg, apply=True)
+    monkeypatch.setattr(three.r, "_spawn", lambda fn: spawned.append(fn))
+    monkeypatch.setattr(ops, "is_small", lambda m, id: True)
+    monkeypatch.setattr("tiering.offload.wiring.substitute_deps", lambda cfg, live=False: NS())
+    monkeypatch.setattr(sub, "stand_check", lambda db, row, d: seen.append(nntp_stat.serves_later()) or "")
+    monkeypatch.setattr(st, "open_existing_db", lambda path: three.db)
+    sub._put(three.db, sub.WARM_KEY, ID, {"remote": "r", "path": "/n/b.nzb", "stand": True})
+    three.r._warm_alt(st.get(three.db, ID))
+    assert seen == [] and len(spawned) == 1  # nothing ran before the caller went on
+    spawned[0]()
+    assert seen == [True]

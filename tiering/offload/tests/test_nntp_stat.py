@@ -390,3 +390,13 @@ def test_stat_detail_counts_an_article_no_body_backs_as_lacking(nzb):
         for _, c in cs:
             c.close()
     assert r["b"]["status"] == "missing" and r["b"]["missing_ids"] == [IDS[40]] and r["a"]["missing_ids"] == [IDS[40]]
+
+
+def test_an_article_only_the_first_provider_claims_is_found_out_when_both_are_asked(nzb, two):
+    """The first provider says "have it" of an article its body is not on, the second lacks it: the chain never asks the
+    second, so only `both` (a file that keeps little on disk) sees it."""
+    c, a, b = two(IDS, IDS[:40] + IDS[41:])
+    a.bodies.pop(IDS[40])
+    assert c(nzb)["missing"] == 0
+    assert c(nzb, both=True) == {"total": 53, "missing": 1, "missing_ids": [IDS[40]]}
+    assert b.stats == 53  # the chain never asked the second; that mode asked it for every article
