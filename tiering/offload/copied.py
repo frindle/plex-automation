@@ -16,7 +16,7 @@ from . import stitch as sx
 ENC = "copied pictures"  # the rebuild record's "encoder" for such a stretch
 AVC, HEVC = "V_MPEG4/ISO/AVC", "V_MPEGH/ISO/HEVC"
 MOVE_S = 30.0  # the stretch's ends move outwards to a common jump point at most this far
-LOOK_S = 600.0  # the common jump points this far around the stretch say how much later the other file runs
+LOOK_S = 600.0  # jump points this far around the stretch must bear out, to the frame, the offset measured on sound and picture
 EARLY_S = 5.0  # a picture is stored at most this long before its own cue interval
 MAX_BYTES = 1 << 30  # shortcut: the pictures of a stretch are held in memory; a bigger stretch is encoded
 

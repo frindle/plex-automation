@@ -160,11 +160,30 @@ def test_copies_with_other_jump_points_are_joined_only_where_both_have_one(monke
     _cues_name_jump_points(out)
 
 
+@NEED_FF
+def test_on_a_fixed_grid_the_offset_comes_from_sound_and_picture_not_from_the_jump_points(monkeypatch, tmp_path):
+    """Both files have a jump point every 2 s from 0 on, so all of them agree on an offset of 0; but the film runs 2 s earlier in
+    the other one (look 5117: in 21 of 108 pairs every jump point agreed on a wrong offset)."""
+    monkeypatch.setattr(st, "video_cmd", lambda *a, **k: pytest.fail("an encode was started"))
+    orig, donor = _film(tmp_path, "o.mkv", 1, room=9000), str(tmp_path / "d.mkv")
+    _ff("-ss", 3, "-i", _film(tmp_path, "whole.mkv", 0), "-map", "0", "-c", "copy", "-reserve_index_space", 4096, donor)  # from the jump point at 2 s on
+    t, u = ([x[0] for x in copied.cues(st.MkvLayout(p))] for p in (orig, donor))
+    assert all(min(abs(x - y) for y in t) < 0.05 for x in u)
+    rep, out = _rebuild(monkeypatch, tmp_path, orig, donor, 12, 16, no_hash_copy=True)
+    assert rep["encoder"] == copied.ENC
+    _every_moment_once(orig, donor, out, 12, 16, _pictures(donor)[0][0] / 1000 - 2)
+    _cues_name_jump_points(out)
+
+
 def test_the_offset_is_taken_only_when_no_other_one_fits_as_well():
     at = lambda xs: [(x, 0, 0) for x in xs]  # noqa: E731
     cuts = [1.0, 3.25, 4.5, 9.0, 11.75]
     got, later = copied.common(at(cuts), at([x + 0.513 for x in cuts] + [20.0]), 0.5, 1 / 24)
     assert len(got) == 5 and round(later, 3) == 0.513
+    every = lambda n, by: at([x * by for x in range(n)])  # noqa: E731
+    with pytest.raises(st.Refuse, match="too few"):  # one a second and one every 6 s, 1.04 s apart: with the true offset none is shared
+        copied.common(every(600, 1.0), at([x * 6.0 + 1.041 for x in range(100)]), 0.0, 1 / 24)
+    assert copied.common(every(600, 1.0), every(600, 1.0), 2.0, 1 / 24)[1] == 2.0  # never the one most of them agree on
     for theirs in ([x + 0.56 for x in cuts],  # every one a picture late: these are not the same moments
                    [x / 4 for x in range(60)]):  # one every 6 pictures: other offsets fit as well
         with pytest.raises(st.Refuse, match="too few"):
