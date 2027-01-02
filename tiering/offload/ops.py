@@ -2495,7 +2495,7 @@ def _promote(db, id, reader, apply, chunk, manifest_dir, after_step, path_map=No
             raise
         log.info("promote of %s: %.1f s from start to the fill", id[:8], time.monotonic() - t_promote)
         # a row with a twin: the chunk's bytes may come from either upload, so no PAR2 repair
-        rp = repair if repair is not None and not row.get("twin_remote_path") else None
+        rp = repair if repair is not None and not any(r for r, _ in st.twins(row)) else None  # a twin on the own path is no twin
         try:
             undecided = _fill_middle(
                 _Unhashed(reader, row) if unhashed else reader, row, stub, lib, chunk_size, chunk_digests, fpath,

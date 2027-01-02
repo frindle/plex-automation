@@ -404,3 +404,25 @@ def test_the_recheck_of_a_fully_remote_row_asks_every_provider_and_any_other_kee
         json.dump({"small": True}, f)
     e.run(manifest_dir=str(man))
     assert asked and all(asked)
+
+
+def test_a_twin_on_the_own_path_does_not_hide_a_loss_of_a_fully_remote_row(tmp_path):
+    """Its NZB is alive, but one AltMount path serves one upload: the article gone from the own upload is a loss all the same."""
+    from tiering.offload import nntp_stat as ns2
+    e = Env(tmp_path, ["Alpha"])
+    a = sorted(e.state.rows)[0]
+    twin = nz.archive_nzb(make_nzb(["twin-1@t", "twin-2@t"]), str(tmp_path / "arch"), "Alpha.2020.1080p.BluRay-TWN")
+    e.prim.ids |= {"twin-1@t", "twin-2@t"}
+    e.sec.ids |= {"twin-1@t", "twin-2@t"}
+    e.state.rows[a].update(twin_nzb_path=twin, twin_remote_path=e.state.rows[a]["remote_path"])
+    gone = ids_for("Alpha")[0]
+    e.prim.ids.discard(gone)
+    e.sec.ids.discard(gone)
+    lost = []
+    e.run(lost_hook=lambda rows, info: lost.extend(rows))
+    assert [r["id"] for r in lost] == [a]
+    e.state.rows[a]["twin_remote_path"] = "/elsewhere.mkv"  # a twin of its own path does hide it, as before
+    e.state.rows[a].pop("last_check_ts", None)
+    lost.clear()
+    e.run(lost_hook=lambda rows, info: lost.extend(rows))
+    assert lost == [] and ns2 is ns

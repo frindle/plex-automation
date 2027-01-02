@@ -2,6 +2,8 @@
 import os
 import sys
 import threading
+
+import pytest
 from types import SimpleNamespace as NS
 
 sys.path.insert(0, os.path.dirname(__file__))
@@ -65,7 +67,7 @@ def world(tmp_path, data=BODY, n=None):
     db = st.open_db(str(tmp_path / "t.db"))
     r = row(tmp_path)
     imp = Importer()
-    d = NS(importer=imp, reader=Reader(data, n or r["size"]), read_nzb=lambda p: b"nzb")
+    d = NS(importer=imp, reader=Reader(data, n or r["size"]), read_nzb=lambda p: b"nzb", clock=lambda: 1.0)
     return db, r, d, imp, sqlite3
 
 
@@ -75,13 +77,6 @@ def test_the_twin_is_imported_again_under_a_name_of_its_own_and_only_then_the_pa
     monkeypatch.setattr(st, "update_if", lambda db, id, state, **f: moved.append(f) or True)
     assert sub.twin_reimport(db, r, d) == "twin imported again"
     assert imp.names == ["T.2000.twin1"] and moved[0]["twin_remote_path"] == "/t/x.mkv.twin1/x.mkv" and moved[0]["twin_nzb_path"] == "twin.nzb"
-
-
-def test_a_twin_of_other_bytes_is_dropped_and_the_path_stays(tmp_path, monkeypatch):
-    db, r, d, imp, _ = world(tmp_path, data=b"\1" * len(BODY))
-    monkeypatch.setattr(st, "update_if", lambda *a, **k: (_ for _ in ()).throw(AssertionError("the path must not move")))
-    monkeypatch.setattr(qualify, "_drop_import", lambda importer, p, uses: importer.remove("j"))
-    assert "not imported again" in sub.twin_reimport(db, r, d) and imp.removed == ["j"]
 
 
 def test_a_twin_that_came_back_on_the_own_path_is_never_removed(tmp_path, monkeypatch):
@@ -98,17 +93,52 @@ def test_a_row_with_a_readable_twin_is_left_alone(tmp_path):
 
 def test_the_twins_found_for_a_file_are_imported_under_names_of_their_own():
     src = open(os.path.join(os.path.dirname(__file__), "..", "qualify.py")).read()
-    assert 'f"{name}.twin{len(got) + 1}"' in src
+    assert 'f"{name}.twin-{content_key(raw)[:8]}"' in src and "if uses_path and uses_path(path):" in src  # one name per upload
 
 
-def test_the_nightly_twin_imports_are_limited_movies_first_and_spare_a_watched_row(monkeypatch):
-    calls = []
+def test_the_nightly_twin_imports_are_limited_movies_first_and_spare_a_watched_row_and_a_failed_one_goes_back(monkeypatch):
+    calls, kv = [], {}
     monkeypatch.setattr(runner, "TWIN_FIX_NIGHT", 2)
-    monkeypatch.setattr(sub, "twin_reimport", lambda db, r, d: calls.append(r["id"]) or "twin imported again")
-    monkeypatch.setattr("tiering.offload.wiring.substitute_deps", lambda cfg, live=False: NS())
+    monkeypatch.setattr(sub, "twin_reimport", lambda db, r, d: calls.append(r["id"]) or (
+        "twin imported again" if r["id"] == "m2" else "twin not imported again (OSError)"))
+    monkeypatch.setattr("tiering.offload.wiring.substitute_deps", lambda cfg, live=False: NS(importer=NS()))
     rows = [{"id": f"e{i}", "kind": "episode", "remote_path": "/p", "twin_remote_path": "/p", "twin_nzb_path": "n"} for i in range(3)] + [
-        {"id": f"m{i}", "kind": "movie", "remote_path": "/q", "twin_remote_path": "/q", "twin_nzb_path": "n"} for i in range(3)]
-    me = NS(deps=NS(page_start=1), cfg=NS(apply=True), clock=lambda: 1.0, stop=threading.Event(),
+        {"id": f"m{i}", "kind": "movie", "remote_path": "/q", "twin_remote_path": "/q", "twin_nzb_path": "n"} for i in range(4)]
+    state = NS(kv_get=lambda db, k: kv.get(k), kv_set=lambda db, k, v: kv.update({k: v}))
+    me = NS(deps=NS(page_start=1), cfg=NS(apply=True), clock=lambda: 1e8, stop=threading.Event(), state=state,
             _someone_watching=lambda r, now: r["id"] == "m0")
     runner.Runner._twin_night(me, None, rows, 1e9)
-    assert calls == ["m1"]  # the first two movies are the night's; one is watched
+    assert calls == ["m1"] and "twin_tried:m1" in kv  # the two first are m0 (watched) and m1, which failed
+    calls.clear()
+    runner.Runner._twin_night(me, None, rows, 1e9)
+    assert calls == ["m2"] and "twin_tried:m2" not in kv  # the one that failed waits 30 days; the rows behind it get their turn
+    calls.clear()
+    runner.Runner._twin_night(me, None, rows, 1e8 + 1700)
+    assert calls == []  # half an hour before the end nothing is started
+
+
+@pytest.mark.parametrize("case", ["size", "bytes"])
+def test_a_twin_that_is_not_this_file_is_refused_for_good_and_counts_nowhere(tmp_path, monkeypatch, case):
+    """Measured: the twin's file was 8,063 bytes shorter than the film; the shared path had hidden it."""
+    db, r, d, imp, _ = world(tmp_path, data=BODY if case == "size" else b"\1" * len(BODY))
+    if case == "size":
+        d.reader = Reader(BODY, r["size"] - 8063)
+    written, saved = [], []
+    monkeypatch.setattr(st, "update_if", lambda db, id, state, **f: written.append(f) or True)
+    monkeypatch.setattr(st, "log_event", lambda *a, **k: None)
+    monkeypatch.setattr(st, "kv_get", lambda db, k: None)
+    kv = {}
+    monkeypatch.setattr(st, "kv_set", lambda db, k, v: kv.update({k: v}))
+    monkeypatch.setattr(sub.bk, "load", lambda db, row: [])
+    monkeypatch.setattr(sub.bk, "save", lambda db, row, es, dead_add=(): saved.append(list(dead_add)))
+    monkeypatch.setattr(qualify, "_drop_import", lambda importer, p, uses: importer.remove("j"))
+    out = sub.twin_reimport(db, r, d)
+    assert out.startswith("twin refused") and imp.removed == ["j"]
+    assert written[0]["twin_nzb_path"] is None and written[0]["twin_remote_path"] is None  # it leaves the row's twins
+    assert saved == [["twin.nzb"]] and kv["twin_refused:r1"][0]["why"]  # and the backup list, with its reason
+    assert not sub.twin_on_own_path({**r, "twin_nzb_path": None, "twin_remote_path": None})  # so it is not tried again
+
+
+def test_a_twin_on_the_own_path_is_no_wanted_twin_copy_and_no_pair():
+    r = {"remote_path": "/own/x.mkv", "twin_nzb_path": "t.nzb", "twin_remote_path": "/own/x.mkv"}
+    assert st.twin_pairs(r) == [] and st.twin_pairs({**r, "twin_remote_path": "/t"}) == [("/t", "t.nzb")]

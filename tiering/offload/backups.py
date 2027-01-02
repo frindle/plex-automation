@@ -438,7 +438,7 @@ def by_twins(db, row, s=st) -> bool:
 
 def wants_twin(db, row, s=st) -> bool:
     """Is an identical upload still to be found for the row: one, or two when it went by them?"""
-    return len(st.twins(row)) < (2 if by_twins(db, row, s) else 1)
+    return len(st.twin_pairs(row)) < (2 if by_twins(db, row, s) else 1)
 
 
 def clear_stale_twins(db, s=st) -> int:

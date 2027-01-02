@@ -22,6 +22,7 @@ from __future__ import annotations
 import collections
 import contextlib
 import gzip
+import json
 import logging
 import os
 import re
@@ -494,9 +495,14 @@ class NntpPool:
         raise last or NntpUnavailable("network")
 
     def has_body(self, mid: str) -> bool:
-        """The article's BODY is there (it is read and thrown away): STAT alone can claim an article the body of which is
-        on no server. No answer raises NntpUnavailable."""
-        conn = take(self.cfg, deadline=time.monotonic() + STAT_WAIT_S, lane=getattr(_LIM, "lane", "now"))
+        """The article's BODY is there (it is read and thrown away), False only for a clear "no such article". STAT alone can
+        claim an article the body of which is on no server. Anything else (no free link, a network fault, the round's limit)
+        raises NntpUnavailable: that is no verdict. It uses the background lane, never a player's links."""
+        until = getattr(_LIM, "lim", None)
+        if until is not None and until.over():
+            raise NntpUnavailable("busy", ROUND_LIMIT)
+        wait = time.monotonic() + STAT_WAIT_S
+        conn = take(self.cfg, deadline=wait if until is None else min(wait, until.at()), lane="later")
         try:
             got = conn.body(mid) is not None
         except NntpUnavailable as e:
@@ -615,19 +621,21 @@ def check_nzb(nzb_path: str, provider_cfg: ProviderCfg, pool: NntpPool | None = 
             pool.close()
 
 
-BODY_CAP = 25  # articles one check fetches by BODY (about 20 MB): more, and the file is judged later
-BODY_KEEP_S = 3 * 86400.0  # a BODY read stays known this long
+BODY_CAP = 25  # articles one check fetches by BODY (about 20 MB); the rest are read by the next calls
+BODY_MAX = 500  # more articles than this that only one provider claims: not a whole copy
+BODY_KEEP_S = 35 * 86400.0  # a BODY read stays known until the next 30-day recheck
 
 
 class Checker:
     """Callable ``checker(nzb_path) -> dict`` that keeps its connections open. Several providers
     count as one: an article is missing only when every one of them says so."""
 
-    def __init__(self, cfg: ProviderCfg, *more: ProviderCfg):
+    def __init__(self, cfg: ProviderCfg, *more: ProviderCfg, body_file: str | None = None):
         self.cfg, self.cfgs = cfg, (cfg, *more)
         self.pools = [NntpPool(c) for c in self.cfgs]
         self.down: dict = {}  # pool -> (asked again from then on, its error): no new login for every file
-        self.body_yes: dict = {}  # message-id -> when a BODY of it was last read (confirm)
+        self.body_yes = None  # message-id -> when a BODY of it was read (`_body_known`)
+        self.body_file = body_file  # where they are kept (None: in memory only)
 
     def __call__(self, nzb_path: str, both: bool = False) -> dict:
         return self.check_ids(iter_nzb_ids(nzb_path), both)
@@ -645,30 +653,48 @@ class Checker:
         ids = list(self._film_ids(nzb_path))
         return bool(ids) and all(not check_ids(iter(ids), pool)["missing"] for pool in self.pools)
 
-    def confirm(self, pool, ids) -> list[str]:
-        """Of the articles only `pool` claims (the providers before it said no), those whose BODY it does not give: a STAT
-        answer of "have it" is no proof. Remembered as there for BODY_KEEP_S; no answer counts as not there. More than
-        BODY_CAP not yet remembered: NntpUnavailable "busy" (the file is judged later, never waved through)."""
-        now, gone = time.monotonic(), []
-        todo = [m for m in ids if now - self.body_yes.get(m, -BODY_KEEP_S) >= BODY_KEEP_S]
-        if len(todo) > BODY_CAP:
-            raise NntpUnavailable("busy", f"{len(todo)} articles only one provider claims")
-        for m in todo:
+    def _body_known(self) -> dict:
+        if self.body_yes is None:
             try:
-                ok = pool.has_body(m)
-            except NntpUnavailable:
-                ok = False
-            if ok:
-                if len(self.body_yes) > 50_000:
-                    self.body_yes.clear()
-                self.body_yes[m] = now
-            else:
-                gone.append(m)
-        return gone
+                with open(self.body_file) as f:
+                    self.body_yes = {m: float(t) for m, t in json.load(f).items()}
+            except (OSError, ValueError, TypeError, AttributeError):
+                self.body_yes = {}
+        return self.body_yes
+
+    def _body_keep(self, known: dict) -> None:
+        if self.body_file:
+            tmp = f"{self.body_file}.{threading.get_ident()}.tmp"
+            try:
+                with open(tmp, "w") as f:
+                    json.dump(known, f)
+                os.replace(tmp, self.body_file)
+            except OSError as e:  # only a saving of BODY reads
+                log.warning("BODY answers not saved: %s", type(e).__name__)
+
+    def confirm(self, claims) -> tuple[list[str], int]:
+        """`claims`: [(pool, ids)] of articles only that provider says it has. Read by BODY, BODY_CAP not yet known a call; a
+        yes is kept BODY_KEEP_S (a file, so it survives a restart: the verdict of a big file comes after some nights).
+        Returns (those a provider answered "no such article" to, those not read yet). No answer is no verdict: it raises
+        NntpUnavailable."""
+        known, now, gone, read = self._body_known(), time.time(), [], 0
+        todo = [(pool, m) for pool, ids in claims for m in ids if now - known.get(m, 0.0) >= BODY_KEEP_S]
+        try:
+            for pool, m in todo[:BODY_CAP]:
+                if pool.has_body(m):
+                    known[m] = now
+                    read += 1
+                else:
+                    gone.append(m)
+        finally:
+            if read:
+                self._body_keep(known)
+        return gone, max(0, len(todo) - BODY_CAP)
 
     def _check_both(self, ids) -> dict:
-        """`check_ids(both=True)`: every provider is asked for every id, so an article only ONE of them claims is known
-        whichever it is, and is fetched by BODY from that one (`confirm`). For a file that keeps little on disk."""
+        """`check_ids(both=True)`, for a copy judged for full offloading: every provider is asked for every id. An article on
+        none is missing at once; a provider that does not answer means "later"; one only ONE provider claims is fetched by
+        BODY from it (`confirm`), BODY_CAP a call; more than BODY_MAX such: not a whole copy (said in "why")."""
         ids, res, failed = list(ids), [], []
         for pool in self.pools:
             try:
@@ -679,15 +705,27 @@ class Checker:
             res.append((pool, set(r["missing_ids"]), r["total"]))
         if not res:
             raise next((e for e in failed if e.kind not in SOFT), failed[0]).with_traceback(None)
-        left = [m for m in ids if all(m in miss for _, miss, _ in res)]
-        if failed and left:  # the one that did not answer may have them
+        if failed:  # the one that did not answer may have what the others lack, or lack what they claim
             e = NntpUnavailable("busy", f"another provider: {failed[0].kind}")
             e.cause = next((x.kind for x in failed if x.kind != "busy"), "")
             raise e
-        if len(res) > 1 and not failed:
-            for pool, miss, _ in res:
-                left += self.confirm(pool, [m for m in ids if m not in miss and all(m in o for p2, o, _ in res if p2 is not pool)])
-        return {"total": res[0][2], "missing": len(left), "missing_ids": left[:100]}
+        left = [m for m in ids if all(m in miss for _, miss, _ in res)]
+        if left:
+            return {"total": res[0][2], "missing": len(left), "missing_ids": left[:100]}
+        sole = {i: [] for i in range(len(res))}
+        for m in ids:
+            have = [i for i, (_, miss, _) in enumerate(res) if m not in miss]
+            if len(have) == 1 and len(res) > 1:
+                sole[have[0]].append(m)
+        total_sole = sum(len(v) for v in sole.values())
+        if total_sole > BODY_MAX:
+            why = f"{total_sole} articles only one provider claims"
+            log.warning("not a whole copy: %s", why)
+            return {"total": res[0][2], "missing": total_sole, "missing_ids": [m for v in sole.values() for m in v][:100], "why": why}
+        gone, unread = self.confirm([(res[i][0], v) for i, v in sole.items() if v])
+        if not gone and unread:
+            raise NntpUnavailable("busy", f"{unread} articles only one provider claims are not read yet")
+        return {"total": res[0][2], "missing": len(gone), "missing_ids": gone[:100]}
 
     def check_ids(self, ids, both: bool = False) -> dict:
         """STAT these message-ids; each provider is asked only for what the ones before it lack (`both`: every provider for
@@ -695,7 +733,7 @@ class Checker:
         can say "have it" of an article no server serves."""
         if both and len(self.pools) > 1:
             return self._check_both(ids)
-        left, total, failed, new, claims = list(ids), None, [], {}, []
+        left, total, failed, new = list(ids), None, [], {}
         now = time.monotonic()
         away = {p: e for p, (until, e) in list(self.down.items()) if now < until}
         for n, pool in sorted(enumerate(self.pools, 1), key=lambda x: x[1] in away):
@@ -711,8 +749,6 @@ class Checker:
                     log.warning("provider %d of %d could not be asked: %s", n, len(self.pools), e.kind)
                 continue
             self.down.pop(pool, None)
-            if total is not None and r["missing_ids"] != left:
-                claims.append((pool, [m for m in left if m not in set(r["missing_ids"])]))
             total = r["total"] if total is None else total
             left = r["missing_ids"]
             if not left:
@@ -727,8 +763,6 @@ class Checker:
             e = NntpUnavailable("busy", f"another provider: {failed[0].kind}")
             e.cause = next((x.kind for x in failed if x.kind != "busy"), "")
             raise e
-        for pool, found in claims:
-            left = left + self.confirm(pool, found)
         return {"total": total, "missing": len(left), "missing_ids": left[:100]}
 
     def silent(self) -> dict:

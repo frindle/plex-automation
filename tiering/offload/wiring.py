@@ -87,7 +87,8 @@ class Clients:
             reader=self.reader, fix_nzb=_mod("nzb_order").provider_fix(cfgs["primary"]),
             fixed_dir=os.path.join(os.path.dirname(e["TIERING_DB"]), "fixed-nzb") if e.get("TIERING_DB") else None)
         # the providers count as one: an article is there when any of them has it
-        self.stat_primary = nntp.Checker(*(c for c in cfgs.values() if c is not None))
+        self.stat_primary = nntp.Checker(*(c for c in cfgs.values() if c is not None),
+                                        body_file=os.path.join(os.path.dirname(e["TIERING_DB"]), "body-yes.json") if e.get("TIERING_DB") else None)
         self.stat_secondary = None
         if cfgs["secondary"] is None:
             log.warning("TIERING_SINGLE_PROVIDER: no secondary NNTP provider; every STAT runs on the primary alone")

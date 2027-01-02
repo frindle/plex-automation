@@ -357,39 +357,83 @@ def test_silent_names_the_providers_that_do_not_answer(two):
     assert c.silent() == {1: "network"}
 
 
-def test_an_article_only_the_second_provider_claims_is_fetched_by_body(nzb, two):
-    """STAT says "have it", the body is on no server (measured: 1 of 12,365): the article is missing."""
+def test_a_plain_check_makes_no_body_request(nzb, two):
+    """BODY is asked only where a copy is judged for full offloading (`both`): the chain trusts a STAT as it always did."""
     c, a, b = two(IDS[:40] + IDS[41:], IDS)
     b.bodies.pop(IDS[40])
-    assert c(nzb) == {"total": 53, "missing": 1, "missing_ids": [IDS[40]]}
-    b.bodies[IDS[40]] = [b"x"]  # it comes back: remembered the other way round, only a yes is kept
-    assert c(nzb)["missing"] == 0 and b.bodies_served == 1  # the one fetched again, none of the others
+    assert c(nzb)["missing"] == 0 and (a.bodies_served, b.bodies_served) == (0, 0)
 
 
-def test_a_body_that_was_read_is_not_fetched_again_for_a_while(nzb, two):
-    c, a, b = two(IDS[:40], IDS[30:])
-    assert c(nzb)["missing"] == 0 and b.bodies_served == 13
-    assert c(nzb)["missing"] == 0 and b.bodies_served == 13
+def test_both_fetches_what_only_the_second_claims_and_does_not_fetch_it_again(nzb, two):
+    c, a, b = two(IDS[:40] + IDS[41:], IDS)
+    b.bodies.pop(IDS[40])
+    assert c(nzb, both=True) == {"total": 53, "missing": 1, "missing_ids": [IDS[40]]}
+    b.bodies[IDS[40]] = [b"x"]
+    assert c(nzb, both=True)["missing"] == 0 and b.bodies_served == 1
+    assert c(nzb, both=True)["missing"] == 0 and b.bodies_served == 1  # a yes is kept
 
 
-def test_many_articles_only_one_provider_claims_are_judged_later_never_waved_through(nzb, two):
-    c, a, b = two(IDS[:10], IDS)
-    with pytest.raises(ns.NntpUnavailable) as e:
-        c(nzb)
-    assert e.value.kind == "busy" and b.bodies_served == 0
-
-
-def test_stat_detail_counts_an_article_no_body_backs_as_lacking(nzb):
-    from tiering.offload import qualify
+def test_a_yes_is_kept_in_a_file_and_survives_a_restart(nzb, two, tmp_path):
     a, b = FakeNntp(IDS[:40] + IDS[41:]), FakeNntp(IDS)
-    a.bodies, b.bodies = {m: [b"x"] for m in a.ids}, {m: [b"x"] for m in IDS if m != IDS[40]}
-    cs = [("a", ns.Checker(a.cfg())), ("b", ns.Checker(b.cfg()))]
+    b.bodies = {m: [b"x"] for m in IDS}
+    f = str(tmp_path / "body.json")
     try:
-        r = qualify.stat_detail(nzb, cs)
+        assert ns.Checker(a.cfg(), b.cfg(), body_file=f)(nzb, both=True)["missing"] == 0 and b.bodies_served == 1
+        assert ns.Checker(a.cfg(), b.cfg(), body_file=f)(nzb, both=True)["missing"] == 0 and b.bodies_served == 1
     finally:
-        for _, c in cs:
-            c.close()
-    assert r["b"]["status"] == "missing" and r["b"]["missing_ids"] == [IDS[40]] and r["a"]["missing_ids"] == [IDS[40]]
+        a.close()
+        b.close()
+
+
+def test_a_body_that_cannot_be_asked_is_later_never_missing(nzb, two, monkeypatch):
+    c, a, b = two(IDS[:40] + IDS[41:], IDS)
+
+    def down(self, mid):
+        raise ns.NntpUnavailable("network", "reset")
+    monkeypatch.setattr(ns.NntpPool, "has_body", down)
+    with pytest.raises(ns.NntpUnavailable) as e:
+        c(nzb, both=True)
+    assert e.value.kind == "network"
+
+
+def test_an_article_on_no_provider_is_missing_at_once_without_any_body(tmp_path, two):
+    ids = [f"m{i}@t" for i in range(40)]
+    p = tmp_path / "m.nzb"
+    p.write_bytes(make_nzb(ids))
+    c, a, b = two(ids[1:10], ids[10:])  # m0 is on none; 29 are on one provider only
+    r = c(str(p), both=True)
+    assert r["missing"] == 1 and r["missing_ids"] == ["m0@t"] and (a.bodies_served, b.bodies_served) == (0, 0)
+
+
+def test_more_than_the_cap_is_read_over_some_calls_and_over_500_is_no_whole_copy(tmp_path, two, monkeypatch):
+    ids = [f"m{i}@t" for i in range(60)]
+    p = tmp_path / "m.nzb"
+    p.write_bytes(make_nzb(ids))
+    c, a, b = two([], ids)
+    with pytest.raises(ns.NntpUnavailable) as e:  # 60 only the second claims: 25 read now
+        c(str(p), both=True)
+    assert e.value.kind == "busy" and b.bodies_served == 25
+    with pytest.raises(ns.NntpUnavailable):
+        c(str(p), both=True)
+    assert c(str(p), both=True)["missing"] == 0 and b.bodies_served == 60
+    monkeypatch.setattr(ns, "BODY_MAX", 10)
+    c2, _, b2 = two([], ids)
+    r = c2(str(p), both=True)
+    assert r["missing"] == 60 and "only one provider claims" in r["why"] and b2.bodies_served == 0
+
+
+def test_a_provider_that_does_not_answer_is_later_with_both(nzb):
+    a, b = FakeNntp(IDS), FakeNntp(IDS)
+    b.bodies = {m: [b"x"] for m in IDS}
+    cfg_a = a.cfg()
+    a.close()  # the first provider is down
+    c = ns.Checker(cfg_a, b.cfg())
+    try:
+        with pytest.raises(ns.NntpUnavailable):
+            c(nzb, both=True)
+    finally:
+        b.close()
+        c.close()
 
 
 def test_an_article_only_the_first_provider_claims_is_found_out_when_both_are_asked(nzb, two):

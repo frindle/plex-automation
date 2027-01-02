@@ -1364,7 +1364,7 @@ def _fake_intake(monkeypatch, calls):
             e = env or {}
             return None if ("NO_SECONDARY" in e and name == "secondary") or ("NO_PRIMARY" in e and name == "primary") else name
 
-    mk("nntp_stat", ProviderCfg=Cfg, Checker=lambda *cfgs: ("checker", *cfgs))
+    mk("nntp_stat", ProviderCfg=Cfg, Checker=lambda *cfgs, body_file=None: ("checker", *cfgs))
     mk("newznab", load_indexers=lambda raw: [("idx", raw)],
        NewznabClient=lambda ix, state_path=None: ("indexers", ix, state_path))
     mk("altmount", WebDavReader=lambda: "reader",

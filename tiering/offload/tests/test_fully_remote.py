@@ -292,7 +292,7 @@ def test_a_film_that_went_by_its_identical_uploads_counts_no_other_release(three
     ("each provider lacks another article of its own", ""),
     ("no provider has two of its own", "its own upload: 2 of its 4 film-data articles are on no provider"),
     ("one provider lacks an article of a backup", "2 of 3 copies"),
-    ("one provider does not answer", "2 of 3 copies|1 of 3 copies"),
+    ("one provider does not answer", "2 of 3 copies|1 of 3 copies|its own upload: a provider did not answer"),  # with both asked, a silent provider is later
     ("one does not answer and the other lacks one", "its own upload: a provider did not answer")])
 def test_the_films_own_upload_is_read_from_all_providers_as_one_pool(three, srv, tmp_path, monkeypatch, case, why):
     from tiering.offload import altmount, wiring

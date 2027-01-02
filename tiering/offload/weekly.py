@@ -344,10 +344,14 @@ def run_weekly(db, *, stat_primary, stat_secondary, indexers, report_path: str,
         # copy fails): STATed like the restore NZB, dropped once an article is gone
         tws = [(t, stat_restore(t[1]) if t[1] and os.path.exists(t[1]) else "missing") for t in twins_of(row)]
         live = [t for t, v in tws if v != "missing"]
-        twin_status = "missing" if tws else "none"
-        if live:
-            twin_status = "ok" if any(v == "ok" for _, v in tws) else "unchecked"
-            if any(v == "unchecked" for _, v in tws):
+        # a twin on the row's own path (one AltMount path serves one upload) is not a readable second copy: it neither
+        # hides a loss nor counts as "ok"; its NZB stays on the row as a way back (and for the import it gets again)
+        rtws = [(t, v) for t, v in tws if not (t[0] and t[0] == row.get("remote_path"))]
+        rlive = [t for t, v in rtws if v != "missing"]
+        twin_status = "missing" if rtws else "none"
+        if rlive:
+            twin_status = "ok" if any(v == "ok" for _, v in rtws) else "unchecked"
+            if any(v == "unchecked" for _, v in rtws):
                 trouble = True
                 found("a provider could not be asked")
         if len(live) < len(tws):
@@ -363,10 +367,10 @@ def run_weekly(db, *, stat_primary, stat_secondary, indexers, report_path: str,
         # lost: an article of nzb_path is gone on EVERY provider (a real "no such article")
         # and there is no live twin. Confirmed by STATing those ids once more.
         if cand:
-            sure = confirm_gone(cand) if not live else set()
+            sure = confirm_gone(cand) if not rlive else set()
             if not sure and (small or only is not None):
                 log.warning("%s: %d articles are on no provider, but no swap: %s", rid[:8], len(cand),
-                            "its identical second upload has them" if live else "the second look did not confirm it")
+                            "its identical second upload has them" if rlive else "the second look did not confirm it")
             if small and twin_status == "ok":
                 write(r, last_check_ts=now, last_stat_ok_ts=now)
             if sure:

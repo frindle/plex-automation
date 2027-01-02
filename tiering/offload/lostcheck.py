@@ -29,7 +29,7 @@ import json
 import logging
 import os
 
-from .state import twins
+from .state import twin_pairs
 
 log = logging.getLogger("tiering.lostcheck")
 
@@ -144,7 +144,7 @@ def _stat_each(stat_nzb, path):
 def _twin_live(row, stat_nzb) -> bool:
     """The same bytes on a second upload (read by a promote when the first copy fails) that is not
     provably dead: its file is there and some provider still has it, or the providers cannot say."""
-    for _, tw in twins(row):
+    for _, tw in twin_pairs(row):
         if tw and os.path.exists(tw):
             got = _stat_each(stat_nzb, tw)
             if not (got and all(v["status"] == "missing" for v in got.values())):

@@ -43,7 +43,7 @@ from typing import Callable
 from . import alerting, backups, bgreads, classgate, copied, escalate, fmtwatch, hotset, needs, newznab, ops, paths, plex_watch, plexdone, stitch, subkeep, torrent, windows
 from . import nntp_stat, pacing, pagestart, soundprint
 from .redownload import ASKED_TTL, held, still_asked, waiting
-from .state import twins
+from .state import twin_pairs, twins
 
 log = logging.getLogger("tiering.runner")
 
@@ -151,6 +151,7 @@ PAGE_SWAP_RETRY_MAX = 480.0  # ... each further wait twice as long, up to this (
 SWAP_LOOK_AGAIN_S = 60.0  # a loss decided longer ago than this is looked at once more right before its swap
 PAGE_SWAP_WAIT = 6 * 3600.0  # ... and goes to the re-download flow after this long
 WARM_WAIT_S = 120.0  # a rebuild waits this long for the alternative that is being prepared
+TWIN_IMPORT_S = 300.0  # an import of a twin is waited for this long at most
 TWIN_FIX_NIGHT = 20  # twins imported again a night, from the archived NZB: 10 to 30 s each
 STAND_NEW_NIGHT = 100  # new standing imports a night: each an import and the STAT of its NZB (about 40 s), an hour in all
 PAGE_FIX_MAX = 2  # restores of lost files started by a play-screen open at once; a play is never held by it
@@ -2835,7 +2836,7 @@ class Runner:
 
         def on_twin(r):  # a play reads them there
             return any(ids and any(p["status"] == "ok" for p in self.deps.stat_ids(ids).values())
-                       for ids in (ids_of(r, ends[r["id"]], n) for _, n in twins(r) if n))
+                       for ids in (ids_of(r, ends[r["id"]], n) for _, n in twin_pairs(r) if n))
         ends = {r["id"]: end for r, end in rows}
         for at in range(0, len(rows), 50):  # asked for together: most nights nothing is missing
             if self.stop.is_set() or self.clock() >= until:
@@ -2904,24 +2905,35 @@ class Runner:
 
     def _twin_night(self, db, rows, end):
         """Rows whose twin path is their own get the twin imported again from the archived NZB (substitute.twin_reimport): at
-        most TWIN_FIX_NIGHT a night (an import is 10 to 30 s), movies first, and none of a row somebody watches."""
+        most TWIN_FIX_NIGHT a night (an import is 10 to 30 s), movies first, none of a row somebody watches, none of a row
+        tried in the last 30 days (a failed try goes to the back), and every import is waited for at most TWIN_IMPORT_S and
+        stops half an hour before `end` (the movers)."""
         from . import substitute as sub, wiring
         if self.deps.page_start is None or not self.cfg.apply:
             return
-        todo = sorted((r for r in rows if sub.twin_on_own_path(r)), key=lambda r: r.get("kind") != "movie")[:TWIN_FIX_NIGHT]
+        end -= 1800
+        now = self.clock()
+        todo = sorted((r for r in rows if sub.twin_on_own_path(r) and now - float(self.state.kv_get(db, f"twin_tried:{r['id']}") or 0) >= 30 * 86400),
+                      key=lambda r: r.get("kind") != "movie")[:TWIN_FIX_NIGHT]
         if not todo:
             return
         d = wiring.substitute_deps(self.cfg, live=True)
+        if hasattr(d.importer, "within"):
+            d = dataclasses.replace(d, importer=d.importer.within(TWIN_IMPORT_S, lambda: self.stop.is_set() or self.clock() >= end))
         for r in todo:
             if self.stop.is_set() or self.clock() >= end:
                 return
             if self._someone_watching(r, self.clock()):
                 continue
             try:
-                if done := sub.twin_reimport(db, r, d):
-                    log.info("twin of %s: %s", r["id"], done)
+                done = sub.twin_reimport(db, r, d)
             except Exception as e:  # noqa: BLE001  # the next night tries again
                 log.warning("twin of %s not imported again: %s", r["id"], type(e).__name__)
+                done = "error"
+            if done:
+                log.info("twin of %s: %s", r["id"], done)
+            if done and done != "twin imported again":
+                self.state.kv_set(db, f"twin_tried:{r['id']}", now)  # not again for 30 days; the rows behind it get their turn
 
     def _stand_night(self, db, rows, end, looks=False):
         """Each movie's standing import (substitute.stand_check) beside the night's proofs: the look at a standing one, and an
@@ -7907,7 +7919,7 @@ class Runner:
             if short and not (row.get("nzb_path") and (row.get("nzb_path2") or row.get("twin_nzb_path"))):
                 head_frac = self._head_frac(row)[0]  # no other release could fill a lost stretch: today's head
             block = self._demote_block(self.clock(), own=id, others=False, req=id in self.req_active, key=self._demote_key(disk))  # qualify takes a while
-            if block or self._wanted(row) or not self._may_demote(row) or self._needs_twins(row) and len(twins(row)) < 2:
+            if block or self._wanted(row) or not self._may_demote(row) or self._needs_twins(row) and len(twin_pairs(row)) < 2:
                 log.info("demote %s dropped after qualify: %s", id, block or "wanted again, or not allowed any more")
                 return
             # qualify read the whole file and takes minutes: a torrent may have started
