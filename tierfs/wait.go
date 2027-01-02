@@ -307,6 +307,11 @@ func (h *handle) readPlayerMid(ctx context.Context, p []byte, off int64) (bool, 
 func (h *handle) remoteFirst(ctx context.Context, p []byte, off, first, last, through int64) bool {
 	rctx, stop := context.WithCancel(context.WithValue(ctx, remoteFirstKey{}, through))
 	defer stop()
+	// No burst right behind a chunk the promote listed first: while it stays just ahead of the viewer, every chunk
+	// would start one and drop it again.
+	if d := first - h.promoteWon.Load(); d < 0 || d > h.ck.size {
+		rctx = context.WithValue(rctx, burstKey{}, true)
+	}
 	go func() {
 		t := time.NewTicker(h.srv.cfg.FillPoll)
 		defer t.Stop()
@@ -330,13 +335,16 @@ func (h *handle) remoteFirst(ctx context.Context, p []byte, off, first, last, th
 			h.dropStream()
 		}
 		h.mu.Unlock()
+		h.promoteWon.Store(last)
 	}
 	return err == nil
 }
 
-// logSlow says where a viewer's remote-first read that took longWait or more spent its time.
+// logSlow says where a viewer's remote-first read spent its time, if that was longWait or more or it is the first one
+// of a new stream or a burst: one line per jump.
 func (h *handle) logSlow(s *stream, began time.Time, off, through int64, err error) {
-	if time.Since(began) < longWait {
+	conns := s.conns.Swap(0)
+	if conns == 0 && time.Since(began) < longWait {
 		return
 	}
 	after := func(at *atomic.Int64) string {
@@ -355,9 +363,9 @@ func (h *handle) logSlow(s *stream, began time.Time, off, through int64, err err
 	s.mu.Lock()
 	got := max(0, min(s.end, through)-from)
 	s.mu.Unlock()
-	log.Printf("read %s: offset %d took %.1fs, %s: slot %s, first byte %s, last byte %s, %d of %d MiB to the next jump point, %d streams in use, cue_next %t",
+	log.Printf("read %s: offset %d took %.1fs, %s: slot %s, first byte %s, last byte %s, %d of %d MiB to the next jump point, %d requests over %d connections brought %d MiB, %d streams in use, cue_next %t",
 		h.m.ID, off, time.Since(began).Seconds(), how, after(&s.slotAt), after(&s.firstAt), after(&s.lastAt), got>>20,
-		(through-from)>>20, h.srv.m.ActiveStreams.Load(), h.hasCueNext())
+		(through-from)>>20, s.reqs.Load(), max(1, conns), s.recv.Load()>>20, h.srv.m.ActiveStreams.Load(), h.hasCueNext())
 }
 
 func (h *handle) hasCueNext() bool { return int64(len(h.m.CueNext)) == h.m.NumChunks() }

@@ -109,6 +109,9 @@ type rangeServer struct {
 	zeroLo, zeroHi, zeroTimes atomic.Int64
 	// stopAt makes every body pause there while it is over 0, like a provider that is slow.
 	stopAt atomic.Int64
+	// slow is the pause before every 32 KiB of a body: each connection has its own top speed.
+	slow atomic.Int64
+	sent atomic.Int64 // bytes of all bodies
 	// hangAt makes the next request that starts there wait until the client leaves.
 	hangAt atomic.Int64
 	live   atomic.Int64 // requests being answered now
@@ -120,10 +123,13 @@ type rangeServer struct {
 type errWriter struct {
 	http.ResponseWriter
 	failed atomic.Bool
+	rs     *rangeServer
 }
 
 func (w *errWriter) Write(p []byte) (int, error) {
+	time.Sleep(time.Duration(w.rs.slow.Load()))
 	n, err := w.ResponseWriter.Write(p)
+	w.rs.sent.Add(int64(n))
 	if err != nil {
 		w.failed.Store(true)
 	}
@@ -176,7 +182,7 @@ func (rs *rangeServer) handle(w http.ResponseWriter, r *http.Request) {
 		w.(http.Flusher).Flush()
 		panic(http.ErrAbortHandler)
 	}
-	ew := &errWriter{ResponseWriter: w}
+	ew := &errWriter{ResponseWriter: w, rs: rs}
 	body := &maskedReader{Reader: bytes.NewReader(rs.data), stopAt: &rs.stopAt}
 	if lo, hi := rs.zeroLo.Load(), rs.zeroHi.Load(); haveRange && hi > lo && rs0 < hi && re0 >= lo && rs.zeroTimes.Add(-1) >= 0 {
 		body.lo, body.hi = lo, hi

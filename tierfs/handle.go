@@ -44,6 +44,7 @@ type handle struct {
 	lastErr    error
 	lastErrAt0 int64 // start of the chunk the last remote error hit
 	lastErrAt  time.Time
+	promoteWon atomic.Int64           // the last chunk the promote listed before a remote-first read had it
 	badRemote  atomic.Int64           // a chunk the remote failed to verify (-1: none): no remote-first read looks past it
 	cur        atomic.Pointer[stream] // mirror of st, so close can cancel without mu
 	cur2       atomic.Pointer[stream] // mirror of st2
@@ -113,6 +114,7 @@ func (s *Server) openHandle(e *entry) (*handle, error) {
 	h := &handle{srv: s, m: m, stub: f, ck: &chunkCheck{base: m.HeadLen, size: m.ChunkSize, sums: e.sums, pending: m.Pending},
 		fill: newFillView(filepath.Join(s.cfg.Manifests, m.ID+".fill"))}
 	h.badRemote.Store(-1)
+	h.promoteWon.Store(-1 << 62)
 	s.m.OpenHandles.Add(1)
 	s.ev.Emit(m.ID, "open", 0, 0)
 	return h, nil
@@ -237,7 +239,10 @@ func (h *handle) countRemote(n int64) {
 }
 
 func (h *handle) newStream(ctx context.Context, off int64, budgeted bool) *stream {
-	viewer, _ := ctx.Value(remoteFirstKey{}).(int64)
+	viewer := int64(0)
+	if ctx.Value(burstKey{}) != nil {
+		viewer = ctx.Value(remoteFirstKey{}).(int64)
+	}
 	return h.startStream(off, false, budgeted, viewer)
 }
 

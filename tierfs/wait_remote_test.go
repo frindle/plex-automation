@@ -586,7 +586,7 @@ func TestACalledOffReadOpensNoStream(t *testing.T) {
 	}
 }
 
-// A first read a viewer waited long for says in one line where the time went.
+// A first read a viewer waited long for says in one line where the time went, and a quick jump has its line too.
 func TestASlowFirstReadIsLoggedWithWhereTheTimeWent(t *testing.T) {
 	old := longWait
 	longWait = 200 * time.Millisecond
@@ -603,15 +603,16 @@ func TestASlowFirstReadIsLoggedWithWhereTheTimeWent(t *testing.T) {
 	off := w.m.HeadLen + 4*w.m.ChunkSize
 	w.rs.stopAt.Store(off + w.m.ChunkSize)
 	time.AfterFunc(400*time.Millisecond, func() { w.rs.stopAt.Store(0) })
-	for _, o := range []int64{off, off + 4096} { // the second finds it all there
+	quick := off + 20*w.m.ChunkSize
+	for _, o := range []int64{off, off + 4096, quick, quick + 4096} { // every second one finds it all there
 		if _, errno := w.readAs(ctxPid(playerPid), h, o, 4096); errno != 0 {
 			t.Fatal(errno)
 		}
 	}
 	mu.Lock()
 	defer mu.Unlock()
-	want := regexp.MustCompile(fmt.Sprintf(`read \w+: offset %d took 0\.\ds, served by the remote: slot 0\.0s, first byte 0\.\ds, last byte 0\.[4-9]s, 16 of 16 MiB to the next jump point, 1 streams in use, cue_next true\n`, off))
-	if got := out.String(); len(want.FindAllString(got, -1)) != 1 || strings.Count(got, " took ") != 1 {
+	want := regexp.MustCompile(fmt.Sprintf(`read \w+: offset %d took 0\.\ds, served by the remote: slot 0\.0s, first byte 0\.\ds, last byte 0\.[4-9]s, 16 of 16 MiB to the next jump point, [89] requests over [2-8] connections brought 1[67] MiB, \d streams in use, cue_next true\n`, off))
+	if got := out.String(); len(want.FindAllString(got, -1)) != 1 || strings.Count(got, " took ") != 2 || strings.Count(got, fmt.Sprintf("offset %d took", quick)) != 1 {
 		t.Errorf("log: %q", got)
 	}
 }

@@ -259,6 +259,8 @@ type stream struct {
 	parked  atomic.Bool   // buffer full, waiting for the reader
 	frozen  atomic.Bool   // kept only for a read that comes back: fetch nothing more (see handle.demoteStream)
 	recv    atomic.Int64  // bytes received, in pieces, for stall detection
+	reqs    atomic.Int64  // requests sent
+	conns   atomic.Int64  // connections of the last burst, or 1 for a new stream without one, until logged (logSlow)
 	failing atomic.Bool   // the last fetch failed and is being retried
 	done    chan struct{} // closed when the producer goroutine exits
 
@@ -380,6 +382,7 @@ func (s *stream) open(off, limit int64, deadline time.Time) (io.ReadCloser, cont
 	}
 	t0 := time.Now()
 	s.r.m.RemoteReqs.Add(1)
+	s.reqs.Add(1)
 	resp, err := s.r.client.Do(req)
 	if err != nil {
 		cancel()
@@ -486,6 +489,7 @@ func (s *stream) acquire() bool {
 
 func (s *stream) run() {
 	defer close(s.done)
+	defer s.cancel() // what a burst still loads is for nobody
 	defer s.finish(errStreamClosed)
 	if !s.acquire() {
 		return
@@ -577,6 +581,9 @@ func (s *stream) run() {
 				if m := began.Add(time.Second); dl.Before(m) {
 					dl = m
 				}
+			}
+			if s.reqs.Load() == 0 {
+				s.conns.Store(1)
 			}
 			b, c, err := s.open(end, s.limit, dl)
 			if err != nil {
@@ -672,6 +679,9 @@ func (s *stream) run() {
 // (int64) is where the remote must be verified up to before the read is served (handle.cueThrough).
 type remoteFirstKey struct{}
 
+// burstKey marks a remote-first read that may have a burst: not one right behind a chunk the promote listed first.
+type burstKey struct{}
+
 // noZerosKey marks the context of a read that fails on a chunk of a pending manifest that may hold a lost
 // segment's zeros, as every remote-first read does: a promote tells it and brings the bytes (handle.sure).
 type noZerosKey struct{}
@@ -709,7 +719,7 @@ func (s *stream) readAt(ctx context.Context, p []byte, off int64) error {
 		if here > s.want {
 			s.want = here
 		}
-		if quick && here > s.viewer {
+		if ctx.Value(burstKey{}) != nil && here > s.viewer {
 			s.viewer = here
 		}
 		if s.end >= here {
