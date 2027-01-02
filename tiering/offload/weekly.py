@@ -577,7 +577,7 @@ def run_weekly(db, *, stat_primary, stat_secondary, indexers, report_path: str,
     # short backup lists are topped up last, a few rows a night: the files' own check is done and the
     # lost rows are handed on, so no search can hold either up
     if only is None and not stopped and not (stop is not None and stop()):
-        asked: dict = {}  # upload -> ok, missing or "par2" (only that lacks articles): a season pack is asked for once, not for each of its episodes
+        asked: dict = {}  # upload -> ok or missing: a season pack is asked for once, not for each of its episodes
         film = [(label, getattr(p, "film", p)) for label, p in providers]
         late, came = backups.Late(db, now, state), set()
 
@@ -590,9 +590,11 @@ def run_weekly(db, *, stat_primary, stat_secondary, indexers, report_path: str,
                     return False
                 if k not in asked:
                     v = stat_nzb_bytes(raw, providers, _archive_dir(row, archive_dir), dead)
+                    if v == "missing":  # PAR2, an nfo or a picture refuses nothing: the film alone decides
+                        v = stat_nzb_bytes(raw, film, _archive_dir(row, archive_dir), dead)
                     if v not in ("ok", "missing"):
                         return None
-                    asked[k] = "par2" if v == "missing" and stat_nzb_bytes(raw, film, _archive_dir(row, archive_dir), dead) != v else v
+                    asked[k] = v
                 if asked[k] == "missing":
                     gone.append(k)
                     state.kv_set(db, backups.GONE + row["id"], [since, gone])

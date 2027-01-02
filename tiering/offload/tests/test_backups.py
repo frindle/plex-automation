@@ -3,6 +3,7 @@ substitute before any search, STATed by the nightly check, topped up a few rows 
 indexer budgets, and swapped in the same night when a piece is on no copy and a backup is proven."""
 import contextlib
 import dataclasses
+import gzip
 import os
 import sys
 
@@ -519,7 +520,7 @@ def test_an_import_that_takes_too_long_is_the_only_one_of_the_night_and_ends_wel
         e.close()
 
 
-def test_an_upload_that_lacks_only_par2_is_not_gone_for_a_month(tmp_path, monkeypatch):
+def test_an_upload_that_lacks_only_par2_is_a_backup_and_not_gone_for_a_month(tmp_path, monkeypatch):
     import test_usenet_read as TU
     e = Env(tmp_path, ["Alpha"], alts=[])
     try:
@@ -532,6 +533,8 @@ def test_an_upload_that_lacks_only_par2_is_not_gone_for_a_month(tmp_path, monkey
         e.nz.releases.update({k: {"title": f"Alpha.2020.1080p.WEB-DL-{k}", "nzb": raw} for k, raw in up.items()})
         e.run()
         assert e.state.kv[wbk.GONE + rid][1] == [weekly.content_key(up["FILM"])]
+        kept = [gzip.open(b["nzb"]).read() for b in e.state.kv[f"backups:{rid}"]["list"]]
+        assert len(kept) == 2 and sum(b">a@t<" in raw for raw in kept) == 1  # the one it had, and PAR2
     finally:
         e.close()
 
