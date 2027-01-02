@@ -100,8 +100,9 @@ def test_a_promote_that_runs_for_a_flag_gives_way_to_the_swap_and_a_viewers_does
     def promote(db, row, apply, stop=None, **k):
         w.st.update_if(db, OLD, "offloaded", state="promoting")
         begun.set()
-        while not stop() and not end.wait(0.01):
-            pass
+        for _ in range(1000):  # ends by itself: a broken give-way must fail this test, not hang it
+            if stop() or end.wait(0.01):
+                break
         ended.append(stop())
         if ended[0]:
             return R.ops.Result(False, "promoting", 1, R.STOPPED)
