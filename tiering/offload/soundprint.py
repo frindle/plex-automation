@@ -11,19 +11,24 @@ import json
 import logging
 import os
 import stat as stat_mod
+import itertools
+import shutil
 import subprocess
 import threading
 
 log = logging.getLogger("tiering.soundprint")
 DIR = "/state/sound-prints"
-LIMIT_S = 600  # a print that takes longer is dropped
-counts = {"made": 0, "missing": 0, "failed": 0}  # health()["sound_prints"]
+LIMIT_S = 600  # a print nobody reads beside may take this long
+GRACE_S = 60  # beside the hash: this long after the read ended, then it is let go
+counts = {"made": 0, "missing": 0, "failed": 0, "let_go": 0}  # health()["sound_prints"]
 _muxer: list = []  # [bool] after the first look
 _busy = threading.Lock()
+_seq = itertools.count()
+_LOW = ["nice", "-n", "19"] + (["ionice", "-c3"] if shutil.which("ionice") else [])
 
 
 def _run(cmd, timeout):
-    return subprocess.run(["nice", "-n", "19", *cmd], capture_output=True, timeout=timeout, stdin=subprocess.DEVNULL)
+    return subprocess.run(_LOW + cmd, capture_output=True, timeout=timeout, stdin=subprocess.DEVNULL)
 
 
 def _has_muxer() -> bool:
@@ -57,15 +62,67 @@ def pick(streams):
     return None, None
 
 
-def make(path, sha256, size) -> str:
-    """'made', 'have', or why not ('off', 'missing', 'failed'). Counts; never raises."""
+class Job:
+    """ffmpeg running beside the whole read of one file; finish() keeps its print under the file's sha256."""
+
+    def __init__(self, proc, tmp, n, s, size, info):
+        self.proc, self.tmp, self.track, self.s, self.size, self.info, self.closed = proc, tmp, n, s, size, info, False
+
+    def abort(self):
+        """Stops ffmpeg and keeps no print. Safe after finish, and more than once."""
+        self.closed = True
+        try:
+            if self.proc.poll() is None:
+                self.proc.kill()
+            self.proc.wait()
+            os.unlink(self.tmp)
+        except OSError:
+            pass
+
+    def finish(self, sha256, grace=GRACE_S) -> str:
+        """'made', 'have', 'let_go' (still busy `grace` s after the file was read), 'failed'. Never raises."""
+        if self.closed:
+            return "off"
+        try:
+            out = os.path.join(DIR, sha256)
+            try:
+                self.proc.wait(grace)
+            except subprocess.TimeoutExpired:
+                counts["let_go"] += 1
+                return "let_go"
+            with open(self.tmp, "rb") as fh:
+                raw = fh.read()
+            if self.proc.returncode or not raw:
+                raise RuntimeError(f"ffmpeg rc {self.proc.returncode}")
+            ver = _run(["ffmpeg", "-version"], 30).stdout.split(b"\n")[0].decode("ascii", "replace")
+            meta = {"size": self.size, "duration": float((self.info.get("format") or {}).get("duration") or 0),
+                    "track": self.track, "codec": self.s.get("codec_name"),
+                    "language": (self.s.get("tags") or {}).get("language"), "channels": self.s.get("channels"),
+                    "tool": ver}
+            os.makedirs(DIR, exist_ok=True)
+            for name, data in ((".json", json.dumps(meta).encode()), (".fp.gz", gzip.compress(raw))):
+                with open(out + ".tmp", "wb") as fh:  # the print last: its name says the set is complete
+                    fh.write(data)
+                os.replace(out + ".tmp", out + name)
+            counts["made"] += 1
+            return "made"
+        except Exception as e:  # noqa: BLE001  # never stops an offload
+            counts["failed"] += 1
+            log.warning("sound print not made: %s", type(e).__name__)
+            return "failed"
+        finally:
+            self.abort()
+
+
+def start(path, size, sha256=None):
+    """Starts ffmpeg on the whole file at `path` now, to read the same pages as the hash. A Job, or a status
+    string ('off', 'have', 'missing', 'failed') when there is nothing to wait for. Never raises."""
     if os.environ.get("TIERING_SOUND_PRINTS", "1") == "0":
         return "off"
     try:
-        out = os.path.join(DIR, sha256)
-        if os.path.exists(out + ".fp.gz"):
+        if sha256 and os.path.exists(os.path.join(DIR, sha256 + ".fp.gz")):
             return "have"
-        if not (sha256 and _has_muxer() and _whole(path, size)):
+        if not (_has_muxer() and _whole(path, size)):
             counts["missing"] += 1
             return "missing"
         pr = _run(["ffprobe", "-v", "error", "-show_entries", "format=duration:stream=codec_name,channels:"
@@ -75,25 +132,24 @@ def make(path, sha256, size) -> str:
         if s is None:
             counts["missing"] += 1
             return "missing"
-        ff = _run(["ffmpeg", "-nostdin", "-v", "error", "-i", path, "-map", f"0:a:{n}", "-vn", "-sn", "-dn",
-                   "-ac", "1", "-ar", "11025", "-f", "chromaprint", "-fp_format", "raw", "-"], LIMIT_S)
-        if ff.returncode or not ff.stdout:
-            raise RuntimeError(f"ffmpeg rc {ff.returncode}")
-        ver = _run(["ffmpeg", "-version"], 30).stdout.split(b"\n")[0].decode("ascii", "replace")
-        meta = {"size": size, "duration": float((info.get("format") or {}).get("duration") or 0), "track": n,
-                "codec": s.get("codec_name"), "language": (s.get("tags") or {}).get("language"),
-                "channels": s.get("channels"), "tool": ver}
         os.makedirs(DIR, exist_ok=True)
-        for name, data in ((".json", json.dumps(meta).encode()), (".fp.gz", gzip.compress(ff.stdout))):
-            with open(out + ".tmp", "wb") as fh:  # the print last: its name says the set is complete
-                fh.write(data)
-            os.replace(out + ".tmp", out + name)
-        counts["made"] += 1
-        return "made"
-    except Exception as e:  # noqa: BLE001  # never stops an offload
+        tmp = os.path.join(DIR, f".part-{os.getpid()}-{next(_seq)}")
+        with open(tmp, "wb") as fh:  # a file, not a pipe: nobody has to drain it while the hash runs
+            proc = subprocess.Popen(_LOW + ["ffmpeg", "-nostdin", "-v", "error", "-i", path, "-map", f"0:a:{n}",
+                                            "-vn", "-sn", "-dn", "-ac", "1", "-ar", "11025", "-f", "chromaprint",
+                                            "-fp_format", "raw", "-"], stdout=fh, stderr=subprocess.DEVNULL,
+                                    stdin=subprocess.DEVNULL)
+        return Job(proc, tmp, n, s, size, info)
+    except Exception as e:  # noqa: BLE001
         counts["failed"] += 1
-        log.warning("sound print not made: %s", type(e).__name__)
+        log.warning("sound print not started: %s", type(e).__name__)
         return "failed"
+
+
+def make(path, sha256, size) -> str:
+    """start and finish in one go, for a file nobody reads beside: the whole time limit is allowed."""
+    j = start(path, size, sha256)
+    return j if isinstance(j, str) else j.finish(sha256, LIMIT_S)
 
 
 def make_later(path, sha256, size) -> None:

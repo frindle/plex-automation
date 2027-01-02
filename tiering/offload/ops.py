@@ -1300,6 +1300,7 @@ class PreScan:
         self.plan, self.tap, self.acc = plan, tap, _Acc(size, head_len, tail_len)
         self.st = self.sha = self.bad = None
         self.at, self.done = 0, False
+        self.sp = None  # the sound print's ffmpeg, started with qualify's read
 
     def begin(self, s):
         self.st = (s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns)
@@ -1326,6 +1327,8 @@ class PreScan:
             self.sha, self.done = sha256, True
 
     def close(self):
+        if isinstance(self.sp, soundprint.Job):
+            self.sp.abort()
         if self.tap is not None:
             self.tap.close()
 
@@ -1353,6 +1356,7 @@ def prescan_open(id, disk, size, head_frac, stub_root=None):
                 tap.close()
             return None
         _PRESCANS[id] = ps = PreScan(id, stub, size, lay.head_len, lay.tail_len, plan, tap)
+        ps.sp = soundprint.start(disk, size)
         return ps
     except Exception as e:  # noqa: BLE001  # nothing here may stop the demote
         log.info("%s: no read shared with qualify: %s", id, e)
@@ -1541,6 +1545,7 @@ def _offload(db, row, stub_root, manifest_dir, tierfs_mount, apply, open_check,
         if why:
             return _abort_offload(db, id, why, lib, stub, manifest_dir, step, to_whole=True)
         kept = None
+        job = ps.sp if ps else soundprint.start(stub, size, cur.get("sha256"))  # beside the hash read
         try:
             try:
                 if ps:  # qualify read this very file whole a moment ago
@@ -1556,12 +1561,15 @@ def _offload(db, row, stub_root, manifest_dir, tierfs_mount, apply, open_check,
                    else None)
             # a rebuild leaves picture subtitles out, as before, when they could not be kept
             kept = tap.commit(sc["sha256"]) if tap is not None and bad is None else None
+            if bad is None and isinstance(job, soundprint.Job):  # before the punch; a late print is let go
+                job.finish(sc["sha256"])
         finally:
             if tap is not None:
                 tap.close()
+            if isinstance(job, soundprint.Job):
+                job.abort()  # an early end keeps no print; after finish it does nothing
         if bad:
             return _abort_offload(db, id, bad, lib, stub, manifest_dir, step, to_whole=True)
-        soundprint.make(stub, sc["sha256"], size)  # the file is still whole here; never fails the offload
         hdr = getattr(tap, "advisory_result", None)  # advisory: its failure never stops the offload
         if hdr and "error" in hdr:
             log.warning("%s: HDR metadata of the punched range not kept: %s", id, hdr["error"])

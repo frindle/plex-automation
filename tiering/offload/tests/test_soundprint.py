@@ -17,7 +17,7 @@ SHA = "ab" * 32
 @pytest.fixture(autouse=True)
 def fresh(tmp_path, monkeypatch):
     monkeypatch.setattr(sp, "DIR", str(tmp_path / "prints"))
-    monkeypatch.setattr(sp, "counts", {"made": 0, "missing": 0, "failed": 0})
+    monkeypatch.setattr(sp, "counts", {"made": 0, "missing": 0, "failed": 0, "let_go": 0})
     monkeypatch.delenv("TIERING_SOUND_PRINTS", raising=False)
 
 
@@ -46,7 +46,7 @@ def test_made_once_named_by_hash_and_right_track(tmp_path):
     assert meta["codec"] == "pcm_s16le" and "ffmpeg" in meta["tool"] and 7.5 < meta["duration"] < 8.5
     assert not any(str(tmp_path) in str(v) for v in meta.values())  # no path
     assert len(gzip.decompress(open(os.path.join(sp.DIR, SHA + ".fp.gz"), "rb").read())) % 4 == 0
-    assert sp.make(p, SHA, size) == "have" and sp.counts == {"made": 1, "missing": 0, "failed": 0}
+    assert sp.make(p, SHA, size) == "have" and sp.counts == {"made": 1, "missing": 0, "failed": 0, "let_go": 0}
 
 
 def test_pick_english_then_default_then_first():
@@ -68,10 +68,29 @@ def test_error_and_missing_muxer_are_quiet(tmp_path, monkeypatch):
     assert not os.path.exists(sp.DIR)
 
 
-def test_time_limit_is_a_failure(tmp_path, monkeypatch):
+def test_time_limit_is_let_go_not_failed(tmp_path, monkeypatch):
     p, size = mkv(tmp_path / "a.mkv", [(440, "eng", True)])
-    monkeypatch.setattr(sp, "LIMIT_S", 0.001)
-    assert sp.make(p, SHA, size) == "failed"
+    j = sp.start(p, size)
+    monkeypatch.setattr(sp, "_has_muxer", lambda: True)
+    slow = sp.Job(subprocess.Popen(["sleep", "30"]), j.tmp, j.track, j.s, size, j.info)
+    j.abort()
+    assert slow.finish(SHA, 0.05) == "let_go" and sp.counts["let_go"] == 1 and sp.counts["failed"] == 0
+    assert slow.proc.poll() is not None and not os.path.exists(sp.DIR + "/" + SHA + ".fp.gz")
+    assert [f for f in os.listdir(sp.DIR) if f.startswith(".part")] == []
+
+
+def test_abort_keeps_no_print(tmp_path):
+    p, size = mkv(tmp_path / "a.mkv", [(440, "eng", True)])
+    j = sp.start(p, size)
+    j.abort()
+    assert j.finish(SHA) == "off" and os.listdir(sp.DIR) == [] and sp.counts["made"] == 0
+
+
+def test_started_beside_a_read_is_kept_under_the_hash_given_later(tmp_path):
+    p, size = mkv(tmp_path / "a.mkv", [(440, "eng", True)])
+    j = sp.start(p, size)  # the sha is not known yet
+    assert j.finish(SHA) == "made" and (SHA + ".fp.gz") in os.listdir(sp.DIR)
+    assert sp.start(p, size, SHA) == "have"  # a known print starts no ffmpeg
 
 
 def test_nothing_through_a_link_or_for_a_hollow_or_changed_file(tmp_path, monkeypatch):
@@ -95,15 +114,34 @@ def test_switch_off(tmp_path, monkeypatch):
     assert sp.make(str(tmp_path / "none"), SHA, 1) == "off" and sp.counts["missing"] == 0
 
 
-def test_offload_makes_the_print_from_the_whole_file_and_survives_its_failure(env, monkeypatch):  # noqa: F811
-    seen = []
-    monkeypatch.setattr(sp, "make", lambda *a: seen.append((a, os.path.getsize(a[0]))))
+class FakeJob(sp.Job):
+    def __init__(self, log):
+        self.log = log
+
+    def finish(self, sha, grace=sp.GRACE_S):
+        self.log.append(("finish", sha))
+
+    def abort(self):
+        self.log.append(("abort",))
+
+
+def test_offload_starts_beside_the_read_and_finishes_before_the_punch(env, monkeypatch):  # noqa: F811
+    log = []
+    monkeypatch.setattr(sp, "start", lambda path, size, sha=None: (log.append(("start", path, size)), FakeJob(log))[1])
     assert env.offload().ok
-    (path, sha, size), at = seen[0][0], seen[0][1]
-    assert sha == env.sha and size == len(env.data) == at and path == env.stub
+    assert log[0] == ("start", env.stub, len(env.data)) and ("finish", env.sha) in log
+    assert log.index(("finish", env.sha)) < len(log) and log[-1] == ("abort",)
+
+
+def test_offload_that_fails_keeps_no_print(env, monkeypatch):  # noqa: F811
+    log = []
+    monkeypatch.setattr(sp, "start", lambda *a: FakeJob(log))
+    monkeypatch.setattr(ops, "_scan", lambda *a, **k: (_ for _ in ()).throw(ops.OpsError("x")))
+    assert not env.offload().ok
+    assert ("abort",) in log and not [x for x in log if x[0] == "finish"]
 
 
 def test_offload_unharmed_when_the_print_blows_up(env, monkeypatch):  # noqa: F811
     monkeypatch.setattr(sp, "_run", lambda *a: (_ for _ in ()).throw(RuntimeError("x")))
     monkeypatch.setattr(sp, "_muxer", [True])
-    assert env.offload().ok and sp.counts["failed"] + sp.counts["missing"] == 1
+    assert env.offload().ok and sp.counts["failed"] == 1
