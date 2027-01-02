@@ -868,6 +868,8 @@ class _Unreadable:
 
 
 TEST_DONOR_FILE = "/state/test-donor.json"
+# Test only: rows whose page open prepares an alternative although a test donor is set. {"<row id>": true}
+TEST_WARM_FILE = "/state/test-warm.json"
 
 # Test only: a row whose lost stretch may take the other release's own pictures while TIERING_COPY_PICTURES is off. {"<row id>": true}
 TEST_COPY_FILE = "/state/test-copypics.json"
@@ -2420,7 +2422,7 @@ class Runner:
         a rebuild does not start that work with a viewer waiting. The stored list only: no search, no other NZB download.
         At a page open and at the start of a viewer's promote; dropped when the play ends or after WARM_TTL_S."""
         id = row["id"]
-        if not self.cfg.apply or self.deps.page_start is None or row.get("state") not in ("offloaded", "promoting") or _test_donor(id) or id in self.warming or os.environ.get("TIERING_LIVE_STITCH") == "0":
+        if not self.cfg.apply or self.deps.page_start is None or row.get("state") not in ("offloaded", "promoting") or (_test_donor(id) and not _test_par2(id, os.environ.get("TIERING_TEST_WARM_FILE") or TEST_WARM_FILE)) or id in self.warming or os.environ.get("TIERING_LIVE_STITCH") == "0":
             return
         self.warming.add(id)
 
@@ -2451,7 +2453,7 @@ class Runner:
                 from . import wiring
                 d = wiring.substitute_deps(self.cfg, live=True)
                 for k in old:
-                    sub.drop_warm(db, k, d)
+                    sub.drop_warm(db, k, d, older_than=sub.WARM_TTL_S)  # a standing one is left to the nightly stand_check
         except Exception as e:  # noqa: BLE001  # the next pass tries again
             log.warning("prepared alternatives were not swept: %s", type(e).__name__)
 
@@ -2858,6 +2860,7 @@ class Runner:
                 backups.prove_some(db, rows, lambda row, path: self.deps.prove_backup(db, row, path),
                                    stop=lambda: self.stop.is_set() or self.clock() >= end, s=self.state, now=now,
                                    remote=self.cfg.fully_remote)
+            self._stand_night(db, rows)
             from . import shortstart
             told = self.state.kv_get(db, "no_full_backup") or []
             bare = [r for r in (rows if self.cfg.fully_remote else ()) if r.get("kind") == "movie" and shortstart.no_spare(db, r)]
@@ -2872,6 +2875,21 @@ class Runner:
                 self.state.kv_set(db, "no_full_backup", told + [r["id"] for r in new])
         except Exception as e:  # noqa: BLE001  # a proof never fails the night
             log.warning("backup proofs failed: %s", type(e).__name__)
+
+    def _stand_night(self, db, rows):
+        """Each movie's standing import (substitute.stand_check): one that went bad is replaced by the next entry."""
+        from . import substitute as sub, wiring
+        if self.deps.page_start is None or not self.cfg.apply:
+            return
+        d = wiring.substitute_deps(self.cfg, live=True)
+        for r in rows:
+            if self.stop.is_set():
+                return
+            try:
+                if done := sub.stand_check(db, r, d):
+                    log.info("standing import of %s: %s", r["id"], done)
+            except Exception as e:  # noqa: BLE001  # the next night tries again
+                log.warning("standing import of %s not checked: %s", r["id"], type(e).__name__)
 
     def _unmended(self, db) -> set:
         """The files a check found lost that nothing has mended yet: on the re-download flow's list or being swapped."""

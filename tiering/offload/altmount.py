@@ -361,7 +361,7 @@ class ImportClient:
                  reader: WebDavReader | None = None, mount_path: str | None = None,
                  category: str | None = None, poll_interval: float = 2.0,
                  timeout: float = 1800.0, sleep=time.sleep, clock=time.monotonic,
-                 http_timeout: float = 60.0, fix_nzb=None):
+                 http_timeout: float = 60.0, fix_nzb=None, fixed_dir: str | None = None):
         url = url if url is not None else os.environ.get("ALTMOUNT_URL", "")
         apikey = apikey if apikey is not None else os.environ.get("ALTMOUNT_API_KEY", "")
         if not url or not apikey:
@@ -377,6 +377,7 @@ class ImportClient:
         self._sleep = sleep
         self._clock = clock
         self._fix = fix_nzb  # raw -> (raw, info): the retry of a RAR set AltMount cannot read
+        self._fixed_dir = fixed_dir  # the relabelled NZBs kept by the original's hash: the next import starts with them
         self._stop = self._late = None  # see within()
         self._jobs: dict = {}  # path an import returned -> the job id this client made for it
         self._jobs_mu = threading.Lock()
@@ -479,6 +480,12 @@ class ImportClient:
         with the headers) is imported once more with ``fix_nzb``'s relabelled copy, when
         that changes the NZB; the same articles, so the proof of the bytes is unchanged.
         """
+        kept = self._fixed_get(nzb_bytes)
+        if kept is not None:  # the set failed before and was put in its headers' order: no failed import first (29 s on 01-02)
+            try:
+                return self._import_once(kept, release_name, want_size)
+            except ImportFailed:
+                pass
         try:
             return self._import_once(nzb_bytes, release_name, want_size)
         except ImportFailed as e:
@@ -490,9 +497,31 @@ class ImportClient:
                 raise e from None
             if not info.get("changed"):
                 raise
+            self._fixed_put(nzb_bytes, fixed)
             logging.getLogger(__name__).info("altmount: RAR volumes put in header order (%s), "
                                              "importing again", info.get("volumes"))
             return self._import_once(fixed, release_name, want_size)
+
+    def _fixed_path(self, raw: bytes):
+        return os.path.join(self._fixed_dir, hashlib.sha1(raw).hexdigest() + ".nzb") if self._fixed_dir else None
+
+    def _fixed_get(self, raw: bytes):
+        try:
+            with open(self._fixed_path(raw) or "", "rb") as f:
+                return f.read()
+        except OSError:
+            return None
+
+    def _fixed_put(self, raw: bytes, fixed: bytes) -> None:
+        p = self._fixed_path(raw)
+        try:
+            if p:
+                os.makedirs(self._fixed_dir, exist_ok=True)
+                with open(p + ".tmp", "wb") as f:
+                    f.write(fixed)
+                os.replace(p + ".tmp", p)
+        except OSError as e:  # only a head start for the next import
+            logging.getLogger(__name__).warning("altmount: the relabelled NZB was not kept (%s)", type(e).__name__)
 
     def _import_once(self, nzb_bytes: bytes, release_name: str, want_size: int | None = None) -> str:
         late = self._late

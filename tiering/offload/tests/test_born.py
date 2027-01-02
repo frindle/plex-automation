@@ -900,7 +900,8 @@ def _small(tmp_path, monkeypatch, others=3, **sc):
     w.deps.score = score
     real = substitute.prove_backup
     monkeypatch.setattr(substitute, "prove_backup", lambda db, row, d, path: w.proved.append(path) or (
-        real(db, row, d, path) if w.really else {"ok": True, "crc": True}))
+        real(db, row, d, path) if w.really else (  # a real proof of a movie leaves its import standing
+            substitute._put(db, substitute.WARM_KEY, row["id"], {"remote": "r", "path": path, "stand": True}) or {"ok": True, "crc": True})))
     w.really = False
     return w
 
