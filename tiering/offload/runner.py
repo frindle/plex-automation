@@ -41,7 +41,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Callable
 
 from . import alerting, backups, bgreads, classgate, escalate, fmtwatch, hotset, needs, newznab, ops, paths, plex_watch, plexdone, stitch, subkeep, torrent, windows
-from . import nntp_stat, pacing, pagestart
+from . import nntp_stat, pacing, pagestart, soundprint
 from .redownload import ASKED_TTL, held, still_asked, waiting
 from .state import twins
 
@@ -7781,7 +7781,7 @@ class Runner:
     def health(self) -> dict:
         return {"last_pass_ts": self.last_pass, "last_ok_pass_ts": self.last_ok,
                 "passes": self.passes, "errors": self.errors, "apply": self.cfg.apply,
-                "counts": dict(self.counts),
+                "counts": dict(self.counts), "sound_prints": dict(soundprint.counts),
                 "promote_workers": self.promote_workers,
                 "worker_deaths": self.worker_deaths,
                 "stuck_promotes": sorted(i for i, t in dict(self.promote_started).items()

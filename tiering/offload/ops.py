@@ -37,7 +37,7 @@ from typing import Callable, NamedTuple, Protocol
 
 import blake3
 
-from . import livestitch, paths, subkeep, supervise, torrent, windows
+from . import livestitch, paths, soundprint, subkeep, supervise, torrent, windows
 from . import state as st
 from .usenet_read import Checked
 
@@ -1561,6 +1561,7 @@ def _offload(db, row, stub_root, manifest_dir, tierfs_mount, apply, open_check,
                 tap.close()
         if bad:
             return _abort_offload(db, id, bad, lib, stub, manifest_dir, step, to_whole=True)
+        soundprint.make(stub, sc["sha256"], size)  # the file is still whole here; never fails the offload
         hdr = getattr(tap, "advisory_result", None)  # advisory: its failure never stops the offload
         if hdr and "error" in hdr:
             log.warning("%s: HDR metadata of the punched range not kept: %s", id, hdr["error"])
@@ -2643,6 +2644,7 @@ def _promote(db, id, reader, apply, chunk, manifest_dir, after_step, path_map=No
     st.set_state(db, id, "whole", step=0, stub_path=None, head_b3=None, tail_b3=None,
                  last_ok_ts=time.time())
     st.log_event(db, id, "promoted", {})
+    soundprint.make_later(lib, (st.get(db, id) or {}).get("sha256"), size)
     _drop_restore_leftovers(db, id, lib)
     if after_step:
         after_step(5)
