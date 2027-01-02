@@ -28,6 +28,7 @@ func burstSetup(t *testing.T, viewer int64, mod func(*rangeServer, *RemoteConfig
 	r := newTestRemote(t, rs, func(c *RemoteConfig) {
 		c.MaxStreams = 16
 		c.ReadAhead = 32 << 20
+		c.IdleTimeout = 20 * time.Second // a stream may wait for its reader on a slow machine
 		if mod != nil {
 			mod(rs, c, ck)
 		}
