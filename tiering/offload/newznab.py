@@ -1507,6 +1507,20 @@ class NewznabClient:
         finally:
             self._bg.on, self._bg.seen = before, seen
 
+    @contextlib.contextmanager
+    def counted(self, count):
+        """`count(sent)` is called for each NZB this thread downloads inside: before a site's budget is touched (it may
+        raise GrabBudgetSpent; kept NZBs still come), and with True right before the request goes out."""
+        self._bg.count = count
+        try:
+            yield
+        finally:
+            self._bg.count = None
+
+    def kept(self, rel: Release) -> bool:
+        """Is the release's NZB here already? Then it costs no download."""
+        return self._store.has(rel.link, rel.guid)
+
     def _saw(self, kind: str) -> None:
         if getattr(self._bg, "on", False):
             self._bg.seen.add(kind)
@@ -2003,6 +2017,8 @@ class NewznabClient:
     def _download_nzb(self, rel: Release) -> bytes:
         if self._store.dir:
             self._store.check()  # before a budget unit is spent on a request that will not go out
+        if count := getattr(self._bg, "count", None):
+            count(False)
         with self._sync():
             wait = self._gate(rel.indexer)
             self._take("grab", rel.indexer, self._budget("grab", rel.indexer), GrabBudgetSpent)
@@ -2015,6 +2031,8 @@ class NewznabClient:
             self._sleep(wait)
         if self._store.dir:
             self._store.sending()
+        if count:
+            count(True)
         try:
             raw = self._fetch(rel.link, NZB_MAX, item=True)
             if raw[:2] == b"\x1f\x8b":

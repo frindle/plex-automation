@@ -138,13 +138,13 @@ def copies(db, row, read_nzb, whole, pool=None) -> str:
             raw, ids = b"", frozenset()
             why = f"its NZB cannot be read ({type(e).__name__})"
         else:
-            why = nzb_gap(raw, backups.film_size(row, es, p)) if p else "no NZB"
+            why = nzb_gap(raw, size := backups.film_size(row, es, p)) if p else "no NZB"
         if not why and not ids:
             why = "its NZB names no article"
         if not why and any(ids & x for x in have):
             continue  # the same upload again
         if not why and not have and pool:
-            if gone := pool(film := film_ids(raw)):
+            if gone := pool(film := film_ids(raw, size)):
                 why = f"{gone} of its {len(film)} film-data articles are on no provider"
             elif gone is None:
                 why = "a provider did not answer"

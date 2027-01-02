@@ -46,12 +46,12 @@ def _volumes(name='&quot;rel.r{}&quot; yEnc (1/2)'):
 
 
 def test_only_film_data_decides_whether_an_upload_names_every_part():
-    assert usenet_read.nzb_gap(TU.nzb_of(*BESIDE, *_volumes())) == ""
-    assert "no film data" in usenet_read.nzb_gap(TU.nzb_of(*BESIDE))
+    assert usenet_read.nzb_gap(TU.nzb_of(*BESIDE, *_volumes()), 50) == ""
+    assert "no film data" in usenet_read.nzb_gap(TU.nzb_of(*BESIDE[:4]))
     obfuscated = TU.nzb_of(*BESIDE, *_volumes(), ("&quot;8f3a0c&quot; yEnc (1/3)", ["x1", "x2"], 10))
-    assert "names 2 of a file's 3 parts" in usenet_read.nzb_gap(obfuscated)
+    assert "names 2 of a file's 3 parts" in usenet_read.nzb_gap(obfuscated, 50)
     hole = TU.nzb_of(*BESIDE, *_volumes()).replace(b'number="2">v1b', b'number="3">v1b').replace(b'number="1">n1', b'number="2">n1')
-    assert "leaves out parts of 1 of its 3 film data files" in usenet_read.nzb_gap(hole)
+    assert "leaves out parts of 1 of its 3 film data files" in usenet_read.nzb_gap(hole, 50)
 
 
 PART = 768_000
@@ -60,7 +60,7 @@ PART = 768_000
 def _random_counts(case="", tag="v"):
     """(NZB, the film's size) as one poster makes them: random counts in the subjects, the decoded sizes of the parts"""
     vols = [[PART] * 20 for _ in range(4)] + [[PART, PART, 52_947]]
-    size = sum(map(sum, vols)) - 200 * len(vols)  # a volume's own headers
+    size, names = sum(map(sum, vols)) - 200 * len(vols), list(range(5))  # a volume's own headers
     if case == "a part is left out":
         vols[1].pop()
     if case == "recovery data hides the part left out":
@@ -69,19 +69,58 @@ def _random_counts(case="", tag="v"):
     if case == "encoded sizes":  # as big as the film in all, but 3 % of it is missing
         vols = [[int(b / 1.03) + 7 * k * (i + 1) for i, b in enumerate(v)] for k, v in enumerate(vols)]
         size = sum(map(sum, vols)) - 1000
+    if case == "subtitles in the RARs hide the part left out":
+        vols[1].pop()
+        size -= PART + 1000
+    if case == "a volume comes twice and another not at all":
+        names[2] = 1
+    if case == "a part without its size":
+        vols[1][3] = ""
     if case == "encoded sizes that are all equal":
         vols = [[int(b * 1.03) for b in v] for v in vols]
-    files = [*(("&quot;f.r{:02}&quot; yEnc (1/{})".format(k, len(v) + 3 + k), v) for k, v in enumerate(vols)), ("&quot;f.par2&quot; yEnc (1/12)", [900])]
+    files = [*(("&quot;f.r{:02}&quot; yEnc (1/{})".format(names[k], len(v) + 3 + k), v) for k, v in enumerate(vols)), ("&quot;f.par2&quot; yEnc (1/12)", [900])]
     return ('<?xml version="1.0"?><nzb xmlns="http://www.newzbin.com/DTD/2003/nzb">' + "".join(
         f'<file subject="{n}"><segments>' + "".join(f'<segment bytes="{b}" number="{i + 1}">{tag}{k}-{i}</segment>' for i, b in enumerate(v))
         + "</segments></file>" for k, (n, v) in enumerate(files)) + "</nzb>").encode(), size
 
 
-@pytest.mark.parametrize("case", ["", "a part is left out", "recovery data hides the part left out", "encoded sizes", "encoded sizes that are all equal"])
+@pytest.mark.parametrize("case", ["", "a part is left out", "recovery data hides the part left out", "encoded sizes", "encoded sizes that are all equal",
+                                  "subtitles in the RARs hide the part left out", "a volume comes twice and another not at all", "a part without its size"])
 def test_a_count_that_does_not_match_is_no_hole_when_the_sizes_prove_it(case):
     raw, size = _random_counts(case)
     assert (usenet_read.nzb_gap(raw, size) == "") is (case == "")
     assert "of a file's" in usenet_read.nzb_gap(raw)  # the film's size is not known: the count stands
+
+
+@pytest.mark.parametrize("name", ["Free.Sample.2012.part01.rar", "sample.mkv", "Show.Vol2-1080p.mkv"])
+def test_a_film_that_is_named_like_a_sample_or_par2_is_still_film_data(name):
+    """else one small file whose name does not tell would stand in for it, and every article of the film might be gone"""
+    other, par2 = ("&quot;8f3a0c&quot; yEnc (1/1)", ["x1"], 10), ("&quot;f.vol00+10.par2&quot; yEnc (1/1)", ["p0"], 900)
+    raw = TU.nzb_of((f"&quot;{name}&quot; yEnc (1/3)", ["a", "b", "c"], 100), other, par2)
+    for size in (290, None):
+        assert set(usenet_read.film_ids(raw, size)) == {"a", "b", "c", "x1"} and usenet_read.nzb_gap(raw, size) == ""
+    assert "smaller than the film" in usenet_read.nzb_gap(TU.nzb_of(other, par2), 290)
+    sample = TU.nzb_of(("&quot;f.mkv&quot; yEnc (1/3)", ["a", "b", "c"], 100), ("&quot;f-sample.mkv&quot; yEnc (1/2)", ["s"], 10))
+    assert usenet_read.nzb_gap(sample, 290) == "" and "names 1 of" in usenet_read.nzb_gap(sample)
+
+
+@pytest.mark.parametrize("cut", [None, 2, 0])
+def test_the_last_part_of_a_set_is_its_end_or_the_upload_is_no_good(srv, cut):
+    """A last part smaller than the RARs' own headers can be missing without a trace in the sizes."""
+    vols = [os.urandom(n) for n in (5000, 5000, 2040)]
+    size, files = sum(map(len, vols)) - 50 * 3, []
+    for k, v in enumerate(vols):
+        ids = [f"v{k}-{i}" for i in range(-(-len(v) // 1000))]
+        for i, m in enumerate(ids):
+            srv.bodies[m] = TU.yenc(v[i * 1000:(i + 1) * 1000], i + 1, len(ids), i * 1000 + 1, len(v))
+        if k == cut:
+            ids.pop()
+        files.append(f'<file subject="&quot;f.part0{k + 1}.rar&quot; yEnc (1/{9 - k})"><segments>' + "".join(
+            f'<segment bytes="{len(v[i * 1000:(i + 1) * 1000])}" number="{i + 1}">{m}</segment>' for i, m in enumerate(ids)) + "</segments></file>")
+    raw = ('<?xml version="1.0"?><nzb xmlns="http://www.newzbin.com/DTD/2003/nzb">' + "".join(files) + "</nzb>").encode()
+    assert (usenet_read.nzb_gap(raw, size) == "") is (cut != 0)
+    if cut != 0:
+        assert (usenet_read.spot_check(raw, [srv.cfg()], size=size) == "") is (cut is None)
 
 
 @pytest.mark.parametrize("facts, ok", [({"size": [1, None]}, False), (None, False), ({"size": [1, _random_counts()[1]]}, True),
@@ -94,17 +133,16 @@ def test_a_backup_with_a_random_count_needs_the_size_its_import_showed(three, fa
 
 def test_the_films_own_upload_and_its_twin_are_measured_by_our_size(three):
     raw, size = _random_counts()
-    st.upsert(three.db, {"id": ID, "twin_nzb_path": "/n/twin.nzb"})
+    st.upsert(three.db, {"id": ID, "twin_nzb_path": "/n/twin.nzb", "size": size, "sha256": None})
     three.nzb["/n/own.nzb"], three.nzb["/n/twin.nzb"] = raw, _random_counts(tag="t")[0]
     _list(three, GOOD, None)
-    assert "its own upload: the NZB names" in three.r._short_why(three.db, ID, {}, small=True)
-    st.upsert(three.db, {"id": ID, "size": size})
-    _list(three, GOOD, None)
+    assert "its own upload: the NZB names" in three.r._short_why(three.db, ID, {}, small=True)  # never read whole
+    st.upsert(three.db, {"id": ID, "sha256": "s"})
     assert shortstart.copies(three.db, st.get(three.db, ID), three.nzb.get, lambda p: True) == ""
 
 
 @pytest.mark.parametrize("gone, whole", [
-    ((), True), (("p0", "p1", "p2"), True), (("n1", "j1", "s1", "s2"), True), (("v1b",), False), (("x1",), False)])
+    ((), True), (("p0", "p1", "p2"), True), (("n1", "j1"), True), (("s1",), False), (("v1b",), False), (("x1",), False)])
 def test_only_film_data_decides_whether_every_provider_has_an_upload(srv, tmp_path, gone, whole):
     """as the uploads of the library lack articles: a whole PAR2 set on one provider, the nfo on both"""
     files = [*BESIDE, *_volumes(), ("&quot;8f3a0c&quot; yEnc (1/1)", ["x1"], 10)]
@@ -172,7 +210,7 @@ def test_a_copy_lacks_an_article_when_only_one_provider_has_it(srv, tmp_path):
 # ---- the gate
 
 def _nzb(*ids, name="a.mkv"):
-    return TU.nzb_of((name, list(ids), 10))
+    return TU.nzb_of((name, list(ids), 10 ** 9))
 
 
 @pytest.fixture
@@ -253,7 +291,7 @@ def test_the_films_own_upload_is_read_from_all_providers_as_one_pool(three, srv,
     from tiering.offload import altmount, wiring
     import types
     e, other = three, TU.FakeNntp([])
-    e.nzb["/n/own.nzb"] = TU.nzb_of(("&quot;r.r00&quot; (1/2)", ["o1", "o2"], 10), ("&quot;r.r01&quot; (1/2)", ["o3", "o4"], 10),
+    e.nzb["/n/own.nzb"] = TU.nzb_of(("&quot;r.r00&quot; (1/2)", ["o1", "o2"], 10 ** 9), ("&quot;r.r01&quot; (1/2)", ["o3", "o4"], 10),
                                     ("&quot;r.nfo&quot; (1/1)", ["n"], 10))
     everything = {"o1", "o2", "o3", "o4", "b1", "b2", "c1", "c2"}
     lacks = {"each": ({"o1"}, {"o4"}), "no p": ({"o1", "o2"}, {"o1", "o2"}), "one provider l": ({"c1"}, set()), "one does": ({"o1"}, set())}

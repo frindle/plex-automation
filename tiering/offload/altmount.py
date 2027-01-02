@@ -27,6 +27,7 @@ Environment:
 from __future__ import annotations
 
 import base64
+import copy
 import hashlib
 import http.client
 import json
@@ -376,6 +377,7 @@ class ImportClient:
         self._sleep = sleep
         self._clock = clock
         self._fix = fix_nzb  # raw -> (raw, info): the retry of a RAR set AltMount cannot read
+        self._stop = None  # see within()
         self._jobs: dict = {}  # path an import returned -> the job id this client made for it
         self._jobs_mu = threading.Lock()
 
@@ -383,6 +385,13 @@ class ImportClient:
         """The job id this client used for the import that returned `remote_path`, or None."""
         with self._jobs_mu:
             return self._jobs.get(remote_path)
+
+    def within(self, seconds: float, stop) -> "ImportClient":
+        """This client for work that can wait for another night: an import is waited for `seconds` at most, and no longer
+        once `stop()`."""
+        c = copy.copy(self)
+        c._timeout, c._stop = seconds, stop
+        return c
 
     def remove(self, job_id: str) -> bool:
         """Remove one import by the job id this client made, through AltMount's SABnzbd
@@ -522,7 +531,7 @@ class ImportClient:
                     if word is None:
                         raise AltMountError("altmount trouble while importing")
                     raise ImportFailed("altmount import failed", word)
-            if self._clock() >= deadline:
+            if self._clock() >= deadline or self._stop is not None and self._stop():
                 raise ImportTimeout("altmount import not done in time")
             self._sleep(self._poll)
 

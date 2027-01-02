@@ -35,6 +35,7 @@ log = logging.getLogger(__name__)
 KEY = "backups:"
 BY_TWINS = "by_twins:"  # per row: the sha256 of the file that was offloaded only because two identical uploads stand behind its own (classgate "twins")
 NEXT = "backups_next:"  # per row: no top-up search before this time
+GONE = "backups_gone:"  # per row: [since when, the uploads its searches found gone]: not asked for again for FILL_RETRY_S
 TRIED = "backups_tried:"  # per row: when its proof last could not be answered
 MAX_BACKUPS = 3
 DEAD_MAX = 8
@@ -43,6 +44,7 @@ DEAD_MAX = 8
 # takes about 2 grabs (candidates are verified by grab) and 4 searches (a search reads up to 3 pages).
 FILL_SHARE = 0.4
 NIGHT_GRABS = 500  # NZB downloads of the top-ups in any 24 h, all sites together (the owner's number)
+ROW_GRABS, ROW_S = 25, 600.0  # one file's share of a night: a search goes through its releases until three are whole, however many are gone
 GRABS_PER_FILE = 2
 SEARCHES_PER_FILE = 4
 DEFAULT_DAY = (10, 30)  # the indexer client's default grab and search budgets per indexer
@@ -104,7 +106,7 @@ def _rec(db, row, s=st) -> dict:
 
 def forget(db, id, s=st) -> None:
     """Drop a row's record and its marks: the row has no file any more (the orphan cleanup)."""
-    for k in (KEY, NEXT, TRIED, BY_TWINS):
+    for k in (KEY, NEXT, TRIED, BY_TWINS, GONE):
         s.kv_del(db, k + str(id))
 
 
@@ -166,9 +168,12 @@ def all_paths(db, row, s=st) -> list[str]:
 
 
 def film_size(row, es, path) -> int | None:
-    """The size of the film in the upload `path`: ours for our own and its twins, for one of the backups `es` what its
-    proof's import showed. None: not on record."""
-    if path == row.get("nzb_path") or path in [n for _, n in st.twins(row)]:
+    """The size of the film in the upload `path`: ours for its twins and, when every byte of it was read and hashed at the
+    offload (the row's sha256), for our own; for one of the backups `es` what its proof's import showed. None: not
+    on record."""
+    if path == row.get("nzb_path"):
+        return row.get("size") if row.get("sha256") else None
+    if path in [n for _, n in st.twins(row)]:
         return row.get("size")
     facts = next(((e.get("proven") or {}).get("facts") or {} for e in es if e["nzb"] == path), {})
     return (facts.get("size") or [None])[-1]
@@ -431,21 +436,27 @@ def grabs_left(db, used=0, s=st, now=None) -> int:
     return NIGHT_GRABS - grabbed(db, time.time() if now is None else now, used, s)
 
 
-def fill(db, rows, *, search, archive, stop=None, spent=None, now=None, day=DEFAULT_DAY, s=st) -> int:
+def fill(db, rows, *, search, archive, stop=None, counted=None, searches=None, now=None, day=DEFAULT_DAY, s=st,
+         clock=time.monotonic) -> int:
     """Top short lists up, a few rows a night: files with fewer than three copies first, of them those never searched
     (movies before TV), then the one searched longest ago, then the fewest backups, so a row that cannot be filled does not keep its turn ahead of the others.
     `archive(row, raw, title)` -> path; `search(row, exclude_ids, need, over)` ->
     qualify.score_with_packs' result with its "candidates" (`over()` is true once the night's grab allowance is used: the verify it builds must then answer None).
     Its "twin" is a second upload of the very same file: it becomes the row's twin, read before every backup;
     "twin_unsure": there may be another, so the next night asks again when the row still wants one.
-    `spent()` -> (grabs, searches) the indexers' client has counted. Rows with no backup at all are
+    `counted(count)`: the indexers' client, whose downloads inside go through `count` (NewznabClient.counted): each is booked
+    as it is requested, and refused when the night's or the file's share is used, or when it is to stop. A file cut short
+    (ROW_GRABS, ROW_S) keeps what was found and comes again after the others.
+    `searches()` -> how many the indexers' client has made. Rows with no backup at all are
     left to the nightly's own search. `day`: (grabs, searches) the indexers allow in a day (day_budget).
     Returns how many rows were searched."""
-    from .newznab import NewznabError
+    from contextlib import nullcontext
+
+    from .newznab import GrabBudgetSpent, NewznabError
     from .qualify import NZB_WAITS, content_key, source_resolution
     max_files, max_grabs, max_searches = fill_caps(day)
     now = time.time() if now is None else now
-    spent = spent or (lambda: (0, 0))
+    counted, searches = counted or (lambda _count: nullcontext()), searches or (lambda: 0)
     todo = []
     for r in rows:
         row = s.get(db, r["id"])
@@ -458,30 +469,35 @@ def fill(db, rows, *, search, archive, stop=None, spent=None, now=None, day=DEFA
             todo.append((n + len(st.twins(row)) >= 2 and not (want and by), nxt > 0, row.get("kind") != "movie", nxt,
                          os.path.dirname(row.get("lib_path") or ""), n, str(row["id"]), row))  # a season together: one pack can serve it
     todo.sort(key=lambda t: t[:7])
-    g0, s0 = spent()
+    s0, t0, mine = searches(), 0.0, 0
     done = unsure = 0
-    counted = [g0]
 
-    def had():
-        """Downloads in these 24 h; ours are added as they come, for an offload's search for twins may add its own meanwhile."""
-        used, counted[0] = (g := spent()[0]) - counted[0], g
-        return NIGHT_GRABS - grabs_left(db, used, s, now)
+    def over():
+        return stop is not None and stop() or clock() - t0 >= ROW_S or grabbed(db, now, 0, s) >= max_grabs
+
+    def count(sent):
+        nonlocal mine
+        if sent:
+            mine += 1
+            grabbed(db, now, 1, s)
+        elif mine >= ROW_GRABS or over():
+            raise GrabBudgetSpent("the top-up's share is used")
     for *_, rid, row in todo:
-        if done >= max_files or (stop is not None and stop()):
-            break
-        if had() >= max_grabs or done and spent()[1] - s0 >= max_searches:
+        t0, mine = clock(), 0
+        if done >= max_files or over() or done and searches() - s0 >= max_searches:
             break
         s.kv_set(db, NEXT + rid, now + FILL_RETRY_S)  # before the search, as substitute does
         done += 1
         es = load(db, row, s)
         try:
             exclude = _ids([row["nzb_path"], *(t[1] for t in st.twins(row)), *(e["nzb"] for e in es), *dead(db, row, s)])
-            sc = search(row, exclude, MAX_BACKUPS - len(es), lambda: had() >= max_grabs)
+            with counted(count):
+                sc = search(row, exclude, MAX_BACKUPS - len(es), over)
         except NewznabError:  # every indexer failed or its budget is spent: tomorrow, not in 3 days
             s.kv_set(db, NEXT + rid, now)  # not deleted: it was tried, so it goes behind the rows never searched
             break
         except Exception as e:  # noqa: BLE001
-            log.warning("backup top-up %s: %s", rid[:8], type(e).__name__)
+            log.warning("backup top-up %s: %s after %d NZBs, %.0f s", rid[:8], type(e).__name__, mine, clock() - t0)
             continue
         fresh = [new_entry(archive(row, c["nzb"], c["title"]), c["nzb"],
                            {"title": c["title"], "resolution": c["resolution"],
@@ -495,10 +511,12 @@ def fill(db, rows, *, search, archive, stop=None, spent=None, now=None, day=DEFA
                 [*st.twins(row)[:1], (t["remote_path"], archive(row, t["nzb"], t["title"]))])):
             s.log_event(db, rid, "twin_found", {})
         # one site's budget is spent and the other still finds, or one NZB has to wait a day: the next file is not held up
-        unsure = unsure + 1 if sc.get("unsure") and not fresh and NZB_WAITS not in (sc.get("why") or ()) else 0
+        cut = sc.get("unsure") and (mine >= ROW_GRABS or clock() - t0 >= ROW_S)
+        unsure = unsure + 1 if sc.get("unsure") and not (fresh or cut) and NZB_WAITS not in (sc.get("why") or ()) else 0
+        log.info("backup top-up %s: %d NZBs, %d backups%s found, %.0f s%s", rid[:8], mine, len(fresh),
+                 " and a twin" if sc.get("twin") else "", clock() - t0, ", cut short" if cut else "")
         if sc.get("unsure") or sc.get("twin_unsure") and wants_twin(db, s.get(db, rid), s):
             s.kv_set(db, NEXT + rid, now)  # as above: one row that is unsure every time must not stop the rest for ever
         if unsure >= UNSURE_MAX:  # a provider or indexer does not answer: more rows would not fare better
             break
-    had()
     return done

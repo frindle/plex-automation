@@ -870,7 +870,7 @@ def _small(tmp_path, monkeypatch, others=3, **sc):
     from test_substitute_swap import facts
     w = born_world(tmp_path, monkeypatch)
     w.cues = _cued(w, tmp_path)
-    half = len(w.reader.files[REMOTE]) // 2  # an article each: the proof compares the sizes
+    half = -(-len(w.reader.files[REMOTE]) // 2)  # an article each: the proof compares the sizes
     w.raw = TU.nzb_of(("m.mkv", ["o1", "o2"], half))
     up = [TU.nzb_of(("m.mkv", [f"u{k}", f"v{k}"], half)) for k in range(others)]
     w.stat.update(dict.fromkeys([w.raw, *up], "ok"))
@@ -903,7 +903,7 @@ def test_an_import_with_three_whole_copies_downloads_only_its_smallest_part(tmp_
     """`really`: the copies are opened by the real proof, against the start just written."""
     from offload import backups, ops
     w = _small(tmp_path, monkeypatch)
-    w.really, w.deps.spot_check = really, lambda raw: ""
+    w.really, w.deps.spot_check = really, lambda raw, size: ""
     r = run(w)
     assert r.ok, r.reason
     row = _new(w)

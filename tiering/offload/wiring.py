@@ -249,7 +249,7 @@ def substitute_deps(cfg, env=None, short_lived=False, live=False):
         probe=probe.probe_bytes, spawn=sub.no_spawn if short_lived else None,
         peek=lambda raw: _mod("rar_peek").peek(raw, peek_cfg),
         reads=read_counter(e),
-        spot_check=(lambda raw: _mod("usenet_read").spot_check(raw, c.stat_primary.cfgs))
+        spot_check=(lambda raw, size=None: _mod("usenet_read").spot_check(raw, c.stat_primary.cfgs, size=size))
         if getattr(c.stat_primary, "cfgs", None) else None,
         swap_day_bytes=sub.day_bytes(e),
         head_min_s=max(0.0, float(e.get("TIERING_HEAD_MIN_S") or 1200.0)),

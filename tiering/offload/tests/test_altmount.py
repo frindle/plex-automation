@@ -146,6 +146,24 @@ def test_import_timeout():
         s.close()
 
 
+def test_work_that_can_wait_waits_for_an_import_no_longer_than_it_says_or_until_it_stops():
+    s = FakeAltMount("/mnt/am/x.mkv", pending_polls=10**9)
+    now, asked = [0.0], []
+    try:
+        c = am.ImportClient(s.url, APIKEY, poll_interval=1, sleep=lambda x: now.__setitem__(0, now[0] + x), clock=lambda: now[0])
+        with pytest.raises(am.ImportTimeout):
+            c.within(180, lambda: False).import_nzb(make_nzb(["a@x"]), "n")
+        assert now[0] == 180
+        with pytest.raises(am.ImportTimeout):
+            c.within(180, lambda: asked.append(1) or len(asked) > 5).import_nzb(make_nzb(["a@x"]), "n")
+        assert now[0] == 185
+        with pytest.raises(am.ImportTimeout):
+            c.import_nzb(make_nzb(["a@x"]), "n")
+        assert now[0] == 185 + 1800  # everybody else waits as before
+    finally:
+        s.close()
+
+
 def test_wrong_key_does_not_leak_key():
     s = FakeAltMount("x")
     try:

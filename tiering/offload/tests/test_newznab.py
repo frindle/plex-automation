@@ -1116,6 +1116,30 @@ def test_the_start_line_is_on_disk_before_the_request_goes_out(tmp_path):
     assert (tmp_path / "nzb-grabbed.log").read_text().count("\tok\n") == 1
 
 
+def test_a_download_is_counted_as_it_is_requested_and_can_be_refused_while_kept_nzbs_still_come(tmp_path):
+    site = FakeNewznab({k: {"title": f"A.2020.1080p-{k}", "nzb": make_nzb([f"{k}@x"])} for k in "abc"})
+    try:
+        c = nz.NewznabClient([nz.Indexer("one", site.url, "nzkey")], state_path=str(tmp_path / "s.json"), grab_interval=0)
+        a, b, d = sorted(c.search(title="A", imdb_id=None, tvdb_id=None, season=None, episode=None), key=lambda r: r.title)
+        calls, full = [], [False]
+
+        def count(sent):
+            calls.append((sent, (tmp_path / "nzb-grabbed.log").read_text().count("\tstart") if sent else c.grabs))
+            if full[0]:
+                raise nz.GrabBudgetSpent("used")
+        with c.counted(count):
+            c.fetch_nzb(a)
+            full[0] = True
+            with pytest.raises(nz.GrabBudgetSpent):
+                c.fetch_nzb(b)
+            assert c.fetch_nzb(a) == make_nzb(["a@x"]) and c.kept(a) and not c.kept(b)
+        assert calls == [(False, 0), (True, 1), (False, 1)] and c.grabs == 1  # the refused one took nothing of the site's budget
+        c.fetch_nzb(d)
+        assert len(calls) == 3  # nobody else's downloads
+    finally:
+        site.close()
+
+
 def test_a_request_that_failed_is_tried_once_more_a_day_later_and_no_more(tmp_path, monkeypatch):
     store = nz.NzbStore(str(tmp_path / "s.json"))
     box, _ = _calls()

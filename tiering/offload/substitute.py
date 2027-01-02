@@ -878,7 +878,8 @@ def prove_backup(db, row, d: Deps, path) -> dict:
     and its files are not touched, and a failure only moves the entry down (backups.set_proof)."""
     raw = b""
     try:
-        gap = usenet_read.nzb_gap(raw := d.read_nzb(path), bk.film_size(row, bk.load(db, row), path)) if d.spot_check else ""
+        size = bk.film_size(row, bk.load(db, row), path)  # not on record before the first import: the subjects' counts wait for it
+        gap = usenet_read.nzb_gap(raw := d.read_nzb(path), size, counts=bool(size)) if d.spot_check else ""
     except (OSError, EOFError):
         gap = ""  # choose says what is wrong with it
     if gap:
@@ -897,7 +898,7 @@ def prove_backup(db, row, d: Deps, path) -> dict:
         for at in (size // 2, max(0, size - bk.SPOT_LEN)):
             _read_region(d.reader, res["remote"], at, min(bk.SPOT_LEN, size - at), "backup proof")
             spots.append(at)
-        if d.spot_check and (bad := d.spot_check(raw)):
+        if d.spot_check and (bad := usenet_read.nzb_gap(raw, size) or d.spot_check(raw, size)):
             return {"ok": False, "why": bad, "durable": False}
         return {"ok": True, "crc": bool(d.spot_check), "facts": res.get("facts"), "spots": spots, "framing": os.path.splitext(res["remote"])[1]}
     except usenet_read.CannotTell as e:  # a provider did not answer the spot check

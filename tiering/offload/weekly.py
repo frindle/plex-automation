@@ -83,6 +83,7 @@ from .substitute import BAD_KEY
 log = logging.getLogger(__name__)
 
 ROTATION_DAYS = 30  # every offloaded row is checked once in this many nights
+TOPUP_IMPORT_S = 180.0  # the top-up waits this long for one import, not ImportClient's half hour: another night will do
 CATCH_UP = 3  # after missed nights a night checks at most this many shares
 # this many files that read back wrong bytes in one night are the provider's fault, not the files'
 # (one or two is a damaged upload; WORN_STOP_ROWS in the runner draws the same line for lost pieces)
@@ -583,14 +584,22 @@ def run_weekly(db, *, stat_primary, stat_secondary, indexers, report_path: str,
                 if over():
                     return None
                 k = content_key(raw)
+                if k in gone:
+                    return False
                 if k not in asked:
                     v = stat_nzb_bytes(raw, providers, _archive_dir(row, archive_dir), dead)
                     if v not in ("ok", "missing"):
                         return None
                     asked[k] = v == "ok"
+                if not asked[k]:
+                    gone.append(k)
+                    state.kv_set(db, backups.GONE + row["id"], [since, gone])
                 return asked[k]
             if over():
                 return {"unsure": True}
+            since, gone = state.kv_get(db, backups.GONE + row["id"]) or (now, [])
+            if now - since >= backups.FILL_RETRY_S:
+                since, gone = now, []
             ident, twin, unsure = identity(row), None, {}
             found = _search(indexers, ident, _enough_for(row, ident))
             if importer is not None and manifest_dir and row.get("nzb_path") and backups.wants_twin(db, row, state):
@@ -599,13 +608,15 @@ def run_weekly(db, *, stat_primary, stat_secondary, indexers, report_path: str,
                 by, cfgs = backups.by_twins(db, row, state), [x for p in stats for x in getattr(p, "cfgs", ())]
 
                 def same_file(raw):
-                    return None if over() else whole_copy(raw, stats, where, row.get("size")) if by else verify(raw) and spot_ok(raw, cfgs, pool=True)
-                twin = find_twin(found, release_name_of(row), exclude, row["stub_path"], indexers=indexers, importer=importer,
+                    return None if over() else whole_copy(raw, stats, where, row.get("size")) if by else \
+                        verify(raw) and spot_ok(raw, cfgs, pool=True, size=row.get("size"))
+                quick = importer.within(TOPUP_IMPORT_S, over) if hasattr(importer, "within") else importer
+                twin = find_twin(found, release_name_of(row), exclude, row["stub_path"], indexers=indexers, importer=quick,
                                  reader=reader, verify=same_file, uses_path=uses_path, unsure=unsure,
                                  same=lambda path: ops.same_chunks(reader, path, manifest_dir, row["id"]))
             sc = {} if not need or over() else score_with_packs(
                 row, indexers, exclude | (nzb_segment_ids(twin["nzb"]) if twin else frozenset()), stop_at=need,
-                found=found, verify=verify, fit=Fit())  # never worse than ours by its name and size
+                found=found, verify=verify, fit=Fit(kept_first=True))  # never worse than ours by its name and size
             if summary is not None and "altmount_suspect" in unsure:
                 summary.setdefault("suspect", {})[str(row["id"])] = unsure["altmount_suspect"]
             return {**sc, "twin": twin, "twin_unsure": bool(unsure or twin)}
@@ -619,7 +630,7 @@ def run_weekly(db, *, stat_primary, stat_secondary, indexers, report_path: str,
                              stop=lambda: (stop is not None and stop()) or (
                                  budget_s is not None and clock() - t0 >= budget_s),
                              now=now, s=state, day=backups.day_budget(indexers),
-                             spent=lambda: (getattr(indexers, "grabs", 0), getattr(indexers, "searches", 0)))
+                             counted=getattr(indexers, "counted", None), searches=lambda: getattr(indexers, "searches", 0))
         except Exception as e:  # noqa: BLE001  # a top-up never fails the night
             log.warning("backup top-up failed: %s", type(e).__name__)
 

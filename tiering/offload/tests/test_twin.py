@@ -1,6 +1,7 @@
 """The twin: a second upload of the same bytes, found at qualify, that a promote reads
 when the first copy fails, checked every week."""
 
+import contextlib
 import os
 import sqlite3
 import threading
@@ -232,7 +233,7 @@ def test_trouble_while_looking_is_not_too_few_twins(tw, monkeypatch, trouble):
     if trouble == "stat":
         monkeypatch.setattr(q, "_stat_ok", lambda raw, providers, *a: None if providers[0][0] == "each" else True)
     elif trouble == "spot":
-        monkeypatch.setattr(q, "spot_check", lambda raw, cfgs, pool=False: 1 / 0)
+        monkeypatch.setattr(q, "spot_check", lambda raw, cfgs, pool=False, size=None: 1 / 0)
     elif trouble == "budget":
         row["need_twins"] = lambda used=0: 0
     elif trouble == "limit":  # one download left, and a second listing behind it
@@ -288,7 +289,7 @@ def test_an_nzb_the_store_has_costs_nothing_and_a_struck_or_taken_one_is_final(t
 
 
 def test_one_provider_alone_cannot_call_a_copy_whole_on_both(tmp_path, monkeypatch):
-    monkeypatch.setattr(q, "spot_check", lambda raw, cfgs, pool=False: "")
+    monkeypatch.setattr(q, "spot_check", lambda raw, cfgs, pool=False, size=None: "")
     one = types.SimpleNamespace(cfgs=("a",), whole_on_each=lambda p: True)
     raw = make_nzb(["a@t", "b@t"])
     assert q.whole_copy(raw, [one], str(tmp_path)) is None and q.whole_copy(raw, [one, one], str(tmp_path)) is True
@@ -297,7 +298,7 @@ def test_one_provider_alone_cannot_call_a_copy_whole_on_both(tmp_path, monkeypat
 def test_a_twin_with_a_damaged_article_is_none(tw, monkeypatch):
     w = tw()
     add_twin(w, "third")
-    monkeypatch.setattr(q, "spot_check", lambda raw, cfgs, pool=False: "an article is damaged" if b"third0@t" in raw else "")
+    monkeypatch.setattr(q, "spot_check", lambda raw, cfgs, pool=False, size=None: "an article is damaged" if b"third0@t" in raw else "")
     used, sizes, gap = [], [], q.nzb_gap
     monkeypatch.setattr(q, "nzb_gap", lambda raw, size: sizes.append(size) or gap(raw, size))
     size = os.path.getsize(w.row["lib_path"])
@@ -305,10 +306,10 @@ def test_a_twin_with_a_damaged_article_is_none(tw, monkeypatch):
     assert r.reasons == ["few_identical_copies"] and r.steps["copies"]["found"] == 1
     assert used == [0, 2]  # asked for what is left, then told of the two downloads
     assert sizes == [size] * 3  # ours and the two: the very same film
-    monkeypatch.setattr(q, "spot_check", lambda raw, cfgs, pool=False: "an article is damaged" if b"tw0@t" in raw or b"third0@t" in raw else "")
+    monkeypatch.setattr(q, "spot_check", lambda raw, cfgs, pool=False, size=None: "an article is damaged" if b"tw0@t" in raw or b"third0@t" in raw else "")
     r = w.run()
     assert r.ok and not st.twins(r.fields)  # any other file's twin is sampled too, its providers as one pool
-    monkeypatch.setattr(q, "spot_check", lambda raw, cfgs, pool=False: "" if pool else "a provider lacks an article it says it has")
+    monkeypatch.setattr(q, "spot_check", lambda raw, cfgs, pool=False, size=None: "" if pool else "a provider lacks an article it says it has")
     assert len(st.twins(w.run().fields)) == 1
 
 
@@ -328,7 +329,7 @@ def twin_world(tmp_path, content=None, live=True, same_ids=False):
 @pytest.fixture
 def tw(tmp_path, monkeypatch):
     made = []
-    monkeypatch.setattr(q, "spot_check", lambda raw, cfgs, pool=False: "")  # the fake providers answer STAT alone
+    monkeypatch.setattr(q, "spot_check", lambda raw, cfgs, pool=False, size=None: "")  # the fake providers answer STAT alone
 
     def make(**kw):
         made.append(twin_world(tmp_path, **kw))
@@ -548,11 +549,12 @@ def test_the_twins_and_the_top_ups_share_one_day_limit(tmp_path):
     st.kv_set(db, wbk.GRABBED, [1000.0, 0])  # that question began a new day; back to the one that runs
     st.upsert(db, {"id": "a", "state": "offloaded", "sha256": "s", "nzb_path": "n"})
     st.kv_set(db, wbk.BY_TWINS + "a", "s")
-    got = [0]
+    counts = []
 
     def search(*a):  # the top-up takes three while an offload takes two
-        got[0] += 3
+        for _ in range(3):
+            counts[0](True)
         wbk.grabs_left(db, 2, now=2000.0)
         return {}
-    assert wbk.fill(db, [st.get(db, "a")], search=search, archive=None, spent=lambda: (got[0], 0), now=2000.0, day=(1000, 1000)) == 1
+    assert wbk.fill(db, [st.get(db, "a")], search=search, archive=None, counted=lambda count: counts.append(count) or contextlib.nullcontext(), now=2000.0, day=(1000, 1000)) == 1
     assert st.kv_get(db, wbk.GRABBED) == [1000.0, 5]

@@ -164,20 +164,41 @@ def nzb_entries(nzb_bytes: bytes) -> list[tuple[str, list[str]]]:
 
 
 PAR2 = re.compile(r"\.par2|\.vol\d+[+-]\d+", re.I)
+_SURE_PAR2 = re.compile(r"\.par2(?![\w.-])", re.I)
 _PARTS = re.compile(r"\(\d+/(\d+)\)")
-_BESIDE = re.compile(r"(?<![a-z0-9])sample(?![a-z0-9])|\.(srs|srt|sub|idx)$", re.I)
+_BESIDE = re.compile(r"(?<![a-z0-9])sample(?![a-z0-9])|\.(srs|srt|sub|idx)(?![\w.-])", re.I)
 
 
 def film_data(subject) -> bool:
-    """True when a play needs the NZB's file: no PAR2, no sample, no side file (nfo, pictures, subtitles). A name that
-    does not tell counts as film data. Only these decide whether an upload is whole: most lack an article of the rest."""
-    s = subject or ""
-    return not (PAR2.search(s) or side_file(s) or _BESIDE.search((re.findall(r'"([^"]+)"', s) or [s])[-1]))
+    """False for a file that by its name surely holds none of the film: PAR2 and side files (nfo, pictures). A play never
+    reads those and most uploads lack an article of one, so only the rest decides whether an upload is whole."""
+    name = (re.findall(r'"([^"]+)"', subject or "") or [subject or ""])[-1]
+    return not (_SURE_PAR2.search(name) or side_file(subject))
 
 
-def film_ids(nzb_bytes: bytes) -> list[str]:
+def _film_files(nzb_bytes: bytes, size: int | None = None) -> list[tuple[str, list]]:
+    """(subject, [(part number, named bytes, message-id)]) of each file with film data, the biggest first. What looks like a
+    sample, subtitles or PAR2 by a word in its name can be the film itself, so it is left out only when the other files
+    name at least the film's `size`. ParseError: no NZB."""
+    def number(x):
+        return int(x) if (x or "").strip().isdigit() else 0
+    files = []
+    for _, el in iterparse(io.BytesIO(nzb_bytes)):
+        if el.tag.rsplit("}", 1)[-1] == "file" and film_data(el.get("subject")):
+            files.append((el.get("subject") or "", sorted((number(s.get("number")), number(s.get("bytes")), (s.text or "").strip())
+                                                          for s in el.iter() if s.tag.rsplit("}", 1)[-1] == "segment")))
+    files.sort(key=lambda f: -_named(f))
+    rest = [f for f in files if not (PAR2.search(f[0]) or _BESIDE.search(f[0]))]
+    return rest if size and sum(map(_named, rest)) >= size else files
+
+
+def _named(f) -> int:
+    return sum(b for _, b, _ in f[1])
+
+
+def film_ids(nzb_bytes: bytes, size: int | None = None) -> list[str]:
     """The articles of an upload's film data."""
-    return [i for s, ids in nzb_entries(nzb_bytes) if film_data(s) for i in ids]
+    return [i for _, segs in _film_files(nzb_bytes, size) for *_, i in segs]
 
 
 def _posted_name(subject: str) -> str:
@@ -197,47 +218,56 @@ def volume_no(subject: str) -> int | None:
 def _sizes_prove(files, size) -> bool:
     """The named sizes show that the upload holds the whole film of `size` bytes, whatever the subjects count (some
     posters write random counts). Parts that are all exactly equal, but for each file's last, are named with their
-    decoded sizes (encoded ones vary, and run 2 to 3 % higher): then a part left out makes the sum smaller than the film.
-    A sum one part or more above it (recovery data, a second film) could hide that, and proves nothing."""
-    parts = [[int(s.get("bytes")) for s in sorted((s for s in f.iter() if s.tag.rsplit("}", 1)[-1] == "segment"),
-                                                  key=lambda s: int(s.get("number")))] for f in files]
+    decoded sizes (encoded ones vary, and run 2 to 3 % higher): then a part left out makes the sum smaller than the film,
+    unless the RARs' own headers, recovery data or subtitles in them make up for it. So all files but one must be equally
+    big, as a set's volumes are (the last one's end is for spot_check to see), no volume may come twice, and a sum one part
+    or more above the film proves nothing."""
+    parts = [[b for _, b, _ in segs] for _, segs in files]
     full = {b for p in parts for b in p[:-1]}
-    return len(full) == 1 and max(p[-1] for p in parts) <= min(full) and 0 <= sum(map(sum, parts)) - size < min(full)
+    sums = [sum(p) for p in parts]
+    vols = [v for s, _ in files if (v := volume_no(s)) is not None]
+    return len(full) == 1 and max(p[-1] for p in parts) <= min(full) and 0 <= sum(sums) - size < min(full) \
+        and max(map(sums.count, sums)) >= len(sums) - 1 and len(set(vols)) == len(vols)
 
 
-def nzb_gap(nzb_bytes: bytes, size: int | None = None) -> str:
-    """Why the NZB does not name every part of its film data (a file's numbers are not 1..n, or its subject counts
-    another number of parts and the sizes do not prove that wrong: `size`, the film's, when it is known), or ""."""
+def nzb_gap(nzb_bytes: bytes, size: int | None = None, counts: bool = True) -> str:
+    """Why the NZB does not name every part of its film data, or "": a file's numbers are not 1..n, all of it is smaller than
+    the film (`size`, when it is known), or a subject counts another number of parts and the sizes do not prove that wrong
+    (not asked without `counts`)."""
     try:
-        files = [el for _, el in iterparse(io.BytesIO(nzb_bytes))
-                 if el.tag.rsplit("}", 1)[-1] == "file" and film_data(el.get("subject"))]
+        files = _film_files(nzb_bytes, size)
     except ParseError:
         return "the NZB cannot be read"
-    entries = [(s, ids) for s, ids in nzb_entries(nzb_bytes) if film_data(s)]
     if not files:
         return "the NZB names no film data"
-    if len(entries) != len(files):
-        return f"the NZB leaves out parts of {len(files) - len(entries)} of its {len(files)} film data files"
-    for subject, ids in entries:
+    if holes := sum(not segs or [n for n, *_ in segs] != list(range(1, len(segs) + 1)) or not all(i for *_, i in segs) for _, segs in files):
+        return f"the NZB leaves out parts of {holes} of its {len(files)} film data files"
+    if size and sum(map(_named, files)) < size:
+        return "the NZB's film data is smaller than the film"
+    for subject, segs in files if counts else ():
         said = _PARTS.findall(subject)
-        if said and int(said[-1]) not in (0, len(ids)):
-            return "" if size and _sizes_prove(files, size) else f"the NZB names {len(ids)} of a file's {said[-1]} parts"
+        if said and int(said[-1]) not in (0, len(segs)):
+            return "" if size and _sizes_prove(files, size) else f"the NZB names {len(segs)} of a file's {said[-1]} parts"
     return ""
 
 
-def spot_check(nzb_bytes: bytes, cfgs, conn_factory=_Conn, pool: bool = False) -> str:
+def spot_check(nzb_bytes: bytes, cfgs, conn_factory=_Conn, pool: bool = False, size: int | None = None) -> str:
     """Why this upload is no good, from a few articles each provider is made to send (start, middle, end and three
-    random places of the film data), or "": each one's yEnc checksum was right. CannotTell: a provider did not answer.
-    `pool`: an article any one of them sends right is right, as a play reads them."""
-    ids = [i for s, part in sorted(nzb_entries(nzb_bytes), key=lambda e: e[0]) if film_data(s) for i in part]
-    if not ids:
+    random places of the film data, and the last part of its biggest and its smallest file, which must be that file's end),
+    or "": each one's yEnc checksum was right. CannotTell: a provider did not answer.
+    `pool`: an article any one of them sends right is right, as a play reads them. `size`: the film's, when it is known."""
+    if nzb_gap(nzb_bytes, counts=False):
         return "the NZB leaves out parts of a file"
+    film = _film_files(nzb_bytes, size)
+    ids = [i for _, segs in sorted(film) for *_, i in segs]
     at = sorted({0, len(ids) // 2, len(ids) - 1, *(secrets.randbelow(len(ids)) for _ in range(3))})
     for cfg, *alts in [cfgs] if pool else [[c] for c in cfgs]:
         f = UsenetFile(nzb_bytes, cfg, 0, conn_factory, alts=alts)
         try:
             for i in at:
                 f.fetch_parts([ids[i]])
+            for i in {film[0][1][-1][2], film[-1][1][-1][2]}:
+                f.fetch_parts([i], to_end=True)
         except ArticleMissing:
             return "a provider lacks an article it says it has"
         except Permanent as e:
@@ -742,13 +772,17 @@ class UsenetFile:
             except NntpUnavailable as e:
                 raise CannotTell(f"provider {e.kind}") from None
 
-    def fetch_parts(self, ids: list[str]) -> bytes:
+    def fetch_parts(self, ids: list[str], to_end: bool = False) -> bytes:
         """The decoded, CRC-checked bytes of a file of the NZB (a recovery volume), given its
-        message-ids in part order. CannotTell as ``read`` does (ArticleMissing: a part no provider has)."""
+        message-ids in part order. CannotTell as ``read`` does (ArticleMissing: a part no provider has).
+        Permanent when they have to run `to_end`, the posted file's, and do not."""
         with self._deadline():
             with self.mu:
                 try:
-                    return b"".join(p[1] for p in self._parts(ids))
+                    parts = self._parts(ids)
+                    if to_end and parts[-1][0]["end"] != parts[-1][0]["size"]:
+                        raise Permanent("the NZB leaves out the end of a file")
+                    return b"".join(p[1] for p in parts)
                 except NntpUnavailable as e:
                     raise CannotTell(f"provider {e.kind}") from None
 

@@ -595,6 +595,7 @@ class Fit:
     same_res: bool = True  # a candidate whose name gives another resolution than the source's is dropped unread
     donor: bool = False  # a live rebuild's source, scaled into our picture: every class from 720p up, nearest first
     hdr: bool | None = None  # our picture is HDR, as the probe read it; None: go by the names
+    kept_first: bool = False  # of releases that fit equally well those whose NZB is here already: they cost no download
 
 
 def name_tags(row: dict, tags) -> frozenset:
@@ -787,6 +788,7 @@ def score_restore(row: dict, indexers, own_ids: frozenset | None,
     cands.sort(key=lambda r: ((other_hdr(r), near(r.resolution)) if fit and fit.donor else (near(r.resolution), other_hdr(r)),
                               () if fit and fit.donor  # a live rebuild's source replaces nothing: no size order
                               else size_tier(r, row, limit, (r.link or r.guid) in pack_ids),
+                              bool(fit and fit.kept_first) and not indexers.kept(r),
                               (r.link or r.guid) in pack_ids or not prefer_hevc(r, row),
                               _clean(r.title) == own_name, -audio_alike(r.title, own_name), _clean(r.title), r.link))
     counted: list[frozenset] = []
@@ -910,10 +912,10 @@ def score_restore(row: dict, indexers, own_ids: frozenset | None,
             "candidates": verified, "rejected": rejected, "why": why}
 
 
-def spot_ok(raw: bytes, cfgs, pool: bool = False) -> bool | None:
+def spot_ok(raw: bytes, cfgs, pool: bool = False, size: int | None = None) -> bool | None:
     """``usenet_read.spot_check`` as a yes, a no or None (a provider did not answer)."""
     try:
-        return not spot_check(raw, cfgs, pool=pool)
+        return not spot_check(raw, cfgs, pool=pool, size=size)
     except Exception:  # noqa: BLE001  # no answer says nothing about the articles
         return None
 
@@ -927,7 +929,7 @@ def whole_copy(raw: bytes, stats, tmp_dir: str, size: int | None = None) -> bool
 
     def each(path):
         return {"total": 1, "missing": 0 if all(s.whole_on_each(path) for s in stats) else 1}
-    return not nzb_gap(raw, size) and (_stat_ok(raw, [("each", each)], tmp_dir, {}) and spot_ok(raw, cfgs))
+    return not nzb_gap(raw, size) and (_stat_ok(raw, [("each", each)], tmp_dir, {}) and spot_ok(raw, cfgs, size=size))
 
 
 def find_twin(*a, **kw):

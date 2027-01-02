@@ -97,6 +97,21 @@ def test_a_proof_reads_the_start_middle_and_end_and_changes_nothing_else(tmp_pat
     assert w.st.get(w.db, w.row["id"])["state"] == "offloaded"  # no file, no row moved
 
 
+@pytest.mark.parametrize("numbers, why, durable", [([1, 2, 3], "", None), ([1, 2], "smaller than the film", False), ([1, 3], "leaves out", True)])
+def test_a_count_that_does_not_match_waits_for_the_size_that_the_first_import_shows(tmp_path, monkeypatch, numbers, why, durable):
+    """Some posters write random counts: that alone throws no release out. A number left out is a hole with any size."""
+    w, d = _prove_world(tmp_path, monkeypatch)
+    from offload import backups as bk
+    part = TS.SIZE // 2 - 100
+    raw = ('<nzb><file subject="&quot;f.mkv&quot; yEnc (1/9)"><segments>' + "".join(
+        f'<segment number="{n}" bytes="{part if n < 3 else 200}">a{n}</segment>' for n in numbers) + "</segments></file></nzb>").encode()
+    w.nzbs["plan.nzb"], w.stat[raw], sizes = raw, "ok", []
+    bk.save(w.db, w.row, [bk.new_entry("plan.nzb")])
+    res = w.sub.prove_backup(w.db, w.row, dataclasses.replace(d, spot_check=lambda raw, size: sizes.append(size) or ""), "plan.nzb")
+    assert res["ok"] is (not why) and why in res.get("why", "") and res.get("durable") is durable
+    assert sizes == ([] if why else [TS.SIZE])
+
+
 @pytest.mark.parametrize("why,durable", [("another cut: its run time differs by 9 s", True),
                                           ("fewer subtitle tracks, or lacks a language ours has", False)])
 def test_a_failed_proof_moves_the_entry_down_or_out_and_never_blocks_a_rebuild(tmp_path, monkeypatch, why, durable):
@@ -330,19 +345,129 @@ def test_an_nzb_that_has_to_wait_a_day_is_named_so_and_the_other_listings_are_st
         e.close()
 
 
+def hook():
+    """(NewznabClient.counted of a client without requests, a function that downloads one NZB through it)"""
+    now = []
+
+    @contextlib.contextmanager
+    def counted(count):
+        now.append(count)
+        yield
+        now.pop()
+
+    def book():
+        now[-1](False)
+        now[-1](True)
+    return counted, book
+
+
+def _grabs(book, n, err):
+    """How many of `n` NZBs come before the top-up refuses one."""
+    for k in range(n):
+        try:
+            book()
+        except err:
+            return k
+    return n
+
+
+def test_a_file_takes_25_nzbs_of_a_night_or_10_minutes_and_comes_again_after_the_others(tmp_path, monkeypatch):
+    w = TS.world(tmp_path, monkeypatch)
+    from offload import backups as bk, newznab
+    rows = _offloaded(w, bk, *((k, "movie", 1, {}) for k in "abc"))
+    (counted, book), got, t = hook(), [], [0.0]
+
+    def search(row, ids, need, over):
+        n = _grabs(book, {"a": 200, "b": 3, "c": 25}[row["id"]], newznab.GrabBudgetSpent)
+        got.append((row["id"], n, over()))  # kept NZBs are still looked at
+        t[0] += 700.0 if row["id"] == "b" else 1.0
+        if row["id"] == "b":
+            assert over() and _grabs(book, 5, newznab.GrabBudgetSpent) == 0
+        return {"unsure": row["id"] != "c", "why": {}}
+    kw = dict(search=search, archive=None, day=(6000, 7300), counted=counted, clock=lambda: t[0])
+    assert bk.fill(w.db, rows, now=1e6, **kw) == 3
+    assert got == [("a", 25, False), ("b", 3, False), ("c", 25, False)]
+    assert w.st.kv_get(w.db, bk.GRABBED) == [1e6, 53]
+    assert [w.st.kv_get(w.db, bk.NEXT + k) for k in "abc"] == [1e6, 1e6, 1e6 + bk.FILL_RETRY_S]
+    _offloaded(w, bk, ("d", "movie", 1, {}))
+    got.clear()
+    bk.fill(w.db, [*rows, w.st.get(w.db, "d")], now=1e6 + 86400, **{**kw, "search": lambda row, *a: got.append(row["id"]) or {}})
+    assert got == ["d", "a", "b"]  # the one never searched first
+
+
+def test_files_that_take_their_whole_share_do_not_end_the_night(tmp_path, monkeypatch):
+    w = TS.world(tmp_path, monkeypatch)
+    from offload import backups as bk, newznab
+    rows = _offloaded(w, bk, *((f"m{k}", "movie", 1, {}) for k in range(bk.UNSURE_MAX + 2)))
+    counted, book = hook()
+    assert bk.fill(w.db, rows, now=1e6, archive=None, day=(6000, 7300), counted=counted, search=lambda *a: {
+        "unsure": _grabs(book, 99, newznab.GrabBudgetSpent) == 25}) == len(rows)
+
+
+def test_a_kill_or_a_stop_inside_a_search_loses_no_download(tmp_path, monkeypatch):
+    w = TS.world(tmp_path, monkeypatch)
+    from offload import backups as bk, newznab
+    rows = _offloaded(w, bk, ("a", "movie", 1, {}), ("b", "movie", 1, {}))
+    (counted, book), stop = hook(), [False]
+
+    def killed(*a):
+        _grabs(book, 7, newznab.GrabBudgetSpent)
+        raise KeyboardInterrupt
+    kw = dict(archive=None, day=(6000, 7300), counted=counted)
+    with pytest.raises(KeyboardInterrupt):
+        bk.fill(w.db, rows, search=killed, now=1e6, **kw)
+    assert w.st.kv_get(w.db, bk.GRABBED) == [1e6, 7]
+
+    def stopped(row, ids, need, over):
+        _grabs(book, 2, newznab.GrabBudgetSpent)
+        stop[0] = True
+        assert over() and _grabs(book, 5, newznab.GrabBudgetSpent) == 0  # asked before every release
+        return {"unsure": True}
+    assert bk.fill(w.db, rows, search=stopped, now=1e6 + 9, stop=lambda: stop[0], **kw) == 1
+    assert w.st.kv_get(w.db, bk.GRABBED) == [1e6, 9]
+
+
+def test_a_release_found_gone_is_not_asked_for_again_the_next_night_and_kept_nzbs_come_first(tmp_path, monkeypatch):
+    e = Env(tmp_path, ["Alpha"], alts=[])
+    try:
+        rid = f"{0:016x}"
+        _set(e, rid, [["b0-Alpha@t"]], tmp_path)
+        for srv in (e.prim, e.sec):
+            srv.ids |= {"b0-Alpha@t", "new@t"}
+        for k in range(4):
+            e.nz.releases[f"gone{k}"] = {"title": f"Alpha.2020.1080p.WEB-DL-A{k}", "nzb": make_nzb([f"gone{k}@t"])}
+        order, real = [], nz.NewznabClient.fetch_nzb_ids
+        monkeypatch.setattr(nz.NewznabClient, "fetch_nzb_ids", lambda self, rel: order.append(rel.title[-2:]) or real(self, rel))
+        monkeypatch.setattr(nz.NewznabClient, "kept", lambda self, rel: rel.title.endswith("A3"))
+        monkeypatch.setattr(wbk, "fill_caps", lambda day: (20, 500, 900))
+        e.run()
+        assert order == ["A3", "A0", "A1", "A2"] and len(e.state.kv[wbk.GONE + rid][1]) == 4 and wbk.load(None, e.state.rows[rid], e.state)
+        asked = []
+        monkeypatch.setattr(weekly, "stat_nzb_bytes", lambda raw, *a: asked.append(raw) or "ok")
+        e.nz.releases["new"] = {"title": "Alpha.2020.1080p.WEB-DL-B9", "nzb": make_nzb(["new@t"])}
+        e.state.kv[wbk.NEXT + rid] = 0
+        e.indexers = nz.NewznabClient([nz.Indexer("one", e.nz.url, "nzkey")])
+        e.run(now=DAY15 + 86400)
+        assert asked == [make_nzb(["new@t"])] and len(wbk.load(None, e.state.rows[rid], e.state)) == 2
+        e.state.kv[wbk.NEXT + rid] = 0
+        e.run(now=DAY15 + 31 * 86400)
+        assert asked[1:] == [make_nzb(["gone3@t"])]  # after a month they are asked for again
+    finally:
+        e.close()
+
+
 def test_the_top_ups_of_a_day_download_500_nzbs_at_most(tmp_path, monkeypatch):
     w = TS.world(tmp_path, monkeypatch)
-    from offload import backups as bk
+    from offload import backups as bk, newznab
+    monkeypatch.setattr(bk, "ROW_GRABS", 200)
     rows = _offloaded(w, bk, *((k, "movie", 1, {}) for k in "abcd"))
-    got, seen = [0], []
+    (counted, book), got, seen = hook(), [0], []
 
     def search(row, ids, need, over):
         seen.append(row["id"])
-        while not over() and got[0] % 200 != 199:  # 200 a file
-            got[0] += 1
-        got[0] += not over()
+        got[0] += _grabs(book, 200, newznab.GrabBudgetSpent)
         return {}
-    kw = dict(search=search, archive=None, day=(6000, 7300), spent=lambda: (got[0], 0))
+    kw = dict(search=search, archive=None, day=(6000, 7300), counted=counted)
     bk.fill(w.db, rows, now=1e6, **kw)
     assert seen == ["a", "b", "c"] and got[0] == bk.NIGHT_GRABS
     bk.fill(w.db, rows, now=1e6 + 3600, **kw)  # a second run the same night
@@ -365,7 +490,7 @@ def test_the_very_same_file_is_looked_for_first_and_becomes_the_twin(tmp_path, m
             asked.append((name, stub, kw["verify"](make_nzb(["alt-Alpha@t"])), kw["same"]("/twin")))
             return {"title": name, "nzb": make_nzb(["alt-Alpha@t"]), "remote_path": "/twin"}
         monkeypatch.setattr(weekly, "find_twin", find_twin)
-        monkeypatch.setattr(weekly, "spot_ok", lambda raw, cfgs, pool=False: pool)  # the fake providers answer STAT alone
+        monkeypatch.setattr(weekly, "spot_ok", lambda raw, cfgs, pool=False, size=None: pool)  # the fake providers answer STAT alone
         monkeypatch.setattr(weekly.ops, "same_chunks", lambda reader, path, man, id: (path, man, id))
         monkeypatch.setattr(weekly, "score_with_packs", lambda *a, **k: pytest.fail("three backups are enough"))
         e.run(importer=object(), manifest_dir="/man")
