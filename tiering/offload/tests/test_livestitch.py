@@ -3881,6 +3881,26 @@ def wide_env(tmp_path, monkeypatch):
     e.db.close()
 
 
+def test_the_place_a_viewer_jumped_to_is_fetched_wider_until_it_is_listed(wide_env, tmp_path):
+    (tmp_path / "long").mkdir()
+    env = Env(tmp_path / "long", size=300 * MIB)  # 50 chunks: more than are fetched until the first is listed
+    assert env.offload().ok
+    wide, log = ops.DEFAULT_STREAM_FETCHES, []
+
+    class Log(WidthReader):
+        def read_range(self, *a):
+            with self.lock:
+                log.append((a[1], self.now + 1))
+            return super().read_range(*a)
+    at = json.load(open(env.manifest))["head_len"] + 5 * 4 * MIB
+    reader = Log(env.data, wide + 1)
+    r = env.promote(reader, urgent=lambda: True, rescue=FakeRescue(), want=lambda: at)
+    assert r.ok and r.state == "whole", r
+    assert min(o for o, _ in log[:wide]) == at and wide < reader.peak <= ops.NEED_FETCHES
+    env.db.close()
+    assert max(n for _, n in log[-6:]) <= wide
+
+
 @pytest.mark.parametrize("hot,rescue,peak", [(True, NeedRescue, "need"), (True, FakeRescue, "wide"),
                                              (False, NeedRescue, "one")])
 def test_chunks_the_rebuild_waits_for_are_fetched_wider_only_while_watched(wide_env, hot, rescue, peak):

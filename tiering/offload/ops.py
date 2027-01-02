@@ -114,14 +114,14 @@ LOST_RELINK_NOTES = ("lost: re-download pending", "lost: re-download requested")
 # relinking the old path would restore a second version next to it
 LOST_PREFIX = "lost:"  # redownload.LOST_PREFIX: a row whose arr file record was deleted
 UNOBTAINABLE_REASONS = (REASON_CHUNK_MISMATCH, REASON_SHORT_REMOTE, REASON_UNREADABLE)
-WANT_SPAN = 64 * MIB  # a want inside the next 64 MiB does not move the fill cursor
+WANT_SPAN = 64 * MIB  # tierfs asks once per 64 MiB: a want with all of them on disk does not move the fill cursor
 SYNC_GROUP_MAX = 16  # chunks written and not yet synced while a rescue exists; then the fill waits for the sync
 STITCH_WAIT_LINE_S = 2.0  # a `wait` fill line this often while a live stitch rebuilds
 OUTAGE_ALERT_S = 30.0  # a read a viewer waits for that has failed this long is told, once per outage (_fill_middle)
 DEFAULT_RETRY_S = 600.0
 DEFAULT_STREAM_FETCHES = 6  # chunks fetched at once while someone is watching the file
 MAX_STREAM_FETCHES = 32
-NEED_FETCHES = 16  # chunks fetched at once while a watched rebuild waits for the chunks it needs (TIERING_PROMOTE_NEED_FETCHES)
+NEED_FETCHES = 16  # chunks fetched at once while a viewer who jumped, or a watched rebuild, waits for the chunks it needs (TIERING_PROMOTE_NEED_FETCHES)
 RETRY_MAX_DELAY = 30.0
 DEFAULT_SWITCH_S = 20.0  # a copy that fails a chunk this long gives way to the twin
 DEFAULT_HEDGE_S = 10.0  # while watched, a chunk still out after this long is asked of the twin too
@@ -3745,6 +3745,7 @@ def _fill_middle(reader, row, stub, lib, chunk_size, digests, fpath, want, retry
         started: dict = {}  # future -> when it was sent
         hedged: set = set()  # chunks also asked of the twin
         cursor, last_want, first = 0, None, True
+        place = None  # the chunk a viewer jumped to, until it is listed
         if rescue is not None:
             resc = rescue(row, stub, fpath, chunk_size, n_chunks, want)
             if urgent is not None and urgent() and getattr(resc, "prewarm", None) is not None:
@@ -4053,9 +4054,9 @@ def _fill_middle(reader, row, stub, lib, chunk_size, digests, fpath, want, retry
                 last_want = w
                 widx = (w - start) // chunk_size
                 if 0 <= widx < n_chunks and (first or (
-                        not 0 <= w - (start + cursor * chunk_size) < WANT_SPAN
+                        not 0 <= widx - cursor <= wide  # next in line; further on the viewer jumped over what is next
                         and not _span_done(done, widx, n_chunks, chunk_size))):
-                    cursor = widx
+                    cursor = place = widx
                 first = first and w <= start  # the start of the middle is a guess (tierfs wantNow): the first read's own place still counts
             hot = _hot(urgent)
             if not hot and not busy and pause is not None and not (resc is not None and resc.active()):
@@ -4063,8 +4064,10 @@ def _fill_middle(reader, row, stub, lib, chunk_size, digests, fpath, want, retry
                 hot = _hot(urgent)
             width = wide if hot else 1
             taken = set(busy.values())
-            if hot and any(k not in done and k not in taken and k not in owned for k in needed):
-                width = need_w  # the plan waits for these chunks: fetched wider than the rest (job 'need')
+            if place in owned or place in done and place not in unlisted:
+                place = None
+            if hot and (place is not None or any(k not in done and k not in taken and k not in owned for k in needed)):
+                width = need_w  # a viewer or the plan waits for these chunks: fetched wider than the rest (job 'need')
             now = _mono()
             if now - t_prog >= 60:
                 log.info("promote of %s: %d of %d chunks done, %.1f MB/s over the last %.0f s, width %d%s",

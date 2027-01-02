@@ -478,6 +478,28 @@ def test_title_fallback_listing_is_never_a_twin(tmp_path):
     assert ix.grabs == []
 
 
+def test_the_import_of_an_identical_upload_waits_for_whoever_watches(tmp_path, monkeypatch):
+    log = []
+    monkeypatch.setattr(q.pacing, "give_way", lambda: log.append("way"))
+    monkeypatch.setattr(q, "nzb_problem", lambda raw, size: None)
+
+    class Any:
+        def fetch_nzb_ids(self, rel):
+            return frozenset(["other@t"]), make_nzb(["other@t"])
+
+        def import_nzb(self, raw, name, want_size):
+            log.append("import")
+            return "/r/other.mkv"
+
+        def size(self, path):
+            return 1000
+    lib = tmp_path / "lib.mkv"
+    lib.write_bytes(b"x" * 1000)
+    got = q.find_twin([nz.Release(REL, "t", 1040, "i", 1080, "l")], REL, frozenset(), str(lib), indexers=Any(),
+                      importer=Any(), reader=Any(), verify=lambda raw: True, same=lambda path: True)
+    assert got["remote_path"] == "/r/other.mkv" and log == ["way", "import"]
+
+
 def test_year_prefixed_show_is_no_restore_path_without_a_tvdb_id(tmp_path):
     """No tvdb id: the search is by title, and "Show.2019.S02E05" passes the title check. A
     row without a year takes no year-prefixed listing as its restore path."""

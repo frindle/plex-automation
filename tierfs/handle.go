@@ -352,6 +352,9 @@ func (h *handle) readMid(ctx context.Context, p []byte, off int64, budgeted bool
 	if h.closed.Load() {
 		return errHandleClosed
 	}
+	if err := ctx.Err(); err != nil {
+		return err // while it waited for the lock the reader left, or the promote was first
+	}
 	if budgeted && !h.admitted.Load() {
 		return errBgBudget
 	}
@@ -363,7 +366,11 @@ func (h *handle) readMid(ctx context.Context, p []byte, off int64, budgeted bool
 			h.demoteStream() // keep the old one for a second read position
 			h.newStream(off, budgeted)
 		}
+		began := time.Now()
 		err := h.st.readAt(ctx, p, off)
+		if through, ok := ctx.Value(remoteFirstKey{}).(int64); ok {
+			h.logSlow(h.st, began, off, through, err)
+		}
 		if err == nil {
 			h.lastErr = nil
 			if b := h.badRemote.Load(); b >= h.ck.alignDown(off) && b <= h.ck.alignDown(off+int64(len(p))-1) {

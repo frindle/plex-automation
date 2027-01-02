@@ -30,7 +30,7 @@ import zlib
 from concurrent.futures import ThreadPoolExecutor
 from xml.etree.ElementTree import ParseError, iterparse
 
-from . import nntp_stat
+from . import nntp_stat, pacing
 from .nntp_stat import NntpUnavailable, ProviderCfg, _Conn, side_file
 
 RAR5_SIG = b"Rar!\x1a\x07\x01\x00"
@@ -383,12 +383,13 @@ class UsenetFile:
     waiting on this reader; the others may not take the provider's last two connections."""
 
     def __init__(self, nzb_bytes: bytes, cfg: ProviderCfg, size: int, conn_factory=_Conn, alts=(),
-                 priority: bool = False):
+                 priority: bool = False, gives_way: bool = False):
         """``alts``: other providers, asked for an article the first lacks or holds damaged: the
-        range is whatever the providers hold between them, as AltMount reads it."""
+        range is whatever the providers hold between them, as AltMount reads it.
+        ``gives_way``: a check's reader, which waits before each article while somebody watches."""
         self.nzb_bytes, self.size = nzb_bytes, size
         self.cfgs = (cfg, *alts)
-        self.conn_factory, self.priority = conn_factory, priority
+        self.conn_factory, self.priority, self.gives_way = conn_factory, priority, gives_way
         # the file's shared state below; not held across a pooled fetch, except by _reorder (a RAR set's
         # order must be known before any read is planned) and fetch_parts; nothing _parts calls takes it
         self.mu = threading.Lock()
@@ -484,6 +485,11 @@ class UsenetFile:
     def _part(self, mid: str):
         """One article, decoded and CRC-checked, from the first provider that holds it whole: one
         that lacks it, holds it damaged or cannot be reached hands it to the next."""
+        if self.gives_way:
+            t = time.monotonic()
+            pacing.give_way()
+            if getattr(self.tl, "dl", None) is not None:  # the wait for a viewer is none for a link
+                self.tl.dl += time.monotonic() - t
         damaged = busy = down = None
         for i in range(len(self.cfgs)):
             if self.down[i][0] > time.monotonic():

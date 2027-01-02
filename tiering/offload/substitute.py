@@ -58,6 +58,7 @@ from typing import Callable
 import blake3
 
 from . import backups as bk
+from . import nntp_stat
 from . import ops
 from . import pacing
 from . import paths
@@ -700,6 +701,8 @@ def _choose(db, row, d: Deps, apply=True, avoid=frozenset(), only=None, late=Non
 
     def _accept(title, raw):
         remote = job = None
+        if nntp_stat.serves_later():  # a proof or a check for the queue; a swap for somebody who waits is not
+            pacing.give_way()
         try:
             remote = d.importer.import_nzb(raw, title)
             job = _note_import(db, d, remote, id)

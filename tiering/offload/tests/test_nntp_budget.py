@@ -502,3 +502,25 @@ def test_a_read_that_made_progress_gets_a_fresh_wait_for_its_next_link(srv):
         u._body(0, mids[0])  # a free slot is taken past it
         assert u.tl.dl > time.monotonic()  # and the progress extends it
     u.close()
+
+
+def test_a_checks_reader_gives_way_before_every_article_and_the_wait_is_not_a_wait_for_a_link(srv, monkeypatch):
+    data = os.urandom(P * 5)
+    mids = [f"w{i}@t" for i in range(5)]
+    post(srv, data, mids)
+    cfg = srv.cfg(conns=6, timeout=2)
+    ways, left = [], []
+
+    def way():
+        ways.append(1)
+        time.sleep(0.3)
+    monkeypatch.setattr(ur.pacing, "give_way", way)
+    real = ns.take
+    monkeypatch.setattr(ns, "take", lambda *a, deadline, **k: left.append(deadline - time.monotonic()) or real(*a, deadline=deadline, **k))
+    for check in (True, False):
+        u = ur.UsenetFile(nzb_of(("x.mkv", mids, P)), cfg, len(data), gives_way=check)
+        assert u.read(0, 5 * P) == data
+        u.close()
+        assert len(ways) == (5 if check else 0)
+        assert min(left) > 1.9
+        ways.clear()

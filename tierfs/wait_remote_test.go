@@ -2,9 +2,15 @@ package tierfs
 
 import (
 	"bytes"
+	"context"
+	"errors"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
+	"regexp"
+	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -505,3 +511,109 @@ func TestBadRemoteIsRetriedWithoutAPromoteAndClearedOnAVerify(t *testing.T) {
 		t.Errorf("badRemote = %d after a clean verify", h.badRemote.Load())
 	}
 }
+
+// The remote is slow to bring the chunks up to the next cue, and the promote, which reads the same place over more
+// connections, lists the chunk first: the stub serves it at once. A chunk a rebuild holds is still not served.
+func TestRemoteFirstTakesTheStubWhenThePromoteIsSooner(t *testing.T) {
+	w := wSetup(t)
+	w.s.cfg.PlayerWaits = false
+	w.s.remote.cfg.Window = 20 * time.Second // slow, not gone
+	w.setCueGap(t, 3*w.m.ChunkSize)
+	h := w.open(t)
+	off := w.m.HeadLen + 4*w.m.ChunkSize
+	next := off + w.m.ChunkSize
+	w.rs.stopAt.Store(next)
+	defer w.rs.stopAt.Store(0)
+	done := make(chan readRes, 1)
+	go func() { b, e := w.readAs(ctxPid(playerPid), h, off+100, 4096); done <- readRes{b, e} }()
+	beside := make(chan readRes, 1) // the kernel's read-ahead: it waits for the first read's lock
+	go func() { b, e := w.readAs(ctxPid(playerPid), h, off+8192, 4096); beside <- readRes{b, e} }()
+	for end := time.Now().Add(2 * time.Second); w.rs.reqCount() == 0; time.Sleep(5 * time.Millisecond) {
+		if time.Now().After(end) {
+			t.Fatal("the remote was not asked")
+		}
+	}
+	w.fillLine(t, fmt.Sprintf("hold %d", off))
+	w.promoteChunk(t, off)
+	select {
+	case r := <-done:
+		t.Fatalf("served (errno %v) before the chunk was open", r.err)
+	case <-time.After(300 * time.Millisecond):
+	}
+	local := w.s.m.BytesLocal.Load()
+	w.fillLine(t, fmt.Sprintf("open %d", off))
+	select {
+	case r := <-done:
+		if r.err != 0 || !bytes.Equal(r.b, w.data[off+100:off+100+4096]) {
+			t.Fatalf("errno %v", r.err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("the read waits for the remote although the promote has the chunk")
+	}
+	if r := <-beside; r.err != 0 || !bytes.Equal(r.b, w.data[off+8192:off+8192+4096]) {
+		t.Fatalf("the read beside it: errno %v", r.err)
+	}
+	if got := w.s.m.BytesLocal.Load() - local; got != 8192 {
+		t.Errorf("%d bytes from the stub", got)
+	}
+	for end := time.Now().Add(2 * time.Second); w.s.m.ActiveStreams.Load() != 0; time.Sleep(5 * time.Millisecond) {
+		if time.Now().After(end) {
+			t.Fatal("the slow stream still holds its connection")
+		}
+	}
+	// The next chunk is not listed: the remote serves it, from a stream of its own.
+	w.rs.stopAt.Store(0)
+	b, errno := w.readAs(ctxPid(playerPid), h, next+100, 4096)
+	if errno != 0 || !bytes.Equal(b, w.data[next+100:next+100+4096]) {
+		t.Fatalf("errno %v", errno)
+	}
+	if got := w.rs.startOffsets(); got[len(got)-1] != next {
+		t.Errorf("requests start at %v, want the last at %d", got, next)
+	}
+}
+
+// A read that was called off while it waited for another read of the handle asks the remote for nothing.
+func TestACalledOffReadOpensNoStream(t *testing.T) {
+	w := wSetup(t)
+	h := w.open(t)
+	ctx, stop := context.WithCancel(ctxPid(playerPid))
+	stop()
+	err := h.readMid(ctx, make([]byte, 4096), w.m.HeadLen, false)
+	if !errors.Is(err, context.Canceled) || h.cur.Load() != nil {
+		t.Errorf("err %v, a stream: %v", err, h.cur.Load() != nil)
+	}
+}
+
+// A first read a viewer waited long for says in one line where the time went.
+func TestASlowFirstReadIsLoggedWithWhereTheTimeWent(t *testing.T) {
+	old := longWait
+	longWait = 200 * time.Millisecond
+	defer func() { longWait = old }()
+	var mu sync.Mutex
+	var out bytes.Buffer
+	log.SetOutput(writerFunc(func(p []byte) (int, error) { mu.Lock(); defer mu.Unlock(); return out.Write(p) }))
+	defer log.SetOutput(os.Stderr)
+	w := wSetup(t)
+	w.s.cfg.PlayerWaits = false
+	w.m.CueNext = bytes.Repeat([]byte{3}, int(w.m.NumChunks()))
+	w.setCueGap(t, 3*w.m.ChunkSize)
+	h := w.open(t)
+	off := w.m.HeadLen + 4*w.m.ChunkSize
+	w.rs.stopAt.Store(off + w.m.ChunkSize)
+	time.AfterFunc(400*time.Millisecond, func() { w.rs.stopAt.Store(0) })
+	for _, o := range []int64{off, off + 4096} { // the second finds it all there
+		if _, errno := w.readAs(ctxPid(playerPid), h, o, 4096); errno != 0 {
+			t.Fatal(errno)
+		}
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	want := regexp.MustCompile(fmt.Sprintf(`read \w+: offset %d took 0\.\ds, served by the remote: slot 0\.0s, first byte 0\.\ds, last byte 0\.[4-9]s, 16 of 16 MiB to the next jump point, 1 streams in use, cue_next true\n`, off))
+	if got := out.String(); len(want.FindAllString(got, -1)) != 1 || strings.Count(got, " took ") != 1 {
+		t.Errorf("log: %q", got)
+	}
+}
+
+type writerFunc func([]byte) (int, error)
+
+func (f writerFunc) Write(p []byte) (int, error) { return f(p) }

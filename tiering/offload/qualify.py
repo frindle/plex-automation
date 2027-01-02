@@ -75,6 +75,7 @@ from .nntp_stat import ROUND_LIMIT, SOFT as _SOFT, NntpUnavailable, ProviderCfg,
 from .state import twin_fields, twins
 from .usenet_read import CannotTell, UsenetFile, nzb_gap, spot_check
 from . import par2 as par2_mod
+from . import pacing
 from . import paths
 from . import probe as probe_mod
 from . import rar_peek
@@ -1001,6 +1002,7 @@ def find_twins(found, name: str, own_ids: frozenset, lib_path: str, *, indexers,
                 break  # a provider could not be asked: more tries would not help
             if not v:
                 continue
+            pacing.give_way()
             path = importer.import_nzb(raw, name, want_size=size)
             if reader.size(path) != size or not (same(path) if same else _same_samples(reader, path, lib_path, size)):
                 _drop_import(importer, path, uses_path)
@@ -1564,6 +1566,7 @@ def compare_remote(reader, remote_path: str, lib_path: str, *, chunk: int | None
         for attempt in range(rereads + 1):
             if attempt:
                 sleep(HASH_REREAD_PAUSE * attempt)
+            pacing.give_way()
             try:
                 got = reader.read_range(remote_path, off, n)
             except AltMountError:
@@ -2299,7 +2302,7 @@ def _qualify(row: dict, noted: list, *, laps: list, reader, importer, indexers, 
                         nzb_bytes = None
                         continue
                     if par2 and not full_read and cfgs and local_size is not None:  # no proof, no import
-                        usenet = UsenetFile(nzb_bytes, cfgs[0], local_size, alts=cfgs[1:])
+                        usenet = UsenetFile(nzb_bytes, cfgs[0], local_size, alts=cfgs[1:], gives_way=True)
                         try:
                             plan = timed("par2", par2_plan, usenet, str(row["lib_path"]), local_size,
                                          indexers, content_key(nzb_bytes))
@@ -2414,6 +2417,7 @@ def _qualify(row: dict, noted: list, *, laps: list, reader, importer, indexers, 
         beside.append((t, out))
 
     # 2. import: one NZB, one import. A failed import is not followed by another tonight.
+    pacing.give_way()
     try:
         remote_path = importer.import_nzb(nzb_bytes, name, want_size=local_size)
     except (ImportFailed, ImportTimeout, AltMountAuthError) as e:
@@ -2536,7 +2540,7 @@ def _qualify(row: dict, noted: list, *, laps: list, reader, importer, indexers, 
     # 3. the local file read in full, the remote copy proven by its PAR2 or read in full
     if not lib_path:
         return fail("hash", "no_lib_path")
-    usenet = UsenetFile(nzb_bytes, cfgs[0], local_size_of(lib_path), alts=cfgs[1:]) if cfgs and nzb_bytes else None
+    usenet = UsenetFile(nzb_bytes, cfgs[0], local_size_of(lib_path), alts=cfgs[1:], gives_way=True) if cfgs and nzb_bytes else None
     path, why, local, only = "full", None, None, None
     providers = present((("secondary", stat_secondary), ("primary", stat_primary)))
     dead_providers: dict = {}

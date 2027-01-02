@@ -4,6 +4,7 @@
 as the speed limits need, then returns. `watched`: somebody plays the file (or a short start is fetched for a movie
 page someone opened) -- those reads share WATCHED_MBIT; everything nobody watches shares AHEAD_MBIT and gives way:
 while a watched read was asked for in the last GIVE_WAY_S it waits, so a viewer has the line. One line per process.
+`give_way()` is that wait alone, for what the checks of other files read (PAR2, samples, imports).
 The speeds are fixed (the owner's numbers), not settings; tests pass other numbers to Line."""
 from __future__ import annotations
 
@@ -26,15 +27,18 @@ class Line:
         self.last_watched = -1e9
         self.mu = threading.Lock()
 
-    def ask(self, nbytes: int, watched=False) -> None:
-        """``watched``: a bool, or a callable asked again on every wait (the file may be played meanwhile)."""
-        now_w = lambda: bool(watched() if callable(watched) else watched)  # noqa: E731
+    def give_way(self, now_w=lambda: False) -> None:
         while not now_w():  # a viewer has the line: wait until none asked for GIVE_WAY_S, however long that is
             with self.mu:
                 gap = self.last_watched + GIVE_WAY_S - self.clock()
             if gap <= 0:
                 break
             self.sleep(min(gap, 1.0))  # short naps: a play that starts meanwhile is seen within a second
+
+    def ask(self, nbytes: int, watched=False) -> None:
+        """``watched``: a bool, or a callable asked again on every wait (the file may be played meanwhile)."""
+        now_w = lambda: bool(watched() if callable(watched) else watched)  # noqa: E731
+        self.give_way(now_w)
         watched = now_w()
         with self.mu:
             now = self.clock()
@@ -55,3 +59,8 @@ _line = Line()
 def ask(nbytes: int, watched=False) -> None:
     """Sleep as long as the process's speed limits need before nbytes are read from the providers."""
     _line.ask(nbytes, watched)
+
+
+def give_way() -> None:
+    """Sleep while a viewer has the line. Before a read or an import of a check, which no limit counts."""
+    _line.give_way()
