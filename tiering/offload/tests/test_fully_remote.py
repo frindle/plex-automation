@@ -229,6 +229,7 @@ def three(rig, monkeypatch):
     rig.r.deps = dataclasses.replace(rig.r.deps, stat_both=lambda p: rig.stats.append(p) or p not in rig.bad)
     rig.r.cfg = dataclasses.replace(rig.r.cfg, fully_remote=True, short_start_s=0.0)
     _list(rig, GOOD, GOOD)
+    sub._put(rig.db, sub.WARM_KEY, ID, {"remote": "r", "path": "/n/b.nzb", "stand": True})  # the proofs leave the first import standing
     return rig
 
 
@@ -794,3 +795,9 @@ def test_the_setting_takes_the_place_of_the_short_start():
     assert c.fully_remote and c.short_start_s == 0.0
     c = runner.Config.from_env({"TIERING_DB": "/x", "TIERING_SHORT_START_S": "300"})
     assert not c.fully_remote and c.short_start_s == 300.0
+
+
+def test_a_movie_goes_fully_remote_only_when_its_first_alternative_stands(three):
+    assert three.r._short_why(three.db, ID, {}, small=True) == ""
+    sub._del(three.db, sub.WARM_KEY, ID)
+    assert "no alternative stands" in three.r._short_why(three.db, ID, {}, small=True)

@@ -2,11 +2,20 @@
 more tries, and logs that say why it gave up."""
 from __future__ import annotations
 
+import pytest
 from fakes_intake import FakeNewznab, make_nzb
 
 from tiering.offload import newznab as nz
 from tiering.offload import nntp_stat as ns
 from tiering.offload import qualify as q
+
+
+@pytest.fixture(autouse=True)
+def no_prepared_release(monkeypatch):
+    """these picks run on a fake database: no prepared alternative is waiting, and none is prepared for the next"""
+    from tiering.offload import substitute as sub
+    monkeypatch.setattr(sub, "take_warm", lambda *a, **k: None)
+    monkeypatch.setattr(sub, "warm", lambda *a, **k: False)
 
 
 class Chk:
@@ -264,3 +273,32 @@ def test_the_pick_stands_when_only_a_release_that_failed_is_left(monkeypatch, tm
     live = _live_with(monkeypatch, tmp_path, choose)
     with pytest.raises(ls.RescueError, match="already failed"):
         live.pick(skip=["/r/1.mkv"])
+
+
+def test_a_prepared_release_is_taken_before_any_pick_and_the_next_is_prepared(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+
+    from tiering.offload import runner as R
+    from tiering.offload import state as st
+    from tiering.offload import substitute as sub
+
+    class DB:
+        def close(self):
+            pass
+
+    warmed = []
+    monkeypatch.setattr(st, "open_existing_db", lambda p: DB())
+    monkeypatch.setattr(st, "get", lambda db, i: {"id": i})
+    monkeypatch.setattr(sub, "take_warm", lambda db, id, d, skip=(), wait=0: {"remote": "/r/warm.mkv", "path": "p.nzb", "title": "t"})
+    monkeypatch.setattr(sub, "warm", lambda db, row, d, avoid=frozenset(): warmed.append(avoid))
+    monkeypatch.setattr(sub, "choose", lambda *a, **k: (_ for _ in ()).throw(AssertionError("a pick with a prepared release")))
+    live = R.LiveStitch(SimpleNamespace(db="unused", alerts=str(tmp_path / "a.jsonl"), alert_channel=None))
+    live.d = SimpleNamespace(reader="R", ids_of=lambda raw: {"x@y"}, read_nzb=lambda p: b"nzb")
+    live.id, live.row = "abcdef0123456789", {"id": "abcdef0123456789"}
+    assert live.pick() == ("R", "/r/warm.mkv") and live.used == ["/r/warm.mkv"]
+    import time
+    for _ in range(50):
+        if warmed:
+            break
+        time.sleep(0.1)
+    assert warmed == [frozenset({"x@y"})]  # the next one is prepared, without the one in use

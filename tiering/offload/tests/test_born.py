@@ -900,7 +900,8 @@ def _small(tmp_path, monkeypatch, others=3, **sc):
     w.deps.score = score
     real = substitute.prove_backup
     monkeypatch.setattr(substitute, "prove_backup", lambda db, row, d, path: w.proved.append(path) or (
-        real(db, row, d, path) if w.really else {"ok": True, "crc": True}))
+        real(db, row, d, path) if w.really else (  # a real proof of a movie leaves its import standing
+            substitute._put(db, substitute.WARM_KEY, row["id"], {"remote": "r", "path": path, "stand": True}) or {"ok": True, "crc": True})))
     w.really = False
     return w
 
@@ -1038,3 +1039,14 @@ def test_the_command_says_when_a_movie_cannot_start_small(tmp_path, monkeypatch,
     assert born.main(["--nzb", str(tmp_path / "Movie.nzb"), "--movie-id", "7", "--small"], env=h.env, deps=w.deps,
                      radarrs=[r]) == (born.NO_ROOM_RC if case == "no room" else born.NOT_SMALL_RC)
     assert asked == ([True] if case in ("not small", "no room") else [])
+
+
+def test_a_movie_does_not_start_fully_remote_without_a_standing_alternative(tmp_path, monkeypatch):
+    """The gate itself: the proofs are answered but leave no import standing (a fake of the proof that writes the record
+    would not show this)."""
+    from offload import substitute
+    w = _small(tmp_path, monkeypatch)
+    monkeypatch.setattr(substitute, "prove_backup", lambda db, row, d, path: w.proved.append(path) or {"ok": True, "crc": True})
+    r = run(w)
+    assert not r.ok and "no alternative stands" in r.reason
+    nothing_left(w)

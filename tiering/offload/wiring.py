@@ -84,7 +84,8 @@ class Clients:
         self.reader = altmount.WebDavReader()
         # a RAR set AltMount fails on ("bad volume number") is retried once in its headers' order
         self.importer = altmount.ImportClient(
-            reader=self.reader, fix_nzb=_mod("nzb_order").provider_fix(cfgs["primary"]))
+            reader=self.reader, fix_nzb=_mod("nzb_order").provider_fix(cfgs["primary"]),
+            fixed_dir=os.path.join(os.path.dirname(e["TIERING_DB"]), "fixed-nzb") if e.get("TIERING_DB") else None)
         # the providers count as one: an article is there when any of them has it
         self.stat_primary = nntp.Checker(*(c for c in cfgs.values() if c is not None))
         self.stat_secondary = None
@@ -238,6 +239,7 @@ def substitute_deps(cfg, env=None, short_lived=False, live=False):
     return sub.Deps(
         indexers=c.indexers, importer=c.importer, reader=c.reader, stat_raw=stat_raw,
         stat_both=lambda raw: qualify.stat_nzb_bytes(raw, [("each", on_each)], c.archive, {}),
+        stat_pool=lambda ids: c.stat_primary.check_ids(ids)["missing"],
         read_nzb=ops._read_restore_nzb,
         archive=lambda raw, title: nz.archive_nzb(raw, c.archive, title),
         ids_of=nz.nzb_segment_ids, score=qualify.score_restore,

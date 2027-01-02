@@ -40,6 +40,7 @@ talks to (indexers, AltMount, providers, the NZB archive) is passed in, so tests
 """
 from __future__ import annotations
 
+import contextlib
 import errno
 import hashlib
 import json
@@ -51,6 +52,7 @@ import subprocess
 import threading
 import time
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from types import SimpleNamespace
 from typing import Callable
@@ -121,6 +123,7 @@ class Deps:
     head_frac: float | None = None
     head_min_s: float = 1200.0  # TIERING_HEAD_MIN_S: a swap keeps this much play time as its head
     backup: tuple | None = None  # (NZB bytes, title) of another release: archived as the new row's backup (nzb_path2)
+    stat_pool: Callable | None = None  # ids -> how many of these articles no provider has (the start of a standing import)
     stat_both: Callable | None = None  # as stat_raw, but every article is on every provider (shortstart.gather)
     fetched: bool = False  # set by the build: it began to download the new file, so the swap queue keeps its booking
     small: bool = False  # only the smallest part is downloaded (fully remote), or the build is refused: NOT_SMALL
@@ -652,6 +655,132 @@ def choose(db, row, d: Deps, apply=True, avoid=frozenset(), only=None) -> dict:
     return res
 
 
+WARM_KEY = "alt_ready"
+WARM_TTL_S = 2 * 3600  # a prepared alternative nobody needed is dropped after this
+STAND_KINDS = ("movie",)  # the files whose first alternative stands imported; episodes wait (one switch)
+START_S = 300  # the first minutes of a standing import whose articles are counted (start_missing)
+_warm_mu = threading.Lock()
+_warm_live: dict = {}  # row id -> Event, set when its warm pick ended
+
+
+def warm(db, row, d: Deps, avoid=frozenset(), stand=False) -> bool:
+    """Import and probe the first good backup of a file with no copy, before a live rebuild needs it (the rebuild's
+    pick takes it with `take_warm`). Only the stored backup list: no search and no other NZB download. One per row.
+    True when one is ready."""
+    id = row["id"]
+    with _warm_mu:
+        if id in _warm_live:
+            return False
+    if rec := _one(db, WARM_KEY, id):
+        try:
+            d.reader.size(rec["remote"])
+            return False
+        except Exception:  # noqa: BLE001  # AltMount lost it (a restart): replaced, a viewer does not wait for it
+            drop_warm(db, id, d)
+    with _warm_mu:
+        if id in _warm_live or _one(db, WARM_KEY, id):
+            return False
+        ev = _warm_live[id] = threading.Event()
+    try:
+        for p in bk.paths(db, row):
+            res = choose(db, row, d, apply=True, avoid=avoid, only=p)
+            if res.get("ok") and res.get("remote"):
+                with _warm_mu:
+                    if _one(db, WARM_KEY, id):  # the nightly proof was quicker: this import is not needed
+                        _refuse_import(db, d, res.get("job"))
+                        return True
+                    _put(db, WARM_KEY, id, {"remote": res["remote"], "path": p, "job": res.get("job"), "ts": d.clock(),
+                                            "title": res.get("name") or res.get("title") or "", "stand": stand,
+                                            "nzb_path": row.get("nzb_path")})
+                return True
+        return False
+    finally:
+        with _warm_mu:
+            _warm_live.pop(id, None)
+        ev.set()
+
+
+def take_warm(db, id, d: Deps, skip=(), wait=0.0):
+    """The prepared alternative of row `id` ({remote, path, ...}) or None; it is the caller's from now on. A warm pick that
+    is still running is waited for, up to `wait` s (it is the work the caller would start again)."""
+    with _warm_mu:
+        ev = _warm_live.get(id)
+    if ev is not None and wait:
+        ev.wait(wait)
+    rec = _one(db, WARM_KEY, id)
+    if not rec:
+        return None
+    _del(db, WARM_KEY, id)
+    if rec.get("remote") in skip:
+        _refuse_import(db, d, rec.get("job"))
+        return None
+    try:
+        d.reader.size(rec["remote"])
+    except Exception:  # noqa: BLE001  # gone from AltMount: the pick goes on its own way
+        return None
+    return rec
+
+
+def drop_warm(db, id, d: Deps, older_than=0.0) -> None:
+    """A prepared alternative nobody took: its import goes (the play ended, or it is older than `older_than` s).
+    A standing one (`prove_backup` keeps it) only goes with `older_than` 0 from `stand_check`."""
+    rec = _one(db, WARM_KEY, id)
+    if rec and d.clock() - float(rec.get("ts") or 0) >= older_than and not (older_than and rec.get("stand")):
+        _del(db, WARM_KEY, id)
+        _refuse_import(db, d, rec.get("job"))
+
+
+def start_missing(db, row, d: Deps, rec) -> int:
+    """How many articles of the first START_S seconds of the standing import no provider has (a few more are counted: first_ids)."""
+    from .shortstart import first_ids
+    size, pms = int(d.reader.size(rec["remote"])), row.get("play_ms")
+    ids = first_ids(d.read_nzb(rec["path"]), size, min(size, size * START_S * 1000 // pms) if pms else size // 20)
+    return int(d.stat_pool(ids)) if ids and d.stat_pool else 0
+
+
+def stand_check(db, row, d: Deps) -> str:
+    """The look at a movie's standing import (the first backup that proved, kept imported so a rebuild never waits for an
+    import), nightly and at a page open, beside everything else. "": none was needed or it is fine; else what was done. It
+    goes when the row changed (swap, undo, a replaced file), AltMount lost it (a restart) or an article of its first minutes is
+    gone everywhere; then the next entry is imported in its place (`warm`: the stored list only), without anybody waiting.
+    The look is one size read and the STAT of those articles; no bytes are read."""
+    id, rec = row["id"], _one(db, WARM_KEY, row["id"])
+    if row.get("kind") not in STAND_KINDS or row.get("state") != "offloaded":
+        if rec and rec.get("stand"):
+            drop_warm(db, id, d)
+        return ""
+    if rec and rec.get("stand"):
+        lost = rec.get("nzb_path") != row.get("nzb_path")
+        try:
+            d.reader.size(rec["remote"])
+        except Exception:  # noqa: BLE001  # AltMount lost it
+            lost = True
+        if not lost:
+            try:
+                lost = bool(start_missing(db, row, d, rec))
+            except Exception:  # noqa: BLE001  # a provider did not answer: no verdict
+                return ""
+            if not lost:
+                _put(db, WARM_KEY, id, {**rec, "ts": d.clock()})  # seen tonight
+                return ""
+        drop_warm(db, id, d)
+    elif rec:
+        return ""  # a live rebuild's own
+    return "moved up" if warm(db, row, d, stand=True) else "none stands"
+
+
+def stand_sweep(db, d: Deps, states=("offloaded", "promoting")) -> int:
+    """Drop the records (and imports) of rows that are gone or no longer offloaded: a deleted row, a swap's old id, a
+    build that failed late under its new one. Each night; only the records of this module."""
+    n = 0
+    for k in list(_all(db, WARM_KEY)):
+        row = st.get(db, k)
+        if row is None or row.get("state") not in states:
+            drop_warm(db, k, d)
+            n += 1
+    return n
+
+
 def _choose(db, row, d: Deps, apply=True, avoid=frozenset(), only=None, late=None, keep=()) -> dict:
     """The release to switch to. {"ok": True, "source": "planned"|"unplanned", "nzb", "title",
     "path" (planned only), "dead_planned": bool, "remote" (when it was imported for the probe),
@@ -701,10 +830,12 @@ def _choose(db, row, d: Deps, apply=True, avoid=frozenset(), only=None, late=Non
 
     def _accept(title, raw):
         remote = job = None
+        t0 = time.monotonic()
         if nntp_stat.serves_later():  # a proof or a check for the queue; a swap for somebody who waits is not
             pacing.give_way()
         try:
             remote = d.importer.import_nzb(raw, title)
+            t_imp = time.monotonic()
             job = _note_import(db, d, remote, id)
             no = name_change(row, remote, d)
             if no:
@@ -712,7 +843,10 @@ def _choose(db, row, d: Deps, apply=True, avoid=frozenset(), only=None, late=Non
                 return no
             size = int(d.reader.size(remote))
             head = _read_region(d.reader, remote, 0, min(d.probe_len, size), "start")
+            t_read = time.monotonic()
             new = {**_probe(d, head), "size": size}
+            log.info("substitute %s: %s: import %.0f s, first bytes %.0f s, probe %.0f s", id[:8], title, t_imp - t0,
+                     t_read - t_imp, time.monotonic() - t_read)
         except Exception as e:  # noqa: BLE001  # import, read or probe fault, missing segments
             _refuse_import(db, d, job)
             if isinstance(e, _Unprobeable):
@@ -799,8 +933,24 @@ def _choose(db, row, d: Deps, apply=True, avoid=frozenset(), only=None, late=Non
                 size=named.get(p2, {}).get("bytes") or bk.media_bytes(raw)), row) is False:
             refuse("a noticeably smaller picture than ours by its size", mark=False)  # only a waiting viewer gets it
         else:
-            v = stat(raw, what)
-            no = accept(None, raw) if v == "ok" and d.probe else None
+            if d.donor and d.probe and apply:  # a viewer waits: the articles are checked while the import runs
+                lane = nntp_stat.serves_later()  # a thread of its own does not inherit the lane
+
+                def _stat():
+                    with nntp_stat.later() if lane else contextlib.nullcontext():
+                        return stat(raw, what)
+                with ThreadPoolExecutor(1) as ex:
+                    fut = ex.submit(_stat)
+                    no = accept(None, raw)
+                v = fut.result()
+                if v != "ok":  # imported for nothing: its articles are gone or unchecked
+                    if taken:
+                        _refuse_import(db, d, taken.get("job"))
+                        taken.clear()
+                    no = None
+            else:
+                v = stat(raw, what)
+                no = accept(None, raw) if v == "ok" and d.probe else None
             if v == "ok" and no is None:
                 return {"ok": True, "source": "planned", "nzb": raw, "path": p2,
                         "title": row.get("release_name") or "", "dead_planned": False,
@@ -882,7 +1032,7 @@ def prove_backup(db, row, d: Deps, path) -> dict:
     "facts" (durations, tracks, picture and size of both: what a rebuild starts from), "spots": [offsets
     read]}. It does not show that the audio, the encode or the bytes a rebuild writes are right. The import is removed again; the row
     and its files are not touched, and a failure only moves the entry down (backups.set_proof)."""
-    raw = b""
+    raw, keep_import = b"", False
     try:
         size = bk.film_size(row, bk.load(db, row), path)  # not on record before the first import: the subjects' counts wait for it
         gap = usenet_read.nzb_gap(raw := d.read_nzb(path), size, counts=bool(size)) if d.spot_check else ""
@@ -906,13 +1056,22 @@ def prove_backup(db, row, d: Deps, path) -> dict:
             spots.append(at)
         if d.spot_check and (bad := usenet_read.nzb_gap(raw, size) or d.spot_check(raw, size)):
             return {"ok": False, "why": bad, "durable": False}
-        return {"ok": True, "crc": bool(d.spot_check), "facts": res.get("facts"), "spots": spots, "framing": os.path.splitext(res["remote"])[1]}
+        ok = {"ok": True, "crc": bool(d.spot_check), "facts": res.get("facts"), "spots": spots, "framing": os.path.splitext(res["remote"])[1],
+              "remote": res["remote"], "job": res.get("job")}
+        with _warm_mu:  # the first good entry of a movie stays imported: a rebuild takes it (take_warm) and never waits for an import
+            if row.get("kind") in STAND_KINDS and row.get("state") == "offloaded" and not _one(db, WARM_KEY, row["id"]):
+                _put(db, WARM_KEY, row["id"], {"remote": res["remote"], "path": path, "job": res.get("job"), "ts": d.clock(),
+                                               "title": res.get("name") or res.get("title") or "", "stand": True,
+                                               "nzb_path": row.get("nzb_path")})
+                keep_import = True
+        return ok
     except usenet_read.CannotTell as e:  # a provider did not answer the spot check
         raise OSError(str(e)) from None
     except Exception as e:  # noqa: BLE001  # an unreadable stretch is no durable verdict
         return {"ok": False, "why": f"a stretch cannot be read ({type(e).__name__})", "durable": False}
     finally:
-        _refuse_import(db, d, res.get("job"))
+        if not keep_import:
+            _refuse_import(db, d, res.get("job"))
 
 
 def _capped(d: Deps) -> bool:
@@ -1384,7 +1543,14 @@ def _build(db, id, pick, d: Deps, born=None, nohash=False) -> ops.Result:
             why = shortstart.gather(db, part, d) if seams else "no cue-aligned cut"
         except Exception as e:  # noqa: BLE001  # no NZBs left today, or a search site or provider did not answer
             why = f"{type(e).__name__}: {e}"
+        was = _one(db, WARM_KEY, id)
+        if not why and was and was.get("stand") and not _one(db, WARM_KEY, nid):  # the standing import goes with the file
+            _put(db, WARM_KEY, nid, {**was, "nzb_path": nzb_path})
+            _del(db, WARM_KEY, id)
+        if not why and part["kind"] in STAND_KINDS and not (_one(db, WARM_KEY, nid) or {}).get("stand"):
+            why = "no alternative stands imported yet (the nightly proof makes it; the file goes fully remote once it does)"
         if why:
+            drop_warm(db, nid, d)
             _rollback_prepared(db, rec, d)
             return fail(why if why == LOCAL_OPEN else f"{NOT_SMALL}: {why}")
         keep2 = {"nzb_path2": bk.load(db, part)[0]["nzb"]}
