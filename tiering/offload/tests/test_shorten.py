@@ -362,13 +362,33 @@ def test_a_fully_remote_row_keeps_its_header_and_a_few_mb(tmp_path, build, monke
     assert shorten(e, head_min_s=0).ok
     assert_short(e, head)
     lay = stitch.open_layout(e.stub)
-    first = min(p for _t, p in lay.vcues())
+    t0, first = min(lay.vcues(), key=lambda c: c[1])
+    need = max(first + ops.SMALL_START, next((p for t, p in lay.vcues() if (t - t0) * lay.scale >= 12 * stitch.NS), 0))  # the MP4 is 5 s
     lay.f.close()
     got = st.get(e.db, ID)["head_len"]
-    assert first + ops.SMALL_START <= got < first + ops.SMALL_START + ops.CHUNK_SIZE
+    assert need <= got < need + ops.CHUNK_SIZE
     assert facts(e)[1]["small"] is True and facts(e)[1]["short"] is False
     assert "short already" in shorten(e, head_min_s=0).reason
     e.db.close()
+
+
+@pytest.mark.real_lost_gate
+def test_the_small_start_holds_the_film_a_rebuild_needs_before_the_gap(tmp_path, monkeypatch):
+    """4 MiB of a 4K film are 2 to 4 s: the live rebuild of a gap right behind them was refused"""
+    from tiering.offload import stitch
+    p = str(tmp_path / "a.mkv")
+    with open(p, "wb") as f:
+        f.write(SK.make_mkv([3_000_000] * 40)[0])  # 2 s each
+    size = os.path.getsize(p)
+    at = ops.small_head(p, 80_000)
+    lay = stitch.open_layout(p)
+    cues = lay.vcues()
+    lay.f.close()
+    assert at == cues[6][1] and ops.seam_cut(p, size, at, 4 * MIB)[0] == at
+    end = cues[-2][1]
+    monkeypatch.setattr(stitch, "ffprobe_json", lambda *a: {"streams": [{"r_frame_rate": "1/2"}]})
+    assert "before the gap" in stitch.lost_blocker(p, cues[2][1], end)
+    assert stitch.lost_blocker(p, at, end) is None
 
 
 @pytest.mark.parametrize("build", [mkv, mp4])

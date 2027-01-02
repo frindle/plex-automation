@@ -77,6 +77,8 @@ LIVE0_MIN, LIVE0_TARGET, LIVE0_STEP = 0.8, 0.92, 1.8  # a live rebuild's round 0
 COPY_MIN_MATCH = 0.95    # share of the original's packets found again in the replacement
 COPY_MIN_PKTS = {1: 20, 2: 20, 17: 3}
 HASH_WINDOW_S = 60.0
+BEFORE_GAP_S = 12.0      # a live rebuild needs this much of our own file before a gap: find_offset 10 s of sound that
+                         # ends 2 s before it, lost_model 5 s
 QUICK_ALIGN_S = 20.0     # the audio match tries this much before the gap first ...
 QUICK_CONF = 0.6         # ... and keeps it only this clear and confirmed after the gap
 AUX_BLOCK_S = 900.0      # a longer gap gets the other tracks' packets and each chunk's rate as its pieces are built

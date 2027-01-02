@@ -12,7 +12,7 @@ import test_shorten as SH  # noqa: E402
 import test_shortstart as SS  # noqa: E402
 import test_usenet_read as TU  # noqa: E402
 from test_ops import ID  # noqa: E402
-from tiering.offload import backups, nntp_stat, ops, pagestart, runner, shortstart, usenet_read  # noqa: E402
+from tiering.offload import backups, nntp_stat, ops, pagestart, runner, shortstart, stitch, usenet_read  # noqa: E402
 from tiering.offload import state as st  # noqa: E402
 from tiering.offload import substitute as sub  # noqa: E402
 
@@ -369,6 +369,7 @@ class Remote:
 @pytest.fixture
 def page(three, monkeypatch, tmp_path):
     e = three
+    monkeypatch.setattr(stitch, "BEFORE_GAP_S", 0.0)  # the film is 220 s where its row says 3,000: the page's part is small too
     assert e.r._shorten(e.db, ID, True, 0.0).ok
     monkeypatch.setattr(pagestart, "PAUSES", (0.0,))
     monkeypatch.setattr(pagestart.livestitch, "SSD_RESERVE", 0)

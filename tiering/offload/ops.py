@@ -218,11 +218,15 @@ def small_start(size, play_ms) -> int:
 
 def small_head(path, play_ms=None) -> int:
     """The local start of a fully remote file (`path`, or a stitch.RangeFile over a release that is still on Usenet): all before its first picture (header, track facts, an index at the
-    front) and `small_start` after it. ValueError: no picture index, so nothing could be rebuilt either."""
+    front) and `small_start` after it, but never less film than a live rebuild at its end needs (stitch.BEFORE_GAP_S: of 33
+    4K files 12 kept under 5 s). ValueError: no picture index, so nothing could be rebuilt either."""
     from . import stitch
     lay = stitch.open_layout(path)
     try:
-        return min(p for _t, p in lay.vcues()) + small_start(getattr(path, "size", None) or os.path.getsize(path), play_ms)
+        cues = lay.vcues()
+        t0, first = min(cues, key=lambda c: c[1])
+        far = next((p for t, p in cues if (t - t0) * lay.scale >= stitch.BEFORE_GAP_S * stitch.NS), first)
+        return max(far, first + small_start(getattr(path, "size", None) or os.path.getsize(path), play_ms))
     finally:
         lay.f.close()
 
