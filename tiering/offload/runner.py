@@ -2872,6 +2872,7 @@ class Runner:
             now = self.clock()
             rows = [r for r in self.state.list_files(db, "offloaded") if not self._someone_watching(r, now)]
             end = now + until_movers(now)
+            self._stand_night(db, rows, end, looks=True)
             with nntp_stat.later():
                 backups.prove_some(db, rows, lambda row, path: self.deps.prove_backup(db, row, path),
                                    stop=lambda: self.stop.is_set() or self.clock() >= end, s=self.state, now=now,
@@ -2892,7 +2893,7 @@ class Runner:
         except Exception as e:  # noqa: BLE001  # a proof never fails the night
             log.warning("backup proofs failed: %s", type(e).__name__)
 
-    def _stand_night(self, db, rows, end):
+    def _stand_night(self, db, rows, end, looks=False):
         """Each movie's standing import (substitute.stand_check) beside the night's proofs: the look at a standing one, and an
         import for a movie with none, at most STAND_NEW_NIGHT new ones (one is an import and the STAT of its NZB, about 40 s:
         an hour) and until `end`. Fully remote movies first, then those that could become remote; one that found none waits
@@ -2913,8 +2914,9 @@ class Runner:
                     return
                 have = (sub._one(db, sub.WARM_KEY, r["id"]) or {}).get("stand")
                 tried = float(self.state.kv_get(db, f"stand_tried:{r['id']}") or 0)
-                if self._someone_watching(r, self.clock()) or not have and (new >= STAND_NEW_NIGHT or now - tried < backups.PROVE_RETRY_S):
-                    continue
+                if bool(have) != looks or self._someone_watching(r, self.clock()) or not have and (
+                        new >= STAND_NEW_NIGHT or now - tried < backups.PROVE_RETRY_S):
+                    continue  # `looks`: only the standing ones, cheap, before the proofs; else the movies with none, after them
                 try:
                     done = sub.stand_check(db, r, d)
                 except Exception as e:  # noqa: BLE001  # the next night tries again
@@ -6500,7 +6502,7 @@ class Runner:
         if small:
             return shortstart.copies(db, row, ops._read_restore_nzb, whole, self.deps.stat_pool and pool) or (
                 "no alternative stands imported yet (the nightly proof makes it; the file goes fully remote once it does)"
-                if row.get("kind") in sub.STAND_KINDS and not (sub._one(db, sub.WARM_KEY, id) or {}).get("stand") else "")
+                if row.get("kind") in sub.STAND_KINDS and not sub.stands(db, row) else "")
         if not row.get("nzb_path") or not whole(row["nzb_path"]):
             return "not every article of its own release was found"
         return "" if any(map(whole, spares)) else "no other release has every article"

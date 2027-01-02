@@ -60,6 +60,7 @@ from typing import Callable
 import blake3
 
 from . import backups as bk
+from .altmount import AltMountNotFound
 from . import nntp_stat
 from . import ops
 from . import pacing
@@ -675,14 +676,19 @@ def warm(db, row, d: Deps, avoid=frozenset(), stand=False) -> bool:
         try:
             d.reader.size(rec["remote"])
             return False
-        except Exception:  # noqa: BLE001  # AltMount lost it (a restart): replaced, a viewer does not wait for it
+        except AltMountNotFound:  # AltMount lost it (a restart): replaced, a viewer does not wait for it
             drop_warm(db, id, d)
+        except Exception:  # noqa: BLE001  # no answer says nothing: it stays
+            return False
     with _warm_mu:
         if id in _warm_live or _one(db, WARM_KEY, id):
             return False
         ev = _warm_live[id] = threading.Event()
     try:
+        failed = {e["nzb"] for e in bk.load(db, row) if bk._tier(e) == 2} if stand else ()  # a refused release never stands in
         for p in bk.paths(db, row):
+            if p in failed:
+                continue
             res = choose(db, row, d, apply=True, avoid=avoid, only=p)
             if res.get("ok") and res.get("remote"):
                 with _warm_mu:
@@ -707,10 +713,11 @@ def take_warm(db, id, d: Deps, skip=(), wait=0.0):
         ev = _warm_live.get(id)
     if ev is not None and wait:
         ev.wait(wait)
-    rec = _one(db, WARM_KEY, id)
-    if not rec:
-        return None
-    _del(db, WARM_KEY, id)
+    with _warm_mu:
+        rec = _one(db, WARM_KEY, id)
+        if not rec:
+            return None
+        _del(db, WARM_KEY, id)
     if rec.get("remote") in skip:
         _refuse_import(db, d, rec.get("job"))
         return None
@@ -730,6 +737,12 @@ def drop_warm(db, id, d: Deps, older_than=0.0) -> None:
         _refuse_import(db, d, rec.get("job"))
 
 
+def stands(db, row) -> bool:
+    """A first alternative is ready for a gap: the standing import, or a twin (an identical upload, imported at its own
+    remote path and read before every backup: no import is waited for)."""
+    return bool((_one(db, WARM_KEY, row["id"]) or {}).get("stand") or any(r and n for r, n in st.twins(row)))
+
+
 def start_missing(db, row, d: Deps, rec) -> int:
     """How many articles of the first START_S seconds of the standing import no provider has (a few more are counted: first_ids)."""
     from .shortstart import first_ids
@@ -745,7 +758,7 @@ def stand_check(db, row, d: Deps) -> str:
     gone everywhere; then the next entry is imported in its place (`warm`: the stored list only), without anybody waiting.
     The look is one size read and the STAT of those articles; no bytes are read."""
     id, rec = row["id"], _one(db, WARM_KEY, row["id"])
-    if row.get("kind") not in STAND_KINDS or row.get("state") != "offloaded":
+    if row.get("kind") not in STAND_KINDS or row.get("state") not in ("offloaded", "promoting"):  # a play resumes it as promoting
         if rec and rec.get("stand"):
             drop_warm(db, id, d)
         return ""
@@ -753,15 +766,19 @@ def stand_check(db, row, d: Deps) -> str:
         lost = rec.get("nzb_path") != row.get("nzb_path")
         try:
             d.reader.size(rec["remote"])
-        except Exception:  # noqa: BLE001  # AltMount lost it
+        except AltMountNotFound:  # AltMount lost it
             lost = True
+        except Exception:  # noqa: BLE001  # AltMount does not answer (down tonight): nothing is known, nothing is dropped
+            return ""
         if not lost:
             try:
                 lost = bool(start_missing(db, row, d, rec))
             except Exception:  # noqa: BLE001  # a provider did not answer: no verdict
                 return ""
             if not lost:
-                _put(db, WARM_KEY, id, {**rec, "ts": d.clock()})  # seen tonight
+                with _warm_mu:  # a gap that took it meanwhile is not written back
+                    if _one(db, WARM_KEY, id):
+                        _put(db, WARM_KEY, id, {**rec, "ts": d.clock()})
                 return ""
         drop_warm(db, id, d)
     elif rec:
@@ -772,10 +789,10 @@ def stand_check(db, row, d: Deps) -> str:
 def stand_sweep(db, d: Deps, states=("offloaded", "promoting")) -> int:
     """Drop the records (and imports) of rows that are gone or no longer offloaded: a deleted row, a swap's old id, a
     build that failed late under its new one. Each night; only the records of this module."""
-    n = 0
+    n, building = 0, set(journal_all(db))  # a swap being built: its row is not there yet
     for k in list(_all(db, WARM_KEY)):
         row = st.get(db, k)
-        if row is None or row.get("state") not in states:
+        if k not in building and (row is None or row.get("state") not in states):
             drop_warm(db, k, d)
             n += 1
     return n

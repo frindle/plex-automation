@@ -13,6 +13,11 @@ import test_substitute as TS  # noqa: E402
 from test_substitute_swap import facts  # noqa: E402
 
 
+def _gone():
+    from offload import altmount as am  # the module the code under test imported
+    return am.AltMountNotFound("gone")
+
+
 def world(tmp_path, monkeypatch, **kw):
     w = TS.world(tmp_path, monkeypatch, **kw)
     w.importer.job_of = lambda remote: "job1"
@@ -102,7 +107,7 @@ def test_the_nightly_check_keeps_a_good_standing_import_and_replaces_a_lost_one(
     w = _proved(tmp_path, monkeypatch)
     w.sub.prove_backup(w.db, w.row, w.d, "plan.nzb")
     assert w.sub.stand_check(w.db, w.row, w.d) == "" and len(w.importer.calls) == 1
-    w.d.reader.size = lambda remote: (_ for _ in ()).throw(OSError("AltMount restarted"))
+    w.d.reader.size = lambda remote: (_ for _ in ()).throw(_gone())
     w.sub.stand_check(w.db, w.row, w.d)
     assert w.removed[0] == "job1"  # the lost one is dropped, the import made again from the stored list
 
@@ -133,7 +138,7 @@ def test_a_page_open_replaces_a_standing_import_that_altmount_lost(tmp_path, mon
     w = _proved(tmp_path, monkeypatch)
     w.sub.prove_backup(w.db, w.row, w.d, "plan.nzb")
     n = len(w.importer.calls)
-    w.d.reader.size = lambda remote: (_ for _ in ()).throw(OSError("restarted")) if len(w.importer.calls) == n else 1000
+    w.d.reader.size = lambda remote: (_ for _ in ()).throw(_gone()) if len(w.importer.calls) == n else 1000
     assert w.sub.warm(w.db, w.row, w.d) and len(w.importer.calls) == n + 1  # not "a record exists": a new import, before the viewer
 
 
@@ -193,7 +198,7 @@ def _night(monkeypatch, rows, clock, calls, **over):
     monkeypatch.setattr("offload.substitute.stand_check", lambda db, r, d: calls.append(r["id"]) or "none stands")
     me = NS(deps=NS(page_start=1), cfg=NS(apply=True, manifests=None), clock=clock, stop=threading.Event(), state=w_state,
             _someone_watching=lambda r, now: r["id"] in over.get("watched", ()))
-    runner.Runner._stand_night(me, db, rows, over.get("end", 1e9))
+    runner.Runner._stand_night(me, db, rows, over.get("end", 1e9), looks=over.get("looks", False))
     return backups
 
 
@@ -211,3 +216,48 @@ def test_the_nightly_standing_imports_are_limited_and_ordered(tmp_path, monkeypa
     stopped = []
     _night(monkeypatch, rows, lambda: 1e7 + 2, stopped, db=w.db, end=5.0)
     assert stopped == []  # past the night's end
+    w.sub._put(w.db, w.sub.WARM_KEY, "m2", {"remote": "r", "stand": True})
+    first = []
+    _night(monkeypatch, rows, lambda: 1e7 + 3, first, db=w.db, looks=True)
+    assert first == ["m2"]  # the looks come before the proofs and touch only what stands
+
+
+def test_altmount_not_answering_drops_nothing_only_a_404_does(tmp_path, monkeypatch):
+    w = _proved(tmp_path, monkeypatch)
+    w.sub.prove_backup(w.db, w.row, w.d, "plan.nzb")
+    w.d.reader.size = lambda remote: (_ for _ in ()).throw(OSError("AltMount is down"))
+    assert w.sub.stand_check(w.db, w.row, w.d) == "" and not w.sub.warm(w.db, w.row, w.d)
+    assert w.removed == [] and w.sub._one(w.db, w.sub.WARM_KEY, w.row["id"]) is not None
+
+
+def test_a_play_that_resumes_the_row_as_promoting_keeps_its_standing_import(tmp_path, monkeypatch):
+    w = _proved(tmp_path, monkeypatch)
+    w.sub.prove_backup(w.db, w.row, w.d, "plan.nzb")
+    assert w.sub.stand_check(w.db, {**w.row, "state": "promoting"}, w.d) == "" and w.removed == []
+    assert w.sub._one(w.db, w.sub.WARM_KEY, w.row["id"]) is not None
+
+
+def test_a_look_does_not_write_back_a_record_the_gap_took_meanwhile(tmp_path, monkeypatch):
+    w = _proved(tmp_path, monkeypatch)
+    w.sub.prove_backup(w.db, w.row, w.d, "plan.nzb")
+    monkeypatch.setattr(w.sub, "start_missing", lambda db, row, d, rec: w.sub.take_warm(db, row["id"], d) and 0)
+    assert w.sub.stand_check(w.db, w.row, w.d) == "" and w.sub._one(w.db, w.sub.WARM_KEY, w.row["id"]) is None
+
+
+def test_the_sweep_leaves_the_record_of_a_swap_that_is_being_built(tmp_path, monkeypatch):
+    w = _proved(tmp_path, monkeypatch)
+    w.sub.prove_backup(w.db, w.row, w.d, "plan.nzb")
+    w.st.update_if(w.db, w.row["id"], "offloaded", state="failed")
+    w.sub.journal_put(w.db, {"op": "swap", "phase": "prepared", "old": None, "nid": w.row["id"]})
+    assert w.sub.stand_sweep(w.db, w.d) == 0 and w.removed == []
+
+
+def test_a_release_that_failed_its_proof_never_becomes_the_standing_import(tmp_path, monkeypatch):
+    w = _proved(tmp_path, monkeypatch)
+    from offload import backups as bk
+    bk.save(w.db, w.row, [{**bk.new_entry("bad.nzb"), "proven": {"ok": False, "why": "another cut", "ts": 1.0}},
+                          bk.new_entry("plan.nzb")])
+    asked = []
+    real = w.sub.choose
+    monkeypatch.setattr(w.sub, "choose", lambda *a, **k: asked.append(k.get("only")) or real(*a, **k))
+    assert w.sub.warm(w.db, w.row, w.d, stand=True) and asked == ["plan.nzb"]

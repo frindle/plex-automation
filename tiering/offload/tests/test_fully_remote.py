@@ -801,3 +801,13 @@ def test_a_movie_goes_fully_remote_only_when_its_first_alternative_stands(three)
     assert three.r._short_why(three.db, ID, {}, small=True) == ""
     sub._del(three.db, sub.WARM_KEY, ID)
     assert "no alternative stands" in three.r._short_why(three.db, ID, {}, small=True)
+
+
+def test_two_whole_twins_are_a_standing_alternative_without_an_import(three):
+    sub._del(three.db, sub.WARM_KEY, ID)
+    assert "no alternative stands" in three.r._short_why(three.db, ID, {}, small=True)
+    row = st.get(three.db, ID)
+    three.db.execute("UPDATE files SET twin_nzb_path='/n/twin.nzb', twin_remote_path='/t/x.mkv' WHERE id=?", (ID,))
+    three.db.commit()
+    assert sub.stands(three.db, st.get(three.db, ID)) and row["id"] == ID
+    assert "no alternative stands" not in three.r._short_why(three.db, ID, {}, small=True)

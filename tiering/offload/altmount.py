@@ -54,6 +54,10 @@ class AltMountError(Exception):
     pass
 
 
+class AltMountNotFound(AltMountError):
+    """The path is not there (AltMount lost it): the only answer that says so; no answer at all says nothing."""
+
+
 class AltMountAuthError(AltMountError):
     pass
 
@@ -223,6 +227,8 @@ class WebDavReader:
         return h
 
     def _check(self, resp, ok=(200, 206, 207)):
+        if resp.status == 404:
+            raise AltMountNotFound("webdav status 404")
         if resp.status in (401, 403):
             raise AltMountAuthError(f"webdav auth refused ({resp.status})")
         if resp.status not in ok:
