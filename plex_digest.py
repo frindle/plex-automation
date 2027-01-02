@@ -276,12 +276,12 @@ def lines_for_day(entries, day, tz=None, naive_tz=None, room=MAX_LINES):
 SCAN_STALE_DAYS = 7
 SCAN_WHY = {'private': 'the repo is not confirmed private', 'guard': 'a safety check refused the update',
             'fetch': 'GitHub not reachable', 'push': 'GitHub refused the push', 'commit': 'commit failed',
-            'setup': 'key or clone missing', 'crash': 'the export stopped'}
+            'remote': 'the repo address is not the expected one', 'setup': 'key or clone missing', 'crash': 'the export stopped'}
 
 
 def scan_repo_lines(path, now_ts=None):
     """Lines about the private scan-data repo's automatic update, from the status file the server's update script writes
-    ({"ts", "code", ...}): one when its last run failed (fixed phrase from SCAN_WHY, never the file's own text), one when no run
+    ({"ts", "code", "backup", ...}): one when its last run failed (fixed phrase from SCAN_WHY, never the file's own text), one when no run
     finished for SCAN_STALE_DAYS days. A missing or unreadable file gives nothing (not installed yet)."""
     try:
         with open(path) as f:
@@ -296,6 +296,12 @@ def scan_repo_lines(path, now_ts=None):
     days = int((now_ts - ts) // 86400)
     if days >= SCAN_STALE_DAYS:
         out.append(f'Scan data repo: no update for {min(days, 99)} days')
+    try:  # the newest Plex backup the script saw: Plex has stopped writing them
+        age = int((now_ts - dt.datetime.strptime(str(st['backup']), '%Y-%m-%d').replace(tzinfo=dt.timezone.utc).timestamp()) // 86400)
+        if age >= SCAN_STALE_DAYS:
+            out.append(f'Scan data repo: newest Plex backup is {min(age, 99)} days old')
+    except (KeyError, ValueError):
+        pass
     return out
 
 
@@ -360,7 +366,8 @@ def tick(entries, now, state_path, env=None, post_fn=post, tz=None, naive_tz=Non
     for back in (1, 0):
         day = (now - dt.timedelta(days=back)).date().isoformat()
         status = status_lines(entries, day)
-        errors = scan + lines_for_day(entries, day, tz, naive_tz, MAX_LINES - len(status) - len(scan))
+        mine = scan if back == 0 else []  # the state of now belongs in today's digest only
+        errors = mine + lines_for_day(entries, day, tz, naive_tz, MAX_LINES - len(status) - len(mine))
         lines = status + errors
         if not lines or state.get(day) == _fingerprint(lines):
             continue

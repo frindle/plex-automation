@@ -437,7 +437,7 @@ def test_files_waiting_for_an_nzb_an_arr_took_are_counted_and_the_new_errors_are
 def _status(tmp_path, **kw):
     import json
     p = tmp_path / 'status.json'
-    p.write_text(json.dumps({'ts': 1_000_000, 'ok_ts': 1_000_000, 'added': 3, 'total': 15000, 'code': '', 'error': '', **kw}))
+    p.write_text(json.dumps({'ts': 1_000_000, 'ok_ts': 1_000_000, 'backup': '1970-01-20', 'added': 3, 'total': 15000, 'code': '', 'error': '', **kw}))
     return str(p)
 
 
@@ -452,7 +452,7 @@ def test_scan_repo_line_only_on_failure_or_seven_quiet_days(tmp_path):
 def test_scan_repo_line_uses_fixed_phrases_and_survives_a_missing_or_broken_file(tmp_path):
     p = _status(tmp_path, code='weird', error='/mnt/secret/path user@example.com')
     ln = pd.scan_repo_lines(p, 1_000_000 + 99 * 86400 * 5)
-    assert ln == ['Scan data repo: last update failed (unknown reason)', 'Scan data repo: no update for 99 days']
+    assert ln == ['Scan data repo: last update failed (unknown reason)', 'Scan data repo: no update for 99 days', 'Scan data repo: newest Plex backup is 99 days old']
     assert all(not PRIVATE_RE.search(x) and len(x) <= 200 for x in ln + [f'Scan data repo: last update failed ({v})' for v in pd.SCAN_WHY.values()])
     assert pd.scan_repo_lines(str(tmp_path / 'none.json')) == []
     (tmp_path / 'bad.json').write_text('{oops'); assert pd.scan_repo_lines(str(tmp_path / 'bad.json')) == []
@@ -462,8 +462,17 @@ def test_tick_posts_the_scan_line_and_needs_a_person_only_for_it(tmp_path):
     rec = Recorder()
     st = _status(tmp_path, code='private')
     now_ts = 1_000_000 + 3600
-    assert pd.tick([], NOW, str(tmp_path / 's.json'), env=ENV, post_fn=rec, scan_status=st, now_ts=now_ts) == ['2026-11-20', '2026-11-21']
+    assert pd.tick([], NOW, str(tmp_path / 's.json'), env=ENV, post_fn=rec, scan_status=st, now_ts=now_ts) == ['2026-11-21']
     assert rec.calls[0][1] == ['Scan data repo: last update failed (the repo is not confirmed private)'] and rec.needs_you is True
     rec2 = Recorder()
     assert pd.tick([], NOW, str(tmp_path / 's2.json'), env=ENV, post_fn=rec2, scan_status=_status(tmp_path), now_ts=now_ts) == []
     assert pd.tick([], NOW, str(tmp_path / 's3.json'), env=ENV, post_fn=rec2) == []
+
+
+def test_scan_line_only_in_todays_digest_and_an_old_plex_backup_gets_a_line(tmp_path):
+    rec = Recorder()
+    es = [entry('bad_chunk', '2026-11-20T10:00:00')]
+    pd.tick(es, NOW, str(tmp_path / 's.json'), env=ENV, post_fn=rec, scan_status=_status(tmp_path, code='guard'), now_ts=1_000_000 + 3600)
+    assert dict(rec.calls)['2026-11-20'] == [PH('bad_chunk', 1)] and dict(rec.calls)['2026-11-21'][0].startswith('Scan data repo')
+    assert pd.scan_repo_lines(_status(tmp_path, backup='1970-01-01'), 1_000_000 + 3600) == ['Scan data repo: newest Plex backup is 11 days old']
+    assert pd.scan_repo_lines(_status(tmp_path, backup='garbage'), 1_000_000 + 3600) == []
