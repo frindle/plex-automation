@@ -275,6 +275,11 @@ def later():
         _LIM.lane = old
 
 
+def serves_later() -> bool:
+    """This thread is inside `later`."""
+    return getattr(_LIM, "lane", "now") == "later"
+
+
 class _Budget:
     def __init__(self):
         self.q = {"now": [], "later": []}  # first come, first served inside a lane: waiting tokens

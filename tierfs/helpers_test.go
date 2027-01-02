@@ -107,6 +107,8 @@ type rangeServer struct {
 	// zero answers with zeros (a normal 206) for [zeroLo, zeroHi) in the
 	// next zeroTimes requests whose range overlaps it.
 	zeroLo, zeroHi, zeroTimes atomic.Int64
+	// stopAt makes every body pause there while it is over 0, like a provider that is slow.
+	stopAt atomic.Int64
 
 	mu     sync.Mutex
 	starts []int64
@@ -166,7 +168,7 @@ func (rs *rangeServer) handle(w http.ResponseWriter, r *http.Request) {
 		panic(http.ErrAbortHandler)
 	}
 	ew := &errWriter{ResponseWriter: w}
-	body := &maskedReader{Reader: bytes.NewReader(rs.data)}
+	body := &maskedReader{Reader: bytes.NewReader(rs.data), stopAt: &rs.stopAt}
 	if lo, hi := rs.zeroLo.Load(), rs.zeroHi.Load(); haveRange && hi > lo && rs0 < hi && re0 >= lo && rs.zeroTimes.Add(-1) >= 0 {
 		body.lo, body.hi = lo, hi
 	}
@@ -196,10 +198,14 @@ func (rs *rangeServer) zero(lo, hi, times int64) {
 type maskedReader struct {
 	*bytes.Reader
 	lo, hi int64
+	stopAt *atomic.Int64
 }
 
 func (m *maskedReader) Read(p []byte) (int, error) {
 	pos, _ := m.Reader.Seek(0, io.SeekCurrent)
+	for at := m.stopAt.Load(); at > 0 && pos+int64(len(p)) > at; at = m.stopAt.Load() {
+		time.Sleep(5 * time.Millisecond)
+	}
 	n, err := m.Reader.Read(p)
 	for i := 0; i < n; i++ {
 		if q := pos + int64(i); q >= m.lo && q < m.hi {

@@ -93,6 +93,21 @@ def test_want_inside_the_next_64mib_keeps_the_cursor(big):
     assert offs[:4] == [HEAD + i * CS for i in (10, 11, 12, 13)]  # sequential, never skipped ahead
 
 
+def test_a_jump_past_what_is_next_in_line_takes_the_cursor_along(big):
+    env = big
+    spy = Spy(env)
+    seq = iter([HEAD + 10 * CS, HEAD + 20 * CS])  # 36 MiB past the cursor: nobody waits for what is in between
+    last = [None]
+
+    def want():
+        last[0] = next(seq, last[0])
+        return last[0]
+
+    assert env.promote(spy, want=want).ok
+    offs = [(o - HEAD) // CS for o, _ in spy.calls]
+    assert offs == [10, *range(20, N), *range(0, 10), *range(11, 20)]  # and nothing is left out
+
+
 def test_the_guess_at_the_start_of_the_middle_does_not_pin_the_cursor(big):
     # tierfs asks for the start of the middle as a file is opened; the first read's own want counts, however near
     spy = Spy(big)

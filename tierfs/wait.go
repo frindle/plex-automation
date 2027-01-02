@@ -3,9 +3,11 @@ package tierfs
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
@@ -233,7 +235,7 @@ func (h *handle) readPlayerMid(ctx context.Context, p []byte, off int64) (bool, 
 		if !h.manifestGone() || h.holeIn(f, off, n) {
 			h.manifestBack()
 			if through, ok := h.cueThrough(first, off+n); ok && h.remoteNow(first, last, ctx.Value(pageOnlyKey{}) != nil) &&
-				h.readMid(context.WithValue(ctx, remoteFirstKey{}, through), p, off, false) == nil {
+				h.remoteFirst(ctx, p, off, first, last, through) {
 				return true, nil
 			}
 			// A bad or unreachable chunk: wait on the promote, whose rebuild fills a lost stretch.
@@ -298,6 +300,67 @@ func (h *handle) readPlayerMid(ctx context.Context, p []byte, off int64) (bool, 
 		return false, errNoData
 	}
 }
+
+// remoteFirst reads p from the remote, verified up to through. False: it failed, or the promote, which reads the
+// same place over more connections, has listed chunks [first, last] sooner. The stub serves them then, and the
+// stream is closed: its connection is the promote's, and a later read starts one at its own place.
+func (h *handle) remoteFirst(ctx context.Context, p []byte, off, first, last, through int64) bool {
+	rctx, stop := context.WithCancel(context.WithValue(ctx, remoteFirstKey{}, through))
+	defer stop()
+	go func() {
+		t := time.NewTicker(h.srv.cfg.FillPoll)
+		defer t.Stop()
+		for {
+			select {
+			case <-rctx.Done():
+				return
+			case now := <-t.C:
+				h.fill.refreshEvery(now, holdLook)
+				if _, missing := h.firstMissing(first, last); !missing {
+					stop()
+					return
+				}
+			}
+		}
+	}()
+	err := h.readMid(rctx, p, off, false)
+	if err != nil && rctx.Err() != nil && ctx.Err() == nil {
+		h.mu.Lock()
+		if h.st != nil && h.st.covers(off) { // else it is another read's
+			h.dropStream()
+		}
+		h.mu.Unlock()
+	}
+	return err == nil
+}
+
+// logSlow says where a viewer's remote-first read that took longWait or more spent its time.
+func (h *handle) logSlow(s *stream, began time.Time, off, through int64, err error) {
+	if time.Since(began) < longWait {
+		return
+	}
+	after := func(at *atomic.Int64) string {
+		if at.Load() == 0 {
+			return "never"
+		}
+		return fmt.Sprintf("%.1fs", max(0, time.Unix(0, at.Load()).Sub(began).Seconds()))
+	}
+	how := "served by the remote"
+	if errors.Is(err, context.Canceled) {
+		how = "the promote was first, or the reader left"
+	} else if err != nil {
+		how = "the remote failed"
+	}
+	from := h.ck.alignDown(off)
+	s.mu.Lock()
+	got := max(0, min(s.end, through)-from)
+	s.mu.Unlock()
+	log.Printf("read %s: offset %d took %.1fs, %s: slot %s, first byte %s, last byte %s, %d of %d MiB to the next jump point, %d streams in use, cue_next %t",
+		h.m.ID, off, time.Since(began).Seconds(), how, after(&s.slotAt), after(&s.firstAt), after(&s.lastAt), got>>20,
+		(through-from)>>20, h.srv.m.ActiveStreams.Load(), h.hasCueNext())
+}
+
+func (h *handle) hasCueNext() bool { return int64(len(h.m.CueNext)) == h.m.NumChunks() }
 
 // sure is the context of a remote read beside a promote. A pending manifest has no sums, so the zeros of a
 // lost segment look like the file's: such a chunk is left to the promote, which reads its articles. With no
@@ -445,7 +508,7 @@ const cueAheadMax = 64 << 20
 func (h *handle) cueThrough(first, end int64) (int64, bool) {
 	last := h.ck.alignDown(end - 1)
 	through := end
-	if int64(len(h.m.CueNext)) == h.m.NumChunks() { // else it was made for another head or tail
+	if h.hasCueNext() { // else it was made for another head or tail
 		ahead := int64(h.m.CueNext[(last-h.m.HeadLen)/h.ck.size]) * h.ck.size
 		if ahead > cueAheadMax {
 			return 0, false
@@ -473,7 +536,7 @@ func (h *handle) cueThrough(first, end int64) (int64, bool) {
 const holdLook = 20 * time.Millisecond
 
 // longWait: a player read that waits this long for the promote is logged (a stall the viewer may see).
-const longWait = 3 * time.Second
+var longWait = 3 * time.Second // tests shorten it
 
 // waitChunks waits until the fill listing has every chunk in [first, last], for reads of f.
 // errStubMoved: the stub path names another file than f, so the listing is no guide to f.
@@ -521,7 +584,7 @@ func (h *handle) waitChunks(ctx context.Context, f *os.File, first, last, off, n
 		d := time.Since(start)
 		srv.m.ObserveWait(d)
 		if d >= longWait {
-			log.Printf("read %s: offset %d waited %.1fs for the promote", h.m.ID, off, d.Seconds())
+			log.Printf("read %s: offset %d waited %.1fs for the promote, cue_next %t", h.m.ID, off, d.Seconds(), h.hasCueNext())
 		}
 	}()
 	srv.m.WaitingReads.Add(1)

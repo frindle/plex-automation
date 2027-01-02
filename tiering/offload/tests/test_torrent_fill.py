@@ -912,6 +912,7 @@ class HungInside(World):
 def _stretch(tmp_path, monkeypatch, width, **kw):
     monkeypatch.setattr(ops, "TORRENT_LATE_S", 0.2)
     monkeypatch.setenv("TIERING_PROMOTE_STREAM_FETCHES", str(width))
+    monkeypatch.setenv("TIERING_PROMOTE_NEED_FETCHES", str(width))  # at the viewer's place too
     env, hook = Env(tmp_path, size=100 * MIB), Hook(eta=10_000.0)  # a middle long enough to have chunks past the stretch
     assert env.offload().ok
     lo = st.get(env.db, ID)["head_len"] + 2 * CS

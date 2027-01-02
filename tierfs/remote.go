@@ -262,6 +262,8 @@ type stream struct {
 	failing atomic.Bool   // the last fetch failed and is being retried
 	done    chan struct{} // closed when the producer goroutine exits
 
+	slotAt, firstAt, lastAt atomic.Int64 // when it got its slot, its first byte and its last verified chunk (logSlow)
+
 	budget    *byteBudget   // charged with every byte received (nil: not a background reader's)
 	dead      [][2]int64    // ranges a live test reads as gone (testDeadPath): zero-filled as they arrive
 	warm      bool          // started ahead of any reader; no slot deadline until attached
@@ -487,6 +489,7 @@ func (s *stream) run() {
 	if !s.acquire() {
 		return
 	}
+	s.slotAt.Store(time.Now().UnixNano())
 	s.r.m.ActiveStreams.Add(1)
 	defer func() {
 		s.r.m.ActiveStreams.Add(-1)
@@ -582,6 +585,7 @@ func (s *stream) run() {
 			var k int
 			k, err = body.Read((*bp)[got:n])
 			if k > 0 {
+				s.firstAt.CompareAndSwap(0, time.Now().UnixNano())
 				got += k
 				if acc += k; acc >= pieceSize {
 					wd.Reset(window) // a floor of pieceSize per window
@@ -656,6 +660,7 @@ func (s *stream) run() {
 		s.chunks = append(s.chunks, chunk{off: end, buf: bp, n: n, lost: lost, open: open})
 		s.end += int64(n)
 		s.mu.Unlock()
+		s.lastAt.Store(time.Now().UnixNano())
 		notify(s.dataSig)
 	}
 }

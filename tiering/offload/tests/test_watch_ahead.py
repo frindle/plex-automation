@@ -206,3 +206,14 @@ def test_a_running_download_hands_the_slot_to_a_next_episode_between_chunks():
     me.ahead_slot.release()
     t.join(10)
     assert not t.is_alive() and "x" in me.ahead_holding  # and the download resumed when it was done
+
+
+def test_a_check_waits_for_a_viewer_and_counts_in_no_limit():
+    c = Clock()
+    line = pacing.Line(clock=c.now, sleep=c.sleep)
+    line.ask(100 * MIB)  # booked ahead: 8 s of the unwatched line
+    line.give_way()
+    assert c.t == 1000.0
+    line.ask(MIB, watched=True)
+    line.give_way()
+    assert c.t == pytest.approx(1000.0 + pacing.GIVE_WAY_S)

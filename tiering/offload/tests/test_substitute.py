@@ -653,3 +653,16 @@ def test_a_hash_build_reads_under_the_limit_of_what_nobody_watches(tmp_path, mon
     w.bg[0]()
     assert asked and all(not wt for _, wt in asked)
     assert sum(n for n, _ in asked) >= SIZE - new_row(w)["head_len"] - new_row(w)["tail_len"]
+
+
+def test_the_import_of_a_proof_waits_for_whoever_watches_and_that_of_a_swap_does_not(tmp_path, monkeypatch):
+    import dataclasses
+    w = world(tmp_path, monkeypatch, found=None)
+    d = dataclasses.replace(w.deps, probe=lambda head: {})
+    log = []
+    monkeypatch.setattr(w.sub.pacing, "give_way", lambda: log.append(len(w.importer.calls)))
+    w.sub.choose(w.db, w.row, d, True)
+    assert log == [] and len(w.importer.calls) == 1
+    with w.sub.nntp_stat.later():
+        w.sub.choose(w.db, w.row, d, True)
+    assert log == [1] and len(w.importer.calls) == 2  # before the import

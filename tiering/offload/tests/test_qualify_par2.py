@@ -4,6 +4,7 @@ The PAR2 files are built here (the format is public), so no par2 binary is neede
 import hashlib
 import os
 import struct
+import threading
 import zlib
 
 import pytest
@@ -660,3 +661,27 @@ def test_a_volume_that_starts_otherwise_is_refused_before_the_file_is_read(tmp_p
             u.close()
     finally:
         w.close()
+
+
+@pytest.mark.parametrize("full", [True, False])
+def test_every_article_the_import_and_every_sample_of_a_check_come_after_whoever_watches(tmp_path, monkeypatch, full):
+    w = make(tmp_path, monkeypatch)
+    free, seen = threading.local(), []
+    monkeypatch.setattr(q.pacing, "give_way", lambda: setattr(free, "ok", True))
+
+    def after(cls, name, what):
+        real = getattr(cls, name)
+
+        def call(*a, **k):
+            seen.append((what, getattr(free, "ok", False)))
+            free.ok = False  # one wait, one read
+            return real(*a, **k)
+        monkeypatch.setattr(cls, name, call)
+    after(ur.UsenetFile, "_body", "article")
+    after(am.ImportClient, "import_nzb", "import")
+    after(am.WebDavReader, "read_range", "sample")
+    try:
+        assert w.run(full_read=full).ok
+    finally:
+        w.close()
+    assert {what for what, _ in seen} == {"article", "import", "sample"} and all(ok for _, ok in seen)
