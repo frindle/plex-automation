@@ -1,6 +1,8 @@
 """A play-screen open swaps a damaged file before play (runner._night_swaps with page=True)."""
+import json
 import os
 import sys
+import threading
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -79,6 +81,88 @@ def test_the_rebuild_of_a_page_open_goes_on_with_no_viewer_and_ends_with_its_pro
     h.run._on_lost(w.db, lost, {}, page=True)
     h.run.join()
     assert seen == [(OLD, False, True)] and h.run.page_fix == set()
+
+
+def _small(w):
+    man = R.ops.manifest_path(w.deps.manifest_dir, OLD)
+    was = json.load(open(man)) if os.path.exists(man) else {}
+    with open(man, "w") as f:
+        json.dump({**was, "small": True}, f)
+
+
+@pytest.mark.parametrize("who", ["flag", "viewer", "viewer comes", "not fully remote"])
+def test_a_promote_that_runs_for_a_flag_gives_way_to_the_swap_and_a_viewers_does_not(tmp_path, monkeypatch, who):
+    w, h, lost = _page(tmp_path, monkeypatch)
+    if who != "not fully remote":
+        _small(w)
+    begun, end, ended = threading.Event(), threading.Event(), []
+
+    def promote(db, row, apply, stop=None, **k):
+        w.st.update_if(db, OLD, "offloaded", state="promoting")
+        begun.set()
+        while not stop() and not end.wait(0.01):
+            pass
+        ended.append(stop())
+        if ended[0]:
+            return R.ops.Result(False, "promoting", 1, R.STOPPED)
+        w.st.update_if(db, OLD, "promoting", state="whole")
+        return R.ops.Result(True, "whole", 9, "")
+    h.deps.promote = promote
+    h.run.flagged.add(OLD)
+    h.run.promote_running.add(OLD)
+    t = threading.Thread(target=lambda: h.run._promote_one(h.run._open(), OLD, None))
+    t.start()
+    assert begun.wait(5)
+    if who == "viewer":
+        h.run.watched[OLD] = h.run.clock()
+    if who == "viewer comes":  # after the swap asked for the place
+        monkeypatch.setattr(h.run, "_still_lost", lambda lr: True)
+        real = h.run._swap_lost
+        monkeypatch.setattr(h.run, "_swap_lost", lambda *a: (h.run.watched.update({OLD: h.run.clock()}), end.set(), real(*a)))
+    left = h.run._night_swaps(w.db, lost, {}, page=True)
+    if who in ("viewer", "not fully remote"):
+        assert left == lost
+        end.set()
+    h.run.join()
+    t.join(5)
+    assert ended == [who == "flag"] and h.run.swap_first == set()
+    assert (TR.owner_id(w) != OLD) == (who == "flag")
+
+
+@pytest.mark.parametrize("state", ["offloaded", "promoting"])
+def test_an_opened_page_checks_a_fully_remote_file_that_is_fetched_for_a_flag(tmp_path, monkeypatch, state):
+    w, h, _lost = _page(tmp_path, monkeypatch)
+    _small(w)
+    w.t[0] = 5000.0  # a row never checked counts as checked long ago
+    w.st.upsert(w.db, {"id": OLD, "rating_key": "100", "state": state})
+    w.st.log_event(w.db, OLD, "articles_gone", {"articles": 3})
+    asked, started = [], []
+    h.deps.weekly = lambda db, only=None, lost_hook=None: asked.append(only)
+    monkeypatch.setattr(h.run, "_head_start", started.append)
+    h.run.promote_running.add(OLD)
+    assert h.run._page_check(w.db, "100") is (state == "offloaded")
+    assert started == [OLD] * (state == "promoting")  # as before: its whole download is hurried
+    started.clear()
+    h.run.flagged.add(OLD)
+    assert h.run._page_check(w.db, "100") is True and asked[-1] == {OLD} and not started
+
+
+@pytest.mark.parametrize("why", ["a provider could not be asked", "no good other release", "another job", "a torrent", "the try did not go through", ""])
+def test_a_page_check_says_why_a_loss_starts_no_swap(tmp_path, monkeypatch, caplog, why):
+    from offload import torrent
+    w, h, lost = _page(tmp_path, monkeypatch)
+    if why == "no good other release":
+        monkeypatch.setattr("offload.runner.backups.load", lambda *a: [])
+    if why == "another job":
+        h.run.replacing.add(OLD)
+    if why in ("a torrent", ""):
+        monkeypatch.setattr(torrent, "twin_of", lambda *a: {"hash": "x"})
+    h.fp.session = why == "the try did not go through"
+    if not why:
+        _small(w)  # its exact copy from a torrent would be a whole download
+    left = h.run._night_swaps(w.db, lost, {"provider_trouble": why.startswith("a provider")}, page=True)
+    h.run.join()
+    assert (left == lost) == (why not in ("", "the try did not go through")) and ("no swap: " + why in caplog.text) == bool(why)
 
 
 def test_the_rebuild_of_a_page_open_gives_way_to_a_viewer_of_another_file(tmp_path, monkeypatch):

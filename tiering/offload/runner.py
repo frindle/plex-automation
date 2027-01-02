@@ -1585,6 +1585,7 @@ class Runner:
         self.worker_deaths = 0
         self.promote_started: dict = {}  # id -> start time of a running promote
         self.flagged: set = set()  # ids a weekly_flag event asked to promote
+        self.swap_first: set = set()  # fully remote files whose flagged promote ends for a swap
         self.replacing: set = set()  # ids a background replace is working on
         self.short_running = False  # the night's short starts are being made
         self.ends_next = 0.0  # no cue-aligned ends are fetched before this: there was no room for them
@@ -2448,7 +2449,7 @@ class Runner:
         known = {r["id"] for r in mine if self._page_known(db, r) and self._head_start(r["id"])}
         if known:
             log.info("play-screen open: %d row(s) with a known loss, the rebuild is prepared now", len(known))
-        ids = {r["id"] for r in mine if r["state"] == "offloaded" and r["id"] not in known
+        ids = {r["id"] for r in mine if (r["state"] == "offloaded" or self._flag_only(r["id"])) and r["id"] not in known
                and (now - float(r.get("last_check_ts") or 0) > PAGE_CHECK_FRESH or ops._articles_gone(db, r["id"], r))}
         if not ids:
             return False
@@ -2457,11 +2458,17 @@ class Runner:
                          lost_hook=lambda lost, info: self._on_lost(db, lost, info, page=True))
         return True
 
+    def _flag_only(self, id) -> bool:
+        """This promote runs only because of a flag, for a fully remote file: nobody waits for it, and a swap costs a
+        small part of what it fetches."""
+        return (id in self.promote_running and id in self.flagged and id not in self.want_off and not self._urgent(id)
+                and ops.is_small(self.cfg.manifests, id))
+
     def _page_known(self, db, r) -> bool:
         """A check confirmed pieces of this row gone and nothing found them again since; no swap runs or
         waits for it, and no backup could take over (that swap stays the STAT's to start, as before)."""
         return (ops._articles_gone(db, r["id"], r) and r["id"] not in self.night_swaps
-                and not (r["state"] == "offloaded" and self._replace_on() and self._page_backup(db, r)))
+                and not ((r["state"] == "offloaded" or self._flag_only(r["id"])) and self._replace_on() and self._page_backup(db, r)))
 
     def _head_start(self, id) -> bool:
         """A play-screen open starts a lost file's restore with the live rebuild now, as if the player already
@@ -2811,34 +2818,48 @@ class Runner:
         A play-screen open (`page`) swaps for the best backup on the list, proven or not (`choose`
         proves it on the spot), ahead of a PAR2 repair, with a small head so it beats the play
         button; a viewer on the file makes it wait (`_page_swap_retry`), never refuse."""
-        if not lost or info.get("provider_trouble") or not self._replace_on():
+        if not lost:
             return lost
-        if len({lr["id"] for lr in lost} | (set() if page else self._unmended(db))) > self.cfg.redownload_max:
-            return lost  # a mass loss is the re-download flow's guard to judge (a bad night at a provider), not a night of swaps
+        no = ("a provider could not be asked" if info.get("provider_trouble") else "swaps are off" if not self._replace_on() else
+              # a mass loss is the re-download flow's guard to judge (a bad night at a provider), not a night of swaps
+              "many files lost a piece at once" if len({lr["id"] for lr in lost} | (set() if page else self._unmended(db)))
+              > self.cfg.redownload_max else "")
+        if no:
+            if page:
+                log.warning("play-screen open: %s: a piece is on no copy, no swap: %s", ", ".join(lr["id"][:8] for lr in lost), no)
+            return lost
         rest, now = [], self.clock()
         why = ("a play-screen open found a piece on no copy, a backup takes over" if page
                else "the nightly check: a piece is on no copy, a proven backup takes over")
         for lr in lost:
             id, mine = lr["id"], False
+            back = self._flag_only(id)
             with self.mu:
                 if id in self.night_swaps:
                     continue  # a swap runs or waits for its viewer: it hands the row on itself if it fails
-                busy = id in self.replacing or id in self.promote_running \
+                busy = id in self.replacing or id in self.promote_running and not back \
                     or id in self.demote_running or id in self.switching
                 self.night_swaps.add(id)  # taken with the look: the night and a page open never both start one
             try:
                 row = self.state.get(db, id)
-                ok = (row is not None and row["state"] == "offloaded" and not busy
-                      and not torrent.twin_of(db, id)
-                      and (self._page_backup(db, row) if page
-                           else backups.best_proven(db, row, self.state) is not None
-                           and (ops.is_small(self.cfg.manifests, id)  # a whole copy now, not a repair some night
-                                or backups.par2_ruled_out(db, row, ops._read_restore_nzb, now, self.state))))
+                small = ops.is_small(self.cfg.manifests, id)  # a whole copy now, not a repair some night
+                no = ("another job has the file" if busy else
+                      f"its state is {row and row['state']}" if row is None or row["state"] != "offloaded" and not back else
+                      "a torrent has the same file" if not small and torrent.twin_of(db, id) else
+                      "no good other release is on record" if not (
+                          self._page_backup(db, row) if page else backups.best_proven(db, row, self.state) is not None) else
+                      "a repair could mend it" if not page and not small
+                      and not backups.par2_ruled_out(db, row, ops._read_restore_nzb, now, self.state) else "")
+                ok = not no
                 watched = ok and self._someone_watching(row, now, swap=True)
+                if page and (no or watched):
+                    log.warning("play-screen open: %s: a piece is on no copy, no swap: %s", id[:8], no or "somebody plays it, tried again later")
                 mine = ok and (page or not watched)
                 if mine and watched:
                     self._page_park(db, lr, info, why)
                 elif mine:
+                    if back:
+                        self.swap_first.add(id)
                     self._spawn(lambda lr=lr: self._swap_lost(lr, info, why, page))
             except Exception as e:  # noqa: BLE001  # one row's trouble never ends the check: the old way takes it
                 log.error("%s: the swap for a lost file was not started (%s)", id, type(e).__name__)
@@ -2862,6 +2883,8 @@ class Runner:
         night_swaps; any other failure goes to the re-download flow, as the nightly's always did."""
         id, parked, done = lr["id"], False, False
         try:
+            while id in self.swap_first and self._flag_only(id) and not self.stop.is_set():
+                self.stop.wait(0.25)  # its promote ends at the next chunk; a viewer who comes keeps it
             if not self._still_lost(lr):
                 return False  # nothing is lost any more: no swap, and nothing for the re-download flow
             if self._replace_one(id, why, head_min_s=PAGE_HEAD_MIN_S if page else None):
@@ -2870,6 +2893,7 @@ class Runner:
                     self.flagged.discard(id)
                 self._kv_set(self._open(), "flagged", sorted(self.flagged))
                 return True
+            log.warning("%s: a piece is on no copy, no swap: the try did not go through (somebody plays it, or no release passed)", id[:8])
             db = self._open()
             row = self.state.get(db, id)
             # a try that ran sets the row's cooldown; a deferral and a busy row leave it due
@@ -2888,6 +2912,7 @@ class Runner:
             return False
         finally:
             with self.mu:
+                self.swap_first.discard(id)
                 if not parked:
                     self.night_swaps.discard(id)
                     self.page_wait.pop(id, None)
@@ -6652,9 +6677,14 @@ class Runner:
             self.test_marked[id] = {"row": _test_row(id), "unread": bool(_test_dead(id) or _test_unreadable(id)),
                                     "route": _test_route(id)}
             kw = {"want": lambda: self.want_off.get(id), "urgent": lambda: self._urgent(id),
-                  "pause": lambda: (self._yield_to_watched(id), self._give_way(id)), "stop": self.stop.is_set}
+                  "pause": lambda: (self._yield_to_watched(id), self._give_way(id)),
+                  "stop": lambda: self.stop.is_set() or id in self.swap_first and not self._urgent(id)}
             res = self.deps.promote(db, cur, True, **{k: v for k, v in kw.items()
                                                       if _takes(self.deps.promote, k)})
+            if id in self.swap_first and res.reason == STOPPED and not self.stop.is_set():
+                self.state.update_if(db, id, "promoting", state="offloaded", step=7)  # at rest for the swap; its fill stays
+                log.info("promote %s gives way to a swap", id)
+                return
             self._after(db, id, "promote", res)
         except Exception as e:
             log.error("promote %s raised %s: %s", id, type(e).__name__, e)

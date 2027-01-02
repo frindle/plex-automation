@@ -284,6 +284,7 @@ def run_weekly(db, *, stat_primary, stat_secondary, indexers, report_path: str,
         res[rid] = r
         nzb = row.get("nzb_path")
         has_nzb = bool(nzb and os.path.exists(nzb))
+        small = ops.is_small(manifest_dir, rid)  # fully remote: a flag would fetch all of it, so only a sure loss gets one
         tor = ops.torrent_row(row)  # its only exact copy is a torrent: no NZB to STAT, its backups are checked below
         if not has_nzb:
             if not tor:
@@ -322,7 +323,7 @@ def run_weekly(db, *, stat_primary, stat_secondary, indexers, report_path: str,
                 answered.add(label)
                 if out["missing"]:
                     r["miss"][label] = set(out.get("missing_ids") or ())
-                if out["missing"] and not flag(r, f"missing_segments_{label}"):
+                if out["missing"] and not small and not flag(r, f"missing_segments_{label}"):
                     break  # the runner moved this row on
         if r["moved"]:
             continue
@@ -330,9 +331,10 @@ def run_weekly(db, *, stat_primary, stat_secondary, indexers, report_path: str,
         # the STAT result, written as soon as both providers are done
         # a row a provider could not answer for stays at the front of the queue: it was not fully checked,
         # and its next turn is not a month away
-        upd: dict = {} if r.get("no_answer") else {"last_check_ts": now}
-        all_found = (r["stat_done"] == len(providers)
-                     and not any(f.startswith("missing_segments") for f in r["flags"]))
+        cand = set.intersection(*r["miss"].values()) if len(r["miss"]) == r["stat_done"] == len(providers) else set()
+        upd: dict = {} if r.get("no_answer") or small and cand else {"last_check_ts": now}
+        all_found = r["stat_done"] == len(providers) and not (
+            cand if small else any(f.startswith("missing_segments") for f in r["flags"]))
         if all_found:
             upd["last_stat_ok_ts"] = now
         if upd and not write(r, **upd):
@@ -360,10 +362,13 @@ def run_weekly(db, *, stat_primary, stat_secondary, indexers, report_path: str,
 
         # lost: an article of nzb_path is gone on EVERY provider (a real "no such article")
         # and there is no live twin. Confirmed by STATing those ids once more.
-        if (r["stat_done"] == len(providers) and len(r["miss"]) == len(providers)
-                and twin_status in ("none", "missing")):
-            cand = set.intersection(*r["miss"].values())
-            sure = confirm_gone(cand) if cand else set()
+        if cand:
+            sure = confirm_gone(cand) if not live else set()
+            if not sure and (small or only is not None):
+                log.warning("%s: %d articles are on no provider, but no swap: %s", rid[:8], len(cand),
+                            "its identical second upload has them" if live else "the second look did not confirm it")
+            if small and twin_status == "ok":
+                write(r, last_check_ts=now, last_stat_ok_ts=now)
             if sure:
                 # the decision goes with the row (which pieces, when), so a swap can look at just these again;
                 # no ids when only a part was asked for (confirm_gone): that part coming back proves nothing
@@ -377,6 +382,8 @@ def run_weekly(db, *, stat_primary, stat_secondary, indexers, report_path: str,
                     # a page open: the swap starts before the backups are STATed (that is another 15 s)
                     early.append(lost_rows[-1])
                     lost_hook([lost_rows[-1]], {"provider_trouble": trouble or bool(dead), "finished": True})
+                if small and not any(backups._tier(e) < 2 for e in backups.load(db, row, state)):
+                    flag(r, "missing_segments")  # no other copy to put in its place
 
         # restore path: every backup on the row's list is STATed (no grab); an indexer is asked
         # only when none is left. Short lists are topped up after the rows, in `backups.fill`.

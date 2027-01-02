@@ -127,6 +127,36 @@ def test_a_live_twin_means_not_lost(env):
     assert hooked == [[]]
 
 
+@pytest.mark.parametrize("how", ["one provider", "back", "twin", "gone", "gone, no other copy"])
+def test_a_fully_remote_file_is_fetched_whole_only_for_a_sure_loss_and_with_no_other_copy(env, monkeypatch, caplog, how):
+    from test_backups import _set
+    rid, man = f"{1:016x}", env.tmp / "man"
+    man.mkdir()
+    (man / f"{rid}.json").write_text('{"small": true}')
+    row = env.state.rows[rid]
+    row["last_check_ts"] = 5.0
+    if how == "one provider":
+        env.sec.ids.discard(ids_for("Bravo")[4])
+    else:
+        _gone_everywhere(env, "Bravo")
+    if how == "back":  # the second look asks for a list, the first for a whole NZB
+        monkeypatch.setattr(ns.Checker, "check_ids", lambda self, ids, real=ns.Checker.check_ids: {
+            "total": len(ids), "missing": 0, "missing_ids": []} if isinstance(ids, list) else real(self, ids))
+    if how == "twin":
+        row["twin_nzb_path"] = nz.archive_nzb(make_nzb(["alt-Alpha@t"]), str(env.tmp / "arch"), "Bravo.twin")
+    _set(env, rid, [["alt-Bravo@t"]], env.tmp)
+    if how == "gone, no other copy":
+        env.state.kv[f"backups:{rid}"]["list"][0]["proven"] = {"ok": False, "why": "no longer complete", "ts": 1.0}
+    hooked = []
+    env.run(only={rid}, manifest_dir=str(man), lost_hook=lambda lost, info: hooked.extend(lost))
+    gone = how.startswith("gone")
+    assert [x["id"] for x in hooked] == [rid] * gone
+    assert [e[1] for e in env.state.events].count("weekly_flag") == (how == "gone, no other copy")
+    assert (row["last_stat_ok_ts"] == DAY15) == (how in ("one provider", "twin"))
+    assert (row["last_check_ts"] == 5.0) == (how in ("back", "gone"))  # first in line the next night
+    assert ("no swap" in caplog.text) == (how in ("back", "twin"))
+
+
 def test_provider_trouble_is_reported_to_the_hook(env):
     _gone_everywhere(env, "Bravo")
     env.sec.refuse_auth = True
