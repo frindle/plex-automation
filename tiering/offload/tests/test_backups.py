@@ -387,8 +387,9 @@ def test_a_row_that_went_by_its_twins_gets_a_lost_one_back(tmp_path, monkeypatch
             srv.ids |= {f"b{k}-Alpha@t" for k in range(3)} | {"one-Alpha@t"}
         n1 = nz.archive_nzb(make_nzb(["one-Alpha@t"]), str(tmp_path / "arch"), "one")
         e.state.rows[rid].update(stub_path="/stub", twin_nzb_path=n1, twin_remote_path="/one")
-        seen = []
-        monkeypatch.setattr(weekly, "find_twin", lambda found, name, own, stub, **kw: seen.append("one-Alpha@t" in own) or {
+        seen, sizes = [], []
+        monkeypatch.setattr(weekly, "whole_copy", lambda raw, stats, where, size: sizes.append(size) or True)
+        monkeypatch.setattr(weekly, "find_twin", lambda found, name, own, stub, **kw: seen.append("one-Alpha@t" in own) or kw["verify"](b"") and {
             "title": name, "nzb": make_nzb(["two-Alpha@t"]), "remote_path": "/two"})
         e.run(importer=object(), manifest_dir="/man")
         assert seen == []  # one is enough for any other row
@@ -396,7 +397,7 @@ def test_a_row_that_went_by_its_twins_gets_a_lost_one_back(tmp_path, monkeypatch
         e.state.kv_set(None, wbk.BY_TWINS + rid, "s")
         monkeypatch.setattr(wbk, "load", lambda *a: [])  # no other backup at all: looked for all the same
         e.run(importer=object(), manifest_dir="/man", now=DAY15 + 31 * 86400)
-        assert seen == [True] and [r for r, _ in wbk.st.twins(e.state.rows[rid])] == ["/one", "/two"]
+        assert sizes == [e.state.rows[rid]["size"]] and seen == [True] and [r for r, _ in wbk.st.twins(e.state.rows[rid])] == ["/one", "/two"]
     finally:
         e.close()
 

@@ -36,6 +36,96 @@ def test_a_hole_in_the_numbers_is_a_gap():
     assert "leaves out" in usenet_read.nzb_gap(raw) and "cannot be read" in usenet_read.nzb_gap(b"junk")
 
 
+BESIDE = [("&quot;rel.nfo&quot; yEnc (1/2)", ["n1"], 10), ("&quot;rel.par2&quot; yEnc (1/12)", ["p0"], 10),
+          ("&quot;rel.vol00+10.par2&quot; yEnc (1/9)", ["p1", "p2"], 10), ("&quot;rel-proof.jpg&quot; yEnc (1/3)", ["j1"], 10),
+          ("&quot;rel-sample.mkv&quot; yEnc (1/8)", ["s1"], 10), ("&quot;rel.srs&quot; yEnc (1/2)", ["s2"], 10)]
+
+
+def _volumes(name='&quot;rel.r{}&quot; yEnc (1/2)'):
+    return [(name.format(f"0{k}"), [f"v{k}a", f"v{k}b"], 10) for k in range(3)]
+
+
+def test_only_film_data_decides_whether_an_upload_names_every_part():
+    assert usenet_read.nzb_gap(TU.nzb_of(*BESIDE, *_volumes())) == ""
+    assert "no film data" in usenet_read.nzb_gap(TU.nzb_of(*BESIDE))
+    obfuscated = TU.nzb_of(*BESIDE, *_volumes(), ("&quot;8f3a0c&quot; yEnc (1/3)", ["x1", "x2"], 10))
+    assert "names 2 of a file's 3 parts" in usenet_read.nzb_gap(obfuscated)
+    hole = TU.nzb_of(*BESIDE, *_volumes()).replace(b'number="2">v1b', b'number="3">v1b').replace(b'number="1">n1', b'number="2">n1')
+    assert "leaves out parts of 1 of its 3 film data files" in usenet_read.nzb_gap(hole)
+
+
+PART = 768_000
+
+
+def _random_counts(case="", tag="v"):
+    """(NZB, the film's size) as one poster makes them: random counts in the subjects, the decoded sizes of the parts"""
+    vols = [[PART] * 20 for _ in range(4)] + [[PART, PART, 52_947]]
+    size = sum(map(sum, vols)) - 200 * len(vols)  # a volume's own headers
+    if case == "a part is left out":
+        vols[1].pop()
+    if case == "recovery data hides the part left out":
+        vols[1].pop()
+        size -= 2 * PART
+    if case == "encoded sizes":  # as big as the film in all, but 3 % of it is missing
+        vols = [[int(b / 1.03) + 7 * k * (i + 1) for i, b in enumerate(v)] for k, v in enumerate(vols)]
+        size = sum(map(sum, vols)) - 1000
+    if case == "encoded sizes that are all equal":
+        vols = [[int(b * 1.03) for b in v] for v in vols]
+    files = [*(("&quot;f.r{:02}&quot; yEnc (1/{})".format(k, len(v) + 3 + k), v) for k, v in enumerate(vols)), ("&quot;f.par2&quot; yEnc (1/12)", [900])]
+    return ('<?xml version="1.0"?><nzb xmlns="http://www.newzbin.com/DTD/2003/nzb">' + "".join(
+        f'<file subject="{n}"><segments>' + "".join(f'<segment bytes="{b}" number="{i + 1}">{tag}{k}-{i}</segment>' for i, b in enumerate(v))
+        + "</segments></file>" for k, (n, v) in enumerate(files)) + "</nzb>").encode(), size
+
+
+@pytest.mark.parametrize("case", ["", "a part is left out", "recovery data hides the part left out", "encoded sizes", "encoded sizes that are all equal"])
+def test_a_count_that_does_not_match_is_no_hole_when_the_sizes_prove_it(case):
+    raw, size = _random_counts(case)
+    assert (usenet_read.nzb_gap(raw, size) == "") is (case == "")
+    assert "of a file's" in usenet_read.nzb_gap(raw)  # the film's size is not known: the count stands
+
+
+@pytest.mark.parametrize("facts, ok", [({"size": [1, None]}, False), (None, False), ({"size": [1, _random_counts()[1]]}, True),
+                                       ({"size": [1, _random_counts()[1] + PART]}, False)])
+def test_a_backup_with_a_random_count_needs_the_size_its_import_showed(three, facts, ok):
+    three.nzb["/n/c.nzb"] = _random_counts()[0]
+    _list(three, GOOD, {**GOOD, "facts": facts})
+    assert (three.r._short_why(three.db, ID, {}, small=True) == "") is ok
+
+
+def test_the_films_own_upload_and_its_twin_are_measured_by_our_size(three):
+    raw, size = _random_counts()
+    st.upsert(three.db, {"id": ID, "twin_nzb_path": "/n/twin.nzb"})
+    three.nzb["/n/own.nzb"], three.nzb["/n/twin.nzb"] = raw, _random_counts(tag="t")[0]
+    _list(three, GOOD, None)
+    assert "its own upload: the NZB names" in three.r._short_why(three.db, ID, {}, small=True)
+    st.upsert(three.db, {"id": ID, "size": size})
+    _list(three, GOOD, None)
+    assert shortstart.copies(three.db, st.get(three.db, ID), three.nzb.get, lambda p: True) == ""
+
+
+@pytest.mark.parametrize("gone, whole", [
+    ((), True), (("p0", "p1", "p2"), True), (("n1", "j1", "s1", "s2"), True), (("v1b",), False), (("x1",), False)])
+def test_only_film_data_decides_whether_every_provider_has_an_upload(srv, tmp_path, gone, whole):
+    """as the uploads of the library lack articles: a whole PAR2 set on one provider, the nfo on both"""
+    files = [*BESIDE, *_volumes(), ("&quot;8f3a0c&quot; yEnc (1/1)", ["x1"], 10)]
+    everything = {i for _, ids, _ in files for i in ids}
+    other = TU.FakeNntp(everything - set(gone))
+    srv.ids |= everything - ({"n1"} if "n1" in gone else set())
+    (tmp_path / "x.nzb").write_bytes(TU.nzb_of(*files))
+    c = nntp_stat.Checker(srv.cfg(), other.cfg())
+    try:
+        assert c.whole_on_each(str(tmp_path / "x.nzb")) is whole
+    finally:
+        c.close()
+        other.close()
+
+
+def test_the_articles_a_provider_must_send_are_film_data(srv):
+    TU.post(srv, DATA, ["v0", "v1"])
+    raw = TU.nzb_of(("&quot;a.nfo&quot; (1/1)", ["n1"], 10), ("&quot;rel.mkv&quot; (1/2)", ["v0", "v1"], 10), ("&quot;z.jpg&quot; (1/1)", ["j1"], 10))
+    assert usenet_read.spot_check(raw, [srv.cfg()]) == ""
+
+
 @pytest.mark.parametrize("case", ["whole", "damaged", "gone", "away"])
 def test_each_provider_is_made_to_send_articles_with_the_right_checksum(srv, case):
     ids = [f"m{k}" for k in range(6)]
@@ -151,6 +241,46 @@ def test_a_film_that_went_by_its_identical_uploads_counts_no_other_release(three
     three.nzb["/n/twin2.nzb"] = _nzb("u1", "u2")
     st.upsert(three.db, {"id": ID, "twin2_nzb_path": "/n/twin2.nzb"})
     assert three.r._short_why(three.db, ID, {}, small=True) == ""
+
+
+@pytest.mark.parametrize("case, why", [
+    ("each provider lacks another article of its own", ""),
+    ("no provider has two of its own", "its own upload: 2 of its 4 film-data articles are on no provider"),
+    ("one provider lacks an article of a backup", "2 of 3 copies"),
+    ("one provider does not answer", "2 of 3 copies|1 of 3 copies"),
+    ("one does not answer and the other lacks one", "its own upload: a provider did not answer")])
+def test_the_films_own_upload_is_read_from_all_providers_as_one_pool(three, srv, tmp_path, monkeypatch, case, why):
+    from tiering.offload import altmount, wiring
+    import types
+    e, other = three, TU.FakeNntp([])
+    e.nzb["/n/own.nzb"] = TU.nzb_of(("&quot;r.r00&quot; (1/2)", ["o1", "o2"], 10), ("&quot;r.r01&quot; (1/2)", ["o3", "o4"], 10),
+                                    ("&quot;r.nfo&quot; (1/1)", ["n"], 10))
+    everything = {"o1", "o2", "o3", "o4", "b1", "b2", "c1", "c2"}
+    lacks = {"each": ({"o1"}, {"o4"}), "no p": ({"o1", "o2"}, {"o1", "o2"}), "one provider l": ({"c1"}, set()), "one does": ({"o1"}, set())}
+    a, b = next((v for k, v in lacks.items() if case.startswith(k)), (set(), set()))
+    srv.ids, other.ids = everything - a, everything - b
+    c = nntp_stat.Checker(srv.cfg(), other.cfg())
+    monkeypatch.setattr(wiring, "clients", lambda env=None: types.SimpleNamespace(stat_primary=c, stat_secondary=None))
+    monkeypatch.setattr(altmount, "WebDavReader", lambda *a, **k: None)
+    for f in ("qualify_from_env", "weekly_from_env", "check"):
+        monkeypatch.setattr(wiring, f, lambda env=None: None)
+    deps = runner.load_deps(runner.Config(db=str(e.root / "t.db"), manifests=str(e.root / "manifests"), gate_path_map=[("/a", "/b")]))
+
+    def strict(p):
+        f = tmp_path / p.rsplit("/", 1)[1]
+        f.write_bytes(e.nzb[p])
+        return deps.stat_both(str(f))
+    e.r.deps = dataclasses.replace(e.r.deps, stat_both=strict, stat_pool=deps.stat_pool)
+    away = "not answer" in case
+    if away:
+        other.close()
+    try:
+        got = e.r._short_why(e.db, ID, {}, small=True)
+        assert got == "" if not why else any(w in got for w in why.split("|")), got
+    finally:
+        c.close()
+        if not away:
+            other.close()
 
 
 def test_an_identical_twin_counts_first(three):

@@ -298,10 +298,13 @@ def test_a_twin_with_a_damaged_article_is_none(tw, monkeypatch):
     w = tw()
     add_twin(w, "third")
     monkeypatch.setattr(q, "spot_check", lambda raw, cfgs, pool=False: "an article is damaged" if b"third0@t" in raw else "")
-    used = []
-    r = w.run({**w.row, "need_twins": lambda n=0: used.append(n) or 500})
+    used, sizes, gap = [], [], q.nzb_gap
+    monkeypatch.setattr(q, "nzb_gap", lambda raw, size: sizes.append(size) or gap(raw, size))
+    size = os.path.getsize(w.row["lib_path"])
+    r = w.run({**w.row, "size": size, "need_twins": lambda n=0: used.append(n) or 500})
     assert r.reasons == ["few_identical_copies"] and r.steps["copies"]["found"] == 1
     assert used == [0, 2]  # asked for what is left, then told of the two downloads
+    assert sizes == [size] * 3  # ours and the two: the very same film
     monkeypatch.setattr(q, "spot_check", lambda raw, cfgs, pool=False: "an article is damaged" if b"tw0@t" in raw or b"third0@t" in raw else "")
     r = w.run()
     assert r.ok and not st.twins(r.fields)  # any other file's twin is sampled too, its providers as one pool

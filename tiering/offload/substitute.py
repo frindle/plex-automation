@@ -878,7 +878,7 @@ def prove_backup(db, row, d: Deps, path) -> dict:
     and its files are not touched, and a failure only moves the entry down (backups.set_proof)."""
     raw = b""
     try:
-        gap = usenet_read.nzb_gap(raw := d.read_nzb(path)) if d.spot_check else ""
+        gap = usenet_read.nzb_gap(raw := d.read_nzb(path), bk.film_size(row, bk.load(db, row), path)) if d.spot_check else ""
     except (OSError, EOFError):
         gap = ""  # choose says what is wrong with it
     if gap:

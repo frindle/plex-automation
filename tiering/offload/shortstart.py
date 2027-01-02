@@ -120,13 +120,16 @@ def no_spare(db, row) -> bool:
         and all(e.get("proven") for e in backups.load(db, row))
 
 
-def copies(db, row, read_nzb, whole) -> str:
+def copies(db, row, read_nzb, whole, pool=None) -> str:
     """Why the row does not have COPIES whole uploads, or "". Each names every part of its files, has every article on every
     provider (`whole(path)`, asked now) and shares no article with the others; the others were opened before (`others`).
+    Only film data counts. With `pool(ids)` -> how many of these articles no provider has (None: not told), the row's own
+    upload, which plays today, needs each article on one provider only: a play reads from all of them as one pool.
     It does not show that every article's body is good: a bad one shows when it arrives."""
     from .newznab import nzb_segment_ids
-    from .usenet_read import nzb_gap
+    from .usenet_read import film_ids, nzb_gap
     have: list = []
+    es = backups.load(db, row)
     for p in [row.get("nzb_path"), *others(db, row)]:
         try:
             raw = read_nzb(p) if p else b""
@@ -135,12 +138,17 @@ def copies(db, row, read_nzb, whole) -> str:
             raw, ids = b"", frozenset()
             why = f"its NZB cannot be read ({type(e).__name__})"
         else:
-            why = nzb_gap(raw) if p else "no NZB"
+            why = nzb_gap(raw, backups.film_size(row, es, p)) if p else "no NZB"
         if not why and not ids:
             why = "its NZB names no article"
         if not why and any(ids & x for x in have):
             continue  # the same upload again
-        if not why and not whole(p):
+        if not why and not have and pool:
+            if gone := pool(film := film_ids(raw)):
+                why = f"{gone} of its {len(film)} film-data articles are on no provider"
+            elif gone is None:
+                why = "a provider did not answer"
+        elif not why and not whole(p):
             why = "not every article was found on every provider"
         if why:
             if not have:

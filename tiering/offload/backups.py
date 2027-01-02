@@ -165,6 +165,15 @@ def all_paths(db, row, s=st) -> list[str]:
     return _named(_rec(db, row, s)) + ([row["nzb_path2"]] if row.get("nzb_path2") else [])
 
 
+def film_size(row, es, path) -> int | None:
+    """The size of the film in the upload `path`: ours for our own and its twins, for one of the backups `es` what its
+    proof's import showed. None: not on record."""
+    if path == row.get("nzb_path") or path in [n for _, n in st.twins(row)]:
+        return row.get("size")
+    facts = next(((e.get("proven") or {}).get("facts") or {} for e in es if e["nzb"] == path), {})
+    return (facts.get("size") or [None])[-1]
+
+
 def _tier(e) -> int:
     p = e.get("proven")
     return 1 if not p else (0 if p.get("ok") else 2)  # proven, unproven, failed its proof

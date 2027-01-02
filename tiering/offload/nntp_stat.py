@@ -515,9 +515,9 @@ def side_file(subject: str | None) -> bool:
     return names[-1].rsplit(".", 1)[1].strip().lower() in SIDE_EXTS
 
 
-def iter_nzb_ids(path: str):
+def iter_nzb_ids(path: str, skips=side_file):
     """Yield the message-id of every segment in an NZB (plain or gzipped), except those of
-    side files (``side_file``): the articles a reader of the release needs."""
+    side files (``skips(subject)``): the articles a reader of the release needs."""
     opener = gzip.open if str(path).endswith(".gz") else open
     skip = False
     with opener(path, "rb") as f:
@@ -525,7 +525,7 @@ def iter_nzb_ids(path: str):
             tag = el.tag.rsplit("}", 1)[-1]
             if ev == "start":
                 if tag == "file":
-                    skip = side_file(el.get("subject"))
+                    skip = skips(el.get("subject"))
                 continue
             if tag == "segment":
                 t = (el.text or "").strip()
@@ -608,8 +608,9 @@ class Checker:
         return self.check_ids(iter_nzb_ids(nzb_path))
 
     def whole_on_each(self, nzb_path: str) -> bool:
-        """Every article is on every provider, not only on some. NntpUnavailable: one could not be asked."""
-        ids = list(iter_nzb_ids(nzb_path))
+        """Every film-data article is on every provider, not only on some. NntpUnavailable: one could not be asked."""
+        from .usenet_read import film_data
+        ids = list(iter_nzb_ids(nzb_path, lambda s: not film_data(s)))
         return bool(ids) and all(not check_ids(iter(ids), pool)["missing"] for pool in self.pools)
 
     def check_ids(self, ids) -> dict:

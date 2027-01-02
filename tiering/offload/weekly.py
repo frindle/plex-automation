@@ -599,7 +599,7 @@ def run_weekly(db, *, stat_primary, stat_secondary, indexers, report_path: str,
                 by, cfgs = backups.by_twins(db, row, state), [x for p in stats for x in getattr(p, "cfgs", ())]
 
                 def same_file(raw):
-                    return None if over() else whole_copy(raw, stats, where) if by else verify(raw) and spot_ok(raw, cfgs, pool=True)
+                    return None if over() else whole_copy(raw, stats, where, row.get("size")) if by else verify(raw) and spot_ok(raw, cfgs, pool=True)
                 twin = find_twin(found, release_name_of(row), exclude, row["stub_path"], indexers=indexers, importer=importer,
                                  reader=reader, verify=same_file, uses_path=uses_path, unsure=unsure,
                                  same=lambda path: ops.same_chunks(reader, path, manifest_dir, row["id"]))

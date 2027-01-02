@@ -918,7 +918,7 @@ def spot_ok(raw: bytes, cfgs, pool: bool = False) -> bool | None:
         return None
 
 
-def whole_copy(raw: bytes, stats, tmp_dir: str) -> bool | None:
+def whole_copy(raw: bytes, stats, tmp_dir: str, size: int | None = None) -> bool | None:
     """Does this upload name every part, with every article on EACH of two or more providers and a few of them right by
     their checksum? None: it cannot be told (one provider only, or one that did not answer)."""
     cfgs = [x for s in stats for x in s.cfgs]
@@ -927,7 +927,7 @@ def whole_copy(raw: bytes, stats, tmp_dir: str) -> bool | None:
 
     def each(path):
         return {"total": 1, "missing": 0 if all(s.whole_on_each(path) for s in stats) else 1}
-    return not nzb_gap(raw) and (_stat_ok(raw, [("each", each)], tmp_dir, {}) and spot_ok(raw, cfgs))
+    return not nzb_gap(raw, size) and (_stat_ok(raw, [("each", each)], tmp_dir, {}) and spot_ok(raw, cfgs))
 
 
 def find_twin(*a, **kw):
@@ -2510,13 +2510,13 @@ def _qualify(row: dict, noted: list, *, laps: list, reader, importer, indexers, 
         stats = [s for s in (stat_primary, stat_secondary) if s is not None]
         g0 = getattr(indexers, "grabs", 0)
         try:
-            own = whole_copy(nzb_bytes, stats, archive_dir)
+            own = whole_copy(nzb_bytes, stats, archive_dir, row.get("size"))
             if own is None or left <= 0:
                 unsure["grab budget" if left <= 0 else "two providers must answer"] = ""
             elif own:
                 more = find_twins(
                     found, name, nzb_segment_ids(nzb_bytes), str(lib_path), indexers=indexers, importer=importer, reader=reader,
-                    verify=lambda raw: whole_copy(raw, stats, archive_dir), grabs=min(left, 2 * TWIN_GRABS), own_link=own_link,
+                    verify=lambda raw: whole_copy(raw, stats, archive_dir, row.get("size")), grabs=min(left, 2 * TWIN_GRABS), own_link=own_link,
                     uses_path=uses_path, want=2, unsure=unsure)
                 if getattr(found, "partial", False):
                     unsure["a search site was not asked"] = ""

@@ -598,8 +598,10 @@ class Deps:
     rebuild_blockers: Callable | None = None
     # stat_each(path) -> {provider: {"status", "missing_ids", ...}} (qualify.stat_detail). None: no short start.
     stat_each: Callable | None = None
-    # stat_both(path) -> bool: every article is on every provider, not only on some. None: nothing goes fully remote.
+    # stat_both(path) -> bool: every film-data article is on every provider, not only on some. None: nothing goes fully remote.
     stat_both: Callable | None = None
+    # stat_pool(ids) -> how many of these articles no provider has. None: a film's own upload is held to stat_both too.
+    stat_pool: Callable | None = None
     # seams(db, id) -> ops Result: the cue-aligned ends of a swapped-in or imported row that lacks them (substitute.add_seams)
     seams: Callable | None = None
     # repair_exact(db, row, lib, tmp, want) -> (repair.Hook, stats) or None: writes the row's file with its lost
@@ -1329,6 +1331,9 @@ def load_deps(cfg: Config, short_lived: bool = False) -> Deps:
     def stat_both(path):
         return importlib.import_module(f"{__package__}.wiring").clients().stat_primary.whole_on_each(path)
 
+    def stat_pool(ids):
+        return importlib.import_module(f"{__package__}.wiring").clients().stat_primary.check_ids(ids)["missing"]
+
     def seams(db, id, room):
         from . import substitute
         return substitute.add_seams(db, id, reader, cfg.manifests, room)
@@ -1458,7 +1463,7 @@ def load_deps(cfg: Config, short_lived: bool = False) -> Deps:
                 page_opens=plex_watch.page_opens if weekly is not None else None,
                 page_start=page_start if begin is not None else None,
                 rebuild_blockers=stitch.rebuild_blockers if cfg.rebuild_gate else None,
-                repair_exact=repair_exact, stat_each=stat_each, stat_both=stat_both, seams=seams)
+                repair_exact=repair_exact, stat_each=stat_each, stat_both=stat_both, stat_pool=stat_pool, seams=seams)
 
 
 # --------------------------------------------------------------------------
@@ -6329,8 +6334,16 @@ class Runner:
                 except nntp_stat.NntpUnavailable:
                     return False
             return stats[p]
+
+        def pool(ids):
+            if "pool" not in stats:
+                try:
+                    stats["pool"] = self.deps.stat_pool(ids)
+                except nntp_stat.NntpUnavailable:
+                    return None
+            return stats["pool"]
         if small:
-            return shortstart.copies(db, row, ops._read_restore_nzb, whole)
+            return shortstart.copies(db, row, ops._read_restore_nzb, whole, self.deps.stat_pool and pool)
         if not row.get("nzb_path") or not whole(row["nzb_path"]):
             return "not every article of its own release was found"
         return "" if any(map(whole, spares)) else "no other release has every article"
