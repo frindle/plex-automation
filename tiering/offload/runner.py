@@ -6368,7 +6368,7 @@ class Runner:
         if row["state"] != "offloaded" or row.get("punch_lo") is None or not ms:
             return 0
         if self.cfg.fully_remote:
-            return row["head_len"] - ops.small_start(row["size"], ms)
+            return 0 if ops.is_small(self.cfg.manifests, row["id"]) else row["head_len"] - ops.small_start(row["size"], ms)
         if row.get("kind") != "movie":
             return 0
         return int(row["head_len"] - row["size"] * ops.head_share(ms, self.cfg.short_start_s))

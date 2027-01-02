@@ -387,6 +387,13 @@ def page(three, monkeypatch, tmp_path):
     return e
 
 
+def test_a_small_file_is_worth_no_other_cut(three):
+    r = three.r
+    assert r._short_gain(st.get(three.db, ID)) > ops.CHUNK_SIZE
+    assert r._shorten(three.db, ID, True, 0.0).ok
+    assert r._short_gain(st.get(three.db, ID)) == 0
+
+
 def test_an_opened_page_brings_the_first_five_minutes_once_and_the_promote_reads_them_there(page):
     e, rd = page, Remote(own=page.data)
     base, cs = e.man["head_len"], e.man["chunk_size"]
